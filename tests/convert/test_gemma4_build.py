@@ -2317,7 +2317,8 @@ def test_feedback_preset_plan_is_the_registered_x5_pipeline(env):
     commands = {"feedback-prepare": "prepare", "feedback-baseline": "full-baseline",
                 "feedback-capture": "full-feedback", "feedback-pack": "full-pack"}
     for step_id, command in commands.items():
-        assert steps[step_id].argv == [str(env.gptq_python), tool, command, "--config", config], step_id
+        interpreter = cfg.python if command == "prepare" else str(env.gptq_python)
+        assert steps[step_id].argv == [interpreter, tool, command, "--config", config], step_id
     assert steps["convert"].argv == convert_expected(
         cfg, "--gguf-source", w(cfg, "feedback", "stage1", "feedback-XXS.gguf"))
     assert steps["imatrix"].prune_always == ()  # the Q8_0 copy stays: it is the metadata template

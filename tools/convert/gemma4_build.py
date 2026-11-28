@@ -815,7 +815,8 @@ def feedback_steps(cfg: BuildConfig, templated: Path) -> list[Step]:
     raw = stage1 / "raw"
     tool, solver, stage0 = feedback_tooling_paths(cfg)
     gpy = str(cfg.gptq_python) if cfg.gptq_python else sys.executable
-    tool_argv = lambda command: [gpy, str(tool), command, "--config", str(config)]  # noqa: E731
+    tool_argv = lambda command: [cfg.python if command == "prepare" else gpy, str(tool), command,
+                                "--config", str(config)]  # noqa: E731
     hessian_text = cfg.work("calibration", "hessian.txt")
     return [
         Step("hessian-render", "Render the independent RP Hessian calibration (generic imatrix stays separate)",
