@@ -2493,6 +2493,20 @@ def test_feedback_imatrix_and_hessian_inputs_remain_independent(env, explicit, c
                               env.calibration if explicit else cfg.work("calibration", "source.txt"))
 
 
+def test_feedback_rp_step_never_removes_explicit_shared_calibration(env):
+    cfg = env.config("iq3-xxs-feedback")
+    original = env.calibration.read_bytes()
+    step = plan_by_id(cfg)["rp-corpus"]
+    runner = FakeRunner(cfg, [step])
+    builder = build.Builder(cfg, [step], build.build_identity(cfg), serve_settings(env),
+                            runner=runner, out=lambda message: None)
+    builder.open_work_dir()
+    builder.run_step(1, step)
+    assert env.calibration.read_bytes() == original
+    assert cfg.work("calibration", "rp-corpus", build.RP_SOURCE_NAME).is_file()
+    assert cfg.work("calibration", "rp-corpus", "provenance.json").is_file()
+
+
 def test_feedback_build_end_to_end_records_the_provenance(env, monkeypatch):
     cfg = env.config("iq3-xxs-feedback", name="m-feedback",
                      work_dir=env.out / "work-fb", python=sys.executable)

@@ -998,7 +998,7 @@ def build_plan(cfg: BuildConfig) -> list[Step]:
                 + [flag for path in cfg.rp_against for flag in ("--against", str(path))]
                 + ["--tokenizer", str(tokenizer), "--chunks", str(CALIBRATION_CHUNKS), "--ctx-size",
                    str(CALIBRATION_CONTEXT), "--prefix-tokens", "17"],
-                outputs=(source, corpus / "provenance.json"),
+                outputs=(corpus / RP_SOURCE_NAME, corpus / "provenance.json"),
                 note=f"raw forum parquet files must exist in {cfg.rp_raw} (`roleplay_heldout fetch`); the corpus is "
                      "shingle-checked disjoint from every --rp-against evaluation text"
                      + ("; it is also the imatrix corpus" if roleplay else
