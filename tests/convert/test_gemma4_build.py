@@ -2302,7 +2302,8 @@ def test_help_and_list_presets_surface_the_bundles(env, capsys):
 
 # ---------------------------------------------------------------- iq3-xxs-feedback (the registered X5 recipe)
 
-FEEDBACK_STEP_IDS = ["rp-corpus", "calibration-source", "calibration-render", "gguf-bf16", "gguf-q8", "imatrix",
+FEEDBACK_STEP_IDS = ["rp-corpus", "calibration-source", "calibration-render", "hessian-render",
+                     "gguf-bf16", "gguf-q8", "imatrix",
                      "feedback-config", "feedback-prepare", "feedback-register", "feedback-baseline",
                      "feedback-capture", "feedback-pack", "convert", "receipt-check", "finalize"]
 
@@ -2321,9 +2322,9 @@ def test_feedback_preset_plan_is_the_registered_x5_pipeline(env):
         cfg, "--gguf-source", w(cfg, "feedback", "stage1", "feedback-XXS.gguf"))
     assert steps["imatrix"].prune_always == ()  # the Q8_0 copy stays: it is the metadata template
     assert steps["feedback-config"].prune_always == (cfg.work("model-bf16.gguf"),)
-    assert steps["feedback-baseline"].prune_always == (cfg.work("feedback", "stage1", "source-BF16.gguf"),
-                                                       cfg.work("model-q8_0.gguf"))
-    assert steps["feedback-pack"].prune_always == (cfg.work("feedback", "stage1", "raw"),)
+    assert steps["feedback-baseline"].prune_always == (cfg.work("feedback", "stage1", "source-BF16.gguf"),)
+    assert steps["feedback-pack"].prune_always == (cfg.work("feedback", "stage1", "raw"),
+                                                 cfg.work("model-q8_0.gguf"))
 
 
 def test_feedback_byte_plan_matches_the_registered_x5_container():
@@ -2345,7 +2346,7 @@ def test_feedback_byte_plan_matches_the_registered_x5_container():
 def test_feedback_roleplay_option_swaps_corpus_and_labels_unmeasured_stack(env):
     roleplay = env.config("iq3-xxs-feedback", calibration_text=None, imatrix_corpus="roleplay")
     steps = plan_by_id(roleplay)
-    assert list(steps)[:3] == ["rp-corpus", "calibration-render", "gguf-bf16"]
+    assert list(steps)[:4] == ["rp-corpus", "calibration-render", "hessian-render", "gguf-bf16"]
     assert any("UNMEASURED" in line for line in build.describe_plan(roleplay, build.build_plan(roleplay)))
     assert build.build_identity(roleplay)["imatrix_corpus"] == "roleplay"
     public = env.config("iq3-xxs-feedback", calibration_text=None)
@@ -2357,10 +2358,12 @@ def feedback_fixtures(env: Env, cfg: build.BuildConfig) -> None:
     """Fabricate the upstream outputs the feedback config step reads."""
     cfg.work("calibration").mkdir(parents=True, exist_ok=True)
     (cfg.work("calibration", "templated.txt")).write_text("templated body")
-    build.write_json(cfg.work("calibration", "templated.json"), {"prefix_ids": [1, 2, 3], "stride_tokens": 17})
+    build.write_json(cfg.work("calibration", "hessian.json"),
+                     {"source": str(cfg.work("calibration", "rp-corpus", build.RP_SOURCE_NAME)),
+                      "prefix_ids": [1, 2, 3], "stride_tokens": 17})
     rp = cfg.work("calibration", "rp-corpus")
     (rp / "data").mkdir(parents=True, exist_ok=True)
-    excerpts = [{"id": f"rpc-{index:03d}"} for index in range(40)]
+    excerpts = [{"id": f"rpc-{index:03d}", "thread_url": f"https://example.test/{index}"} for index in range(40)]
     build.write_json(rp / "provenance.json", {"excerpts": excerpts})
     for record in excerpts:
         (rp / "data" / f"{record['id']}.txt").write_text("thread text")
@@ -2371,11 +2374,14 @@ def test_feedback_config_pins_the_frozen_policy_and_registration_inputs(env, mon
     feedback_fixtures(env, cfg)
     monkeypatch.setattr(build, "FEEDBACK_STAGE0_RESULT_SHA256",
                         build.sha256_file(env.feedback_tooling / build.FEEDBACK_STAGE0_EVIDENCE))
+    from tools.eval.roleplay_calibration import corpus
+    monkeypatch.setattr(corpus, "build", lambda *args, **kwargs:
+                        build.read_json(cfg.work("calibration", "rp-corpus", "provenance.json")))
     builder = make_builder(env, cfg)[0]
     build.write_feedback_config(builder)
     config = build.read_json(cfg.work("feedback", "config.json"))
     assert config["hessian_dtype"] == "float64" and config["seed"] == build.FEEDBACK_SEED
-    assert config["stage1_directory"] == "stage1" and config["prior_thread_records"] == []
+    assert config["stage1_directory"] == "stage1" and len(config["prior_thread_records"]) == 2
     assert config["quantizer"].endswith(launcher.exe_name("llama-quantize"))
     assert config["codec_library"].endswith("ggml-base.dll") or config["codec_library"].endswith("libggml-base.so")
     policy = build.read_json(cfg.work("feedback", "stage1-policy.json"))
@@ -2386,6 +2392,8 @@ def test_feedback_config_pins_the_frozen_policy_and_registration_inputs(env, mon
     assert len(manifest["streams"]) == 40 and manifest["streams"][0]["path"].endswith("rpc-000.txt")
     metadata = build.read_json(cfg.work("feedback", "calibration-metadata.json"))
     assert metadata["prefix_ids"] == [1, 2, 3] and metadata["stride_tokens"] == 17
+    assert Path(metadata["source"]) == cfg.work("calibration", "rp-corpus", build.RP_SOURCE_NAME)
+    assert Path(metadata["source"]) != cfg.work("calibration", "templated.txt")
     cfg.work("model-q8_0.gguf").write_bytes(b"q8 template")
     build.register_feedback_amendment(builder)
     amendment = build.read_json(cfg.work("feedback", "implementation-amendment.json"))
@@ -2436,10 +2444,16 @@ class FeedbackRunner(FakeRunner):
         step = self.by_argv[tuple(argv)]
         code = super().__call__(argv, log_path, env_, cwd, status)
         cfg = self.cfg
-        if step.id == "calibration-render":
-            build.write_json(step.outputs[1], {"prefix_ids": [1, 2, 3], "stride_tokens": 17})
+        if step.id in ("feedback-capture", "feedback-pack"):
+            amendment = build.read_json(cfg.work("feedback", "implementation-amendment.json"))
+            for path, digest in amendment["additional_input_sha256"].items():
+                assert build.sha256_file(Path(path)) == digest
+        if step.id in ("calibration-render", "hessian-render"):
+            build.write_json(step.outputs[1], {"prefix_ids": [1, 2, 3], "stride_tokens": 17,
+                                               "source": argv[argv.index("--source") + 1]})
         elif step.id == "rp-corpus":
-            build.write_json(step.outputs[1], {"excerpts": [{"id": f"rpc-{index:03d}"} for index in range(40)]})
+            build.write_json(step.outputs[1], {"excerpts": [
+                {"id": f"rpc-{index:03d}", "thread_url": f"https://example.test/{index}"} for index in range(40)]})
         elif step.id == "feedback-prepare":
             build.write_json(cfg.work("feedback", "registration.json"), {
                 "config": build.read_json(cfg.work("feedback", "config.json")),
@@ -2458,11 +2472,34 @@ class FeedbackRunner(FakeRunner):
         return code
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("corpus", ["public", "roleplay"])
+def test_feedback_imatrix_and_hessian_inputs_remain_independent(env, explicit, corpus):
+    if explicit and corpus == "roleplay":
+        with pytest.raises(ValueError, match="--calibration-text"):
+            cli.resolve_config(cli.build_parser().parse_args(env.argv(
+                "iq3-xxs-feedback", "--imatrix-corpus", corpus,
+                "--calibration-text", str(env.calibration))))
+        return
+    cfg = env.config("iq3-xxs-feedback", imatrix_corpus=corpus,
+                     calibration_text=env.calibration if explicit else None)
+    steps = plan_by_id(cfg)
+    imatrix_argv, hessian_argv = steps["calibration-render"].argv, steps["hessian-render"].argv
+    imatrix_source = Path(imatrix_argv[imatrix_argv.index("--source") + 1])
+    hessian_source = Path(hessian_argv[hessian_argv.index("--source") + 1])
+    assert hessian_source == cfg.work("calibration", "rp-corpus", build.RP_SOURCE_NAME)
+    assert imatrix_source == (hessian_source if corpus == "roleplay" else
+                              env.calibration if explicit else cfg.work("calibration", "source.txt"))
+
+
 def test_feedback_build_end_to_end_records_the_provenance(env, monkeypatch):
     cfg = env.config("iq3-xxs-feedback", name="m-feedback",
                      work_dir=env.out / "work-fb", python=sys.executable)
     monkeypatch.setattr(build, "FEEDBACK_STAGE0_RESULT_SHA256",
                         build.sha256_file(env.feedback_tooling / build.FEEDBACK_STAGE0_EVIDENCE))
+    from tools.eval.roleplay_calibration import corpus
+    monkeypatch.setattr(corpus, "build", lambda *args, **kwargs:
+                        build.read_json(cfg.work("calibration", "rp-corpus", "provenance.json")))
     recorded: list[int] = []
     monkeypatch.setattr(build, "check_feedback_receipt", lambda builder, size: recorded.append(size))
     steps = build.build_plan(cfg)

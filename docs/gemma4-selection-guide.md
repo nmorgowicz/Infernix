@@ -44,6 +44,18 @@ Sizes belong to one fine-tune, not guaranteed output sizes. KL against the model
 
 **Hessian-feedback IQ recipe (research tool; preset `iq3-xxs-feedback`).** The research tool (`llama-local-tooling` `converter/gguf/iq_hessian_feedback.py`) applies iterative Hessian error feedback while solving existing IQ blocks; on the diode finetune it produced an IQ3_XXS-tier candidate at **exactly the same encoded bytes** as the deployed XXS recipe (container byte-identical except projection payload bytes; no format, size or inventory drift). Measured against the deployed XXS (paired thread-cluster 95%, 4,000 resamples): RP-dev ratio 0.4388 [0.4248, 0.4551], fresh 0.4463 [0.4225, 0.4714], 65k-16 0.5263 [0.5024, 0.5502], and an untouched new short confirmation 0.4455 [0.4239, 0.4720] — confirmed at the historical <0.85 strength. The builder now exposes it as the research-only preset `iq3-xxs-feedback` (see [weight-conversion.md](weight-conversion.md): the recipe is reproducible from any BF16 fine-tune; the campaign measurement was on the diode finetune at XXS bytes with the generic templated imatrix, so the preset's roleplay-imatrix option is an unmeasured stack, and no end-to-end user-finetune qualification has run yet). Not a default; capacity anchors quoted for 16 GB are measured on the F2 allocation, not this container.
 
+The feedback pipeline keeps **two independent calibration inputs**: generic chat-templated English for the
+own-model importance matrix (or explicit `--calibration-text`), and raw forum roleplay for the FP64 Hessians.
+Hessian windows reconstruct the original 17-token prefix, 495-token body and stride587 from the RP render
+receipt; rendered text is never tokenized and prefixed a second time. Registration development threads are
+URL/shingle-disjoint from Hessian calibration, and new confirmation excludes both. Damping stays frozen.
+The Q8 metadata template remains available through feedback **and packing**, then normal staging pruning
+removes it. `--keep-work` keeps the work directory, not normally pruned BF16/Q8/raw staging files.
+Public end-to-end/second-finetune qualification:
+[Dark Craving protocol](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261128-dark-craving-x5-qualification.md).
+Historical diode results are not measurements of a new fine-tune.
+
+
 Historical clean warmed65k MTP-on medians on that 5090: best-medium **3380 PP /95.0 TG**, mixed-A **3234/83.5**, mixed-B **3110/76.1** tok/s. Three cold starts per arm, Latin-square order, allocation warmups excluded,256-token caps, cache fully disabled, FP8 global KV/QK and BF16 ring, chunk2048, pre-staging frozen engine. These are throughput probes, not current-layout speed or completed-answer quality. Ranges are start-level ranges, **not confidence intervals**. Full observations, exact hashes, counters and quality intervals are in the [receipt matrix](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/GEMMA4-DECISION-MATRIX.md).
 
 ## BF16 fine-tune to supported artifact

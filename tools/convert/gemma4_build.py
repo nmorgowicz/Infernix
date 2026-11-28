@@ -816,8 +816,17 @@ def feedback_steps(cfg: BuildConfig, templated: Path) -> list[Step]:
     tool, solver, stage0 = feedback_tooling_paths(cfg)
     gpy = str(cfg.gptq_python) if cfg.gptq_python else sys.executable
     tool_argv = lambda command: [gpy, str(tool), command, "--config", str(config)]  # noqa: E731
-    return gguf_source_steps(cfg, templated, cfg.work("model-bf16.gguf"), cfg.work("model-q8_0.gguf"),
-                             cfg.work("imatrix.gguf"), prune_q8=False) + [
+    hessian_text = cfg.work("calibration", "hessian.txt")
+    return [
+        Step("hessian-render", "Render the independent RP Hessian calibration (generic imatrix stays separate)",
+             minutes["calibration-render"],
+             [cfg.python, "-m", "tools.convert.gemma4_q4", "calibration-text", "--tokenizer",
+              str(cfg.model / "tokenizer.json"), "--source",
+              str(cfg.work("calibration", "rp-corpus", RP_SOURCE_NAME)), "--prefix-ids", CHAT_PREFIX_IDS,
+              "--chunks", str(CALIBRATION_CHUNKS), "--ctx-size", str(CALIBRATION_CONTEXT),
+              "--out", str(hessian_text)], outputs=(hessian_text, hessian_text.with_suffix(".json"))),
+    ] + gguf_source_steps(cfg, templated, cfg.work("model-bf16.gguf"), cfg.work("model-q8_0.gguf"),
+                          cfg.work("imatrix.gguf"), prune_q8=False) + [
         Step("feedback-config", "Write the research tool's config, the frozen stage1 policy and the registration "
              "corpus manifest (the registered stage0 gate is copied unchanged)", minutes["feedback-config"],
              call=write_feedback_config, outputs=(config, root / "stage1-policy.json", root / "stage0-result.json",
@@ -835,14 +844,14 @@ def feedback_steps(cfg: BuildConfig, templated: Path) -> list[Step]:
         Step("feedback-baseline", "Stock own-imatrix XXS quantize with whole/slab parity on all 410 tensors "
              "(CPU, the parity anchor)", minutes["feedback-baseline"], tool_argv("full-baseline"),
              outputs=(stage1 / "baseline.json", stage1 / "source-BF16.gguf", stage1 / "stock-XXS.gguf"),
-             prune_always=(stage1 / "source-BF16.gguf", cfg.work("model-q8_0.gguf"))),
+             prune_always=(stage1 / "source-BF16.gguf",)),
         Step("feedback-capture", "Hessian feedback: FP64 covariance capture and re-solve of every projection, "
              "decoder-layer-sequential, frozen damping (GPU, the long step)", minutes["feedback-capture"],
              tool_argv("full-feedback"), outputs=(stage1 / "feedback.json", raw),
              env={"PYTHONUTF8": "1"}),
         Step("feedback-pack", "Pack the feedback payloads into a byte-identical copy of the stock container",
              minutes["feedback-pack"], tool_argv("full-pack"),
-             outputs=(quantized, stage1 / "candidate.json"), prune_always=(raw,)),
+             outputs=(quantized, stage1 / "candidate.json"), prune_always=(raw, cfg.work("model-q8_0.gguf"))),
     ]
 
 
@@ -870,8 +879,9 @@ def write_feedback_config(builder: "Builder") -> None:
             raise RuntimeError(f"research tooling file missing: {path} (--feedback-tooling {cfg.feedback_tooling})")
     root = cfg.work("feedback")
     (root / "stage1").mkdir(parents=True, exist_ok=True)
-    templated = cfg.work("calibration", "templated.txt")
-    rendered = read_json(templated.with_suffix(".json"))  # the calibration-render receipt: prefix ids and stride
+    # The research preparer tokenizes the raw source and reconstructs each prefix/window. Feeding it the
+    # already-rendered imatrix text would double-prefix it and, for public imatrices, change the H domain.
+    rendered = read_json(cfg.work("calibration", "hessian.json"))
     shutil.copyfile(stage0, root / "stage0-result.json")
     if sha256_file(root / "stage0-result.json") != FEEDBACK_STAGE0_RESULT_SHA256:
         raise RuntimeError(f"the registered stage0 gate changed: {stage0} does not match the frozen sha256")
@@ -882,17 +892,25 @@ def write_feedback_config(builder: "Builder") -> None:
         "damping_source": "X5 stage0 validation-only selection, frozen 2026-11-23; a build never re-selects damping",
     })
     rp_dir = cfg.work("calibration", "rp-corpus")
+    from tools.eval.roleplay_calibration.corpus import build, exclusion_groups
+    from tools.eval.roleplay_heldout import pins
+    groups = exclusion_groups()
     provenance = read_json(rp_dir / "provenance.json")
-    streams = [{"id": record["id"], "path": str(rp_dir / "data" / f"{record['id']}.txt")}
-               for record in provenance["excerpts"]]
-    if len(streams) < 32:
-        raise RuntimeError(f"the roleplay corpus has {len(streams)} threads; registration needs at least 32 "
-                           "(raise the corpus quotas or add raw forum files)")
+    groups["feedback_hessian_calibration"] = [record["thread_url"] for record in provenance["excerpts"]]
     dev = root / "dev-corpus"
-    dev.mkdir(exist_ok=True)
+    dev_provenance = build(
+        cfg.rp_raw, dev, [*cfg.rp_against, rp_dir / "data"],
+        seed=f"{FEEDBACK_SEED}:feedback-development",
+        quotas={source.stratum: 6 for source in pins.SOURCES}, reserve=8, exclusions=groups)
+    dev.mkdir(parents=True, exist_ok=True)
+    streams = [{"id": record["id"], "path": str(dev / "data" / f"{record['id']}.txt")}
+               for record in dev_provenance["excerpts"]]
+    if len(streams) < 32:
+        raise RuntimeError("feedback registration needs at least 32 independent development threads")
     write_json(dev / "manifest.json", {"schema": "infernix.gemma4-feedback-devcorpus/v1", "streams": streams})
     write_json(root / "calibration-metadata.json", {
-        "source": str(templated), "prefix_ids": rendered["prefix_ids"], "stride_tokens": rendered["stride_tokens"],
+        "source": rendered["source"], "prefix_ids": rendered["prefix_ids"],
+        "stride_tokens": rendered["stride_tokens"],
     })
     write_json(root / "config.json", {
         "out": str(root), "source": str(cfg.model), "infernix": str(REPO_ROOT),
@@ -900,10 +918,11 @@ def write_feedback_config(builder: "Builder") -> None:
         "quantizer": llama_tool(cfg, "llama-quantize"),
         "calibration_metadata": str(root / "calibration-metadata.json"),
         "development_corpus": str(dev), "raw": str(cfg.rp_raw),
-        "against": [str(path) for path in cfg.rp_against],
+        "against": [str(path) for path in (*cfg.rp_against, rp_dir / "data", dev / "data")],
         "seed": FEEDBACK_SEED, "confirmation_seed": FEEDBACK_CONFIRMATION_SEED,
         "capture_batch": FEEDBACK_CAPTURE_BATCH, "dampings": list(FEEDBACK_DAMPINGS),
-        "hessian_dtype": "float64", "prior_thread_records": [],
+        "hessian_dtype": "float64",
+        "prior_thread_records": [str(rp_dir / "provenance.json"), str(dev / "provenance.json")],
         "minimum_free_gib": {cfg.work_dir.anchor: 100, "C:/": 10, "D:/": 100},
         "stage0_result": "stage0-result.json", "stage1_policy": str(root / "stage1-policy.json"),
         "stage1_directory": "stage1",
@@ -968,7 +987,8 @@ def build_plan(cfg: BuildConfig) -> list[Step]:
         # confirmation draw never reuse public or diode data, whatever the imatrix corpus is.
         if roleplay or preset.feedback:
             corpus = cfg.work("calibration", "rp-corpus")
-            source = corpus / RP_SOURCE_NAME
+            if roleplay:
+                source = corpus / RP_SOURCE_NAME
             steps.append(Step(
                 "rp-corpus", "Build the pinned roleplay calibration corpus from the raw forum files (required: "
                 "never a public or diode matrix)", minutes["rp-corpus"],
