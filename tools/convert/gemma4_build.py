@@ -181,6 +181,7 @@ FEEDBACK_CONFIRMATION_SEED = "x5-untouched-confirmation-20261123-05"
 FEEDBACK_CAPTURE_BATCH = 2
 FEEDBACK_DAMPINGS = (0.01, 0.03, 0.1)  # the original screen grid; stage 1 froze one damping per role from it
 FEEDBACK_IMATRIX_CORPORA = ("public", "roleplay")
+IMATRIX_PLACEMENTS = ("default", "fit")  # `default`: the frozen `--gpu-layers 999` argv; `fit`: llama.cpp places the layers
 X5_EVIDENCE = (
     "research-only (campaign X5 stage 1, measured on the diode finetune; never a default). The 410 projections "
     "carry the deployed XXS role types (Q/K IQ2_S, V/gate/up/down IQ3_XXS, O IQ3_S) and encode to exactly the "
@@ -354,6 +355,7 @@ class BuildConfig:
     rp_against: tuple[Path, ...] = ()  # roleplay-imatrix presets: evaluation texts the corpus must be disjoint from
     feedback_tooling: Path | None = None  # iq3-xxs-feedback: llama-local-tooling checkout with the X5 research tool
     imatrix_corpus: str = ""  # iq3-xxs-feedback: "public" (campaign-faithful default) or "roleplay" (unmeasured)
+    imatrix_placement: str = "default"  # method "gguf": "fit" omits --gpu-layers (opt-in, writes a different imatrix)
 
     @property
     def artifact(self) -> Path:
@@ -766,6 +768,18 @@ def llama_tool(cfg: BuildConfig, name: str) -> str:
     return str(Path(cfg.llama_cpp or ".") / (f"{name}.exe" if os.name == "nt" else name))
 
 
+def imatrix_argv(cfg: BuildConfig, templated: Path, q8: Path, imatrix: Path) -> list[str]:
+    """`llama-imatrix` on the own Q8_0. `default` is the frozen recipe (`--gpu-layers 999`: every layer on the GPU, the
+    overflow spills into shared GPU memory); `fit` omits the flag so llama.cpp places the layers itself. The placement
+    changes the collected numbers (measured, see the Dark Craving fit qualification), so `fit` is a different recipe."""
+    if cfg.imatrix_placement not in IMATRIX_PLACEMENTS:
+        raise ValueError(f"unknown imatrix placement {cfg.imatrix_placement!r}; choose one of {', '.join(IMATRIX_PLACEMENTS)}")
+    return [llama_tool(cfg, "llama-imatrix"), "-m", str(q8), "-o", str(imatrix), "--output-format", "gguf",
+            "--no-ppl", "--ctx-size", str(CALIBRATION_CONTEXT),
+            *(["--gpu-layers", "999"] if cfg.imatrix_placement == "default" else []),
+            "--file", str(templated), "--chunks", str(CALIBRATION_CHUNKS), "--parse-special"]
+
+
 def gguf_source_steps(cfg: BuildConfig, templated: Path, bf16: Path, q8: Path, imatrix: Path,
                       *, prune_q8: bool) -> list[Step]:
     """BF16 GGUF, Q8_0 copy for the importance matrix, own imatrix on the rendered calibration text."""
@@ -778,11 +792,9 @@ def gguf_source_steps(cfg: BuildConfig, templated: Path, bf16: Path, q8: Path, i
              outputs=(bf16,)),
         Step("gguf-q8", "Quantize a Q8_0 copy for the importance matrix (about 33 GB)", minutes["gguf-q8"],
              [llama_tool(cfg, "llama-quantize"), str(bf16), str(q8), "Q8_0"], outputs=(q8,)),
-        Step("imatrix", f"Collect the importance matrix on the {CALIBRATION_CHUNKS} rendered chunks (GPU)",
-             minutes["imatrix"],
-             [llama_tool(cfg, "llama-imatrix"), "-m", str(q8), "-o", str(imatrix), "--output-format", "gguf",
-              "--no-ppl", "--ctx-size", str(CALIBRATION_CONTEXT), "--gpu-layers", "999", "--file", str(templated),
-              "--chunks", str(CALIBRATION_CHUNKS), "--parse-special"],
+        Step("imatrix", f"Collect the importance matrix on the {CALIBRATION_CHUNKS} rendered chunks (GPU"
+             + (", llama.cpp's own layer placement: opt-in fit)" if cfg.imatrix_placement == "fit" else ")"),
+             minutes["imatrix"], imatrix_argv(cfg, templated, q8, imatrix),
              outputs=(imatrix,), prune_always=(q8,) if prune_q8 else ()),
     ]
 
@@ -1152,7 +1164,8 @@ def describe_plan(cfg: BuildConfig, steps: list[Step], gpu=None) -> list[str]:
     imatrix = estimates.imatrix_plan(gpu.free_mib) if gpu is not None and preset.method == "gguf" else None
     spans = {step.id: (step.minutes, step.minutes) for step in steps}
     if imatrix is not None and "imatrix" in spans:
-        spans["imatrix"] = tuple(estimates.imatrix_minutes(seconds) for seconds in imatrix.builder_seconds_per_pass)
+        spans["imatrix"] = tuple(estimates.imatrix_minutes(seconds)
+                                 for seconds in estimates.imatrix_seconds_per_pass(imatrix, cfg.imatrix_placement))
     total = minute_span(sum(low for low, _ in spans.values()), sum(high for _, high in spans.values()))
     lines = [
         f"Preset      {preset.id}: {preset.summary} ({preset.size_class}; {gb(preset.file_gb)} with MTP; "
@@ -1167,6 +1180,10 @@ def describe_plan(cfg: BuildConfig, steps: list[Step], gpu=None) -> list[str]:
            + (FEEDBACK_ROLEPLAY_NOTE if cfg.imatrix_corpus == "roleplay" else
               "the campaign-faithful default (generic templated English imatrix)"),)
           if preset.feedback else ()),
+        *((f"Placement   imatrix {cfg.imatrix_placement}: "
+           + ("the frozen default recipe (`--gpu-layers 999`)" if cfg.imatrix_placement == "default" else
+              "opt-in fit (`--gpu-layers` omitted, llama.cpp places the layers; a numerically different imatrix)"),)
+          if preset.method == "gguf" else ()),
         f"Output      {cfg.artifact}",
         f"Work dir    {cfg.work_dir}",
         f"Estimate    about {total} min in total (measured on an RTX 5090 + NVMe; your times vary)",
@@ -1181,9 +1198,10 @@ def describe_plan(cfg: BuildConfig, steps: list[Step], gpu=None) -> list[str]:
         needs = estimates.step_needs(step.id, feedback=preset.feedback) if preset.method == "gguf" else None
         if needs is not None:
             lines.append(f"    needs: {needs_text(needs)}")
-        if step.id == "imatrix" and imatrix is not None and not imatrix.all_resident:
-            lines += textwrap.wrap("this GPU: " + estimates.imatrix_message(imatrix, gpu.total_mib)[1], 118,
-                                   initial_indent="    ", subsequent_indent="        ")
+        if step.id == "imatrix" and imatrix is not None and (cfg.imatrix_placement == "fit" or not imatrix.all_resident):
+            lines += textwrap.wrap(
+                "this GPU: " + estimates.imatrix_message(imatrix, gpu.total_mib, cfg.imatrix_placement)[1], 118,
+                initial_indent="    ", subsequent_indent="        ")
         if step.argv:
             lines.append(("    " + (" ".join(f"{k}={v}" for k, v in step.env.items()) + " " if step.env else ""))
                          + format_command(step.argv))
@@ -1380,6 +1398,11 @@ def render_summary(info: dict) -> str:
     ] if p.get("evidence") and not p.get("label") else []) + ([
         f"- {p['evidence']}",
     ] if p.get("evidence") and p.get("label") else []) + ([
+        f"- Importance-matrix placement: `{info['imatrix_placement']}` "
+        + ("(the frozen default recipe: `llama-imatrix --gpu-layers 999`)." if info["imatrix_placement"] == "default" else
+           "(opt-in `--imatrix-placement fit`: llama.cpp placed the layers itself; this writes a numerically different "
+           "imatrix than the default recipe, see docs/plans/20261129-fit-imatrix-placement-qualification.md)."),
+    ] if info.get("imatrix_placement") else []) + ([
         "",
         "## Roleplay calibration provenance",
         "",
@@ -1521,6 +1544,7 @@ def build_info(builder: "Builder") -> dict:
         "assistant_encoding": cfg.assistant_encoding if cfg.preset.assistant_encodings else None,
         "roleplay_calibration": roleplay,
         "hessian_feedback": hessian,
+        "imatrix_placement": cfg.imatrix_placement if cfg.preset.method == "gguf" else None,
         "mtp": info_artifact.mtp,
         "vision": info_artifact.vision,
         "artifact": str(cfg.artifact),
@@ -1712,6 +1736,8 @@ def build_identity(cfg: BuildConfig) -> dict:
             "llama_cpp": str(cfg.llama_cpp.resolve()) if cfg.llama_cpp else None,
             "llama_cpp_source": str(cfg.llama_cpp_source.resolve()) if cfg.llama_cpp_source else None}
            if cfg.preset.method == "gguf" else {}),
+        **({"imatrix_placement": cfg.imatrix_placement}
+           if cfg.preset.method == "gguf" and cfg.imatrix_placement != "default" else {}),
         **({"feedback_tooling": str(cfg.feedback_tooling.resolve()) if cfg.feedback_tooling else None,
             "feedback_tool_sha256": _hash_or_none(feedback_tooling_paths(cfg)[0]) if cfg.feedback_tooling else None,
             "feedback_solver_sha256": _hash_or_none(feedback_tooling_paths(cfg)[1]) if cfg.feedback_tooling else None,

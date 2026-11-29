@@ -573,12 +573,12 @@ def check_shared_inputs(report: Report, cfg: BuildConfig) -> None:
 
 
 def check_imatrix_memory(report: Report, cfg: BuildConfig, probes) -> None:
-    """How the builder's frozen `--gpu-layers 999` imatrix pass uses this card and this machine's RAM (no writes)."""
+    """How the chosen imatrix placement (default `--gpu-layers 999`, or opt-in fit) uses this card and this machine's RAM."""
     gpu = probes.gpu()
     if gpu is None:
         return
     plan = estimates.imatrix_plan(gpu.free_mib)
-    level, detail, action = estimates.imatrix_message(plan, gpu.total_mib)
+    level, detail, action = estimates.imatrix_message(plan, gpu.total_mib, cfg.imatrix_placement)
     report.add(level, "imatrix GPU memory", detail, action)
     _, available = probes.ram()
     if available < estimates.IMATRIX_RAM_GIB * GIB:

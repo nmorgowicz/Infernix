@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import socket
 from pathlib import Path
 import struct
@@ -800,6 +801,75 @@ def test_iq3_build_identity_pins_llama_source_and_allocation(env):
     assert before["gguf_recipe"]["type"] == "IQ3_XS"
     after = build.build_identity(env.config("iq3-xs", llama_cpp_source=env.root / "other-source"))
     assert build.fingerprint_of(before) != build.fingerprint_of(after)
+
+
+IQ3_LLAMA_PRESETS = ["iq3-xs", "iq3-xxs", "forum-iq3-16gb", "forum-iq3-16gb-quality", "iq3-xxs-feedback"]
+
+
+@pytest.mark.parametrize("preset", IQ3_LLAMA_PRESETS)
+def test_the_default_imatrix_argv_is_frozen_and_fit_only_omits_the_gpu_layers_flag(env, preset):
+    default, fit = env.config(preset), env.config(preset, imatrix_placement="fit")
+    frozen = plan_by_id(default)["imatrix"].argv
+    at = frozen.index("--gpu-layers")
+    assert frozen[at:at + 2] == ["--gpu-layers", "999"] and frozen.count("--gpu-layers") == 1
+    assert plan_by_id(fit)["imatrix"].argv == frozen[:at] + frozen[at + 2:]  # nothing else about the recipe moves
+    assert "--gpu-layers" not in plan_by_id(fit)["imatrix"].argv
+    assert frozen[-3:] == ["--chunks", "400", "--parse-special"]
+    default_steps, fit_steps = build.build_plan(default), build.build_plan(fit)
+    assert [step.id for step in default_steps] == [step.id for step in fit_steps]
+    for before, after in zip(default_steps, fit_steps):
+        if before.id != "imatrix":  # allocation, damping, Hessian text, assistant, vocabulary: every other command is equal
+            assert (before.argv, before.outputs, before.env) == (after.argv, after.outputs, after.env), before.id
+
+
+def test_the_imatrix_placement_joins_the_work_dir_identity_only_when_it_is_fit(env):
+    default, fit = env.config("iq3-xxs"), env.config("iq3-xxs", imatrix_placement="fit")
+    before, after = build.build_identity(default), build.build_identity(fit)
+    assert "imatrix_placement" not in before  # a default build keeps today's identity, fingerprint and step keys
+    assert after["imatrix_placement"] == "fit"
+    assert build.fingerprint_of(before) != build.fingerprint_of(after)
+    plain, _, _ = make_builder(env, default)
+    fitted, _, _ = make_builder(env, fit)
+    assert plain.fingerprint != fitted.fingerprint
+    assert all(plain.step_key(one) != fitted.step_key(two) for one, two in zip(plain.steps, fitted.steps))
+    assert "imatrix_placement" not in build.build_identity(env.config("best-small", imatrix_placement="fit"))
+
+
+@pytest.mark.parametrize("first, second", [("default", "fit"), ("fit", "default")])
+def test_default_and_fit_work_dirs_never_resume_each_other(env, first, second):
+    cfg = env.config("iq3-xxs", imatrix_placement=first)
+    builder, ran, _ = make_builder(env, cfg, fail={"gguf-quantize"})
+    with pytest.raises(build.BuildError, match="step gguf-quantize failed"):
+        builder.run()
+    assert "imatrix" in ran.calls
+    other = env.config("iq3-xxs", imatrix_placement=second)
+    again, rerun, _ = make_builder(env, other)
+    with pytest.raises(build.BuildError, match=r"different arguments \(.*imatrix_placement"):
+        again.run()
+    assert rerun.calls == []
+    assert "imatrix_placement" in finding(preflight(env, other), "work dir").detail
+    same, resumed, _ = make_builder(env, cfg)
+    same.run()
+    assert resumed.calls == ["gguf-quantize", "convert"]  # the original placement still resumes
+
+
+@pytest.mark.parametrize("placement", ["default", "fit"])
+def test_the_receipt_and_summary_state_the_imatrix_placement(env, placement):
+    cfg = env.config("iq3-xxs", imatrix_placement=placement)
+    builder, _, _ = make_builder(env, cfg)
+    builder.run()
+    receipt = json.loads((cfg.out_dir / f"{cfg.name}.gemma4-build.json").read_text())
+    summary = (cfg.out_dir / "BUILD-SUMMARY.md").read_text()
+    assert receipt["imatrix_placement"] == placement
+    if placement == "fit":
+        assert "opt-in `--imatrix-placement fit`" in summary and "numerically different" in summary
+    else:
+        assert "Importance-matrix placement: `default`" in summary and "--gpu-layers 999" in summary
+    draft = env.config("draft", out_dir=env.root / "out-draft", work_dir=env.root / "out-draft" / "work", name="d")
+    plain, _, _ = make_builder(env, draft)
+    plain.run()
+    assert json.loads((draft.out_dir / "d.gemma4-build.json").read_text())["imatrix_placement"] is None
+    assert "Importance-matrix placement" not in (draft.out_dir / "BUILD-SUMMARY.md").read_text()
 
 
 def test_a_foreign_non_empty_work_dir_is_refused(env):
@@ -2852,7 +2922,7 @@ def test_the_imatrix_preflight_says_when_the_pass_spills_and_what_that_costs(env
         assert item.level == "warn" and "--gpu-layers 999" in item.detail and "overflow" in item.detail
         assert "18.7 s/pass" in item.detail and "83.6 s/pass" in item.detail and "different recipe" in item.detail
         assert ("[INFERENCE for your card]" in item.detail) is (not measured)
-        assert "larger overflow" in item.detail and "no builder option" in item.detail
+        assert "larger overflow" in item.detail and "opt in with `--imatrix-placement fit`" in item.detail
     low_ram = FakeProbes(gpu=card(14_800, 16_303), ram=(64 * 2**30, 12 * 2**30))
     ram = finding(preflight(env, cfg, low_ram), "imatrix RAM")
     assert ram.level == "warn" and "33-36 GiB" in ram.detail and "[INFERENCE" in ram.action
@@ -2885,3 +2955,47 @@ def test_the_work_drive_floors_cover_the_measured_peak_of_every_gguf_preset(env)
     assert abs(feedback - 102.3) < 0.1  # baseline: Q8_0 + projection BF16 GGUF + stock container (free-space minimum 450.4 GB)
     low_disk = preflight(env, env.config("iq3-xxs-feedback"), FakeProbes(disk=100e9))
     assert finding(low_disk, "disk, work dir and output (same drive)").level == "fail"
+
+
+def test_the_cli_accepts_the_imatrix_placement_only_for_the_llama_cpp_presets(env, capsys):
+    assert cli.main(env.argv("best-small", "--imatrix-placement", "fit", "--dry-run"), probes=FakeProbes()) == 1
+    assert "applies to the IQ3 presets" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        cli.main(env.argv("iq3-xxs", "--imatrix-placement", "spill", "--dry-run"), probes=FakeProbes())
+    capsys.readouterr()
+    assert cli.main(env.argv("iq3-xxs", "--imatrix-placement", "default", "--dry-run"), probes=FakeProbes()) == 0
+
+
+def test_dry_run_prints_both_imatrix_placements_with_their_own_estimates(env, capsys):
+    measured = FakeProbes(gpu=card(30_991, 32_607))
+    assert cli.main(env.argv("iq3-xxs-feedback", "--dry-run"), probes=measured) == 0
+    default_out = capsys.readouterr().out
+    assert cli.main(env.argv("iq3-xxs-feedback", "--imatrix-placement", "fit", "--dry-run"), probes=measured) == 0
+    fit_out = capsys.readouterr().out
+    flat = lambda text: " ".join(text.split())  # noqa: E731 - the plan wraps long findings
+    commands = lambda text: [line for line in text.splitlines() if "llama-imatrix" in line and "--chunks" in line]  # noqa: E731
+    assert len(commands(default_out)) == len(commands(fit_out)) == 1
+    assert "--gpu-layers 999" in commands(default_out)[0] and "--gpu-layers" not in commands(fit_out)[0]
+    assert "Placement   imatrix default: the frozen default recipe" in default_out
+    assert "Placement   imatrix fit: opt-in fit" in fit_out
+    assert re.search(r"imatrix\s+~31-139 min", default_out) and re.search(r"imatrix\s+~11 min", fit_out)
+    assert "18.7 s/pass" in flat(default_out) and "opt in with `--imatrix-placement fit`" in flat(default_out)
+    assert "about 54 of 61 layers stay resident" in flat(fit_out) and "6.6 s/pass, 11 min" in flat(fit_out)
+    assert "numerically different imatrix" in flat(fit_out) and "(measured)" in flat(fit_out)
+    assert "Dry run: nothing was written." in fit_out and "[FAIL]" not in fit_out
+
+
+def test_the_fit_preflight_says_what_llama_cpp_places_and_labels_other_cards_as_inference(env):
+    cfg = env.config("iq3-xxs", imatrix_placement="fit")
+    measured = finding(preflight(env, cfg, FakeProbes(gpu=card(30_991, 32_607))), "imatrix GPU memory")
+    assert measured.level == "ok" and "Expect about 6.6 s/pass, 11 min" in measured.detail and "(measured)" in measured.detail
+    assert "different imatrix than the default recipe" in measured.detail and "No overflow is requested" in measured.detail
+    small = finding(preflight(env, cfg, FakeProbes(gpu=card(14_800, 16_303))), "imatrix GPU memory")
+    assert small.level == "warn" and "[INFERENCE for your card]" in small.detail and "about 23 of 61 layers" in small.detail
+    big = finding(preflight(env, cfg, FakeProbes(gpu=card(46_000, 49_140))), "imatrix GPU memory")
+    assert big.level == "ok" and "every layer stays resident" in big.detail and "[INFERENCE: all layers resident" in big.detail
+    default = finding(preflight(env, env.config("iq3-xxs"), FakeProbes(gpu=card(30_991, 32_607))), "imatrix GPU memory")
+    assert default.level == "warn" and "overflow" in default.detail and "Expect about" not in default.detail
+    plan = estimates.imatrix_plan(30_991)
+    assert estimates.imatrix_seconds_per_pass(plan, "fit") == (plan.fit_seconds_per_pass,) * 2
+    assert estimates.imatrix_seconds_per_pass(plan, "default") == estimates.IMATRIX_SPILL_SECONDS
