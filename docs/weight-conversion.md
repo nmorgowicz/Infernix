@@ -923,14 +923,16 @@ ratios RP-dev 0.4388 [0.4248, 0.4551], fresh 0.4463 [0.4225, 0.4714], 65k-16 lon
 untouched short confirmation 0.4455 [0.4239, 0.4720] — confirmed at the historical <0.85 strength. Labels:
 research-only, never a default.
 
-Extra needs beyond the IQ3 route: the research tooling checkout, `--feedback-tooling <llama-local-tooling>`
-(or `INFERNIX_FEEDBACK_TOOLING`), which carries `converter/gguf/iq_hessian_feedback.py`; the GPTQ Python
-environment (the tool's interpreter, `--gptq-python`); `ggml-base` beside the llama.cpp binaries; a GPU lease for
-the feedback pass (the campaign stage 1 used 2.3 h of GPU loop time); and about 170 GB of work-disk (BF16 GGUF,
-Q8_0 metadata template, lossless BF16 projection GGUF, stock container, raw payload checkpoints). The preset also
+Extra needs beyond the IQ3 route (all in [the IQ3 path below](#create-the-smaller-iq3-files-from-hf-bf16)): the
+research tooling checkout, `--feedback-tooling <llama-local-tooling>` (or `INFERNIX_FEEDBACK_TOOLING`), which carries
+`converter/gguf/iq_hessian_feedback.py`; the GPTQ Python environment (the tool's interpreter, `--gptq-python`;
+`gguf` comes from `<llama.cpp source>/gguf-py`, which the builder puts on the research steps' `PYTHONPATH`); `ggml-base`
+beside the llama.cpp binaries; exclusive GPU use for the feedback pass (the Dark Craving build measured 123.0 min,
+the diode campaign 2.3 h of GPU loop time); and about 112 GB of work drive (102.3 GB peak at the baseline step: Q8_0
+metadata template, the lossless BF16 projection GGUF and the stock container; 35.2 GB at the end). The preset also
 requires `--rp-raw`/`--rp-against` in every mode: the registration corpus, validation windows and the untouched
 confirmation draw are always built from the pinned forum corpus of your own model and never reuse public or
-diode data.
+diode data. The Dark Craving build took 317 min end to end, 120.4 of them in a spilling imatrix pass.
 
 **Imatrix choice is explicit.** The campaign stage 1 measured the **generic templated English** imatrix; that
 campaign-faithful stack is the default. `--imatrix-corpus roleplay` swaps the importance matrix to the pinned
@@ -968,75 +970,177 @@ On 32 GB the medium default reaches 131k physically, mixed-A with FP8 ring or ke
 
 ### Create the smaller IQ3 files from HF BF16
 
-Start with the complete local BF16 Gemma 4 **31B dense** HF tree (including its tokenizer/config files), a clean
-infernix Git checkout, and a Python environment with the converter dependencies. The 26B-A4B architecture is
-not supported by this builder. Source files stay read-only; use output and scratch directories outside that tree.
+This is the complete path from a BF16 Hugging Face fine-tune of Gemma 4 **31B dense** (not the 26B-A4B MoE) to a
+finished IQ3 `.ninfer`: which presets take it, the tools and environments it needs, the exact commands, the shared
+calibration inputs and how they are verified, and what each step costs. Source files stay read-only; use output
+and scratch directories outside that tree. Preset status: `iq3-xs` and `iq3-xxs` are supported (user-facing);
+`forum-iq3-16gb`, `forum-iq3-16gb-quality` and `iq3-xxs-feedback` are **research-only** (measured on the diode
+fine-tune, never defaults, and `iq3-xxs-feedback` additionally needs the research tooling checkout).
 
-IQ3 additionally needs an existing llama.cpp build with GPU-enabled `llama-imatrix` and `llama-quantize`, and
-its source checkout containing `convert_hf_to_gguf.py`. Pass the **binary directory** as `--llama-cpp` and
-the **source directory** as `--llama-cpp-source`, or set `INFERNIX_LLAMA_CPP` and `INFERNIX_LLAMA_CPP_SOURCE`.
-The builder's Python needs `gguf`, `transformers`, `sentencepiece`, `tokenizers` and the ordinary
-`torch`/`numpy`/`safetensors` converter dependencies; default corpus export also needs `pyarrow`.
-The IQ3 route does not use or install the separate GPTQ environment. Conversion/collection needs CUDA;
-serving targets the supported Blackwell GPU build. Use `--check` to see the actual input/tool/GPU/RAM/disk checks.
+#### Which presets need the own-model Q8_0 and the llama.cpp imatrix pass
 
-MTP is a **separate source**, not reconstructed from a trunk GGUF: supply the local
-`google/gemma-4-31B-it-assistant` BF16 checkpoint with `--assistant`. Its projections are encoded FP8 by default.
-To deliberately omit MTP, replace the whole `--assistant "<assistant-dir>"` pair with `--no-mtp`.
-Both IQ3 presets are text-only by default; `--with-vision` is explicit and is outside the measurements below.
+| Preset | Own-model Q8_0 GGUF | `llama-imatrix` pass | Other calibration |
+|---|---|---|---|
+| `iq3-xs`, `iq3-xxs` (supported) | yes, pruned after the imatrix pass | yes, on the generic templated English corpus | none |
+| `forum-iq3-16gb`, `forum-iq3-16gb-quality` (research-only) | yes, pruned after the pass | yes, on the pinned forum roleplay corpus of **your** model (`--rp-raw`, `--rp-against`) | none |
+| `iq3-xxs-feedback` (research-only) | yes, **kept** as the metadata template until packing | yes, generic templated text by default (`--imatrix-corpus roleplay` is an unmeasured stack) | FP64 Hessians of the forum corpus, collected by the research tool (GPU) |
+| `best-small`, `best-medium`, `q5-g64`, `q4q5-mixed-a`, `q4q5-mixed-b` | **no** | **no** | GPTQ Hessians of your model (below) |
+| `draft` | no | no | none (uncalibrated absmax) |
 
-Run from this checkout; the two builds use different output/work directories:
+The Q4/Q5 GPTQ tiers do not touch llama.cpp. `tools/gptq/run_gptq.py` runs LLM Compressor's GPTQ over a text-only
+BF16 tree (`calibration-tokens`, `text-tree`, `gptq`, `gptq-check`); the Hessians are accumulated from your model's own
+activations while it quantizes layer by layer, and the `imatrix_mse` observer weighs the scale search by the
+activations seen at each projection. No GGUF, Q8_0 or `llama-imatrix` is involved and the GPTQ environment is
+separate (`setup-gptq`). Never reuse another fine-tune's Hessians or imatrix.
 
-```text
-python -m tools.convert.gemma4_build --preset iq3-xs --model "<BF16-dir>" --assistant "<assistant-dir>" --llama-cpp "<llama-bin-dir>" --llama-cpp-source "<llama-source-dir>" --out-dir "<camp>/iq3-xs" --check
-python -m tools.convert.gemma4_build --preset iq3-xs --model "<BF16-dir>" --assistant "<assistant-dir>" --llama-cpp "<llama-bin-dir>" --llama-cpp-source "<llama-source-dir>" --out-dir "<camp>/iq3-xs" --yes
-python -m tools.convert.gemma4_build --preset iq3-xxs --model "<BF16-dir>" --assistant "<assistant-dir>" --llama-cpp "<llama-bin-dir>" --llama-cpp-source "<llama-source-dir>" --out-dir "<camp>/iq3-xxs" --yes
-```
+#### Tools and environments
 
-Here `<name>` defaults to the sanitized `<HF-directory-name>-<preset>`; `--name NAME` sets it explicitly.
-The artifact is `<out-dir>/<name>.ninfer`, and the build prints its actual name and launcher path.
+| Need | What |
+|---|---|
+| Converter interpreter | The Python that starts `python -m tools.convert.gemma4_build`: Python 3.11 or newer with CUDA `torch`, `numpy`, `safetensors`, `tokenizers`, `gguf`, `transformers`, `sentencepiece` and `pyarrow` (default corpus export); the forum presets also need `lxml==6.1.2` (`tools/eval/roleplay_heldout/requirements.txt`; a different parser stack can change the corpus). **This checkout's own `.venv` has none of the torch stack**: `--check` with it fails ("converter Python did not run: No module named 'torch'"); the verified interpreter is the llama-local-tooling repository's `.venv` (`uv sync --extra dev`; Python 3.13.10, torch 2.13.0+cu130, gguf 0.19.0, transformers 5.15.1, tokenizers 0.22.2, sentencepiece 0.2.2, pyarrow 25.0.1, lxml 6.1.2). `--check` names what is missing. |
+| llama.cpp | `--llama-cpp <binary dir>` with GPU-enabled `llama-imatrix` and `llama-quantize` (and `ggml-base` beside them for `iq3-xxs-feedback`), `--llama-cpp-source <checkout>` with `convert_hf_to_gguf.py` and `gguf-py/`. Measured with build 12480 (`7f106b545`). Environment fallbacks `INFERNIX_LLAMA_CPP`, `INFERNIX_LLAMA_CPP_SOURCE`. |
+| MTP assistant | `--assistant <dir>` (the BF16 `google/gemma-4-31B-it-assistant`), or `--no-mtp`. A trunk GGUF cannot reconstruct it. |
+| Forum presets and `iq3-xxs-feedback` | `--rp-raw <dir>` (the six pinned raw parquet files; restored automatically if missing, below) and `--rp-against <text or dir>` (repeatable; every evaluation or earlier calibration text the corpus must be thread- and shingle-disjoint from). |
+| `iq3-xxs-feedback` only | `--feedback-tooling <llama-local-tooling checkout>` (or `INFERNIX_FEEDBACK_TOOLING`) carrying `converter/gguf/iq_hessian_feedback.py` and the registered stage-0 record; `--gptq-python`, the interpreter that runs the research tool (torch, transformers, safetensors; it does not need `gguf`: the builder puts `<llama.cpp source>/gguf-py` on those steps' `PYTHONPATH`, replacing a user `PYTHONPATH` for them). |
+| GPU | CUDA for the imatrix pass and the feedback pass; the artifact is served on Blackwell (`sm_120a`). Exclusive use of the GPU during the feedback pass is the operator's responsibility. |
+| Checkout | A clean infernix Git checkout (tracked modifications are refused so the receipt names the code that ran). |
 
-Replace `--yes` with `--dry-run` to preview exact commands without writing. `--work-dir "<scratch-dir>"`
-selects another scratch drive. Each preset renders **400 × 512-token** chat-prefixed calibration chunks,
-exports BF16 GGUF, quantizes a Q8_0 collection copy, runs `llama-imatrix` on **that model**, and quantizes
-with the measured Gemma allocation pins. No publisher/base-model importance matrix is substituted.
-The projections are then imported verbatim, while vocabulary/norms/scalars come from HF BF16 and MTP from
-the explicit assistant. The build verifies storage and writes the artifact, two conversion receipts,
-`BUILD-SUMMARY.md`, the builder receipt and `serve-<name>.cmd`.
+Both IQ3 presets are text-only by default; `--with-vision` is explicit and outside the measurements here.
 
-**Corpus and reuse.** Unless `--calibration-text FILE` supplies disjoint UTF-8 training/calibration text,
-the builder downloads the pinned English `eaddario/imatrix-calibration` `combined_en_large.parquet`
-revision `e87ed55dcba9d9c3a3e41539f3e728e981b1daa4`, verifies its hash, exports the pinned text bytes, then
-renders the model's chat prefix. Do not calibrate on your evaluation corpus or use another model's imatrix.
-The generated `imatrix.gguf`, rendered corpus and step markers are local to that build's work directory.
-Rerunning the **same arguments** resumes completed stages, including collection; it is not a shared
-cross-preset imatrix cache. A different preset/source/corpus cannot borrow that directory's done markers.
-`--keep-work` retains the matrix, corpus, IQ3 GGUF and logs after success, but does not disable normal
-BF16/Q8 scratch pruning. Without it, the builder removes its work directory after a successful build.
-There is no builder `--imatrix`/`--gguf-source` override; an existing own-model GGUF can instead use the
-direct import workflow below without repeating BF16 export, collection or quantization.
+#### Commands
 
-**Time and storage.** The printed IQ3 plan estimates roughly 100 minutes, advertised as about two hours
-on RTX 5090 + NVMe: about 15 min BF16 export, 8 min Q8 copy, 25 min collection, 45 min CPU quantization and
-6 min import, plus small rendering/receipt steps. These are estimates, not guarantees or timings of every
-stage on every model. Small output does not mean cheap construction: a 31B BF16 intermediate is about
-62 GB and Q8 about 33 GB, versus final files around 13–14 GB including MTP. Preflight requires at least
-100 GB free scratch (120 GB comfortable), in addition to the original HF source; a separate output drive
-needs the estimated artifact size plus 2 GB. A shared output/work drive uses the peak-stage calculation,
-not the sum of all sequential intermediates. BF16 and Q8 copies are deleted after their last use.
-`--score` adds about 62 GB scratch and a long FP8-row reference build; its reference is not automatically
-the Q8_0 instrument used in the canonical comparison.
-
-After building, verify the file and the generated launcher separately:
+From this checkout; `<py>` is the converter interpreter above, directories are explicit and outside the source tree:
 
 ```text
-python -m tools.convert.gemma4_q4 verify --artifact "<camp>/iq3-xs/<name>.ninfer"
-python -m tools.convert.gemma4_build serve-check --launcher "<camp>/iq3-xs/serve-<name>.cmd"
+<py> -m tools.convert.gemma4_build --preset iq3-xxs --model "<BF16-dir>" --assistant "<assistant-dir>" --llama-cpp "<llama-bin-dir>" --llama-cpp-source "<llama-source-dir>" --out-dir "<camp>/iq3-xxs" --work-dir "<scratch>/iq3-xxs" --check
+<py> -m tools.convert.gemma4_build --preset iq3-xxs ...same arguments... --dry-run
+<py> -m tools.convert.gemma4_build --preset iq3-xxs ...same arguments... --yes
+<py> -m tools.convert.gemma4_q4 verify --artifact "<camp>/iq3-xxs/<name>.ninfer"
+<py> -m tools.convert.gemma4_build serve-check --launcher "<camp>/iq3-xxs/serve-<name>.cmd"
 ```
 
-Repeat for IQ3_XXS. A storage receipt does not establish runtime behavior or model quality; `serve-check`
-is an HTTP smoke, not a long-context/VRAM/quality certificate. Check the real startup KV capacity and chunk,
-especially on smaller cards. Measured file sizes and matched throughput are in the canonical comparison.
+`iq3-xs` differs only in `--preset`; `memory-16gb` (`launcher --profile memory-16gb`) is specifically XXS. The
+research presets add their inputs to the same command:
+
+```text
+<py> -m tools.convert.gemma4_build --preset forum-iq3-16gb --assistant-encoding q4-g32 --rp-raw "<raw-dir>" --rp-against "<eval-text-or-dir>" ...
+<py> -m tools.convert.gemma4_build --preset iq3-xxs-feedback --rp-raw "<raw-dir>" --rp-against "<eval-text-or-dir>" --rp-against "<more>" --feedback-tooling "<llama-local-tooling>" --gptq-python "<gptq-python>" ...
+```
+
+`<name>` defaults to the sanitized `<HF-directory-name>-<preset>` (`--name` sets it); the artifact is
+`<out-dir>/<name>.ninfer` and the build prints its path and the launcher's. Identical arguments resume a failed build
+at the failed step; a changed argument needs a fresh `--work-dir`. `--check` runs only the preflight; `--dry-run`
+also prints every step with its estimate, resources and exact command and writes nothing. `--keep-work` keeps the work
+directory (matrix, corpus, IQ3 GGUF, logs) but BF16/Q8 staging is still pruned after its last use; there is no
+shared cross-preset imatrix cache and no `--imatrix`/`--gguf-source` override (an existing own-model GGUF can use the
+direct import workflow instead).
+
+The pipeline per preset: `iq3-xs`/`iq3-xxs`: `calibration-source` (pinned public text), `calibration-render` (400 chat-prefixed chunks of 512 tokens),
+`gguf-bf16`, `gguf-q8`, `imatrix`, `gguf-quantize` (measured allocation pins), `convert`, `receipt-check`,
+`finalize`. The forum presets replace `calibration-source` by `rp-corpus`. `iq3-xxs-feedback` is described in its own
+section above. No publisher or base-model importance matrix is ever substituted; the projections are imported
+verbatim, vocabulary/norms/scalars come from the HF BF16 and MTP from the explicit assistant. The build verifies storage
+and writes the artifact, two conversion receipts, `BUILD-SUMMARY.md`, the builder receipt and `serve-<name>.cmd`.
+
+#### Shared calibration and evaluation inputs
+
+Every input besides the model is a pinned public download or a deterministic function of one.
+`tools/convert/gemma4_build_inputs.json` (generated by `python -m tools.convert.gemma4_build_inputs manifest`,
+kept equal to the code by a test) records for each: source repository, **pinned revision**, file sizes and SHA-256,
+licence, the code that derives it (cleaning rules `rp-forum-filters/1`, selection version), its seed and the published
+hash of the result.
+
+| Input | Source and pin | Derived by |
+|---|---|---|
+| Public English calibration text | `eaddario/imatrix-calibration` `e87ed55dcba9d9c3a3e41539f3e728e981b1daa4`, `combined_en_large.parquet` (12,083,615 B, sha256 `8a804421...`, MIT per the dataset card) | `export_author_text`: 20,360,187 B, sha256 `82b7e780...` |
+| Raw forum text | `lemonilia/roleplaying-forums-raw` `6ba79e71d8266428eee590f634bf77aedead39b9`, six parquet files, 305 MB, each pinned by size and SHA-256 (**CC-BY-4.0**, the members' writing) | `roleplay_calibration` (seed `20261130`, published corpus sha256 `2232e11f...`), `roleplay_heldout` (seed `20261125`, `61ea33b9...`, evaluation only) |
+| Thread exclusion lists | `tools/eval/roleplay_heldout/excluded_threads.json`, `tools/eval/roleplay_calibration/{fresh_heldout,calibration}_threads.json` (committed, LF, hashed in the manifest) | - |
+| `--rp-against` evaluation texts | camp files without a pin (the development, long-context and confirmation sets) | the builder hashes every file |
+
+Raw corpora are **never committed** (licence and size); the manifest and the tooling are. On **every start** the
+builder (a) hashes the committed thread lists, an explicit `--calibration-text`, every pinned raw file and every
+`--rp-against` file, and writes `<work>/inputs-manifest.json` (copied into the build receipt and `BUILD-SUMMARY.md`);
+(b) restores a missing or wrong pinned raw file from its pinned revision, **keeping a wrong file as
+`<name>.rejected-<sha8>` rather than deleting it**; (c) regenerates its own cached public text and parquet when their
+hash differs from the pin (a finished step whose pinned output no longer hashes to it reruns); (d) refuses a resume
+whose `--rp-against` text changed since the corpus was drawn. An explicit external input (`--calibration-text`,
+`--rp-raw`, `--rp-against`, the model, assistant, tooling, llama.cpp paths and interpreters) is never removed, moved or
+rewritten by any step: a plan that would own one, for example a work directory inside it, is refused before anything
+is written. By hand:
+
+```text
+<py> -m tools.convert.gemma4_build_inputs verify --rp-raw "<raw-dir>" --public-calibration "<source.txt>" --against "<eval-dir>"
+<py> -m tools.convert.gemma4_build_inputs fetch  --rp-raw "<raw-dir>" --public-calibration "<source.txt>"
+```
+
+An explicit `--calibration-text` that is not the pinned corpus is a **custom text**: it is hashed, recorded and never
+modified, but no pin can restore it. The roleplay calibration corpus equals its published hash only when the
+`--rp-against` texts remove no candidate thread; `rp-corpus/provenance.json` holds what a build actually made.
+
+#### What it costs
+
+Measured on the Dark Craving fine-tune (RTX 5090 32 GB, AM4 desktop, NVMe, Windows 11; Q8_0 32,635,677,152 B, BF16
+GGUF about 62.5 GB); `--dry-run` prints these per step and the preflight compares them with your machine. Fields
+not measured are left out of the plan.
+
+| Step | Time | Work drive held | VRAM / RAM |
+|---|---:|---:|---|
+| `gguf-bf16` | 6.8 min | 62.5 GB | - |
+| `gguf-q8` | 2.2 min | 95.1 GB (BF16 + Q8_0) | - |
+| `imatrix` (100 passes) | 11 min when llama.cpp places the layers; 31 min with the builder's argv on this card (below) | 95.1 GB | 32.6 GiB VRAM with every layer resident; RAM: the memory-mapped Q8_0, peak working set 33-36 GiB |
+| `gguf-quantize` (IQ3) | about 45 min (an estimate, not re-measured) | 73.6 GB | CPU |
+| `feedback-baseline` | 53.9 min | 102.3 GB, the peak of the whole build | CPU |
+| `feedback-capture` | 123.0 min | 54.9 GB | GPU; peaks not recorded |
+| `feedback-pack` | 2.1 min | 65.9 GB | - |
+| `convert` | 4.1 min | 24.1 GB (35.2 GB for the feedback preset) | - |
+
+End to end the Dark Craving `iq3-xxs-feedback` build recorded 317 min (5.3 h), of which the imatrix pass was 120.4 min
+in that build; a plain IQ3 build is about 1.5-2 h. Preflight requires 100 GB free for `iq3-xs`/`iq3-xxs` (95.1 GB peak)
+and 112 GB for `iq3-xxs-feedback` (102.3 GB peak), plus the artifact (file size + 2 GB) when output and scratch share a
+drive, in addition to the source. `--score` adds about 62 GB and a long FP8-row reference build; its reference is not
+automatically the Q8_0 instrument used in the canonical comparison.
+
+**The imatrix pass on smaller GPUs.** The builder runs `llama-imatrix` on the own Q8_0 with the frozen argv
+`--ctx-size 512 --gpu-layers 999 ... --chunks 400` (100 passes of 4 chunks). Everything on the GPU needs about 32.6 GiB
+(Q8_0 31,109 MiB, KV 1,760, compute 555, plus llama.cpp's 1 GiB margin), more than any 32 GB card has free. The pass is
+data collection, so the overflow only costs time: on the measured Windows card it is paged into shared GPU memory
+(system RAM over PCIe) and the pass completed. `--check`/`--dry-run` print the overflow and the cost for your card. The
+measured placements on the 32 GB card (30,991 MiB free, 16 chunks, three repeats, 2026-11-29):
+
+| `llama-imatrix` placement | s/pass (range) | 100 passes | GPU memory dedicated / shared |
+|---|---:|---:|---|
+| builder default `--gpu-layers 999` (2.4 GiB overflow) | 18.7 (18.7-18.9) | 31 min | 31,257 / 4,900 MiB |
+| llama.cpp fit (flag omitted) = `--gpu-layers 54` of 61 | 6.6 (6.6-6.6) | 11 min | 30,332 / 2,168 MiB |
+| `--gpu-layers 40` | 9.6 (9.5-9.9) | 16 min | 23,030 / 2,168 MiB |
+| `--gpu-layers 20` | 13.6 (13.6-13.7) | 23 min | 12,588 / 2,168 MiB |
+| `--gpu-layers 0` (weights stream from RAM, GPU computes) | 18.1 (18.1-18.3) | 30 min | 2,618 / 120 MiB |
+| `--device none` (CPU only; one pass, two runs) | 253.7 and 263.7 | about 7.1 h | 0 / 0 |
+
+The "shared" column includes about 2.2 GiB of pinned host staging buffers that exist without any overflow. All runs
+loaded the Q8_0 from a warm file cache with 0-2 process hard faults; a cold first load read the 32 GB from disk (78,297
+hard faults, 32 s instead of 15 s). The process working set peaked at 33.2-35.9 GiB (the mapped Q8_0) and at least
+4.6 GiB of the 64 GiB stayed available. Runs were serial under the GPU lease with no other heavy GPU process. The same
+argv took 83.6 s/pass (120.4 min) in the Dark Craving build on the same card with 4.8 GiB of shared memory; that was not
+reproduced and its cause was not established, so plan for 31-139 min. Estimates for 16 and 24 GB cards are
+[INFERENCE]: they extrapolate the measured layer-placement curve (a 24 GB card with about 22.5 GiB free would keep about
+37 layers resident, about 10 s/pass, 17 min; a 16 GB card with about 14.5 GiB free about 23 layers, about 13 s/pass,
+22 min) **if llama.cpp places the layers**, whereas the frozen `--gpu-layers 999` argv overflows by 10.7-18.2 GiB
+there, a cost that was not measured and is expected to be no lower than the 2.4 GiB case. A driver without a
+shared-memory fallback can refuse the allocation instead [INFERENCE]. RAM matters on those cards: layers that are not
+resident are streamed from the mapped Q8_0 on every pass, so its 32.6 GB should fit in free RAM.
+
+**The placement changes the numbers.** One placement is bit-reproducible (two repeats of the builder default write
+byte-identical imatrix files; so do two `--gpu-layers 54` runs and llama.cpp's own fit), but different placements
+write different imatrix files: on the same 16 chunks every placement other than the default differs from the default
+by 0.25 % mean relative difference per element, at most 3.5 % relative L2 per tensor and a minimum tensor cosine of
+0.9998 (elementwise maxima up to 0.92 on near-zero channels). The effect of that on the quantized artifact was not
+measured. The builder's argv is therefore frozen as the recipe: no option selects another placement, and changing it
+would be a different recipe that needs its own qualification.
+
+After building, verify the file and the generated launcher separately (commands above). A storage receipt does not
+establish runtime behavior or model quality; `serve-check` is an HTTP smoke, not a long-context/VRAM/quality
+certificate. Check the real startup KV capacity and chunk, especially on smaller cards. Measured file sizes and matched
+throughput are in the canonical comparison.
 
 
 The launcher runs `infernix-serve` with the operator roleplay profile: `--max-context 131072` (alias `131k`),

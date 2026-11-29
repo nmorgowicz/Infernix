@@ -59,6 +59,12 @@ SHA-256 equals the published one.
 published hash applies, or compares with `--expected`. A different parser stack that recovers other markup
 shows up as a hash mismatch; `provenance.json` records the versions the build used.
 
+The same pins, the calibration selection (seed, quotas, published hashes) and the three committed thread lists are recorded in
+[`tools/convert/gemma4_build_inputs.json`](../tools/convert/gemma4_build_inputs.json). The Gemma builder hashes every raw file
+on each start and restores a missing or wrong one from the pinned revision, keeping a wrong file as `<name>.rejected-<sha8>`
+(never deleting it); `python -m tools.convert.gemma4_build_inputs verify|fetch` does the same by hand, and
+[the IQ3 path](weight-conversion.md#create-the-smaller-iq3-files-from-hf-bf16) lists every input. No raw text is committed.
+
 ## Corpus format
 
 ```text
