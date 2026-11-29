@@ -19,6 +19,7 @@ from .gemma4_build import (
     FEEDBACK_TOOLING_ENV,
     GPTQ_PYTHON_ENV,
     IMATRIX_PLACEMENTS,
+    IMATRIX_PLACEMENT_ALIASES,
     LLAMA_CPP_ENV,
     LLAMA_CPP_SOURCE_ENV,
     PRESETS,
@@ -37,6 +38,7 @@ from .gemma4_build import (
     default_name,
     describe_plan,
     fingerprint_of,
+    normalize_placement,
     preset_file_bytes,
     resolve_bundle,
     safe_name,
@@ -114,9 +116,13 @@ are missing or wrong are restored from their pinned source (a wrong file is kept
 inputs are never removed or rewritten; `python -m tools.convert.gemma4_build_inputs verify|fetch|manifest` does the same by hand.
 IQ3 builds print time, VRAM, RAM and disk per step (measured on an RTX 5090) and say what a GPU with less free memory costs
 in the imatrix pass.
---imatrix-placement fit (opt-in, IQ3 presets) omits llama-imatrix's --gpu-layers so llama.cpp places the layers itself:
-6.6 s/pass instead of 18.7 on the measured 32 GB card, but a numerically different imatrix; the default stays the frozen
---gpu-layers 999 recipe, and a default work dir and a fit work dir never resume each other.
+--imatrix-placement (IQ3 presets): since 2026-11-29 the builder collects the imatrix with llama.cpp placing the layers
+itself (`fit`, the default: llama-imatrix runs without --gpu-layers) — 6.6 s/pass instead of 18.7 on the measured 32 GB
+card, and the paired fit-vs-default KL effect on the finished artifacts was negligible (Dark Craving qualification:
+llama-local-tooling docs/plans/20261129-fit-imatrix-placement-qualification.md). Artifacts built before that date used the
+full-offload argv; rebuilding them with the fit default writes different bytes, and `--imatrix-placement legacy` (old name
+`default`, still accepted) reproduces the pre-change argv and bytes. A legacy work dir and a fit work dir never resume each
+other; --check/--dry-run print the placement.
 The GPTQ scripts run in their own Python (--gptq-python, ${GPTQ_PYTHON_ENV}, or <checkout>/.venv-gptq); the converter
 runs in the interpreter that started this command.
 The serve launcher runs infernix-serve with the operator profile: 131072 context (alias 131k), FP8 global KV and
@@ -296,11 +302,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="iq3-xxs-feedback only: the importance-matrix corpus: public (default, the generic templated English "
         "corpus the campaign measured — the campaign-faithful stack) or roleplay (the pinned forum calibration "
         "corpus of your own model; UNMEASURED stack)")
-    add("--imatrix-placement", choices=IMATRIX_PLACEMENTS, default=None,
-        help="IQ3 presets only: default (the frozen recipe: llama-imatrix --gpu-layers 999, every layer on the GPU, any "
-        "overflow in shared GPU memory) or fit (opt-in: --gpu-layers omitted, llama.cpp places the layers itself; faster "
-        "and lighter on small cards, but it writes a numerically different imatrix, so it is a different recipe; "
-        "--check/--dry-run print both estimates)")
+    add("--imatrix-placement", choices=(*IMATRIX_PLACEMENTS, *IMATRIX_PLACEMENT_ALIASES), default=None,
+        help="IQ3 presets only: fit (the default since 2026-11-29: llama-imatrix runs without --gpu-layers so llama.cpp "
+        "places the layers itself; measured 2.8x faster with a negligible paired KL effect on the qualification model) "
+        "or legacy (the pre-2026-11-29 recipe: llama-imatrix --gpu-layers 999, every layer on the GPU, any overflow in "
+        "shared GPU memory; it reproduces the bytes of artifacts built before the flip; `default` is accepted as its "
+        "old name, the value those receipts recorded). The two never resume each other's work dirs")
     add("--feedback-tooling", type=Path, help=f"iq3-xxs-feedback only: llama-local-tooling checkout with "
         f"converter/gguf/iq_hessian_feedback.py (default: ${FEEDBACK_TOOLING_ENV})")
     add("--gptq-python", type=Path, help=f"python.exe of the GPTQ environment (default: ${GPTQ_PYTHON_ENV}, else "
@@ -478,7 +485,7 @@ def resolve_config(args: argparse.Namespace) -> tuple[BuildConfig, ServeSettings
         rp_against=tuple(path.resolve() for path in args.rp_against),
         feedback_tooling=Path(feedback_tooling).resolve() if feedback_tooling else None,
         imatrix_corpus=args.imatrix_corpus or ("public" if preset.feedback else ""),
-        imatrix_placement=args.imatrix_placement or "default",
+        imatrix_placement=normalize_placement(args.imatrix_placement) if args.imatrix_placement else "fit",
     )
     serve = ServeSettings(**kwargs, server_exe=server, cuda_bin=args.cuda_bin, launcher=not args.no_launcher)
     return cfg, serve, server

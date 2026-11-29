@@ -939,12 +939,14 @@ campaign-faithful stack is the default. `--imatrix-corpus roleplay` swaps the im
 forum calibration corpus of your own model — an **UNMEASURED stack** (everything else stays the registered
 recipe). The build plan, `BUILD-SUMMARY.md` and the receipt label the choice.
 
-**Imatrix placement is a separate opt-in** (all IQ3 presets, including this one): `--imatrix-placement fit` runs
+**Imatrix placement** (all IQ3 presets, including this one): since 2026-11-29 the default is `fit` — the builder runs
 `llama-imatrix` without `--gpu-layers` so llama.cpp places the layers itself (measured 11 min instead of 31 min for the
-100 passes on a 32 GB card, and far less VRAM); the default `--imatrix-placement default` keeps the frozen
-`--gpu-layers 999` argv unchanged. The placement changes the collected numbers, so `fit` is a different recipe: the
-plan, `BUILD-SUMMARY.md` and the receipt name the placement, and a default work dir and a fit work dir never resume each
-other. Measured effect on the artifact: [the imatrix pass on smaller GPUs](#create-the-smaller-iq3-files-from-hf-bf16).
+100 passes on a 32 GB card, and far less VRAM; the paired fit-vs-default KL effect on the finished artifacts was
+negligible). `--imatrix-placement legacy` (old name `default`, still accepted) keeps the pre-2026-11-29 frozen
+`--gpu-layers 999` argv unchanged and reproduces the bytes of artifacts built before the flip. The placement changes the
+collected numbers, so the two are different recipes: the plan, `BUILD-SUMMARY.md` and the receipt name the placement, and
+a legacy work dir and a fit work dir never resume each other. Measured effect on the artifact:
+[the imatrix pass on smaller GPUs](#create-the-smaller-iq3-files-from-hf-bf16).
 
 The damping policy is **frozen** from the campaign's validation-only stage-0 selection (attn 0.01x120,
 0.03x230, down 0.1x60 tensor counts) and is never re-selected; the registered stage-0 gate is copied into the
@@ -1010,7 +1012,7 @@ separate (`setup-gptq`). Never reuse another fine-tune's Hessians or imatrix.
 | Forum presets and `iq3-xxs-feedback` | `--rp-raw <dir>` (the six pinned raw parquet files; restored automatically if missing, below) and `--rp-against <text or dir>` (repeatable; every evaluation or earlier calibration text the corpus must be thread- and shingle-disjoint from). |
 | `iq3-xxs-feedback` only | `--feedback-tooling <llama-local-tooling checkout>` (or `INFERNIX_FEEDBACK_TOOLING`) carrying `converter/gguf/iq_hessian_feedback.py` and the registered stage-0 record; `--gptq-python`, the interpreter that runs the research tool (torch, transformers, safetensors; it does not need `gguf`: the builder puts `<llama.cpp source>/gguf-py` on those steps' `PYTHONPATH`, replacing a user `PYTHONPATH` for them). |
 | GPU | CUDA for the imatrix pass and the feedback pass; the artifact is served on Blackwell (`sm_120a`). Exclusive use of the GPU during the feedback pass is the operator's responsibility. |
-| Imatrix placement | `--imatrix-placement default` (the frozen `--gpu-layers 999` argv, the default) or `fit` (opt-in: the flag is omitted and llama.cpp places the layers; for smaller cards and a faster pass, different imatrix). IQ3 presets only. |
+| Imatrix placement | `--imatrix-placement fit` (the default since 2026-11-29: `--gpu-layers` is omitted and llama.cpp places the layers; faster and lighter on smaller cards) or `legacy` (the pre-2026-11-29 frozen `--gpu-layers 999` argv; `default` is accepted as its old name and it reproduces the bytes of artifacts built before the flip). IQ3 presets only. |
 | Checkout | A clean infernix Git checkout (tracked modifications are refused so the receipt names the code that ran). |
 
 Both IQ3 presets are text-only by default; `--with-vision` is explicit and outside the measurements here.
@@ -1095,7 +1097,7 @@ not measured are left out of the plan.
 |---|---:|---:|---|
 | `gguf-bf16` | 6.8 min | 62.5 GB | - |
 | `gguf-q8` | 2.2 min | 95.1 GB (BF16 + Q8_0) | - |
-| `imatrix` (100 passes) | 31 min with the default placement (builder argv on this card, below); 11 min with `--imatrix-placement fit` | 95.1 GB | 32.6 GiB VRAM with every layer resident (default placement); fit: 30.3 GiB dedicated here; RAM: the memory-mapped Q8_0, peak working set 33-36 GiB |
+| `imatrix` (100 passes) | 11 min with the fit default placement (below); 31 min with `--imatrix-placement legacy` on this card | 95.1 GB | fit: 30.3 GiB dedicated here; legacy placement: 32.6 GiB VRAM with every layer resident; RAM: the memory-mapped Q8_0, peak working set 33-36 GiB |
 | `gguf-quantize` (IQ3) | about 45 min (an estimate, not re-measured) | 73.6 GB | CPU |
 | `feedback-baseline` | 53.9 min | 102.3 GB, the peak of the whole build | CPU |
 | `feedback-capture` | 123.0 min | 54.9 GB | GPU; peaks not recorded |
@@ -1108,18 +1110,19 @@ and 112 GB for `iq3-xxs-feedback` (102.3 GB peak), plus the artifact (file size 
 drive, in addition to the source. `--score` adds about 62 GB and a long FP8-row reference build; its reference is not
 automatically the Q8_0 instrument used in the canonical comparison.
 
-**The imatrix pass on smaller GPUs.** By default the builder runs `llama-imatrix` on the own Q8_0 with the frozen argv
-`--ctx-size 512 --gpu-layers 999 ... --chunks 400` (100 passes of 4 chunks); the opt-in `--imatrix-placement fit` omits
-`--gpu-layers` and lets llama.cpp place the layers (below). Everything on the GPU needs about 32.6 GiB
+**The imatrix pass on smaller GPUs.** Since the operator decision of 2026-11-29 the builder runs `llama-imatrix` on the own
+Q8_0 with llama.cpp placing the layers (the fit default: the argv omits `--gpu-layers`); `--imatrix-placement legacy` keeps
+the pre-2026-11-29 frozen argv `--ctx-size 512 --gpu-layers 999 ... --chunks 400` (100 passes of 4 chunks) — the argv every
+artifact built before that date used. Everything on the GPU (the legacy argv) needs about 32.6 GiB
 (Q8_0 31,109 MiB, KV 1,760, compute 555, plus llama.cpp's 1 GiB margin), more than any 32 GB card has free. The pass is
 data collection, so the overflow only costs time: on the measured Windows card it is paged into shared GPU memory
-(system RAM over PCIe) and the pass completed. `--check`/`--dry-run` print the overflow and the cost for your card. The
-measured placements on the 32 GB card (30,991 MiB free, 16 chunks, three repeats, 2026-11-29):
+(system RAM over PCIe) and the pass completed. `--check`/`--dry-run` print the placement, the overflow and the cost for
+your card. The measured placements on the 32 GB card (30,991 MiB free, 16 chunks, three repeats, 2026-11-29):
 
 | `llama-imatrix` placement | s/pass (range) | 100 passes | GPU memory dedicated / shared |
 |---|---:|---:|---|
-| builder default `--gpu-layers 999` (2.4 GiB overflow) | 18.7 (18.7-18.9) | 31 min | 31,257 / 4,900 MiB |
-| llama.cpp fit (flag omitted) = `--gpu-layers 54` of 61 | 6.6 (6.6-6.6) | 11 min | 30,332 / 2,168 MiB |
+| legacy `--gpu-layers 999` (2.4 GiB overflow; the pre-2026-11-29 default) | 18.7 (18.7-18.9) | 31 min | 31,257 / 4,900 MiB |
+| builder default fit (flag omitted) = `--gpu-layers 54` of 61 | 6.6 (6.6-6.6) | 11 min | 30,332 / 2,168 MiB |
 | `--gpu-layers 40` | 9.6 (9.5-9.9) | 16 min | 23,030 / 2,168 MiB |
 | `--gpu-layers 20` | 13.6 (13.6-13.7) | 23 min | 12,588 / 2,168 MiB |
 | `--gpu-layers 0` (weights stream from RAM, GPU computes) | 18.1 (18.1-18.3) | 30 min | 2,618 / 120 MiB |
@@ -1133,21 +1136,22 @@ argv took 83.6 s/pass (120.4 min) in the Dark Craving build on the same card wit
 reproduced and its cause was not established, so plan for 31-139 min. Estimates for 16 and 24 GB cards are
 [INFERENCE]: they extrapolate the measured layer-placement curve (a 24 GB card with about 22.5 GiB free would keep about
 37 layers resident, about 10 s/pass, 17 min; a 16 GB card with about 14.5 GiB free about 23 layers, about 13 s/pass,
-22 min) **if llama.cpp places the layers**, whereas the frozen `--gpu-layers 999` argv overflows by 10.7-18.2 GiB
+22 min) **if llama.cpp places the layers**, whereas the legacy `--gpu-layers 999` argv overflows by 10.7-18.2 GiB
 there, a cost that was not measured and is expected to be no lower than the 2.4 GiB case. A driver without a
 shared-memory fallback can refuse the allocation instead [INFERENCE]. RAM matters on those cards: layers that are not
 resident are streamed from the mapped Q8_0 on every pass, so its 32.6 GB should fit in free RAM.
 
-**The placement changes the numbers.** One placement is bit-reproducible (two repeats of the builder default write
-byte-identical imatrix files; so do two `--gpu-layers 54` runs and llama.cpp's own fit: on the full Dark Craving run the
-builder's fit imatrix and a standalone one have bit-equal tensors, and differ as files only in the `imatrix.datasets` path
-metadata, which also decides the file hash of a default imatrix), but different placements write different imatrix files:
-on the same 16 chunks every placement other than the default differs from the default by 0.25 % mean relative difference
-per element, at most 3.5 % relative L2 per tensor and a minimum tensor cosine of 0.9998 (elementwise maxima up to 0.92 on
-near-zero channels); over all 400 chunks the fit imatrix differs from the default by 0.088 % mean relative importance,
-at most 0.77 % relative L2 per tensor and a minimum cosine of 0.999989. `fit` is therefore a different recipe, not a speed
-setting: the default stays the frozen `--gpu-layers 999` recipe, and a default work dir and a fit work dir never resume
-each other.
+**The placement changes the numbers.** One placement is bit-reproducible (two repeats of the legacy `--gpu-layers 999`
+argv write byte-identical imatrix files; so do two `--gpu-layers 54` runs and llama.cpp's own fit: on the full Dark Craving
+run the builder's fit imatrix and a standalone one have bit-equal tensors, and differ as files only in the
+`imatrix.datasets` path metadata, which also decides the file hash of a legacy imatrix), but different placements write
+different imatrix files: on the same 16 chunks every placement other than the legacy argv differs from it by 0.25 % mean
+relative difference per element, at most 3.5 % relative L2 per tensor and a minimum tensor cosine of 0.9998 (elementwise
+maxima up to 0.92 on near-zero channels); over all 400 chunks the fit imatrix differs from the legacy one by 0.088 % mean
+relative importance, at most 0.77 % relative L2 per tensor and a minimum cosine of 0.999989. `fit` is therefore a
+different recipe, not a speed setting: the operator made it the builder default on 2026-11-29 after the paired evidence
+below; `--imatrix-placement legacy` (old name `default`) reproduces the pre-change argv and bytes, and a legacy work dir
+and a fit work dir never resume each other.
 
 **Measured effect of `--imatrix-placement fit` on the artifact (Dark Craving, one model, one fit imatrix against one default
 imatrix; research-only for the feedback preset).** A full public `iq3-xxs-feedback --imatrix-placement fit` build (imatrix

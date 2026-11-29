@@ -111,8 +111,8 @@ class ImatrixPlan:
     all_resident: bool  # the builder argv's placement fits the free device memory
     spill_mib: int  # device memory the builder argv asks for beyond what is free
     fit_layers: int  # layers llama.cpp keeps resident when it places them itself
-    builder_seconds_per_pass: tuple[float, float]  # (low, high) with the builder's frozen `--gpu-layers 999`
-    fit_seconds_per_pass: float  # with llama.cpp's own placement
+    builder_seconds_per_pass: tuple[float, float]  # (low, high) with the legacy pre-2026-11-29 `--gpu-layers 999` argv
+    fit_seconds_per_pass: float  # with llama.cpp's own placement (the builder's fit default since 2026-11-29)
     on_measured_budget: bool  # the free budget is within 1 GiB of the measured card's
 
 
@@ -148,12 +148,13 @@ def imatrix_minutes(seconds: float) -> float:
 
 
 def imatrix_seconds_per_pass(plan: ImatrixPlan, placement: str) -> tuple[float, float]:
-    """(low, high) seconds per pass of the chosen placement: the builder's frozen argv, or llama.cpp's own fit."""
+    """(low, high) seconds per pass of the chosen placement: llama.cpp's own fit (the builder's default since
+    2026-11-29), or the legacy `--gpu-layers 999` argv (`fit` and anything else than `fit` maps legacy-ward)."""
     return (plan.fit_seconds_per_pass,) * 2 if placement == "fit" else plan.builder_seconds_per_pass
 
 
 def fit_message(plan: ImatrixPlan, total_mib: int) -> tuple[str, str, str]:
-    """(level, detail, action) of the opt-in `--imatrix-placement fit`: what llama.cpp's own placement does on this card."""
+    """(level, detail, action) of the fit default (2026-11-29): what llama.cpp's own placement does on this card."""
     free_gib, seconds = plan.free_mib / 1024, plan.fit_seconds_per_pass
     every = plan.fit_layers >= IMATRIX_LAYERS
     if every:
@@ -165,22 +166,24 @@ def fit_message(plan: ImatrixPlan, total_mib: int) -> tuple[str, str, str]:
                   f"{total_mib / 1024:.1f} GiB free and the rest streams from the memory-mapped Q8_0 every pass")
         basis = "measured" if plan.on_measured_budget else "[INFERENCE for your card]"
     detail = (
-        "opt-in `--imatrix-placement fit`: the builder omits `--gpu-layers`, so llama.cpp places the layers itself (it keeps "
-        f"a 1 GiB free-memory margin): {placed}. Expect about {seconds:.1f} s/pass, {imatrix_minutes(seconds):.0f} min "
-        f"for {IMATRIX_PASSES} passes ({basis}). Reference measurement, a 32 GB card with {MEASURED_FREE_MIB:,} MiB free: "
-        f"54 of {IMATRIX_LAYERS} layers, {seconds_per_pass(54):.1f} s/pass, 11 min, 30.3 GiB dedicated, against "
-        f"{IMATRIX_SPILL_SECONDS[0]:.1f} s/pass and a 2.4 GiB shared-memory overflow for the default argv. No overflow is "
-        "requested; the about 2.2 GiB of shared memory measured in both placements is llama.cpp's pinned host staging. "
-        "This writes a numerically different imatrix than the default recipe (measured on 16 chunks: 0.25 % mean "
-        "relative importance difference, at most 3.5 % relative L2 per tensor); its effect on the quantized artifact "
-        "is measured on Dark Craving only (llama-local-tooling docs/plans/20261129-fit-imatrix-placement-qualification.md)")
+        "`--imatrix-placement fit` (the default since 2026-11-29): the builder omits `--gpu-layers`, so llama.cpp places "
+        f"the layers itself (it keeps a 1 GiB free-memory margin): {placed}. Expect about {seconds:.1f} s/pass, "
+        f"{imatrix_minutes(seconds):.0f} min for {IMATRIX_PASSES} passes ({basis}). Reference measurement, a 32 GB card "
+        f"with {MEASURED_FREE_MIB:,} MiB free: 54 of {IMATRIX_LAYERS} layers, {seconds_per_pass(54):.1f} s/pass, 11 min, "
+        f"30.3 GiB dedicated, against {IMATRIX_SPILL_SECONDS[0]:.1f} s/pass and a 2.4 GiB shared-memory overflow for the "
+        "legacy full-offload argv (`--imatrix-placement legacy`). No overflow is requested; the about 2.2 GiB of shared "
+        "memory measured in both placements is llama.cpp's pinned host staging. This writes a numerically different "
+        "imatrix than the legacy full-offload recipe, the one artifacts built before 2026-11-29 used (measured on 16 "
+        "chunks: 0.25 % mean relative importance difference, at most 3.5 % relative L2 per tensor); its effect on the "
+        "quantized artifact is measured on Dark Craving only (llama-local-tooling "
+        "docs/plans/20261129-fit-imatrix-placement-qualification.md: negligible paired KL effect)")
     if every or plan.on_measured_budget:
         return "ok", detail, ""
     return "warn", detail, ("the estimate extrapolates the measured layer curve to your card; the pass is data collection, "
                             "so a different time changes nothing else")
 
 
-def imatrix_message(plan: ImatrixPlan, total_mib: int, placement: str = "default") -> tuple[str, str, str]:
+def imatrix_message(plan: ImatrixPlan, total_mib: int, placement: str = "fit") -> tuple[str, str, str]:
     """(level, detail, action): how the imatrix pass of the chosen placement uses this card, with what a shortfall costs."""
     if placement == "fit":
         return fit_message(plan, total_mib)
@@ -194,19 +197,20 @@ def imatrix_message(plan: ImatrixPlan, total_mib: int, placement: str = "default
     basis = "measured" if plan.on_measured_budget else "[INFERENCE for your card]"
     detail = (
         f"the pass wants about {need_gib:.1f} GiB (Q8_0 weights, KV and compute buffers) plus llama.cpp's 1 GiB margin, "
-        f"but {free_gib:.1f} of {total_mib / 1024:.1f} GiB are free. The builder's frozen `--gpu-layers 999` asks for "
-        f"every layer on the GPU, so the {plan.spill_mib / 1024:.1f} GiB overflow is paged to shared GPU memory (system "
-        f"RAM over PCIe on Windows; a driver without that fallback refuses the allocation [INFERENCE]). Cost, measured "
-        f"on a 32 GB card with a 2.4 GiB overflow: {IMATRIX_SPILL_SECONDS[0]:.1f} s/pass in three repeats and "
+        f"but {free_gib:.1f} of {total_mib / 1024:.1f} GiB are free. The legacy `--gpu-layers 999` argv (the recipe "
+        f"artifacts built before 2026-11-29 used; receipts of that time record it as `default`) asks for every layer on "
+        f"the GPU, so the {plan.spill_mib / 1024:.1f} GiB overflow is paged to shared GPU memory (system RAM over PCIe "
+        f"on Windows; a driver without that fallback refuses the allocation [INFERENCE]). Cost, measured on a 32 GB card "
+        f"with a 2.4 GiB overflow: {IMATRIX_SPILL_SECONDS[0]:.1f} s/pass in three repeats and "
         f"{IMATRIX_SPILL_SECONDS[1]:.1f} s/pass once in an earlier build (cause not established), i.e. "
         f"{imatrix_minutes(low):.0f}-{imatrix_minutes(high):.0f} min for {IMATRIX_PASSES} passes; a larger overflow "
-        f"(yours: {plan.spill_mib / 1024:.1f} GiB) is not measured and is expected to be no faster [INFERENCE]. "
-        f"For comparison, llama.cpp placing about {plan.fit_layers} of {IMATRIX_LAYERS} layers itself and streaming the "
-        f"rest from RAM runs {plan.fit_seconds_per_pass:.0f} s/pass (about {imatrix_minutes(plan.fit_seconds_per_pass):.0f} min; "
-        f"{basis}; with no GPU layers at all 18 s/pass in 2.6 GiB of VRAM and CPU-only {IMATRIX_CPU_ONLY_SECONDS / 60:.1f} "
-        f"min per pass, measured); that placement writes a numerically different imatrix, so it is a different recipe: "
-        "opt in with `--imatrix-placement fit` (its effect on the artifact is measured on Dark Craving only; see "
-        "docs/weight-conversion.md)")
+        f"(yours: {plan.spill_mib / 1024:.1f} GiB) is not measured and is expected to be no faster [INFERENCE]. For "
+        f"comparison, llama.cpp placing about {plan.fit_layers} of {IMATRIX_LAYERS} layers itself and streaming the rest "
+        f"from RAM runs {plan.fit_seconds_per_pass:.0f} s/pass (about {imatrix_minutes(plan.fit_seconds_per_pass):.0f} "
+        f"min; {basis}; with no GPU layers at all 18 s/pass in 2.6 GiB of VRAM and CPU-only "
+        f"{IMATRIX_CPU_ONLY_SECONDS / 60:.1f} min per pass, measured) — that is the fit default since 2026-11-29, it "
+        "writes a numerically different imatrix and its paired KL effect was negligible on Dark Craving "
+        "(llama-local-tooling docs/plans/20261129-fit-imatrix-placement-qualification.md)")
     action = ("expect the longer collection (it is data collection only: spill is allowed and changes only the time); "
               "closing other GPU programs shrinks the overflow")
     return "warn", detail, action

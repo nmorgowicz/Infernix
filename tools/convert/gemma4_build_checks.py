@@ -573,7 +573,8 @@ def check_shared_inputs(report: Report, cfg: BuildConfig) -> None:
 
 
 def check_imatrix_memory(report: Report, cfg: BuildConfig, probes) -> None:
-    """How the chosen imatrix placement (default `--gpu-layers 999`, or opt-in fit) uses this card and this machine's RAM."""
+    """How the chosen imatrix placement (the fit default since 2026-11-29, or the legacy `--gpu-layers 999` argv) uses
+    this card and this machine's RAM."""
     gpu = probes.gpu()
     if gpu is None:
         return
