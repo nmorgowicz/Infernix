@@ -871,6 +871,18 @@ def gguf_steps(cfg: BuildConfig, templated: Path, quantized: Path) -> list[Step]
     return steps
 
 
+def registered_stage0_gate(evidence: Path) -> bytes:
+    """The campaign's raw stage0 gate file, rebuilt from the tooling checkout's evidence record.
+
+    The registered SHA-256 (and the research tool's own gate check) hash the camp file `stage0-result-f64.json`, which the
+    campaign wrote as indented JSON with Windows line endings; the tooling checkout keeps its parsed object under
+    `stage0_result` in the evidence record (which itself carries other provenance, so the record's own bytes never match).
+    Re-serializing that object reproduces the raw bytes exactly; any change to a value changes the digest.
+    """
+    text = json.dumps(read_json(evidence)["stage0_result"], indent=2) + "\n"
+    return text.replace("\n", "\r\n").encode("utf-8")
+
+
 def write_feedback_config(builder: "Builder") -> None:
     """Write the research tool's explicit JSON config and every input it registers from."""
     cfg = builder.cfg
@@ -883,9 +895,10 @@ def write_feedback_config(builder: "Builder") -> None:
     # The research preparer tokenizes the raw source and reconstructs each prefix/window. Feeding it the
     # already-rendered imatrix text would double-prefix it and, for public imatrices, change the H domain.
     rendered = read_json(cfg.work("calibration", "hessian.json"))
-    shutil.copyfile(stage0, root / "stage0-result.json")
-    if sha256_file(root / "stage0-result.json") != FEEDBACK_STAGE0_RESULT_SHA256:
-        raise RuntimeError(f"the registered stage0 gate changed: {stage0} does not match the frozen sha256")
+    gate = registered_stage0_gate(stage0)
+    (root / "stage0-result.json").write_bytes(gate)
+    if hashlib.sha256(gate).hexdigest() != FEEDBACK_STAGE0_RESULT_SHA256:
+        raise RuntimeError(f"the registered stage0 gate changed: {stage0} does not reproduce the frozen sha256")
     write_json(root / "stage1-policy.json", {
         "schema": "infernix.gemma4-feedback-policy/v1",
         "role_types": dict(FEEDBACK_ROLE_TYPES), "role_damping": dict(FEEDBACK_ROLE_DAMPING),

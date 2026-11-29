@@ -154,7 +154,11 @@ class Env:
         for relative in (build.FEEDBACK_TOOL, build.FEEDBACK_SOLVER, build.FEEDBACK_STAGE0_EVIDENCE):
             path = self.feedback_tooling / relative
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("research tool fixture")
+            if relative == build.FEEDBACK_STAGE0_EVIDENCE:  # the real record wraps the gate under `stage0_result`
+                path.write_text(json.dumps({"stage0_result": {"gate": {"passed": True}, "note": "caf\u00e9"},
+                                            "result_raw_sha256": "provenance"}))
+            else:
+                path.write_text("research tool fixture")
         codec = self.llama_cpp / ("ggml-base.dll" if os.name == "nt" else "libggml-base.so")
         codec.write_bytes(b"ggml")
 
@@ -2370,11 +2374,36 @@ def feedback_fixtures(env: Env, cfg: build.BuildConfig) -> None:
         (rp / "data" / f"{record['id']}.txt").write_text("thread text")
 
 
+def test_stage0_gate_is_rebuilt_as_the_campaign_raw_file(env, monkeypatch):
+    evidence = env.feedback_tooling / build.FEEDBACK_STAGE0_EVIDENCE
+    raw = build.registered_stage0_gate(evidence)
+    assert raw == b'{\r\n  "gate": {\r\n    "passed": true\r\n  },\r\n  "note": "caf\\u00e9"\r\n}\r\n'
+    cfg = env.config("iq3-xxs-feedback", calibration_text=None)
+    feedback_fixtures(env, cfg)
+    from tools.eval.roleplay_calibration import corpus
+    monkeypatch.setattr(corpus, "build", lambda *args, **kwargs:
+                        build.read_json(cfg.work("calibration", "rp-corpus", "provenance.json")))
+    monkeypatch.setattr(build, "FEEDBACK_STAGE0_RESULT_SHA256", hashlib.sha256(raw).hexdigest())
+    build.write_feedback_config(make_builder(env, cfg)[0])
+    assert cfg.work("feedback", "stage0-result.json").read_bytes() == raw  # byte-exact: the tool hashes this file
+    evidence.write_text(json.dumps({"stage0_result": {"gate": {"passed": False}, "note": "caf\u00e9"}}))
+    with pytest.raises(RuntimeError, match="does not reproduce the frozen sha256"):
+        build.write_feedback_config(make_builder(env, cfg)[0])
+
+
+def test_registered_stage0_gate_matches_the_tooling_checkout_record():
+    tooling = os.environ.get(build.FEEDBACK_TOOLING_ENV)
+    if not tooling or not (Path(tooling) / build.FEEDBACK_STAGE0_EVIDENCE).is_file():
+        pytest.skip(f"{build.FEEDBACK_TOOLING_ENV} names no llama-local-tooling checkout")
+    raw = build.registered_stage0_gate(Path(tooling) / build.FEEDBACK_STAGE0_EVIDENCE)
+    assert hashlib.sha256(raw).hexdigest() == build.FEEDBACK_STAGE0_RESULT_SHA256
+
+
 def test_feedback_config_pins_the_frozen_policy_and_registration_inputs(env, monkeypatch):
     cfg = env.config("iq3-xxs-feedback", calibration_text=None)
     feedback_fixtures(env, cfg)
-    monkeypatch.setattr(build, "FEEDBACK_STAGE0_RESULT_SHA256",
-                        build.sha256_file(env.feedback_tooling / build.FEEDBACK_STAGE0_EVIDENCE))
+    monkeypatch.setattr(build, "FEEDBACK_STAGE0_RESULT_SHA256", hashlib.sha256(build.registered_stage0_gate(
+        env.feedback_tooling / build.FEEDBACK_STAGE0_EVIDENCE)).hexdigest())
     from tools.eval.roleplay_calibration import corpus
     monkeypatch.setattr(corpus, "build", lambda *args, **kwargs:
                         build.read_json(cfg.work("calibration", "rp-corpus", "provenance.json")))
@@ -2510,8 +2539,8 @@ def test_feedback_rp_step_never_removes_explicit_shared_calibration(env):
 def test_feedback_build_end_to_end_records_the_provenance(env, monkeypatch):
     cfg = env.config("iq3-xxs-feedback", name="m-feedback",
                      work_dir=env.out / "work-fb", python=sys.executable)
-    monkeypatch.setattr(build, "FEEDBACK_STAGE0_RESULT_SHA256",
-                        build.sha256_file(env.feedback_tooling / build.FEEDBACK_STAGE0_EVIDENCE))
+    monkeypatch.setattr(build, "FEEDBACK_STAGE0_RESULT_SHA256", hashlib.sha256(build.registered_stage0_gate(
+        env.feedback_tooling / build.FEEDBACK_STAGE0_EVIDENCE)).hexdigest())
     from tools.eval.roleplay_calibration import corpus
     monkeypatch.setattr(corpus, "build", lambda *args, **kwargs:
                         build.read_json(cfg.work("calibration", "rp-corpus", "provenance.json")))
