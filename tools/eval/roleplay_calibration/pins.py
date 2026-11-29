@@ -29,3 +29,7 @@ RESERVE = 12
 
 # SHA-256 of the corpus text of the default selection (``corpus.corpus_digest``); ``check`` compares a build against it.
 PUBLISHED_CORPUS_SHA256: str | None = "2232e11f81f74c2f5284f576c8ed553501f5a7b03976dc46dd8d91a6c63506a2"
+
+# SHA-256 of the written calibration source text (``calibration-source.txt``) of that selection; recorded in the builder's
+# inputs manifest. ``provenance.json`` carries the hash of the corpus a build actually produced.
+PUBLISHED_SOURCE_SHA256: str | None = "334f9918a7b2b9b8eaf55c77ee22589d2f4f1757706bb1fc248e31236e666a88"

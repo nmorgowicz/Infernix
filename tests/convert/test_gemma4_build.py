@@ -17,9 +17,12 @@ import time
 import pytest
 
 from tools.convert import gemma4_build as build
+from tools.eval.roleplay_heldout import pins as heldout_pins
 from tools.convert import gemma4_build_checks as checks
 from tools.convert import gemma4_build_cli as cli
+from tools.convert import gemma4_build_estimates as estimates
 from tools.convert import gemma4_build_launcher as launcher
+from tools.convert import gemma4_build_inputs as inputs
 
 PY = "PY"
 PREFIX = "2,105,2364,107,34230,506,2354,236761,106,107,105,4368,107,100,45518,107,101"
@@ -146,8 +149,17 @@ class Env:
         self.llama_source = tmp_path / "llama-src"
         self.llama_source.mkdir()
         (self.llama_source / "convert_hf_to_gguf.py").write_text("# converter")
+        (self.llama_source / "gguf-py" / "gguf").mkdir(parents=True)
+        (self.llama_source / "gguf-py" / "gguf" / "__init__.py").write_text("# gguf")
         self.rp_raw = tmp_path / "rp-raw"
         self.rp_raw.mkdir()
+        self.forum_sources = []
+        for number in range(2):  # a tiny stand-in for the six pinned raw forum files
+            data = f"forum parquet {number}".encode()
+            name = f"forum-{number}.parquet"
+            (self.rp_raw / name).write_bytes(data)
+            self.forum_sources.append(heldout_pins.Source(f"stratum-{number}", name, "xenforo", len(data),
+                                                          hashlib.sha256(data).hexdigest()))
         self.rp_against = tmp_path / "heldout.txt"
         self.rp_against.write_text("held-out evaluation text")
         self.feedback_tooling = tmp_path / "tooling"
@@ -167,7 +179,7 @@ class Env:
                 "--serve", str(self.server), "--gptq-python", str(self.gptq_python),
                 "--llama-cpp", str(self.llama_cpp), "--llama-cpp-source", str(self.llama_source)]
         preset_object = build.PRESETS.get(preset)
-        if preset_object is not None and preset_object.assistant_encodings:
+        if preset_object is not None and (preset_object.imatrix_corpus == "roleplay" or preset_object.feedback):
             # --calibration-text is refused for these; the imatrix comes from the roleplay corpus.
             argv += ["--rp-raw", str(self.rp_raw), "--rp-against", str(self.rp_against)]
         else:
@@ -191,8 +203,10 @@ class Env:
 
 
 @pytest.fixture
-def env(tmp_path):
-    return Env(tmp_path)
+def env(tmp_path, monkeypatch):
+    value = Env(tmp_path)
+    monkeypatch.setattr(inputs, "forum_sources", lambda: tuple(value.forum_sources))
+    return value
 
 
 def serve_settings(env: Env, **over) -> build.ServeSettings:
@@ -2323,6 +2337,7 @@ def test_feedback_preset_plan_is_the_registered_x5_pipeline(env):
     for step_id, command in commands.items():
         interpreter = cfg.python if command == "prepare" else str(env.gptq_python)
         assert steps[step_id].argv == [interpreter, tool, command, "--config", config], step_id
+        assert steps[step_id].env["PYTHONPATH"] == str(env.llama_source / "gguf-py"), step_id  # the GPTQ env has no gguf
     assert steps["convert"].argv == convert_expected(
         cfg, "--gguf-source", w(cfg, "feedback", "stage1", "feedback-XXS.gguf"))
     assert steps["imatrix"].prune_always == ()  # the Q8_0 copy stays: it is the metadata template
@@ -2611,3 +2626,262 @@ def test_feedback_preflight_names_missing_tooling(env):
     assert finding(report, "ggml library").level == "ok"
     tight = FakeProbes(ram=(40 * 2**30, 20 * 2**30))
     assert finding(preflight(env, cfg, tight), "feedback RAM").level == "warn"
+
+
+# ---------------------------------------------------------------- shared inputs: ownership, verification, self-heal
+
+
+def tree_hashes(*roots: Path) -> dict[str, str]:
+    """SHA-256 of every file under the given files and directories."""
+    found: dict[str, str] = {}
+    for root in roots:
+        files = [root] if root.is_file() else sorted(path for path in root.rglob("*") if path.is_file())
+        found.update({str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in files})
+    return found
+
+
+def explicit_inputs(env: Env) -> tuple[Path, ...]:
+    return (env.calibration, env.rp_raw, env.rp_against, env.model, env.assistant, env.feedback_tooling, env.llama_cpp,
+            env.llama_source, env.gptq_python, env.perplexity)
+
+
+def run_whole_plan(env: Env, monkeypatch, cfg: build.BuildConfig) -> build.Builder:
+    """Run every step of the preset's real plan against fake children, including the feedback chain."""
+    if cfg.preset.feedback:
+        monkeypatch.setattr(build, "FEEDBACK_STAGE0_RESULT_SHA256", hashlib.sha256(build.registered_stage0_gate(
+            env.feedback_tooling / build.FEEDBACK_STAGE0_EVIDENCE)).hexdigest())
+        from tools.eval.roleplay_calibration import corpus
+        monkeypatch.setattr(corpus, "build", lambda *args, **kwargs:
+                            build.read_json(cfg.work("calibration", "rp-corpus", "provenance.json")))
+        monkeypatch.setattr(build, "check_feedback_receipt", lambda builder, size: None)
+    steps = build.build_plan(cfg)
+    runner = FeedbackRunner(cfg, steps) if cfg.preset.feedback else FakeRunner(cfg, steps)
+    builder = build.Builder(cfg, steps, build.build_identity(cfg), serve_settings(env), server_exe=env.server,
+                            runner=runner, out=lambda message: None, disk_free=lambda path: 10**13,
+                            artifact_info=launcher.ArtifactInfo(True, False, 262144))
+    builder.run()
+    return builder
+
+
+@pytest.mark.parametrize("explicit_text", [True, False])
+@pytest.mark.parametrize("preset", list(build.PRESETS))
+def test_no_step_of_any_preset_removes_or_rewrites_an_explicit_or_cached_shared_input(env, monkeypatch, preset,
+                                                                                      explicit_text):
+    """Every input the user names (calibration text, raw forum files, evaluation texts, model, assistant, tooling,
+    llama.cpp, interpreters) is byte-identical after the whole plan; the builder-owned cache is the only thing it replaces."""
+    pinned = b"pinned public text"
+    monkeypatch.setattr(build, "CALIBRATION_TEXT_SHA256", hashlib.sha256(pinned).hexdigest())
+
+    def fake_fetch(builder):
+        folder = builder.cfg.work("calibration")
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "source.txt").write_bytes(pinned)
+
+    monkeypatch.setattr(build, "fetch_calibration", fake_fetch)
+    cfg = env.config(preset, calibration_text=env.calibration if explicit_text else None)
+    before = tree_hashes(*explicit_inputs(env))
+    builder = run_whole_plan(env, monkeypatch, cfg)
+    assert tree_hashes(*explicit_inputs(env)) == before
+    assert not list(env.rp_raw.glob("*.rejected-*"))
+    assert builder.cleanup() is True
+    assert tree_hashes(*explicit_inputs(env)) == before
+
+
+def test_a_plan_that_would_own_an_explicit_input_is_refused_before_anything_is_written(env):
+    cfg = env.config("iq3-xs", work_dir=env.rp_raw / "work")  # the work dir sits inside an explicit input directory
+    before = tree_hashes(env.rp_raw)
+    builder, runner, _ = make_builder(env, cfg)
+    with pytest.raises(build.BuildError, match="explicit input"):
+        builder.run()
+    assert runner.calls == [] and tree_hashes(env.rp_raw) == before and not cfg.work_dir.exists()
+
+    hostile = build.Step("hostile", "writes where the user's calibration text lives", 1, argv=["tool"],
+                         outputs=(env.calibration,))
+    cfg = env.config("iq3-xs")
+    builder = build.Builder(cfg, [hostile], build.build_identity(cfg), serve_settings(env), runner=lambda *args: 0,
+                            out=lambda message: None)
+    with pytest.raises(build.BuildError, match="never removes or rewrites its inputs"):
+        builder.run()
+    assert env.calibration.read_text() == "public text"
+    prune = build.Step("prune", "removes the raw directory", 1, call=lambda builder: None, prune_always=(env.rp_raw,))
+    builder = build.Builder(cfg, [prune], build.build_identity(cfg), serve_settings(env), out=lambda message: None)
+    with pytest.raises(build.BuildError, match="explicit input"):
+        builder.run()
+    assert (env.rp_raw / "forum-0.parquet").is_file()
+
+
+def test_a_damaged_cached_public_text_is_regenerated_from_its_pin_on_resume(env, monkeypatch):
+    pinned = b"pinned public text"
+    monkeypatch.setattr(build, "CALIBRATION_TEXT_SHA256", hashlib.sha256(pinned).hexdigest())
+    fetched: list[int] = []
+
+    def fake_fetch(builder):
+        fetched.append(1)
+        folder = builder.cfg.work("calibration")
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "source.txt").write_bytes(pinned)
+
+    monkeypatch.setattr(build, "fetch_calibration", fake_fetch)
+    cfg = env.config("best-small", calibration_text=None)
+    first, _, _ = make_builder(env, cfg)
+    first.run()
+    source = cfg.work("calibration", "source.txt")
+    assert fetched == [1] and source.read_bytes() == pinned
+    second, _, _ = make_builder(env, cfg)
+    second.run()
+    assert fetched == [1]  # an intact cache is verified and reused
+    source.write_bytes(b"bit rot")
+    third, _, _ = make_builder(env, cfg)
+    third.run()
+    assert fetched == [1, 1] and source.read_bytes() == pinned  # the wrong cache is rebuilt from the pin
+
+
+def test_a_wrong_cached_calibration_parquet_is_kept_aside_and_downloaded_again(env, monkeypatch):
+    pq = pytest.importorskip("pyarrow.parquet")
+    pa = pytest.importorskip("pyarrow")
+    from types import SimpleNamespace
+    sample = env.root / "pinned.parquet"
+    pq.write_table(pa.table({"content": ["one", "two"]}), sample)
+    expected = build.export_author_text(sample, env.root / "expected.txt", expected_sha256=None)
+    monkeypatch.setattr(build, "CALIBRATION_PARQUET_SHA256", hashlib.sha256(sample.read_bytes()).hexdigest())
+    monkeypatch.setattr(build, "CALIBRATION_TEXT_SHA256", expected)
+    monkeypatch.setattr(build.urllib.request, "urlopen", lambda request, timeout: FakeResponse(sample.read_bytes()))
+    cfg = env.config("best-small", calibration_text=None)
+    folder = cfg.work("calibration")
+    folder.mkdir(parents=True)
+    (folder / build.CALIBRATION_FILE).write_bytes(b"partial download")
+    messages: list[str] = []
+    build.fetch_calibration(SimpleNamespace(cfg=cfg, log=messages.append))
+    assert hashlib.sha256((folder / "source.txt").read_bytes()).hexdigest() == expected
+    assert [path.read_bytes() for path in folder.glob(build.CALIBRATION_FILE + ".rejected-*")] == [b"partial download"]
+    assert any("kept as" in message for message in messages)
+
+
+def test_every_start_rehydrates_pinned_raw_files_records_every_input_and_labels_the_receipt(env, monkeypatch):
+    payloads = {source.filename: f"forum parquet {index}".encode() for index, source in enumerate(env.forum_sources)}
+    (env.rp_raw / env.forum_sources[0].filename).unlink()
+    (env.rp_raw / env.forum_sources[1].filename).write_bytes(b"bit rot")
+
+    def urlopen(request, *args, **kwargs):
+        url = request if isinstance(request, str) else request.full_url
+        return FakeResponse(payloads[url.rsplit("/", 1)[1]])
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    cfg = env.config("forum-iq3-16gb")
+    builder, _, _ = make_builder(env, cfg)
+    builder.run()
+    record = build.read_json(cfg.work("inputs-manifest.json"))
+    assert [item["state"] for item in record["forum_raw"]] == ["rehydrated", "rehydrated"]
+    assert [path.read_bytes() for path in env.rp_raw.glob("*.rejected-*")] == [b"bit rot"]
+    assert {item["path"] for item in record["against"]} == {str(env.rp_against)}
+    assert record["manifest_sha256"] == build.sha256_file(inputs.MANIFEST_FILE)
+    receipt = json.loads((env.out / f"{cfg.name}.gemma4-build.json").read_text())
+    assert receipt["shared_inputs"]["forum_raw"] == record["forum_raw"]
+    summary = (env.out / "BUILD-SUMMARY.md").read_text()
+    assert "Shared calibration and evaluation inputs" in summary and "2 restored from the pinned revision" in summary
+
+
+def test_resume_refuses_an_evaluation_text_that_changed_after_the_corpus_was_drawn(env):
+    cfg = env.config("forum-iq3-16gb")
+    first, _, _ = make_builder(env, cfg, fail={"imatrix"})
+    with pytest.raises(build.BuildError):
+        first.run()
+    original = env.rp_against.read_text()
+    env.rp_against.write_text("edited after the draw")
+    again, runner, _ = make_builder(env, cfg)
+    with pytest.raises(build.BuildError, match="evaluation text changed"):
+        again.run()
+    assert runner.calls == []
+    env.rp_against.write_text(original)
+    resumed, runner, _ = make_builder(env, cfg)
+    resumed.run()
+    assert "imatrix" in runner.calls
+
+
+def test_preflight_classifies_the_calibration_text_and_the_cached_forum_files_without_writing(env, monkeypatch):
+    item = finding(preflight(env, env.config("best-small", calibration_text=env.root / "gone.txt")), "calibration text")
+    assert item.level == "fail" and "fetch --public-calibration" in item.action
+    custom = finding(preflight(env, env.config("best-small")), "calibration text")
+    assert custom.level == "warn" and "custom text" in custom.detail and "never modified" in custom.detail
+    monkeypatch.setattr(build, "CALIBRATION_TEXT_SHA256", hashlib.sha256(env.calibration.read_bytes()).hexdigest())
+    assert finding(preflight(env, env.config("best-small")), "calibration text").level == "ok"
+
+    cfg = env.config("forum-iq3-16gb")
+    assert finding(preflight(env, cfg), "raw forum files").level == "ok"
+    damaged = env.rp_raw / env.forum_sources[0].filename
+    damaged.write_bytes(b"bit rot")
+    (env.rp_raw / env.forum_sources[1].filename).unlink()
+    before = tree_hashes(env.rp_raw)
+    raw = finding(preflight(env, cfg), "raw forum files")
+    assert raw.level == "warn" and "(wrong)" in raw.detail and "(missing)" in raw.detail
+    assert "rejected" in raw.action and "fetch --rp-raw" in raw.action
+    assert tree_hashes(env.rp_raw) == before  # preflight reads only
+    assert finding(preflight(env, cfg), "evaluation texts").level == "ok"
+    gone = env.config("forum-iq3-16gb", rp_against=(env.root / "gone",))
+    assert finding(preflight(env, gone), "evaluation texts").level == "fail"
+
+
+# ---------------------------------------------------------------- estimates and small-card messaging
+
+
+def card(free_mib: int, total_mib: int) -> checks.GpuInfo:
+    return checks.GpuInfo("NVIDIA test card", total_mib, free_mib, "12.0")
+
+
+def test_the_imatrix_placement_model_follows_the_measured_card_and_degrades_on_smaller_cards():
+    measured = estimates.imatrix_plan(estimates.MEASURED_FREE_MIB)
+    assert measured.fit_layers == 54 and measured.on_measured_budget and not measured.all_resident
+    assert measured.spill_mib == estimates.IMATRIX_ALL_MIB - estimates.MEASURED_FREE_MIB
+    assert measured.builder_seconds_per_pass == estimates.IMATRIX_SPILL_SECONDS
+    plans = [estimates.imatrix_plan(free) for free in (30_991, 22_500, 14_800, 6_000)]
+    assert [plan.spill_mib for plan in plans] == sorted(plan.spill_mib for plan in plans)
+    assert [plan.fit_layers for plan in plans] == sorted((plan.fit_layers for plan in plans), reverse=True)
+    assert [plan.fit_seconds_per_pass for plan in plans] == sorted(plan.fit_seconds_per_pass for plan in plans)
+    assert all(not plan.on_measured_budget for plan in plans[1:])
+    big = estimates.imatrix_plan(40_000)
+    assert big.all_resident and big.spill_mib == 0 and big.builder_seconds_per_pass[0] == big.builder_seconds_per_pass[1]
+    assert estimates.imatrix_plan(0).fit_layers == 0
+
+
+def test_the_imatrix_preflight_says_when_the_pass_spills_and_what_that_costs(env):
+    cfg = env.config("iq3-xxs")
+    big = finding(preflight(env, cfg, FakeProbes(gpu=card(46_000, 49_140))), "imatrix GPU memory")
+    assert big.level == "ok" and "every layer stays resident" in big.detail
+    for free, total, measured in ((30_991, 32_607, True), (22_500, 24_564, False), (14_800, 16_303, False)):
+        item = finding(preflight(env, cfg, FakeProbes(gpu=card(free, total))), "imatrix GPU memory")
+        assert item.level == "warn" and "--gpu-layers 999" in item.detail and "overflow" in item.detail
+        assert "18.7 s/pass" in item.detail and "83.6 s/pass" in item.detail and "different recipe" in item.detail
+        assert ("[INFERENCE for your card]" in item.detail) is (not measured)
+        assert "larger overflow" in item.detail and "no builder option" in item.detail
+    low_ram = FakeProbes(gpu=card(14_800, 16_303), ram=(64 * 2**30, 12 * 2**30))
+    ram = finding(preflight(env, cfg, low_ram), "imatrix RAM")
+    assert ram.level == "warn" and "33-36 GiB" in ram.detail and "[INFERENCE" in ram.action
+    assert not any(item.what == "imatrix RAM" for item in preflight(env, cfg, FakeProbes()).findings)
+    assert not any(item.what == "imatrix GPU memory" for item in preflight(env, env.config("best-small")).findings)
+
+
+def test_the_plan_prints_time_vram_ram_and_disk_per_step_and_the_card_specific_cost(env, capsys):
+    sixteen = FakeProbes(gpu=card(14_800, 16_303))
+    assert cli.main(env.argv("iq3-xxs-feedback", "--dry-run"), probes=sixteen) == 0
+    out = capsys.readouterr().out
+    assert "Work drive  up to 102 GB" in out and "disk 102.3 GB held" in out
+    assert "VRAM 32.6 GiB; RAM ~36 GiB" in out and "this GPU:" in out and "Estimate    about " in out
+    assert "needs: disk 35.2 GB held" in out  # the feedback preset keeps its stock container at convert
+    assert cli.main(env.argv("iq3-xs", "--dry-run"), probes=FakeProbes(gpu=card(46_000, 49_140))) == 0
+    out = capsys.readouterr().out
+    assert "needs: disk 24.1 GB held" in out and "this GPU:" not in out and "Work drive  up to 95 GB" in out
+    assert cli.main(env.argv("best-small", "--dry-run"), probes=FakeProbes()) == 0
+    assert "needs:" not in capsys.readouterr().out  # GPTQ presets have no measured resource table
+
+
+def test_the_work_drive_floors_cover_the_measured_peak_of_every_gguf_preset(env):
+    for name, preset in build.PRESETS.items():
+        if preset.method != "gguf":
+            continue
+        steps = [step.id for step in build.build_plan(env.config(name))]
+        peak = estimates.peak_disk_gb(steps, feedback=preset.feedback)
+        assert peak <= preset.work_hard_gb <= peak * 1.15, name
+    feedback = estimates.peak_disk_gb([step.id for step in build.build_plan(env.config("iq3-xxs-feedback"))], feedback=True)
+    assert abs(feedback - 102.3) < 0.1  # baseline: Q8_0 + projection BF16 GGUF + stock container (free-space minimum 450.4 GB)
+    low_disk = preflight(env, env.config("iq3-xxs-feedback"), FakeProbes(disk=100e9))
+    assert finding(low_disk, "disk, work dir and output (same drive)").level == "fail"

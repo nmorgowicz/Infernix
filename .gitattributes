@@ -14,6 +14,10 @@
 /eval/corpora/** eol=lf
 /tools/freq_corpus/fixtures/** eol=lf
 /tools/chat_templates/** eol=lf
+# The builder's inputs manifest and the thread lists it hashes on every start (gemma4_build_inputs): exact bytes matter.
+/tools/convert/gemma4_build_inputs.json eol=lf
+/tools/eval/roleplay_heldout/*.json eol=lf
+/tools/eval/roleplay_calibration/*.json eol=lf
 # Binary fixtures under those paths stay untouched.
 /bench/fixtures/**/*.png binary
 /tools/freq_corpus/fixtures/**/*.i64 binary

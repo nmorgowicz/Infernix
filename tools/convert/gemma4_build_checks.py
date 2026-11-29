@@ -17,6 +17,8 @@ import subprocess
 import sys
 
 from . import gemma4_build_launcher as launcher_tools
+from . import gemma4_build_inputs as inputs_tools
+from . import gemma4_build_estimates as estimates
 from .gemma4_build import (
     CALIBRATION_CHUNKS,
     FEEDBACK_TOOLING_ENV,
@@ -424,6 +426,13 @@ def check_feedback_tooling(report: Report, cfg: BuildConfig, probes) -> None:
                    "binaries; pass the directory that holds llama-quantize and ggml-base")
     elif cfg.llama_cpp is not None:
         report.add("ok", "ggml library", str(codec))
+    source = cfg.llama_cpp_source
+    if source is not None and not (source / "gguf-py" / "gguf" / "__init__.py").is_file():
+        report.add("fail", "gguf-py", f"{source / 'gguf-py'} has no gguf package",
+                   "the research tool imports gguf from the llama.cpp source tree (the builder puts <source>/gguf-py on its "
+                   "PYTHONPATH); pass --llama-cpp-source of a full llama.cpp checkout")
+    elif source is not None:
+        report.add("ok", "gguf-py", f"{source / 'gguf-py'} (on the research tool's PYTHONPATH)")
     _, available = probes.ram()
     if available < 32 * GIB:
         report.add("warn", "feedback RAM", f"{available / GIB:.0f} GiB available; the measured feedback pass kept "
@@ -515,6 +524,71 @@ def check_inputs(report: Report, cfg: BuildConfig, probes) -> None:
         report.add("ok", "infernix checkout", f"revision {revision[:12]}, no tracked modifications")
 
 
+def check_shared_inputs(report: Report, cfg: BuildConfig) -> None:
+    """Hash the shared calibration and evaluation inputs and say what the build will do about each (writes nothing)."""
+    if cfg.preset.method == "plain":
+        return
+    support = inputs_tools.verify_support_files()
+    bad = [item for item in support if item.state != "ok"]
+    if bad:
+        report.add("fail", "committed exclusion lists", "; ".join(f"{item.path} ({item.state})" for item in bad),
+                   "git checkout them, or regenerate gemma4_build_inputs.json deliberately "
+                   "(python -m tools.convert.gemma4_build_inputs manifest)")
+    else:
+        report.add("ok", "committed exclusion lists", f"{len(support)} thread lists match gemma4_build_inputs.json")
+    if cfg.calibration_text is not None:
+        status = inputs_tools.verify_public_calibration(cfg.calibration_text)
+        if status.state == "missing":
+            report.add("fail", "calibration text", f"{cfg.calibration_text} not found",
+                       f"restore the pinned text: {inputs_tools.REHYDRATE_PUBLIC} (hash-verified, never overwrites), or "
+                       "drop --calibration-text so the build downloads it, or pass your own existing UTF-8 text file")
+        elif status.state == "ok":
+            report.add("ok", "calibration text", f"{cfg.calibration_text}: the pinned public English corpus "
+                       f"(sha256 {status.sha256[:12]}..., hash verified)")
+        else:
+            report.add("warn", "calibration text", f"{cfg.calibration_text}: a custom text, no pin applies (sha256 "
+                       f"{status.sha256}); recorded in the build receipt and never modified",
+                       "it must be disjoint from any text you evaluate on")
+    if inputs_tools.uses_forum_raw(cfg):
+        states = inputs_tools.verify_forum_raw(cfg.rp_raw) if cfg.rp_raw is not None else []
+        sources = {source.stratum: source for source in inputs_tools.forum_sources()}
+        broken = [item for item in states if item.state != "ok"]
+        if not states:
+            report.add("fail", "raw forum files", "--rp-raw is missing", "pass --rp-raw DIR")
+        elif not broken:
+            report.add("ok", "raw forum files", f"{len(states)} pinned parquet files in {cfg.rp_raw}, hashes verified")
+        else:
+            download = sum(sources[item.id.split("/", 1)[1]].size or 0 for item in broken)
+            names = ", ".join(Path(item.path).name + f" ({item.state})" for item in broken)
+            report.add("warn", "raw forum files", f"{len(broken)} of {len(states)} not matching their pin: {names}",
+                       f"the build restores them from the pinned revision (about {download / 1e6:.0f} MB; a wrong file is "
+                       "kept as <name>.rejected-<sha8>, never deleted); to fetch now: " + inputs_tools.REHYDRATE_FORUM)
+        try:
+            against = inputs_tools.hash_against(cfg.rp_against)
+        except RuntimeError as error:
+            report.add("fail", "evaluation texts", str(error), "pass existing --rp-against files or directories")
+        else:
+            report.add("ok", "evaluation texts", f"{len(against)} --rp-against input(s), {sum(item['files'] for item in against)} "
+                       f"file(s) hashed; recorded in the inputs manifest and never modified")
+
+
+def check_imatrix_memory(report: Report, cfg: BuildConfig, probes) -> None:
+    """How the builder's frozen `--gpu-layers 999` imatrix pass uses this card and this machine's RAM (no writes)."""
+    gpu = probes.gpu()
+    if gpu is None:
+        return
+    plan = estimates.imatrix_plan(gpu.free_mib)
+    level, detail, action = estimates.imatrix_message(plan, gpu.total_mib)
+    report.add(level, "imatrix GPU memory", detail, action)
+    _, available = probes.ram()
+    if available < estimates.IMATRIX_RAM_GIB * GIB:
+        report.add("warn", "imatrix RAM", f"{available / GIB:.0f} GiB available; the pass maps the whole 32.6 GB Q8_0 "
+                   f"and its working set peaked at 33-36 GiB when measured (the file pages stay in RAM; layers not on the "
+                   "GPU are streamed from them every pass)",
+                   "close other programs; with less free RAM the weights are re-read from disk, which was measured only "
+                   "for the first cold load (78,297 hard faults, 32 s instead of 15 s) [INFERENCE for a whole pass]")
+
+
 def check_work_dir(report: Report, cfg: BuildConfig, fingerprint: str, identity: dict) -> None:
     try:
         state = load_state(cfg.work_dir, fingerprint, identity)
@@ -537,8 +611,11 @@ def preflight(
 ) -> Report:
     report = Report()
     check_inputs(report, cfg, probes)
+    check_shared_inputs(report, cfg)
     check_work_dir(report, cfg, fingerprint, identity)
     check_machine(report, cfg, probes)
+    if cfg.preset.method == "gguf":
+        check_imatrix_memory(report, cfg, probes)
     check_python(report, cfg, probes)
     if cfg.preset.method == "gptq":
         check_gptq_env(report, cfg, probes)
@@ -550,10 +627,7 @@ def preflight(
     check_server(report, cfg, serve, server, probes)
     if cfg.score:
         check_score(report, cfg, server)
-    if cfg.preset.method != "plain" and cfg.calibration_text is not None and not cfg.calibration_text.is_file():
-        report.add("fail", "calibration text", f"{cfg.calibration_text} not found", "pass an existing UTF-8 text file")
-    elif cfg.preset.method != "plain" and cfg.calibration_text is not None:
-        report.add("ok", "calibration text", f"{cfg.calibration_text} (must be disjoint from any text you evaluate on)")
-    elif cfg.preset.method != "plain":
-        report.add("ok", "calibration text", f"pinned public corpus, downloaded at step 1 ({CALIBRATION_CHUNKS} chunks)")
+    if cfg.preset.method != "plain" and cfg.calibration_text is None and not inputs_tools.imatrix_is_roleplay(cfg):
+        report.add("ok", "calibration text", f"pinned public corpus, downloaded at step 1 and hash-verified "
+                   f"({CALIBRATION_CHUNKS} chunks)")
     return report

@@ -61,7 +61,7 @@ NEEDS = {
     "plain": "nothing extra",
     "gguf": "llama.cpp binaries and source (--llama-cpp, --llama-cpp-source); own-model imatrix; "
             "iq3-xxs-feedback additionally needs the GPTQ Python environment (the research tool's interpreter), "
-            "the research tooling checkout (--feedback-tooling) and about 170 GB disk",
+            "the research tooling checkout (--feedback-tooling) and about 112 GB of work-drive space",
 }
 EPILOG = f"""\
 presets (text only, sizes include MTP; quality hints are historical, NOT a matched ranking):
@@ -108,6 +108,11 @@ other commands:
                                        OpenAI endpoints, stop it again and write a serving receipt JSON
 
 Calibration text defaults to the pinned public corpus {CALIBRATION_REPO}@{CALIBRATION_REVISION[:12]}.
+Every shared calibration/evaluation input is hash-checked on each start against gemma4_build_inputs.json; pinned files that
+are missing or wrong are restored from their pinned source (a wrong file is kept aside, never deleted) and explicit
+inputs are never removed or rewritten; `python -m tools.convert.gemma4_build_inputs verify|fetch|manifest` does the same by hand.
+IQ3 builds print time, VRAM, RAM and disk per step (measured on an RTX 5090) and say what a GPU with less free memory costs
+in the imatrix pass.
 The GPTQ scripts run in their own Python (--gptq-python, ${GPTQ_PYTHON_ENV}, or <checkout>/.venv-gptq); the converter
 runs in the interpreter that started this command.
 The serve launcher runs infernix-serve with the operator profile: 131072 context (alias 131k), FP8 global KV and
@@ -402,7 +407,7 @@ def resolve_config(args: argparse.Namespace) -> tuple[BuildConfig, ServeSettings
                 "calibration corpus; --calibration-text would replace it and is refused")
         if args.assistant_encoding is None:
             args.assistant_encoding = "fp8"
-    elif preset.assistant_encodings:
+    elif preset.imatrix_corpus == "roleplay":
         if not args.rp_raw or not args.rp_against:
             raise ValueError(f"preset {preset.id} quantizes with an importance matrix from your own model on the "
                 "pinned forum roleplay calibration corpus: pass --rp-raw (raw files from `roleplay_heldout fetch`) "
@@ -410,8 +415,10 @@ def resolve_config(args: argparse.Namespace) -> tuple[BuildConfig, ServeSettings
         if args.calibration_text is not None:
             raise ValueError(f"preset {preset.id} uses the roleplay calibration corpus; --calibration-text would "
                 "replace it and is refused")
-        if args.assistant_encoding is None:
+        if preset.assistant_encodings and args.assistant_encoding is None:
             args.assistant_encoding = "fp8"
+        elif not preset.assistant_encodings and args.assistant_encoding is not None:
+            raise ValueError("--assistant-encoding applies to forum-iq3-16gb only")
     elif args.assistant_encoding is not None:
         raise ValueError("--assistant-encoding applies to forum-iq3-16gb only")
     if not preset.feedback and (args.imatrix_corpus is not None or args.feedback_tooling is not None):
@@ -485,7 +492,7 @@ def run_build(args: argparse.Namespace, probes: Probes) -> int:
         print(f"{len(report.failed)} check(s) failed." if report.failed else "All checks passed.")
         return 1 if report.failed else 0
     steps = build_plan(cfg)
-    print("\n".join(describe_plan(cfg, steps)))
+    print("\n".join(describe_plan(cfg, steps, probes.gpu())))
     print()
     if args.dry_run:
         if report.failed:

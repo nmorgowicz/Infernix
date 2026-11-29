@@ -46,11 +46,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import urllib.error
 import urllib.request
 
 from . import gemma4_build_launcher as launcher_tools
+from . import gemma4_build_inputs as inputs_tools
+from . import gemma4_build_estimates as estimates
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STATE_SCHEMA = "infernix.gemma4-build-state/v1"
@@ -236,17 +239,17 @@ PRESETS: dict[str, Preset] = {
     "iq3-xs": Preset(
         "iq3-xs", "gguf", "llama.cpp IQ3_XS, own imatrix",
         "About 3 GB smaller than best-small: IQ3_XS blocks with 8-bit activations; check runtime VRAM capacity.",
-        "smaller", 13.91, 0.1762, "about 2 h", 0, False, "ggml_iq3_s", 100, 120, 14,
-        {"calibration-source": 1, "calibration-render": 1, "gguf-bf16": 15, "gguf-q8": 8, "imatrix": 25,
-         "gguf-quantize": 45, "convert": 6, "receipt-check": 0.5, "finalize": 0.5},
+        "smaller", 13.91, 0.1762, "about 1.5-2 h", 0, False, "ggml_iq3_s", 100, 120, 14,
+        {"calibration-source": 1, "calibration-render": 0.5, "gguf-bf16": 7, "gguf-q8": 2, "imatrix": 12,
+         "gguf-quantize": 45, "convert": 4, "receipt-check": 0.5, "finalize": 0.5},
         "IQ3_XS",
     ),
     "iq3-xxs": Preset(
         "iq3-xxs", "gguf", "llama.cpp IQ3_XXS, own imatrix",
         "The smallest, about 1 GB below iq3-xs, at a visible quality cost.",
-        "smallest", 13.03, 0.2273, "about 2 h", 0, False, "ggml_iq3_xxs", 100, 120, 13,
-        {"calibration-source": 1, "calibration-render": 1, "gguf-bf16": 15, "gguf-q8": 8, "imatrix": 25,
-         "gguf-quantize": 45, "convert": 6, "receipt-check": 0.5, "finalize": 0.5},
+        "smallest", 13.03, 0.2273, "about 1.5-2 h", 0, False, "ggml_iq3_xxs", 100, 120, 13,
+        {"calibration-source": 1, "calibration-render": 0.5, "gguf-bf16": 7, "gguf-q8": 2, "imatrix": 12,
+         "gguf-quantize": 45, "convert": 4, "receipt-check": 0.5, "finalize": 0.5},
         "IQ3_XXS",
     ),
     "forum-iq3-16gb": Preset(
@@ -256,9 +259,9 @@ PRESETS: dict[str, Preset] = {
         "from the pinned forum roleplay calibration corpus of your own model (required; never a public or diode "
         "matrix). FP8 assistant by default; --assistant-encoding q4-g32 or q4-g256 stores the draft smaller. "
         "Research-only, measured on the diode finetune, never a default.",
-        "smallest", 12.63, 0.2273, "about 2 h", 0, False, "ggml_iq3_xxs", 100, 120, 13,
-        {"rp-corpus": 4, "calibration-render": 1, "gguf-bf16": 15, "gguf-q8": 8, "imatrix": 25,
-         "gguf-quantize": 45, "convert": 6, "receipt-check": 0.5, "finalize": 0.5},
+        "smallest", 12.63, 0.2273, "about 1.5-2 h", 0, False, "ggml_iq3_xxs", 100, 120, 13,
+        {"rp-corpus": 1, "calibration-render": 0.5, "gguf-bf16": 7, "gguf-q8": 2, "imatrix": 12,
+         "gguf-quantize": 45, "convert": 4, "receipt-check": 0.5, "finalize": 0.5},
         "IQ3_XXS", allocation="forum-iq3-16gb", imatrix_corpus="roleplay", vocab_weights="q4_g32",
         assistant_encodings=("fp8", "q4-g32", "q4-g256"), extra_formats=("ggml_iq2_s", "ggml_iq3_s"),
         evidence=FORUM_F2_EVIDENCE, label="research-only; measured on the diode finetune; not a default",
@@ -270,9 +273,9 @@ PRESETS: dict[str, Preset] = {
         "q4_g32 vocabulary, FP8 assistant embedded but the launcher generated without MTP (the documented override "
         "launcher beside it re-enables it with --spec mtp --draft-tokens 1 --allow-shared-memory). "
         "Research-only, measured on the diode finetune, never a default.",
-        "smallest", 13.17, 0.2273, "about 2 h", 0, False, "ggml_iq3_xxs", 100, 120, 14,
-        {"rp-corpus": 4, "calibration-render": 1, "gguf-bf16": 15, "gguf-q8": 8, "imatrix": 25,
-         "gguf-quantize": 45, "convert": 6, "receipt-check": 0.5, "finalize": 0.5},
+        "smallest", 13.17, 0.2273, "about 1.5-2 h", 0, False, "ggml_iq3_xxs", 100, 120, 14,
+        {"rp-corpus": 1, "calibration-render": 0.5, "gguf-bf16": 7, "gguf-q8": 2, "imatrix": 12,
+         "gguf-quantize": 45, "convert": 4, "receipt-check": 0.5, "finalize": 0.5},
         "IQ3_XXS", allocation="forum-iq3-16gb-quality", imatrix_corpus="roleplay", vocab_weights="q4_g32",
         launcher_no_mtp=True, extra_formats=("ggml_iq2_s", "ggml_iq3_s", "ggml_iq4_xs"),
         evidence=FORUM_F1_EVIDENCE, label="research-only; measured on the diode finetune; not a default",
@@ -288,11 +291,11 @@ PRESETS: dict[str, Preset] = {
         "forum corpus of your own model (unmeasured stack). Needs the research tooling checkout "
         "(--feedback-tooling) and a GPU lease for the feedback pass. Research-only, measured on the diode "
         "finetune at XXS bytes, never a default.",
-        "smallest", 13.02, 0.0933, "about 4 h", 0, False, "ggml_iq3_xxs", 170, 200, 55,
-        {"calibration-source": 1, "rp-corpus": 4, "calibration-render": 1, "gguf-bf16": 15, "gguf-q8": 8,
-         "imatrix": 25, "feedback-config": 1,
-         "feedback-prepare": 10, "feedback-register": 0.5, "feedback-baseline": 60, "feedback-capture": 150,
-         "feedback-pack": 10, "convert": 6, "receipt-check": 0.5, "finalize": 0.5},
+        "smallest", 13.02, 0.0933, "about 3.5-5.5 h", 0, False, "ggml_iq3_xxs", 112, 130, 23,
+        {"calibration-source": 1, "rp-corpus": 1, "calibration-render": 0.5, "gguf-bf16": 7, "gguf-q8": 2,
+         "imatrix": 12, "feedback-config": 1,
+         "feedback-prepare": 2, "feedback-register": 0.5, "feedback-baseline": 54, "feedback-capture": 123,
+         "feedback-pack": 2, "convert": 4, "receipt-check": 0.5, "finalize": 0.5},
         "IQ3_XXS", allocation="xxs-feedback", vocab_weights="fp8",
         assistant_encodings=("fp8", "q4-g32", "q4-g256"), extra_formats=("ggml_iq2_s", "ggml_iq3_s"),
         evidence=X5_EVIDENCE,
@@ -387,6 +390,7 @@ class Step:
     external: bool = False  # outputs live outside the work dir (only ever written, never overwritten)
     prune_always: tuple[Path, ...] = ()
     prune_if_short: tuple[Path, ...] = ()
+    pinned: tuple[tuple[Path, str], ...] = ()  # (output, sha256): a finished step whose pinned output hashes differently reruns
 
 
 def safe_name(text: str) -> str:
@@ -817,6 +821,9 @@ def feedback_steps(cfg: BuildConfig, templated: Path) -> list[Step]:
     gpy = str(cfg.gptq_python) if cfg.gptq_python else sys.executable
     tool_argv = lambda command: [cfg.python if command == "prepare" else gpy, str(tool), command,
                                 "--config", str(config)]  # noqa: E731
+    # The tool imports `gguf`, which the GPTQ environment does not install: it comes from the llama.cpp source tree the
+    # GGUFs were written with (the campaign put it on PYTHONPATH). A user PYTHONPATH is replaced for these children.
+    tool_env = {"PYTHONPATH": str(Path(cfg.llama_cpp_source or ".") / "gguf-py")}
     hessian_text = cfg.work("calibration", "hessian.txt")
     return [
         Step("hessian-render", "Render the independent RP Hessian calibration (generic imatrix stays separate)",
@@ -837,21 +844,21 @@ def feedback_steps(cfg: BuildConfig, templated: Path) -> list[Step]:
              note="the roleplay validation/confirmation corpus is built from --rp-raw; the damping policy is the "
                   "campaign-frozen stage1 policy and is never re-selected"),
         Step("feedback-prepare", "Register the full-model run (identities, tokens, untouched confirmation draw)",
-             minutes["feedback-prepare"], tool_argv("prepare"),
+             minutes["feedback-prepare"], tool_argv("prepare"), env=dict(tool_env),
              outputs=(root / "registration.json", root / "tokens.safetensors")),
         Step("feedback-register", "Pin the execution layout: tool/solver SHAs, metadata template and config hash",
              minutes["feedback-register"], call=register_feedback_amendment,
              outputs=(root / "implementation-amendment.json",)),
         Step("feedback-baseline", "Stock own-imatrix XXS quantize with whole/slab parity on all 410 tensors "
-             "(CPU, the parity anchor)", minutes["feedback-baseline"], tool_argv("full-baseline"),
+             "(CPU, the parity anchor)", minutes["feedback-baseline"], tool_argv("full-baseline"), env=dict(tool_env),
              outputs=(stage1 / "baseline.json", stage1 / "source-BF16.gguf", stage1 / "stock-XXS.gguf"),
              prune_always=(stage1 / "source-BF16.gguf",)),
         Step("feedback-capture", "Hessian feedback: FP64 covariance capture and re-solve of every projection, "
              "decoder-layer-sequential, frozen damping (GPU, the long step)", minutes["feedback-capture"],
              tool_argv("full-feedback"), outputs=(stage1 / "feedback.json", raw),
-             env={"PYTHONUTF8": "1"}),
+             env={**tool_env, "PYTHONUTF8": "1"}),
         Step("feedback-pack", "Pack the feedback payloads into a byte-identical copy of the stock container",
-             minutes["feedback-pack"], tool_argv("full-pack"),
+             minutes["feedback-pack"], tool_argv("full-pack"), env=dict(tool_env),
              outputs=(quantized, stage1 / "candidate.json"), prune_always=(raw, cfg.work("model-q8_0.gguf"))),
     ]
 
@@ -1025,6 +1032,7 @@ def build_plan(cfg: BuildConfig) -> list[Step]:
             steps.append(Step(
                 "calibration-source", f"Download the pinned public English calibration text ({CALIBRATION_REPO})",
                 minutes["calibration-source"], call=fetch_calibration, outputs=(source,),
+                pinned=((source, CALIBRATION_TEXT_SHA256),),
                 note=f"{CALIBRATION_URL} (sha256 {CALIBRATION_PARQUET_SHA256[:12]}...) exported to {source}",
             ))
         steps.append(Step(
@@ -1123,13 +1131,29 @@ def score_steps(cfg: BuildConfig, checkpoint: Path) -> list[Step]:
     ]
 
 
-def plan_minutes(steps: list[Step]) -> float:
-    return sum(step.minutes for step in steps)
+def needs_text(needs: estimates.StepNeeds) -> str:
+    parts = [f"disk {needs.disk_gb:g} GB held"] if needs.disk_gb is not None else []
+    if needs.vram_gib is not None:
+        parts.append(f"VRAM {needs.vram_gib:.1f} GiB")
+    if needs.ram_gib is not None:
+        parts.append(f"RAM ~{needs.ram_gib:g} GiB")
+    return "; ".join(parts) + (f" ({needs.note})" if needs.note else "")
 
 
-def describe_plan(cfg: BuildConfig, steps: list[Step]) -> list[str]:
-    """Human-readable plan: one block per step with its time estimate and exact command."""
+def minute_span(low: float, high: float) -> str:
+    return f"{low:g}" if round(high - low) == 0 else f"{low:.0f}-{high:.0f}"
+
+
+def describe_plan(cfg: BuildConfig, steps: list[Step], gpu=None) -> list[str]:
+    """Human-readable plan: one block per step with its time estimate, resources and exact command.
+
+    `gpu` (the preflight's GPU probe) lets the IQ3 imatrix step show what this card's free memory costs."""
     preset = cfg.preset
+    imatrix = estimates.imatrix_plan(gpu.free_mib) if gpu is not None and preset.method == "gguf" else None
+    spans = {step.id: (step.minutes, step.minutes) for step in steps}
+    if imatrix is not None and "imatrix" in spans:
+        spans["imatrix"] = tuple(estimates.imatrix_minutes(seconds) for seconds in imatrix.builder_seconds_per_pass)
+    total = minute_span(sum(low for low, _ in spans.values()), sum(high for _, high in spans.values()))
     lines = [
         f"Preset      {preset.id}: {preset.summary} ({preset.size_class}; {gb(preset.file_gb)} with MTP; "
         f"KL {preset.kl:.4f}, lower is better)"
@@ -1145,11 +1169,21 @@ def describe_plan(cfg: BuildConfig, steps: list[Step]) -> list[str]:
           if preset.feedback else ()),
         f"Output      {cfg.artifact}",
         f"Work dir    {cfg.work_dir}",
-        f"Estimate    about {plan_minutes(steps):.0f} min in total (typical RTX 5090 + NVMe; your times vary)",
+        f"Estimate    about {total} min in total (measured on an RTX 5090 + NVMe; your times vary)",
+        *((f"Work drive  up to {estimates.peak_disk_gb([step.id for step in steps], feedback=preset.feedback):.0f} GB "
+           "held at once (Dark Craving build file sizes; big intermediates are removed after their last use)",)
+          if preset.method == "gguf" else ()),
         "",
     ]
     for index, step in enumerate(steps, 1):
-        lines.append(f"{index:>2}. {step.id:<22} ~{step.minutes:g} min  {step.title}")
+        low, high = spans[step.id]
+        lines.append(f"{index:>2}. {step.id:<22} ~{minute_span(low, high)} min  {step.title}")
+        needs = estimates.step_needs(step.id, feedback=preset.feedback) if preset.method == "gguf" else None
+        if needs is not None:
+            lines.append(f"    needs: {needs_text(needs)}")
+        if step.id == "imatrix" and imatrix is not None and not imatrix.all_resident:
+            lines += textwrap.wrap("this GPU: " + estimates.imatrix_message(imatrix, gpu.total_mib)[1], 118,
+                                   initial_indent="    ", subsequent_indent="        ")
         if step.argv:
             lines.append(("    " + (" ".join(f"{k}={v}" for k, v in step.env.items()) + " " if step.env else ""))
                          + format_command(step.argv))
@@ -1209,14 +1243,20 @@ def download_pinned(url: str, out: Path, sha256: str, log: Callable[[str], None]
 
 
 def fetch_calibration(builder: "Builder") -> None:
+    """Pinned public text: a cached parquet is hash-checked first; a different one is kept aside and downloaded again."""
     cfg = builder.cfg
     folder = cfg.work("calibration")
     folder.mkdir(parents=True, exist_ok=True)
     parquet = folder / CALIBRATION_FILE
+    if parquet.exists():
+        cached = inputs_tools.sha256_file(parquet)
+        if cached != CALIBRATION_PARQUET_SHA256:
+            kept = inputs_tools.quarantine(parquet, cached)
+            builder.log(f"cached {parquet.name} (sha256 {cached}) is not the pinned file; kept as {kept.name}")
     if not parquet.exists():
         builder.log(f"downloading {CALIBRATION_URL}")
         download_pinned(CALIBRATION_URL, parquet, CALIBRATION_PARQUET_SHA256, builder.log)
-    digest = export_author_text(parquet, folder / "source.txt")
+    digest = export_author_text(parquet, folder / "source.txt", expected_sha256=CALIBRATION_TEXT_SHA256)
     builder.log(f"exported calibration text, sha256 {digest}")
     parquet.unlink(missing_ok=True)
 
@@ -1275,6 +1315,32 @@ def check_feedback_receipt(builder: "Builder", artifact_size: int) -> None:
     builder.log(f"feedback receipt ok: 410 projections, {FEEDBACK_PROJECTION_BYTES} projection bytes, candidate "
                 f"{candidate['bytes']} bytes (registered container {FEEDBACK_REGISTERED_CONTAINER_BYTES} on the "
                 "campaign inputs)")
+
+
+def shared_inputs_lines(record: dict | None) -> list[str]:
+    """BUILD-SUMMARY.md lines for the verified shared calibration and evaluation inputs."""
+    if not record or ("calibration" not in record and "forum_raw" not in record):
+        return []
+    lines = ["", "## Shared calibration and evaluation inputs", "",
+             f"- Manifest `gemma4_build_inputs.json` sha256 `{record['manifest_sha256']}` (pinned sources, revisions, "
+             "hashes, seeds); raw corpora are never committed."]
+    calibration = record.get("calibration")
+    if calibration and "path" in calibration:
+        lines.append(f"- Imatrix text `{calibration['path']}`: {calibration['bytes']:,} bytes, sha256 "
+                     f"`{calibration['sha256']}` — " + ("the pinned public English corpus." if calibration["state"] == "ok"
+                                                       else "a custom text, no pin applies."))
+    elif calibration:
+        lines.append(f"- Imatrix text: pinned public corpus {calibration['source']}, text sha256 "
+                     f"`{calibration['text_sha256']}`.")
+    raw = record.get("forum_raw") or []
+    if raw:
+        lines.append(f"- Raw forum files ({record['forum_dataset']['repo']}@{record['forum_dataset']['revision'][:12]}): "
+                     f"{len(raw)} hash-verified, {sum(item['state'] == 'rehydrated' for item in raw)} restored from the "
+                     "pinned revision this run.")
+    for item in record.get("against") or []:
+        lines.append(f"- Evaluation text `{item['path']}`: {item['files']} file(s), {item['bytes']:,} bytes, aggregate "
+                     f"sha256 `{item['sha256']}`.")
+    return lines
 
 
 def render_summary(info: dict) -> str:
@@ -1339,7 +1405,7 @@ def render_summary(info: dict) -> str:
         f"{info['hessian_feedback']['registered_container_bytes']:,} B on the campaign inputs).",
         f"- Research tool: `{info['hessian_feedback']['tool']}` (driver sha256 "
         f"`{info['hessian_feedback']['tool_sha256'][:12]}...`, solver `{info['hessian_feedback']['solver_sha256'][:12]}...`).",
-    ] if info.get("hessian_feedback") else []) + [
+    ] if info.get("hessian_feedback") else []) + shared_inputs_lines(info.get("shared_inputs")) + [
         "",
         "## Files",
         "",
@@ -1444,6 +1510,8 @@ def build_info(builder: "Builder") -> dict:
             "projection_bytes": candidate["encoded_bytes"],
             "registered_container_bytes": FEEDBACK_REGISTERED_CONTAINER_BYTES,
         }
+    inputs_path = cfg.work("inputs-manifest.json")
+    shared_inputs = read_json(inputs_path) if inputs_path.is_file() else None
     return {
         "name": cfg.name,
         "preset": {k: getattr(cfg.preset, k)
@@ -1470,6 +1538,7 @@ def build_info(builder: "Builder") -> dict:
         "recipe": receipt.get("recipe"),
         "converter_seconds": receipt.get("seconds"),
         "score": builder.score,
+        "shared_inputs": shared_inputs,
     }
 
 
@@ -1566,6 +1635,19 @@ def remove_path(path: Path) -> None:
         path.unlink()
 
 
+def protected_inputs(cfg: BuildConfig) -> tuple[Path, ...]:
+    """Explicit external inputs: a build step may read them, never remove, move or rewrite them."""
+    given = [cfg.model, cfg.assistant, cfg.calibration_text, cfg.rp_raw, *cfg.rp_against, cfg.feedback_tooling,
+             cfg.llama_cpp, cfg.llama_cpp_source, cfg.perplexity_exe, cfg.gptq_python]
+    return tuple(Path(path).resolve() for path in given if path is not None)
+
+
+def overlapping_input(path: Path, protected: tuple[Path, ...]) -> Path | None:
+    """The explicit input that `path` is, lies inside, or contains (removing `path` would remove it)."""
+    target = path.resolve()
+    return next((item for item in protected if target == item or item in target.parents or target in item.parents), None)
+
+
 def device_of(path: Path) -> int:
     probe = path
     while not probe.exists() and probe.parent != probe:
@@ -1602,13 +1684,11 @@ def build_identity(cfg: BuildConfig) -> dict:
     if cfg.preset.method == "plain":
         calibration = None
     elif (cfg.imatrix_corpus or cfg.preset.imatrix_corpus) == "roleplay":
-        corpus_text = cfg.work("calibration", "rp-corpus", RP_SOURCE_NAME)
         calibration = {
             "corpus": "tools.eval.roleplay_calibration (the pinned forum roleplay calibration; never a public or "
                       "diode matrix)",
             "raw": str(cfg.rp_raw.resolve()) if cfg.rp_raw else None,
             "against": sorted(str(path.resolve()) for path in cfg.rp_against),
-            "text_sha256": _hash_or_none(corpus_text),
         }
     elif cfg.calibration_text is not None:
         calibration = {"file": str(cfg.calibration_text.resolve()), "sha256": _hash_or_none(cfg.calibration_text)}
@@ -1656,7 +1736,8 @@ def load_state(work: Path, fingerprint: str, identity: dict) -> dict | None:
     state = read_json(path)
     if state.get("fingerprint") != fingerprint:
         saved = state.get("identity", {})
-        changed = sorted(key for key in set(identity) | set(saved) if identity.get(key) != saved.get(key))
+        current = json.loads(json.dumps(identity))  # the saved identity went through JSON: compare like with like
+        changed = sorted(key for key in set(current) | set(saved) if current.get(key) != saved.get(key))
         raise BuildError(
             f"{work} was created with different arguments ({', '.join(changed) or 'identity'}). Rerun with the "
             "original arguments to resume, pick a new --work-dir, or delete this one."
@@ -1682,6 +1763,7 @@ class Builder:
         artifact_info: launcher_tools.ArtifactInfo | None = None,
     ):
         self.cfg, self.steps, self.identity, self.serve = cfg, steps, identity, serve
+        self.protected = protected_inputs(cfg)
         self.server_exe = server_exe
         self.tool_versions = tool_versions or {}
         self.disk_free = disk_free or (lambda path: shutil.disk_usage(path).free)
@@ -1718,6 +1800,34 @@ class Builder:
         self.state = {"schema": STATE_SCHEMA, "fingerprint": self.fingerprint, "identity": self.identity,
                       "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "steps": {}}
         self.save()
+
+    def remove(self, path: Path) -> None:
+        owner = overlapping_input(path, self.protected)
+        if owner is not None:
+            raise BuildError(f"refusing to remove {path}: it is or contains the explicit input {owner}, which a build "
+                             "never removes or rewrites. Choose a --work-dir/--out-dir outside your inputs.")
+        remove_path(path)
+
+    def check_ownership(self) -> None:
+        """Before anything is written: no step output or prune target may be, lie inside or contain an explicit input."""
+        for step in self.steps:
+            for path in (*step.outputs, *step.prune_always, *step.prune_if_short):
+                owner = overlapping_input(path, self.protected)
+                if owner is not None:
+                    raise BuildError(f"step {step.id} would own {path}, which is or contains the explicit input "
+                                     f"{owner}: a build never removes or rewrites its inputs. Choose a --work-dir/"
+                                     "--out-dir outside your inputs.")
+
+    def verify_inputs(self) -> None:
+        """Hash the shared calibration/evaluation inputs on every start, rehydrate missing or wrong pinned files, and
+        record what was found beside the build state."""
+        path = self.cfg.work("inputs-manifest.json")
+        previous = read_json(path) if path.is_file() else None
+        try:
+            record = inputs_tools.collect(self.cfg, previous=previous, log=self.out)
+        except RuntimeError as error:
+            raise BuildError(str(error)) from error
+        write_json(path, record)
 
     def check_outputs_free(self) -> None:
         """Never overwrite: an external output may pre-exist only if this work dir already started its step."""
@@ -1769,7 +1879,7 @@ class Builder:
             targets += step.prune_if_short
         for path in targets:
             if path.exists():
-                remove_path(path)
+                self.remove(path)
                 self.out(f"    removed {path} (no longer needed{'; disk is short' if path in step.prune_if_short else ''})")
                 self.state["steps"][step.id].setdefault("pruned", []).append(str(path))
 
@@ -1779,7 +1889,9 @@ class Builder:
         if not record or record.get("status") != "done" or record.get("key") != self.step_key(step):
             return False
         pruned = set(record.get("pruned", []))
-        return all(path.exists() or str(path) in pruned or self.pruned_later(path) for path in step.outputs)
+        if not all(path.exists() or str(path) in pruned or self.pruned_later(path) for path in step.outputs):
+            return False
+        return all(not path.is_file() or inputs_tools.sha256_file(path) == digest for path, digest in step.pinned)
 
     def pruned_later(self, path: Path) -> bool:
         return any(str(path) in rec.get("pruned", []) for rec in self.state["steps"].values())
@@ -1791,7 +1903,7 @@ class Builder:
             return
         for path in step.outputs:
             if path.exists() and (not step.external or step.id in self.state["steps"]):
-                remove_path(path)
+                self.remove(path)
         self._log_path = self.cfg.work("logs", f"{index:02d}-{step.id}.log")
         started = time.time()
         self.out(f"[{index}/{total}] {step.id}: {step.title} (about {step.minutes:g} min); log {self._log_path}")
@@ -1828,7 +1940,9 @@ class Builder:
         self.save()
 
     def run(self) -> None:
+        self.check_ownership()
         self.open_work_dir()
+        self.verify_inputs()
         self.check_outputs_free()
         self.cfg.out_dir.mkdir(parents=True, exist_ok=True)
         for index, step in enumerate(self.steps, 1):
