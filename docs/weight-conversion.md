@@ -939,6 +939,13 @@ campaign-faithful stack is the default. `--imatrix-corpus roleplay` swaps the im
 forum calibration corpus of your own model — an **UNMEASURED stack** (everything else stays the registered
 recipe). The build plan, `BUILD-SUMMARY.md` and the receipt label the choice.
 
+**Imatrix placement is a separate opt-in** (all IQ3 presets, including this one): `--imatrix-placement fit` runs
+`llama-imatrix` without `--gpu-layers` so llama.cpp places the layers itself (measured 11 min instead of 31 min for the
+100 passes on a 32 GB card, and far less VRAM); the default `--imatrix-placement default` keeps the frozen
+`--gpu-layers 999` argv unchanged. The placement changes the collected numbers, so `fit` is a different recipe: the
+plan, `BUILD-SUMMARY.md` and the receipt name the placement, and a default work dir and a fit work dir never resume each
+other. Measured effect on the artifact: [the imatrix pass on smaller GPUs](#create-the-smaller-iq3-files-from-hf-bf16).
+
 The damping policy is **frozen** from the campaign's validation-only stage-0 selection (attn 0.01x120,
 0.03x230, down 0.1x60 tensor counts) and is never re-selected; the registered stage-0 gate is copied into the
 work dir unchanged and pinned by SHA-256. Pipeline stages: `rp-corpus` (+ `calibration-source` for the public
@@ -1003,6 +1010,7 @@ separate (`setup-gptq`). Never reuse another fine-tune's Hessians or imatrix.
 | Forum presets and `iq3-xxs-feedback` | `--rp-raw <dir>` (the six pinned raw parquet files; restored automatically if missing, below) and `--rp-against <text or dir>` (repeatable; every evaluation or earlier calibration text the corpus must be thread- and shingle-disjoint from). |
 | `iq3-xxs-feedback` only | `--feedback-tooling <llama-local-tooling checkout>` (or `INFERNIX_FEEDBACK_TOOLING`) carrying `converter/gguf/iq_hessian_feedback.py` and the registered stage-0 record; `--gptq-python`, the interpreter that runs the research tool (torch, transformers, safetensors; it does not need `gguf`: the builder puts `<llama.cpp source>/gguf-py` on those steps' `PYTHONPATH`, replacing a user `PYTHONPATH` for them). |
 | GPU | CUDA for the imatrix pass and the feedback pass; the artifact is served on Blackwell (`sm_120a`). Exclusive use of the GPU during the feedback pass is the operator's responsibility. |
+| Imatrix placement | `--imatrix-placement default` (the frozen `--gpu-layers 999` argv, the default) or `fit` (opt-in: the flag is omitted and llama.cpp places the layers; for smaller cards and a faster pass, different imatrix). IQ3 presets only. |
 | Checkout | A clean infernix Git checkout (tracked modifications are refused so the receipt names the code that ran). |
 
 Both IQ3 presets are text-only by default; `--with-vision` is explicit and outside the measurements here.
@@ -1087,7 +1095,7 @@ not measured are left out of the plan.
 |---|---:|---:|---|
 | `gguf-bf16` | 6.8 min | 62.5 GB | - |
 | `gguf-q8` | 2.2 min | 95.1 GB (BF16 + Q8_0) | - |
-| `imatrix` (100 passes) | 11 min when llama.cpp places the layers; 31 min with the builder's argv on this card (below) | 95.1 GB | 32.6 GiB VRAM with every layer resident; RAM: the memory-mapped Q8_0, peak working set 33-36 GiB |
+| `imatrix` (100 passes) | 31 min with the default placement (builder argv on this card, below); 11 min with `--imatrix-placement fit` | 95.1 GB | 32.6 GiB VRAM with every layer resident (default placement); fit: 30.3 GiB dedicated here; RAM: the memory-mapped Q8_0, peak working set 33-36 GiB |
 | `gguf-quantize` (IQ3) | about 45 min (an estimate, not re-measured) | 73.6 GB | CPU |
 | `feedback-baseline` | 53.9 min | 102.3 GB, the peak of the whole build | CPU |
 | `feedback-capture` | 123.0 min | 54.9 GB | GPU; peaks not recorded |
@@ -1100,8 +1108,9 @@ and 112 GB for `iq3-xxs-feedback` (102.3 GB peak), plus the artifact (file size 
 drive, in addition to the source. `--score` adds about 62 GB and a long FP8-row reference build; its reference is not
 automatically the Q8_0 instrument used in the canonical comparison.
 
-**The imatrix pass on smaller GPUs.** The builder runs `llama-imatrix` on the own Q8_0 with the frozen argv
-`--ctx-size 512 --gpu-layers 999 ... --chunks 400` (100 passes of 4 chunks). Everything on the GPU needs about 32.6 GiB
+**The imatrix pass on smaller GPUs.** By default the builder runs `llama-imatrix` on the own Q8_0 with the frozen argv
+`--ctx-size 512 --gpu-layers 999 ... --chunks 400` (100 passes of 4 chunks); the opt-in `--imatrix-placement fit` omits
+`--gpu-layers` and lets llama.cpp place the layers (below). Everything on the GPU needs about 32.6 GiB
 (Q8_0 31,109 MiB, KV 1,760, compute 555, plus llama.cpp's 1 GiB margin), more than any 32 GB card has free. The pass is
 data collection, so the overflow only costs time: on the measured Windows card it is paged into shared GPU memory
 (system RAM over PCIe) and the pass completed. `--check`/`--dry-run` print the overflow and the cost for your card. The
@@ -1130,12 +1139,27 @@ shared-memory fallback can refuse the allocation instead [INFERENCE]. RAM matter
 resident are streamed from the mapped Q8_0 on every pass, so its 32.6 GB should fit in free RAM.
 
 **The placement changes the numbers.** One placement is bit-reproducible (two repeats of the builder default write
-byte-identical imatrix files; so do two `--gpu-layers 54` runs and llama.cpp's own fit), but different placements
-write different imatrix files: on the same 16 chunks every placement other than the default differs from the default
-by 0.25 % mean relative difference per element, at most 3.5 % relative L2 per tensor and a minimum tensor cosine of
-0.9998 (elementwise maxima up to 0.92 on near-zero channels). The effect of that on the quantized artifact was not
-measured. The builder's argv is therefore frozen as the recipe: no option selects another placement, and changing it
-would be a different recipe that needs its own qualification.
+byte-identical imatrix files; so do two `--gpu-layers 54` runs and llama.cpp's own fit: on the full Dark Craving run the
+builder's fit imatrix and a standalone one have bit-equal tensors, and differ as files only in the `imatrix.datasets` path
+metadata, which also decides the file hash of a default imatrix), but different placements write different imatrix files:
+on the same 16 chunks every placement other than the default differs from the default by 0.25 % mean relative difference
+per element, at most 3.5 % relative L2 per tensor and a minimum tensor cosine of 0.9998 (elementwise maxima up to 0.92 on
+near-zero channels); over all 400 chunks the fit imatrix differs from the default by 0.088 % mean relative importance,
+at most 0.77 % relative L2 per tensor and a minimum cosine of 0.999989. `fit` is therefore a different recipe, not a speed
+setting: the default stays the frozen `--gpu-layers 999` recipe, and a default work dir and a fit work dir never resume
+each other.
+
+**Measured effect of `--imatrix-placement fit` on the artifact (Dark Craving, one model, one fit imatrix against one default
+imatrix; research-only for the feedback preset).** A full public `iq3-xxs-feedback --imatrix-placement fit` build (imatrix
+pass 642 s against 1,888 s, all other inputs byte-identical) gave two artifacts of the same 13,019,175,940 bytes whose
+projection payloads differ from the default build's in 337 of 340 objects (stock: 4-15 % of the 256-weight blocks inside
+the differing objects; X5: about 95 %). Against the same own-Q8 references, KL (fit minus default, thread-cluster 95 %
+intervals) moved for the stock IQ3_XXS by -0.7 % to +0.1 % and for X5 by -1.9 % to +2.6 % across RP-dev, fresh, 65k and the
+36-thread confirmation (reused, previously scored for the default arms); seven of eight cluster intervals include 0. The
+X5/stock KL ratio under the fit imatrix is 0.4605 [0.4362, 0.4867] on the confirmation (default 0.4595 [0.4381, 0.4822]);
+serve-check 6/6 and a completed thinking-on answer for both fit artifacts. No equivalence or superiority is claimed;
+other models and cards are unmeasured. Numbers and caveats: llama-local-tooling
+`docs/plans/20261129-fit-imatrix-placement-qualification.md`.
 
 After building, verify the file and the generated launcher separately (commands above). A storage receipt does not
 establish runtime behavior or model quality; `serve-check` is an HTTP smoke, not a long-context/VRAM/quality
