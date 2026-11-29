@@ -185,6 +185,46 @@ def test_build_refuses_what_it_cannot_make_disjoint_or_complete(raw):
         build(tmp_path, sources, other, "e")
 
 
+def test_allocate_quotas_deals_the_shortfall_round_robin_in_file_order_and_leaves_quota_zero_strata_alone():
+    quotas = {"a": 6, "b": 6, "c": 6}
+    order = ["a", "b", "c"]
+    assert corpus.allocate_quotas(quotas, {"a": 9, "b": 9, "c": 9}, 18, order) == quotas
+    assert corpus.allocate_quotas(quotas, {"a": 1, "b": 20, "c": 20}, 18, order) == {"a": 1, "b": 9, "c": 8}
+    assert corpus.allocate_quotas({"a": 0, "b": 6, "c": 6}, {"a": 5, "b": 20, "c": 20}, 18, order) == {"a": 0, "b": 9, "c": 9}
+    with pytest.raises(SystemExit, match="only 8 of 18"):
+        corpus.allocate_quotas(quotas, {"a": 1, "b": 3, "c": 4}, 18, order)
+
+
+def test_an_adaptive_draw_without_a_short_stratum_is_the_default_draw(raw):
+    tmp_path, sources, _, other = raw
+    default = build(tmp_path, sources, other, "a")
+    adaptive = build(tmp_path, sources, other, "b", adaptive=True)
+    assert adaptive["corpus_sha256"] == default["corpus_sha256"] and adaptive["source_sha256"] == default["source_sha256"]
+    assert adaptive["tallies"] == default["tallies"] and adaptive["shingle_check"] == default["shingle_check"]
+    assert "adaptive" not in default["selection"]
+    assert adaptive["selection"]["adaptive"] == {"total": 6, "allocated": {"forum-x": 3, "forum-e": 3}}
+    assert (tmp_path / "a" / "calibration-source.txt").read_bytes() == (tmp_path / "b" / "calibration-source.txt").read_bytes()
+
+
+def test_an_adaptive_draw_reallocates_a_short_strata_quota_and_records_it(raw):
+    tmp_path, sources, _, other = raw
+    base = build(tmp_path, sources, other, "base", quotas={"forum-x": 3, "forum-e": 3})
+    with pytest.raises(SystemExit, match="lower its quota"):
+        build(tmp_path, sources, other, "strict", quotas={"forum-x": 3, "forum-e": 12})
+    adaptive = build(tmp_path, sources, other, "adaptive", quotas={"forum-x": 3, "forum-e": 12}, adaptive=True)
+    allocated = adaptive["selection"]["adaptive"]["allocated"]
+    assert adaptive["selection"]["adaptive"]["total"] == 15 and sum(allocated.values()) == 15
+    assert allocated["forum-e"] < 12 and allocated["forum-x"] > 3
+    assert [len(urls_of(adaptive, s.stratum)) for s in sources] == [allocated["forum-x"], allocated["forum-e"]]
+    assert len(set(urls_of(adaptive))) == 15
+    assert urls_of(adaptive, "forum-x")[:3] == urls_of(base, "forum-x")  # earlier choices are unchanged
+    reserved = build(tmp_path, sources, other, "reserved", quotas={"forum-x": 0, "forum-e": 3}, total=6, adaptive=True)
+    assert reserved["selection"]["adaptive"]["allocated"] == {"forum-x": 0, "forum-e": 6}
+    assert urls_of(reserved, "forum-x") == []
+    with pytest.raises(SystemExit, match="strata that may supply them"):
+        build(tmp_path, sources, other, "toomany", quotas={"forum-x": 3, "forum-e": 12}, total=40, adaptive=True)
+
+
 def test_a_tokenizer_count_refuses_a_text_too_short_for_the_chunks_and_reports_the_stride(raw):
     tmp_path, sources, _, other = raw
     words = lambda text: len(text.split())  # noqa: E731

@@ -49,6 +49,27 @@ def exclusion_groups(extra: list[str] | None = None) -> dict[str, list[str]]:
     return groups
 
 
+def allocate_quotas(quotas: dict[str, int], available: dict[str, int], total: int, order: list[str]) -> dict[str, int]:
+    """Per-stratum thread counts for an adaptive draw.
+
+    Every stratum first takes min(quota, clean threads). The remaining shortfall to ``total`` is dealt one thread at a time
+    in ``order`` (file order), cycling, to strata with a positive quota that still hold unused clean threads; a stratum
+    with quota 0 is deliberately left untouched (it is reserved for another draw).
+    """
+    allocation = {name: min(quotas[name], available[name]) for name in order}
+    shortfall = total - sum(allocation.values())
+    while shortfall > 0:
+        eligible = [name for name in order if quotas[name] > 0 and allocation[name] < available[name]]
+        if not eligible:
+            raise SystemExit(f"only {total - shortfall} of {total} threads pass the rules and the shingle check in the "
+                             "strata that may supply them")
+        for name in eligible:
+            if shortfall > 0:
+                allocation[name] += 1
+                shortfall -= 1
+    return allocation
+
+
 def build(
     raw: Path,
     out: Path,
@@ -60,6 +81,8 @@ def build(
     reserve: int = pins.RESERVE,
     exclusions: dict[str, list[str]] | None = None,
     count_tokens: Callable[[str], int] | None = None,
+    adaptive: bool = False,
+    total: int | None = None,
     chunks: int = 400,
     body_tokens: int = 495,
 ) -> dict:
@@ -67,6 +90,10 @@ def build(
 
     ``count_tokens`` (the target tokenizer, optional) makes the build refuse a text too short for ``chunks`` chunks of
     ``body_tokens`` body tokens each, which is what ``gemma4_q4 calibration-text`` needs.
+
+    ``adaptive`` (opt-in, never the pinned default) lets a stratum whose clean pool is smaller than its quota yield
+    what it has and moves the shortfall to the other strata (see ``allocate_quotas``); ``total`` is the thread count
+    to reach (default: the sum of the quotas). A refusal remains if all strata together hold fewer clean threads.
     """
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"output directory is not empty: {out}")
@@ -80,29 +107,47 @@ def build(
     excluded = {url for urls in exclusions.values() for url in urls}
     dataset_files = verify_sources(raw, sources)
 
-    seen: dict[str, str] = {}
-    pool, tallies = {}, {}
-    for source in sources:
-        pool[source.stratum], tallies[source.stratum] = select_stratum(
-            source, raw / source.filename, seed, quotas[source.stratum] + reserve, excluded, seen
-        )
-    candidates = {e.thread_url: e.text for kept in pool.values() for e in kept}
-    hits, scanned = scan(candidates, files)
+    target = sum(quotas.values()) if total is None else total
+
+    def draw(spare: int):
+        seen: dict[str, str] = {}
+        kept, counted = {}, {}
+        for source in sources:
+            kept[source.stratum], counted[source.stratum] = select_stratum(
+                source, raw / source.filename, seed, quotas[source.stratum] + reserve + spare, excluded, seen
+            )
+        found = {e.thread_url: e.text for survivors in kept.values() for e in survivors}
+        matches, checked = scan(found, files)
+        clean = {name: [e for e in survivors if not matches[e.thread_url]] for name, survivors in kept.items()}
+        return kept, counted, found, matches, checked, clean
+
+    pool, tallies, candidates, hits, scanned, clean_by_stratum = draw(0)
+    if adaptive and (target > sum(quotas.values()) or any(len(clean_by_stratum[name]) < quotas[name] for name in quotas)):
+        # Only then draw deeper (the same hash order, so every earlier choice is unchanged) to let the others cover the
+        # shortfall; a draw without a short stratum is identical to the non-adaptive one.
+        pool, tallies, candidates, hits, scanned, clean_by_stratum = draw(target)
 
     excerpts, dropped = [], []
     for source in sources:
-        clean = [e for e in pool[source.stratum] if not hits[e.thread_url]]
         dropped += [
             {"stratum": e.stratum, "thread_url": e.thread_url, "files": sorted(Path(p).name for p in hits[e.thread_url])}
             for e in pool[source.stratum]
             if hits[e.thread_url]
         ]
-        if len(clean) < quotas[source.stratum]:
-            raise SystemExit(
-                f"stratum {source.stratum} has only {len(clean)} of {quotas[source.stratum]} threads that pass the rules "
-                f"and the shingle check; lower its quota"
-            )
-        excerpts += clean[: quotas[source.stratum]]
+    if adaptive:
+        allocation = allocate_quotas(quotas, {name: len(kept) for name, kept in clean_by_stratum.items()}, target,
+                                     [source.stratum for source in sources])
+    else:
+        allocation = quotas
+        for source in sources:
+            if len(clean_by_stratum[source.stratum]) < quotas[source.stratum]:
+                raise SystemExit(
+                    f"stratum {source.stratum} has only {len(clean_by_stratum[source.stratum])} of "
+                    f"{quotas[source.stratum]} threads that pass the rules and the shingle check; lower its quota "
+                    "(or draw with adaptive quotas)"
+                )
+    for source in sources:
+        excerpts += clean_by_stratum[source.stratum][: allocation[source.stratum]]
 
     texts = [e.text.encode("utf-8") for e in excerpts]
     source_text = JOIN.join(texts)
@@ -156,6 +201,7 @@ def build(
             "seed": seed,
             "quotas": quotas,
             "reserve": reserve,
+            **({"adaptive": {"total": target, "allocated": allocation}} if adaptive else {}),
             "order": "threads of each file by sha256(seed + ':' + thread_url); survivors of the held-out tool's thread "
             "rules; one excerpt per thread; strata in file order; threads whose excerpt shares a "
             f"{SHINGLE}-character shingle with a checked text are replaced by the next survivor",

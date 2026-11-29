@@ -912,10 +912,14 @@ def write_feedback_config(builder: "Builder") -> None:
     provenance = read_json(rp_dir / "provenance.json")
     groups["feedback_hessian_calibration"] = [record["thread_url"] for record in provenance["excerpts"]]
     dev = root / "dev-corpus"
+    # Adaptive draw (2026-11-28 amendment): after every earlier corpus is excluded the rpnation-quests pool holds one clean
+    # thread, so the registered 6x6 design is infeasible. The development draw leaves that stratum to the untouched
+    # confirmation draw (quota 0) and the other strata make up the 36 threads.
     dev_provenance = build(
         cfg.rp_raw, dev, [*cfg.rp_against, rp_dir / "data"],
         seed=f"{FEEDBACK_SEED}:feedback-development",
-        quotas={source.stratum: 6 for source in pins.SOURCES}, reserve=8, exclusions=groups)
+        quotas={source.stratum: 0 if source.stratum == "rpnation-quests" else 6 for source in pins.SOURCES},
+        total=36, adaptive=True, reserve=8, exclusions=groups)
     dev.mkdir(parents=True, exist_ok=True)
     streams = [{"id": record["id"], "path": str(dev / "data" / f"{record['id']}.txt")}
                for record in dev_provenance["excerpts"]]
