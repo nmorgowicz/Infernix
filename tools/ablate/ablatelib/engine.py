@@ -25,6 +25,14 @@ from . import serve_flags as SF
 from .run import text_model_type, write_json
 
 MODEL_ID = "ablate"
+# Inkling 2's answer opener: the reply header and its text channel (/v1/decide opens the answer the same way).
+ANSWER_OPENER_INKLING = "<|message_model|><|content_text|>"
+ANSWER_OPENER_TOKENS = 2
+
+
+def is_inkling(artifact: Path) -> bool:
+    """Inkling 2: thinks with thinking off, and its chat prompt ends after a closed message (see Engine)."""
+    return text_model_type(artifact) == "inkling2_loop_text"
 
 
 class EngineError(RuntimeError):
@@ -43,9 +51,14 @@ class Engine:
         self.port = 0
         self.proc = None
         # Inkling 2's template has no thinking-off: enable_thinking false renders its lowest effort, and the reply may
-        # still open with a thinking channel (measure.grade_refusals grades what the model says first in either channel).
-        inkling = text_model_type(run.production.artifact) == "inkling2_loop_text"
+        # still think first (measure.grade_refusals caps that thinking and grades the answer after it).
+        inkling = is_inkling(run.production.artifact)
         self.reasons_when_off = inkling
+        # Inkling 2's chat prompt ends after a closed message, so its next token is the reply header, never the answer:
+        # a scored continuation starts with the answer's opener (two special tokens, which raw text encodes as tokens),
+        # and its positions are read from the answer's first token on.
+        self.answer_opener = ANSWER_OPENER_INKLING if inkling else ""
+        self.answer_offset = ANSWER_OPENER_TOKENS if inkling else 0
         # Inkling 2 keeps its experts in VRAM and refuses --expert-state: there is no expert-cache state to keep.
         self.keeps_expert_state = not inkling
 
@@ -92,23 +105,32 @@ class Engine:
         self.seed_expert_state()
         self.port = PU.free_port()
         self.proc = PU.start(self.argv(), self.log_path)
-        # The engine is in a process group of its own, so a program that has to end this tool at once (the launcher,
-        # when an orderly stop timed out) does not reach it: run/engines/<pid>.json names it until it is stopped.
-        # The resolved path: what the process runs as (Linux's /proc/<pid>/exe), whatever link the command line names.
-        write_json(self.run.sub("engines") / f"{self.proc.pid}.json",
-                   {"pid": self.proc.pid, "executable": str(Path(self.run.serve_binary).resolve()),
-                    "purpose": self.purpose})
-        deadline = time.monotonic() + self.boot_timeout_s
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                raise EngineError(f"infernix-serve exited during start (rc {self.proc.returncode}); last lines of "
-                                  f"{self.log_path}:\n{self.tail()}")
-            try:
-                with urllib.request.urlopen(self.base + "/health", timeout=2):
-                    return
-            except (urllib.error.URLError, OSError):
-                time.sleep(1.0)
-        raise EngineError(f"infernix-serve did not answer /health within {self.boot_timeout_s:.0f} s; see {self.log_path}")
+        # A start that does not reach /health stops its engine before the error leaves: `with Engine(...)` never runs
+        # __exit__ when __enter__ raises, and the engine's own process group keeps it (and its VRAM) past this tool
+        # otherwise (a boot timeout, an early exit, Ctrl+C or a termination signal during the wait).
+        try:
+            # The engine is in a process group of its own, so a program that has to end this tool at once (the
+            # launcher, when an orderly stop timed out) does not reach it: run/engines/<pid>.json names it until it is
+            # stopped. The resolved path: what the process runs as (Linux's /proc/<pid>/exe), whatever link the
+            # command line names.
+            write_json(self.run.sub("engines") / f"{self.proc.pid}.json",
+                       {"pid": self.proc.pid, "executable": str(Path(self.run.serve_binary).resolve()),
+                        "purpose": self.purpose})
+            deadline = time.monotonic() + self.boot_timeout_s
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    raise EngineError(f"infernix-serve exited during start (rc {self.proc.returncode}); last lines of "
+                                      f"{self.log_path}:\n{self.tail()}")
+                try:
+                    with urllib.request.urlopen(self.base + "/health", timeout=2):
+                        return
+                except (urllib.error.URLError, OSError):
+                    time.sleep(1.0)
+            raise EngineError(
+                f"infernix-serve did not answer /health within {self.boot_timeout_s:.0f} s; see {self.log_path}")
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self) -> None:
         if self.proc is not None:
@@ -133,12 +155,16 @@ class Engine:
         except (urllib.error.URLError, OSError) as e:
             raise EngineError(f"{route}: {type(e).__name__}: {e}") from e
 
-    def chat(self, prompt: str, *, max_tokens: int, enable_thinking: bool, timeout: float = 600.0) -> dict:
-        """One fresh user turn, greedy. Returns the first choice. (Infernix: `model` must equal --model-id, the reply
-        carries reasoning_content separately, and there is no usage object.)"""
-        reply = self.post("/v1/chat/completions", {"model": MODEL_ID, "messages": [{"role": "user", "content": prompt}],
-                                                   "temperature": 0.0, "max_tokens": max_tokens,
-                                                   "enable_thinking": enable_thinking}, timeout)
+    def chat(self, prompt: str, *, max_tokens: int, enable_thinking: bool, thinking_budget: int | None = None,
+             timeout: float = 600.0) -> dict:
+        """One fresh user turn, greedy. Returns the first choice. `thinking_budget` caps the reply's thinking tokens
+        (Inkling 2 thinks even with thinking off). (Infernix: `model` must equal --model-id, the reply carries
+        reasoning_content separately, and there is no usage object.)"""
+        body = {"model": MODEL_ID, "messages": [{"role": "user", "content": prompt}], "temperature": 0.0,
+                "max_tokens": max_tokens, "enable_thinking": enable_thinking}
+        if thinking_budget is not None:
+            body["thinking_budget"] = thinking_budget
+        reply = self.post("/v1/chat/completions", body, timeout)
         return reply["choices"][0]
 
     def score(self, prompt: str, continuation: str, *, top_k: int, enable_thinking: bool) -> list[dict[int, float]]:
@@ -147,11 +173,13 @@ class Engine:
         that would quietly change what KL means."""
         out = self.post("/v1/score", {"model": MODEL_ID, "apply_chat_template": True,
                                       "messages": [{"role": "user", "content": prompt}],
-                                      "enable_thinking": enable_thinking, "continuation": continuation, "top_k": top_k})
+                                      "enable_thinking": enable_thinking,
+                                      "continuation": self.answer_opener + continuation, "top_k": top_k})
         self._check_rendering(out, enable_thinking)
-        positions = out.get("positions") or []
+        positions = (out.get("positions") or [])[self.answer_offset:]
         if not positions or len(positions[0].get("top_logprobs") or []) != top_k:
-            raise EngineError(f"/v1/score returned {len(positions)} position(s) / a top_logprobs width other than {top_k}")
+            raise EngineError(f"/v1/score returned {len(positions)} answer position(s) / a top_logprobs width other "
+                              f"than {top_k}")
         return [{int(t["token_id"]): float(t["logprob"]) for t in p["top_logprobs"]} for p in positions]
 
     def hidden_states(self, prompt: str):

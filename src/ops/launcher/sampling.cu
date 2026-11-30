@@ -38,14 +38,16 @@ std::size_t sampling_workspace_exact_bytes(std::int32_t token_domain, std::int32
 
 namespace {
 
-template <int Cap, class Logit>
+// Cap is the launch's candidate capacity (20 or 64). Full: the call's rows may set SamplingConfig::full_vocabulary
+// (sample()'s full_vocabulary_rows); every other call takes the kernels without that route.
+template <int Cap, class Logit, bool Full>
 void sample_batch(const Logit* logits, Tensor& out, std::int32_t token_domain, std::int32_t physical_rows,
                   std::int32_t batch, const SamplingConfig* configs, const std::int32_t* positions,
                   std::int32_t purpose, DeviceSpan workspace, cudaStream_t stream) {
     const SamplingWorkspaceLayout layout =
         make_sampling_workspace_layout(token_domain, batch, kSamplerMaxColumns, Cap);
     if (!layout.multiblock) {
-        sample_row_kernel<Cap, Logit><<<static_cast<unsigned int>(batch), kSamplerBlock, 0, stream>>>(
+        sample_row_kernel<Cap, Logit, Full><<<static_cast<unsigned int>(batch), kSamplerBlock, 0, stream>>>(
             logits, static_cast<std::int32_t*>(out.data), configs, positions, purpose, token_domain,
             physical_rows);
         CUDA_CHECK(cudaGetLastError());
@@ -56,28 +58,46 @@ void sample_batch(const Logit* logits, Tensor& out, std::int32_t token_domain, s
     const SamplingWorkspace scratch   = layout.bind(workspace);
     const dim3 partial_grid(static_cast<unsigned int>(partial_blocks),
                             static_cast<unsigned int>(batch));
-    sampling_partial_topk_kernel<Cap, Logit><<<partial_grid, kSamplerBlock, 0, stream>>>(
-        logits, configs, token_domain, physical_rows, scratch);
+    if constexpr (Full) {
+        sampling_partial_topk_full_kernel<Cap, Logit><<<partial_grid, kSamplerBlock, 0, stream>>>(
+            logits, configs, positions, purpose, token_domain, physical_rows, scratch);
+    } else {
+        sampling_partial_topk_kernel<Cap, Logit><<<partial_grid, kSamplerBlock, 0, stream>>>(
+            logits, configs, token_domain, physical_rows, scratch);
+    }
     CUDA_CHECK(cudaGetLastError());
     const dim3 group_grid(static_cast<unsigned int>(groups), static_cast<unsigned int>(batch));
-    sampling_group_finalize_sample_kernel<Cap><<<group_grid, kSamplerGroupBlock, 0, stream>>>(
+    sampling_group_finalize_sample_kernel<Cap, Full><<<group_grid, kSamplerGroupBlock, 0, stream>>>(
         static_cast<std::int32_t*>(out.data), configs, positions, purpose, token_domain,
         partial_blocks, groups, scratch);
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <int Cap, class Logit>
+void sample_batch(const Logit* logits, Tensor& out, std::int32_t token_domain, std::int32_t physical_rows,
+                  std::int32_t batch, const SamplingConfig* configs, const std::int32_t* positions,
+                  std::int32_t purpose, DeviceSpan workspace, cudaStream_t stream, bool full_vocabulary_rows) {
+    if (full_vocabulary_rows) {
+        sample_batch<Cap, Logit, true>(logits, out, token_domain, physical_rows, batch, configs, positions, purpose,
+                                       workspace, stream);
+    } else {
+        sample_batch<Cap, Logit, false>(logits, out, token_domain, physical_rows, batch, configs, positions, purpose,
+                                        workspace, stream);
+    }
+}
+
 template <int Cap>
 void sample_launch(const Tensor& logits, Tensor& out, std::int32_t token_domain,
                    const SamplingConfig* configs, const std::int32_t* positions, std::int32_t purpose,
-                   DeviceSpan workspace, cudaStream_t stream) {
+                   DeviceSpan workspace, cudaStream_t stream, bool full_vocabulary_rows) {
     const std::int32_t physical_rows = logits.ne[0];
     const std::int32_t batch         = logits.ne[1];
     if (logits.dtype == DType::FP32) {
         sample_batch<Cap>(static_cast<const float*>(logits.data), out, token_domain, physical_rows, batch,
-                          configs, positions, purpose, workspace, stream);
+                          configs, positions, purpose, workspace, stream, full_vocabulary_rows);
     } else {
         sample_batch<Cap>(static_cast<const __nv_bfloat16*>(logits.data), out, token_domain, physical_rows,
-                          batch, configs, positions, purpose, workspace, stream);
+                          batch, configs, positions, purpose, workspace, stream, full_vocabulary_rows);
     }
 }
 
@@ -86,14 +106,14 @@ void sample_launch(const Tensor& logits, Tensor& out, std::int32_t token_domain,
 void sample_batch_launch(const Tensor& logits, Tensor& out, std::int32_t token_domain,
                          const SamplingConfig* configs, const Tensor& logical_positions,
                          std::int32_t purpose, DeviceSpan workspace, cudaStream_t stream,
-                         std::int32_t top_k_capacity) {
+                         std::int32_t top_k_capacity, bool full_vocabulary_rows) {
     const auto* positions = static_cast<const std::int32_t*>(logical_positions.data);
     if (top_k_capacity == kSamplerWideCandidates) {
         sample_launch<kSamplerWideCandidates>(logits, out, token_domain, configs, positions, purpose,
-                                              workspace, stream);
+                                              workspace, stream, full_vocabulary_rows);
     } else {
         sample_launch<kSamplerFastCandidates>(logits, out, token_domain, configs, positions, purpose,
-                                              workspace, stream);
+                                              workspace, stream, full_vocabulary_rows);
     }
 }
 

@@ -405,6 +405,71 @@ LimbRow encode_a16(const std::vector<float>& v) {
     return r;
 }
 
+__global__ void empty_gate_up_kernel() {}
+
+// A lost count bounds a whole round, not each wait (candidates JM-02): the call's graph with its gate/up pass emptied, so
+// no down CTA's job count ever arrives. The first replay waits out one bound (2 s) and sets kErrorDownStalled; replays
+// that find the word already set give up after the waits' poll interval (1 ms), not a bound a CTA wave each, which is
+// how an emptied producer once spun ~12 h. The word is cleared again afterwards.
+void check_stall_bound(cudaGraph_t graph, const moe::Workspace& ws, cudaStream_t stream) {
+    static bool checked = false;
+    if (checked) { return; }
+    checked = true;
+    cuda_check(cudaFuncSetAttribute(empty_gate_up_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024),
+               "attribute");
+    cudaGraph_t stalled = nullptr;
+    cuda_check(cudaGraphClone(&stalled, graph), "clone");
+    std::size_t count = 0;
+    cuda_check(cudaGraphGetNodes(stalled, nullptr, &count), "nodes");
+    std::vector<cudaGraphNode_t> nodes(count);
+    cuda_check(cudaGraphGetNodes(stalled, nodes.data(), &count), "nodes");
+    int emptied = 0;
+    for (cudaGraphNode_t node : nodes) {
+        cudaGraphNodeType type{};
+        cuda_check(cudaGraphNodeGetType(node, &type), "type");
+        if (type != cudaGraphNodeTypeKernel) { continue; }
+        cudaKernelNodeParams params{};
+        cuda_check(cudaGraphKernelNodeGetParams(node, &params), "params");
+        const char* name = nullptr;
+        cuda_check(cudaFuncGetName(&name, params.func), "name");
+        if (name == nullptr || std::strstr(name, "gate_up") == nullptr) { continue; }
+        params.func         = reinterpret_cast<void*>(empty_gate_up_kernel);
+        params.kernelParams = nullptr;
+        params.extra        = nullptr;
+        cuda_check(cudaGraphKernelNodeSetParams(node, &params), "set params");
+        ++emptied;
+    }
+    check(emptied >= 1, "the stall check found no gate/up pass to empty");
+    cudaGraphExec_t exec = nullptr;
+    cuda_check(cudaGraphInstantiate(&exec, stalled, 0), "instantiate");
+    cudaEvent_t start, stop;
+    cuda_check(cudaEventCreate(&start), "event");
+    cuda_check(cudaEventCreate(&stop), "event");
+    const auto replay_ms = [&] {
+        cuda_check(cudaEventRecord(start, stream), "event");
+        cuda_check(cudaGraphLaunch(exec, stream), "stalled replay");
+        cuda_check(cudaEventRecord(stop, stream), "event");
+        cuda_check(cudaEventSynchronize(stop), "stalled replay");
+        float ms = 0;
+        cuda_check(cudaEventElapsedTime(&ms, start, stop), "event");
+        return ms;
+    };
+    const float first = replay_ms();
+    check(download(ws.error, 1)[0] == moe::kErrorDownStalled, "a lost count did not set kErrorDownStalled");
+    float later = 0;
+    for (int i = 0; i < 2; ++i) { later = std::max(later, replay_ms()); }
+    std::printf("stall bound: first replay %.0f ms (one 2 s bound), replays with the word set at most %.1f ms\n", first,
+                later);
+    check(first >= 1900.0F && first < 8000.0F, "the first stalled replay did not wait about one bound");
+    check(later < 200.0F, "a wait that found the error word set still waited out its bound");
+    cuda_check(cudaMemsetAsync(ws.error, 0, sizeof(std::uint32_t), stream), "clear");
+    cuda_check(cudaStreamSynchronize(stream), "clear");
+    cuda_check(cudaEventDestroy(start), "event");
+    cuda_check(cudaEventDestroy(stop), "event");
+    cuda_check(cudaGraphExecDestroy(exec), "destroy");
+    cuda_check(cudaGraphDestroy(stalled), "destroy");
+}
+
 Result run(const HostBank& b, const DeviceBank& db, const Call& call, void* workspace,
            int capacity = moe::kMaxColumns, bool a16 = false, moe::Nvfp4Core core = moe::Nvfp4Core::Native,
            bool a8x = false) {
@@ -496,6 +561,7 @@ Result run(const HostBank& b, const DeviceBank& db, const Call& call, void* work
             cuda_check(cudaStreamSynchronize(stream), "replay");
             check(download(d_out, entries * H) == r.out, "a graph replay (programmatic down pass) differs from the eager call");
         }
+        if (call.columns > 1) { check_stall_bound(graph, ws, stream); }
         cuda_check(cudaGraphExecDestroy(exec), "destroy");
         cuda_check(cudaGraphDestroy(graph), "destroy");
         cuda_check(cudaStreamDestroy(stream), "stream");
@@ -1347,7 +1413,7 @@ void single_case(bool a8, bool a16 = false, moe::Nvfp4Core core = moe::Nvfp4Core
     std::uint16_t *d_ref = nullptr, *d_one = nullptr;
     cuda_check(cudaMalloc(&d_ref, std::size_t(K) * H * 2), "cudaMalloc");
     cuda_check(cudaMalloc(&d_one, std::size_t(K) * H * 2), "cudaMalloc");
-    int differ = 0, routing_differ = 0, graph_differ = 0;
+    int differ = 0, routing_differ = 0, graph_differ = 0, stall_differ = 0;
     // Column 3 at 8x the scale, column 4 all zeros, column 5 one NaN element (every logit NaN: the selection must still
     // fill its slots, with experts 0-7 in order, and both paths agree).
     constexpr int kColumns = 6;
@@ -1427,6 +1493,18 @@ void single_case(bool a8, bool a16 = false, moe::Nvfp4Core core = moe::Nvfp4Core
         }
         cuda_check(cudaGraphExecDestroy(exec), "destroy");
         cuda_check(cudaGraphDestroy(graph), "destroy");
+        // After a stalled call (its CTA that gave up never counted itself): moe_clear_counters puts the counters back
+        // at zero, so the next call passes no wait early, gives the separate path's outputs and leaves them at zero.
+        moe::testing::leave_stalled_single_counters(ws, stream);
+        moe::moe_clear_counters(ws, stream);
+        cuda_check(cudaMemsetAsync(d_one, 0xFF, std::size_t(K) * H * 2, stream), "clear");
+        single(stream);
+        cuda_check(cudaStreamSynchronize(stream), "after a stall");
+        const auto counters = download(ws.single, 2 + K);
+        stall_differ += download(d_one, std::size_t(K) * H) != ref ||
+                                std::any_of(counters.begin(), counters.end(), [](std::uint32_t c) { return c != 0U; })
+                            ? 1
+                            : 0;
         cuda_check(cudaStreamDestroy(stream), "stream");
         for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_rows), static_cast<void*>(d_amax),
                         static_cast<void*>(d_emax), static_cast<void*>(d_a8)}) {
@@ -1442,6 +1520,7 @@ void single_case(bool a8, bool a16 = false, moe::Nvfp4Core core = moe::Nvfp4Core
     check(differ == 0 && routing_differ == 0, "the single-column launch differs from moe_route + moe_experts");
     check(nan_routing_wrong == 0, "a NaN column's selection did not fill its slots with experts 0-7 in order");
     check(graph_differ == 0, "a graph interleaving the single-column launch and the separate kernels differs");
+    check(stall_differ == 0, "after a stalled call and moe_clear_counters, the next call differs or leaves counts");
     check(error_clear, "the single-column launch set the error word");
     for (void* p : {static_cast<void*>(db.records), static_cast<void*>(db.amax), static_cast<void*>(db.den),
                     static_cast<void*>(d_w), static_cast<void*>(d_bias), static_cast<void*>(d_ref),

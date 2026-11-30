@@ -39,6 +39,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -107,23 +108,34 @@ __device__ __forceinline__ std::uint64_t global_ns() {
 
 // Spins until *word reaches `target` (thread 0 of a CTA; an acquire for the CTA after the following barrier). A count
 // that makes no progress for kWaitTimeoutNs sets kErrorDownStalled in *error and gives up (the CTA then writes nothing):
-// a lost count fails the call through its error word, never hangs the GPU.
+// a lost count fails the call through its error word, never hangs the GPU. A wait that has lasted kErrorPollNs reads
+// *error once every kErrorPollNs (the word is mapped host memory: one PCIe read a millisecond, never on the fast path)
+// and gives up at once when it is set: the round has already failed, so every later wait of it (other CTAs, later
+// visits of the same graph) costs a millisecond, not its own bound (candidates JM-02; the 11-22 skeleton arm spun ~12 h,
+// one 2 s bound a CTA wave a launch).
 constexpr std::uint64_t kWaitTimeoutNs = 2'000'000'000ULL;
+constexpr std::uint64_t kErrorPollNs   = 1'000'000ULL;
 
 __device__ __forceinline__ bool wait_count(const std::uint32_t* word, std::uint32_t target, std::uint32_t* error) {
     std::uint32_t seen = 0;
     std::uint64_t since = 0;
+    std::uint64_t poll  = 0;
     for (bool first = true;; first = false) {
         std::uint32_t v;
         asm volatile("ld.acquire.gpu.global.u32 %0, [%1];\n" : "=r"(v) : "l"(word) : "memory");
         if (v >= target) { return true; }
         const std::uint64_t now = global_ns();
+        if (first) { poll = now + kErrorPollNs; }
         if (first || v != seen) {
             seen  = v;
             since = now;
         } else if (now - since > kWaitTimeoutNs) {
             atomicOr(error, kErrorDownStalled);
             return false;
+        }
+        if (now >= poll) {
+            poll = now + kErrorPollNs;
+            if (*static_cast<volatile std::uint32_t*>(error) != 0U) { return false; }
         }
         __nanosleep(64);
     }
@@ -225,10 +237,93 @@ __device__ void dispatch_block(const std::int32_t* routed, int columns, int expe
     __syncthreads();
 }
 
+constexpr int kDispatchWarps    = kDispatchThreads / 32;
+// Calls dispatching at least this many entries take the segmented form; narrower ones (decode, verification, short
+// prompts) keep the one-warp form, whose fixed cost is smaller there.
+constexpr int kSegmentedEntries = 1024;
+
+// dispatch_block's result for a wide call (n >= kSegmentedEntries; 2026-11-29: the router stage of a 4,096-column
+// prompt call 13.9 -> 4.3 ms over its 48 visits): counts, offsets, jobs and entries as dispatch_block writes them. Each warp owns
+// one contiguous segment of the entries (warp w the w-th, a multiple of 32 entries): it counts its segment's entries
+// per expert, a thread per expert turns the warps' counts into each warp's starting cursor (the expert's offset plus
+// the earlier segments' counts), and every warp ranks its own segment from its cursors. The segments are ascending
+// and in warp order, so each expert's entries come out in ascending order, as one warp walking all n would write
+// them. One block scan gives each expert its offset and its job index together (count in the low 16 bits,
+// has-entries in the high ones), so no thread walks the experts.
+__device__ void dispatch_block_segmented(const std::int32_t* routed, int columns, int experts, const Workspace& ws) {
+    __shared__ std::int32_t segment_cursor[kDispatchWarps][256]; // per (warp, expert): its count, then its cursor
+    __shared__ std::int32_t warp_sums[kDispatchWarps];
+    const int tid = static_cast<int>(threadIdx.x), lane = tid % 32, warp = tid / 32, n = columns * kTopK;
+    const int segment = (n + 32 * kDispatchWarps - 1) / (32 * kDispatchWarps) * 32;
+    const int seg0 = min(n, warp * segment), seg1 = min(n, seg0 + segment);
+#pragma unroll
+    for (int w = 0; w < kDispatchWarps; ++w) { segment_cursor[w][tid] = 0; }
+    if (tid < experts) { ws.job_done[tid] = 0U; }
+    for (int i = tid; i < n; i += kDispatchThreads) { ws.h_amax[i] = 0U; }
+    __syncthreads();
+    for (int i = seg0 + lane; i < seg1; i += 32) { atomicAdd(&segment_cursor[warp][routed[i]], 1); }
+    __syncthreads();
+    int count = 0;
+#pragma unroll
+    for (int w = 0; w < kDispatchWarps; ++w) { count += segment_cursor[w][tid]; }
+    const int packed = count | ((count != 0 ? 1 : 0) << 16);
+    int inclusive    = packed;
+#pragma unroll
+    for (int o = 1; o < 32; o *= 2) {
+        const int v = __shfl_up_sync(0xFFFFFFFFU, inclusive, o);
+        if (lane >= o) { inclusive += v; }
+    }
+    if (lane == 31) { warp_sums[warp] = inclusive; }
+    __syncthreads();
+    int before = 0;
+    for (int w = 0; w < warp; ++w) { before += warp_sums[w]; }
+    const int exclusive = before + inclusive - packed;
+    const int offset = exclusive & 0xFFFF, job = exclusive >> 16;
+    if (tid < experts) {
+        ws.counts[tid]  = count;
+        ws.offsets[tid] = offset;
+        if (count != 0) { ws.jobs[job] = tid; }
+    }
+    if (tid == kDispatchThreads - 1) {
+        const int total = before + inclusive; // every expert slot past `experts` has count 0
+        ws.offsets[experts] = total & 0xFFFF;
+        *ws.job_count       = total >> 16;
+    }
+    // Each warp's starting cursor for this thread's expert: the offset, then the earlier segments' counts.
+    int running = offset;
+#pragma unroll
+    for (int w = 0; w < kDispatchWarps; ++w) {
+        const int c          = segment_cursor[w][tid];
+        segment_cursor[w][tid] = running;
+        running += c;
+    }
+    __syncthreads();
+    // Each segment's entries in ascending order within each expert: 32 entries a step, ranks by matching lanes.
+    {
+        std::int32_t* cursor        = segment_cursor[warp];
+        const unsigned lane_mask_lt = (1U << lane) - 1U;
+        for (int base = seg0; base < seg1; base += 32) {
+            const int i      = base + lane;
+            const int e      = i < seg1 ? routed[i] : -1 - lane; // distinct sentinels past the end
+            const unsigned m = __match_any_sync(0xFFFFFFFFU, e);
+            if (i < seg1) { ws.entries[cursor[e] + __popc(m & lane_mask_lt)] = i; }
+            __syncwarp();
+            if (i < seg1 && (m & lane_mask_lt) == 0U) { cursor[e] += __popc(m); }
+            __syncwarp();
+        }
+    }
+    __syncthreads();
+}
+
+template <bool Segmented>
 __global__ void __launch_bounds__(kDispatchThreads) dispatch_kernel(Routing routing, int columns, int experts,
                                                                      Workspace ws) {
-    __shared__ std::int32_t cursor[256];
-    dispatch_block(routing.experts, columns, experts, ws, cursor);
+    if constexpr (Segmented) {
+        dispatch_block_segmented(routing.experts, columns, experts, ws);
+    } else {
+        __shared__ std::int32_t cursor[256];
+        dispatch_block(routing.experts, columns, experts, ws, cursor);
+    }
 }
 
 // ---------------------------------------------------------------------------- router
@@ -2009,7 +2104,8 @@ void moe_dispatch(const Routing& routing, std::int32_t columns, std::int32_t exp
         throw std::invalid_argument("w4a4_sparse_moe dispatch: 1..capacity columns and at most 256 experts");
     }
     CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, {dim3(1), dim3(kDispatchThreads), 0, stream},
-                                dispatch_kernel, routing, columns, experts, workspace));
+                                columns * kTopK >= kSegmentedEntries ? dispatch_kernel<true> : dispatch_kernel<false>,
+                                routing, columns, experts, workspace));
     check_launch("dispatch");
 }
 
@@ -2086,6 +2182,26 @@ void moe_single(const std::uint16_t* x, const Activations& rows, const std::uint
     }
     check_launch("single");
 }
+
+void moe_clear_counters(const Workspace& workspace, cudaStream_t stream) {
+    if (workspace.route_done == nullptr || workspace.single == nullptr) {
+        throw std::invalid_argument("w4a4_sparse_moe clear: a carved workspace");
+    }
+    CUDA_CHECK(cudaMemsetAsync(workspace.route_done, 0, sizeof(std::uint32_t), stream));
+    CUDA_CHECK(cudaMemsetAsync(workspace.single, 0, kSingleCounters * sizeof(std::uint32_t), stream));
+}
+
+namespace testing {
+void leave_stalled_single_counters(const Workspace& workspace, cudaStream_t stream) {
+    std::array<std::uint32_t, kSingleCounters> counts{};
+    counts[0] = kRouterCtas;
+    counts[1] = static_cast<std::uint32_t>(kSingleCtas - kSingleCtasPerJob);
+    counts[2] = static_cast<std::uint32_t>(kSingleRowGroups - 1);
+    for (int job = 1; job < kTopK; ++job) { counts[2 + job] = static_cast<std::uint32_t>(kSingleRowGroups); }
+    CUDA_CHECK(cudaMemcpyAsync(workspace.single, counts.data(), sizeof(counts), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+} // namespace testing
 
 void moe_encode_a8(const std::uint16_t* x, std::int32_t columns, std::uint8_t* rows, cudaStream_t stream) {
     if (x == nullptr || rows == nullptr || columns <= 0 || reinterpret_cast<std::uintptr_t>(rows) % 16 != 0 ||

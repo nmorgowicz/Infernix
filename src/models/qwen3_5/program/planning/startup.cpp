@@ -22,6 +22,7 @@
 #include "infernix/ops/gated_delta_net.h"
 #include "infernix/ops/candidate_selector.h"
 #include "infernix/ops/context_kv_materialize.h"
+#include "infernix/ops/dspine.h"
 #include "infernix/ops/dynamic_grouped_conv.h"
 #include "infernix/ops/linear_topk.h"
 #include "infernix/ops/gdn_gating_proj.h"
@@ -830,6 +831,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     const auto plan_text_prefill = [&](std::int32_t width) {
         WorkspaceLayoutBuilder text_prefill;
         text_common_root(text_prefill, width);
+        // KJ-02: a prefill group's lanes' attention table rows, beside the roots (TextContext::prefill_group).
+        if (plan.prefill_groups) { (void)text_prefill.alloc(DType::I32, {static_cast<std::int32_t>(plan.max_concurrency)}); }
         // The lossless route's cache form (generation): its sequences and key capacity size the attention.
         execution::LosslessCache lossless_shape{.sequences    = 1,
                                                 .key_capacity = plan.execution_schedule.lossless_keys};
@@ -855,6 +858,20 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             scratch(text_prefill,
                     ops::sampling_workspace_capacity_bytes(
                         dimension(parameters.model.resources().public_token_count), 1, 1));
+        }
+        if (plan.prefill_groups && !plan.execution_schedule.lossless) {
+            // KJ-02: the group's head after its layers: its rows' last hidden and logits, their sampling
+            // configs, keys and tokens, the head's projection over them and the sampler.
+            auto head        = text_prefill.scope();
+            const auto rows  = static_cast<std::int32_t>(plan.max_concurrency);
+            matrix(text_prefill, DType::BF16, dimension(config.hidden_size), rows);
+            matrix(text_prefill, plan.execution_schedule.logits, dimension(config.vocab_size), rows);
+            (void)text_prefill.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(ops::SamplingConfig)) * rows});
+            (void)text_prefill.alloc(DType::I32, {rows});
+            (void)text_prefill.alloc(DType::I32, {rows});
+            linear_scratch(text_prefill, parameters.text.output_head, rows, rows);
+            scratch(text_prefill, ops::sampling_workspace_capacity_bytes(
+                                      dimension(parameters.model.resources().public_token_count), 1, rows));
         }
         return finish(text_prefill);
     };
@@ -1044,9 +1061,11 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                      std::uint64_t(draft->target_layer_ids.size())),
                            tokens);
                 }
-                if (draft->dflash2.has_value()) {
+                if (draft->dflash2.has_value() || draft->dspine.has_value()) {
+                    // The fused materialization takes a single request's columns in slices of 2048
+                    // (a DSpine ring's prefill block is wider).
                     const auto local_width =
-                        std::min(width, dimension(draft->sliding_window.value_or(0)));
+                        std::min({width, dimension(draft->sliding_window.value_or(0)), 2048});
                     (void)workspace::dflash_context(layout, config, *draft, local_width * batch);
                     linear_scratch(layout, parameters.draft->feature_projection,
                                    local_width * batch, local_width * batch);
@@ -1068,6 +1087,109 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 const std::int32_t tokens          = width * batch;
                 const std::int32_t proposal_drafts = width - 1;
                 matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
+                if (draft->dspine.has_value()) {
+                    // propose_dspine_rows: the aligned anchors and frontiers, the normed stream, the
+                    // last write's scale, denominator, packed rows and message beside the residual.
+                    const auto& extra       = *draft->dspine;
+                    const std::int32_t h    = dimension(config.hidden_size);
+                    const std::int32_t rank = dimension(extra.rank);
+                    const auto mask_columns = proposal_drafts * batch;
+                    matrix(layout, DType::I32, 1, batch);
+                    matrix(layout, DType::I32, 1, batch);
+                    matrix(layout, DType::BF16, h, tokens);
+                    matrix(layout, DType::FP32, 1, tokens);
+                    matrix(layout, DType::FP32, 1, tokens);
+                    matrix(layout, DType::BF16, 3 * rank, tokens);
+                    matrix(layout, DType::BF16, rank, tokens);
+                    {
+                        auto attention = layout.scope();
+                        matrix(layout, DType::BF16, dimension(draft->attention.query_width()), tokens);
+                        matrix(layout, DType::BF16, dimension(draft->attention.key_width()), tokens);
+                        matrix(layout, DType::BF16, dimension(draft->attention.key_width()), tokens);
+                        matrix(layout, DType::BF16, dimension(draft->attention.query_width()), tokens);
+                        std::size_t widest = ops::sliding_window_attention_workspace_capacity_bytes(
+                            {dimension(draft->attention.head_dim), dimension(draft->attention.num_attention_heads),
+                             dimension(draft->attention.num_key_value_heads)},
+                            dimension(draft->sliding_window.value_or(0)), {0, plan.capacity}, width, width, batch);
+                        // An output projection linear_add does not register projects into a column block first.
+                        bool separate = false;
+                        for (const auto& block : parameters.draft->layers) {
+                            const auto& p = block.output;
+                            if (execution::dspine_fused_add(p.weight)) {
+                                widest = std::max(widest, ops::linear_add_workspace_capacity_bytes(
+                                                              p.weight.qtype, p.weight.n, p.weight.k, p.policy,
+                                                              tokens, tokens));
+                            } else {
+                                separate = true;
+                                widest   = std::max(widest, ops::linear_workspace_capacity_bytes(
+                                                              p.weight.qtype, p.weight.n, p.weight.k, p.policy,
+                                                              tokens, tokens));
+                            }
+                        }
+                        if (separate) { matrix(layout, DType::BF16, h, tokens); }
+                        scratch(layout, widest);
+                    }
+                    {
+                        auto mlp = layout.scope();
+                        matrix(layout, DType::BF16, h, tokens);
+                        matrix(layout, DType::BF16, dimension(draft->intermediate_size), tokens);
+                        std::size_t widest = 0;
+                        for (const auto& block : parameters.draft->layers) {
+                            const auto& p = block.mlp.gate_up;
+                            widest        = std::max(widest, ops::linear_swiglu_workspace_capacity_bytes(
+                                                          p.weight.qtype, p.weight.n, p.weight.k, p.policy,
+                                                          tokens, tokens));
+                            const auto& down = block.mlp.down;
+                            widest = std::max(widest, execution::dspine_fused_add(down.weight)
+                                                          ? ops::linear_add_workspace_capacity_bytes(
+                                                                down.weight.qtype, down.weight.n, down.weight.k,
+                                                                down.policy, tokens, tokens)
+                                                          : ops::linear_workspace_capacity_bytes(
+                                                                down.weight.qtype, down.weight.n, down.weight.k,
+                                                                down.policy, tokens, tokens) +
+                                                                std::size_t(h) * tokens * 2 + 256);
+                        }
+                        scratch(layout, widest);
+                    }
+                    {
+                        auto bridge = layout.scope();
+                        const auto& b = *parameters.draft->dspine;
+                        matrix(layout, DType::BF16, h, tokens);
+                        matrix(layout, DType::BF16, dimension(extra.code_size), tokens);
+                        matrix(layout, DType::BF16, h, tokens);
+                        std::size_t widest = ops::linear_workspace_capacity_bytes(
+                            b.projection.weight.qtype, b.projection.weight.n, b.projection.weight.k,
+                            b.projection.policy, tokens, tokens);
+                        for (const auto& layer : b.layers) {
+                            for (const auto* p : {&layer.read, &layer.write}) {
+                                widest = std::max(widest, ops::linear_workspace_capacity_bytes(
+                                                              p->weight.qtype, p->weight.n, p->weight.k,
+                                                              p->policy, tokens, tokens));
+                            }
+                        }
+                        scratch(layout, widest);
+                    }
+                    // The packed final hidden, the candidates (staged for another frame) and their scores.
+                    matrix(layout, DType::BF16, h, mask_columns);
+                    matrix(layout, DType::I32, ops::kSparseSpeculativeCandidates, mask_columns);
+                    matrix(layout, DType::FP32, ops::kSparseSpeculativeCandidates, mask_columns);
+                    // The candidates: the screened full head's (RV-41, every round) or linear_topk's.
+                    if (parameters.draft_head_screen) {
+                        scratch(layout, ops::screened_head_topk_workspace_bytes(mask_columns));
+                    } else {
+                        const auto& head = parameters.draft->output_head;
+                        scratch(layout, ops::linear_topk_workspace_capacity_bytes(head.weight.qtype, head.weight.n,
+                                                                                  head.weight.k, mask_columns,
+                                                                                  mask_columns));
+                    }
+                    // The drafts (staged for alignment or another frame), their laws and confidences.
+                    matrix(layout, DType::I32, 1, mask_columns);
+                    matrix(layout, DType::I32, 1, mask_columns);
+                    matrix(layout, DType::FP32, ops::kSparseSpeculativeCandidates, mask_columns);
+                    matrix(layout, DType::FP32, 1, mask_columns);
+                    scratch(layout, ops::dspine_path_workspace_capacity_bytes(proposal_drafts, batch));
+                    return finish(layout);
+                }
                 if (draft->dflash2.has_value()) {
                     const auto prepare = [&] {
                         (void)workspace::dflash2_branch(layout, config, *draft, width, batch);
@@ -1120,18 +1242,17 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                            mask_columns);
                     matrix(layout, DType::FP32, dimension(draft->dflash2->selector_top_k),
                            mask_columns);
-                    const auto& head = plan.proposal_head == ProposalHead::Optimized
-                                           ? parameters.proposal->head
-                                           : parameters.draft->output_head;
-                    scratch(layout, ops::linear_topk_workspace_capacity_bytes(
-                                        head.weight.qtype, head.weight.n, head.weight.k,
-                                        mask_columns, mask_columns));
-                    // RV-41: the screened full head serves rounds of up to two calls of at most 16 columns (ZK-07),
-                    // one call at a time.
-                    if (plan.proposal_head == ProposalHead::Full && parameters.draft_head_screen &&
-                        screened_proposal_columns(mask_columns)) {
-                        scratch(layout, ops::screened_head_topk_workspace_bytes(
-                                            std::min(mask_columns, ops::kScreenedHeadMaxColumns)));
+                    // The candidates: the screened full head's (RV-41, every round) or linear_topk's over the head
+                    // the plan proposes from.
+                    if (plan.proposal_head == ProposalHead::Full && parameters.draft_head_screen) {
+                        scratch(layout, ops::screened_head_topk_workspace_bytes(mask_columns));
+                    } else {
+                        const auto& head = plan.proposal_head == ProposalHead::Optimized
+                                               ? parameters.proposal->head
+                                               : parameters.draft->output_head;
+                        scratch(layout, ops::linear_topk_workspace_capacity_bytes(
+                                            head.weight.qtype, head.weight.n, head.weight.k,
+                                            mask_columns, mask_columns));
                     }
                     matrix(layout, DType::BF16, dimension(draft->dflash2->selector_rank),
                            mask_columns);
@@ -1232,7 +1353,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 target_body(target, aggregate, aggregate, qwen3_5::TextPhase::Verify,
                             GdnWorkspacePath::ReplayRecord, batch, verify, verify, verify_envelope);
                 std::size_t accept =
-                    draft->dflash2.has_value()
+                    draft->dflash2.has_value() || draft->dspine.has_value()
                         ? ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
                               dimension(parameters.model.resources().public_token_count), {false},
                               drafts, drafts, batch, batch)
@@ -1369,6 +1490,24 @@ void validate_target_options(const execution::Parameters& parameters,
         break;
     case SpeculativeBackend::DSpark:
         throw std::invalid_argument("--spec dspark drafts for Inkling 2 artifacts only");
+    case SpeculativeBackend::DSpine: {
+        if (!parameters.draft || !parameters.draft->dspine || !parameters.model.config().draft->dspine) {
+            throw std::invalid_argument("--spec dspine: the DSpine drafter is not loaded");
+        }
+        // A round drafts at most the trained block less its anchor.
+        const std::uint32_t most = std::min(15U, parameters.model.config().draft->dspine->block_size - 1U);
+        if (options.speculative.draft_tokens == 0 || options.speculative.draft_tokens > most) {
+            throw std::invalid_argument("DSpine draft window must be in [1," + std::to_string(most) + "]");
+        }
+        if (options.speculative.draft_tree_auto || tree_table_enabled(options.speculative.draft_tree_nodes)) {
+            throw std::invalid_argument("--spec dspine verifies chains: it takes no tree verification");
+        }
+        // Its head write reads the full head (its own final hidden state's top 16): it has no proposal head to take.
+        if (options.speculative.proposal_head != ProposalHead::Full) {
+            throw std::invalid_argument("--spec dspine drafts from the full head: it takes no --lm-head-draft");
+        }
+        break;
+    }
     }
     const bool tree_table = tree_table_enabled(options.speculative.draft_tree_nodes);
     if (tree_table || options.speculative.draft_tree_auto) {
@@ -1397,14 +1536,21 @@ void validate_target_options(const execution::Parameters& parameters,
             throw std::invalid_argument("tree verification requires single FP8, NVFP4 or Q8 "
                                         "GDN input projections");
         }
+        // Fixed speculation verifies the chain at a fixed width every round and plans no tree family (below), so
+        // a fixed table would never run: refused, as n-gram trees are (automatic widths fall back to chains).
+        if (tree_table && execution_schedule(parameters, options).fixed_speculation) {
+            throw std::invalid_argument("--draft-tree-nodes needs adaptive speculation: the reproducible route, and a "
+                                        "configuration without adaptive-speculation, verify chains at a fixed width");
+        }
     }
     if (options.speculative.ngram_draft_tokens != 0 &&
         ((options.speculative.backend != SpeculativeBackend::DFlash2 &&
           options.speculative.backend != SpeculativeBackend::DFlash &&
+          options.speculative.backend != SpeculativeBackend::DSpine &&
           options.speculative.backend != SpeculativeBackend::Mtp) ||
          options.speculative.ngram_draft_tokens > 63 || options.speculative.ngram_min_match < 4 ||
          options.speculative.ngram_min_match > 64)) {
-        throw std::invalid_argument("ngram requires MTP/DFlash/DFlash2, K1..63 and match 4..64");
+        throw std::invalid_argument("ngram requires MTP/DFlash/DFlash2/DSpine, K1..63 and match 4..64");
     }
     if (options.speculative.ngram_batch_draft_tokens > options.speculative.ngram_draft_tokens) {
         throw std::invalid_argument("the batched ngram window must lie within the ngram window");
@@ -1458,6 +1604,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->max_concurrency      = inputs.max_concurrency;
     impl->prefill_chunk        = inputs.prefill_chunk;
     impl->idle_prefill_width   = inputs.idle_prefill_width;
+    impl->prefill_groups       = inputs.prefill_groups;
     impl->execution_schedule   = inputs.execution_schedule;
     impl->draft_window         = inputs.draft_window;
     impl->neural_draft_window  = inputs.neural_draft_window;
@@ -1757,6 +1904,13 @@ std::uint32_t resolve_auto_draft_length_impl(const execution::Parameters& parame
         options.speculative.draft_tokens == 0) {
         options.speculative.draft_tokens = dflash_auto_ceiling(
             select_fast_paths(parameters.model, options).configuration, options.speculative.backend);
+        // A DSpine drafter drafts at most its trained block less the anchor (validate's DSpine window): a drafter of a
+        // block below 16 takes that as its ceiling instead of being refused a window nobody asked for.
+        if (options.speculative.backend == SpeculativeBackend::DSpine && parameters.model.config().draft &&
+            parameters.model.config().draft->dspine) {
+            options.speculative.draft_tokens =
+                std::min(options.speculative.draft_tokens, parameters.model.config().draft->dspine->block_size - 1U);
+        }
     }
     const ExecutionSchedule schedule = execution_schedule(parameters, options);
     if (!options.speculative.draft_tokens_auto || schedule.adaptive_mtp || schedule.adaptive_dflash) {
@@ -1919,6 +2073,8 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         // attention's launches depend on the round's shape, not on its key bound.
         .use_cuda_graph       = options.use_cuda_graph,
         .causal_scoring       = options.purpose == EnginePurpose::CausalScoring,
+        .prefill_groups       = options.purpose == EnginePurpose::Generation && options.max_concurrency > 1 &&
+                                select_fast_paths(parameters.model, options).selected(FastPath::PrefillGroups),
         .device               = options.device,
         .vram_past_budget     = options.vram_past_budget,
         .multiprocessor_count = device.multiprocessor_count(),

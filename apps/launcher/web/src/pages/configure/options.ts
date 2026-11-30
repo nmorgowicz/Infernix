@@ -36,6 +36,13 @@ export const KV_OPTIONS = [
   { value: "bf16p", label: "BF16 packed (exact, 23 % smaller)" },
 ];
 
+// Inkling 2's sliding windows (--kv-window-dtype; unset: auto).
+export const WINDOW_KV_OPTIONS = [
+  { value: "bf16", label: "BF16" },
+  { value: "bf16p", label: "BF16 packed (exact, 19 % smaller)" },
+  { value: "int8", label: "INT8 (48 % smaller)" },
+];
+
 export interface FormSection {
   /** Names the section's remembered open state. */
   id: string;
@@ -64,6 +71,14 @@ const CONTEXT: FormSection = {
       help: "Storage of the attention KV cache. INT8 holds twice BF16's context at the measured quality; vq2 and k4v2 hold three to four times INT8's. BF16 packed keeps BF16's exact values in 23 % less memory (a request whose KV row cannot be packed fails).",
       options: KV_OPTIONS,
       unsetLabel: "BF16 (default)",
+    },
+    {
+      kind: "select",
+      flag: "--kv-window-dtype",
+      label: "Sliding-window KV format",
+      help: "Inkling 2: storage of the 40 sliding visits' windows (their last 1,088 positions, 170 MiB a lane as BF16). Automatic follows the KV cache format: BF16 under BF16, BF16 packed under BF16 packed, INT8 under every other. BF16 packed keeps BF16's output in 138 MiB (on BF16 packed KV it decoded 0.6-1.8 % slower than BF16 windows); INT8 takes 88 MiB and changes the output slightly.",
+      options: WINDOW_KV_OPTIONS,
+      unsetLabel: "Automatic (default)",
     },
     {
       kind: "select",
@@ -162,7 +177,7 @@ const CONTEXT: FormSection = {
       kind: "auto",
       flag: "--prefill-chunk",
       label: "Prefill chunk",
-      help: "Tokens per prefill step; numeric limits use the model's policy. Where offered, Gemma 4 auto chooses the largest 2048/1024/512/256/128 chunk fitting the complete requested context and headroom without shrinking context.",
+      help: "Tokens per prefill step; numeric limits use the model's policy (default 16384 with offloaded experts, 4096 on Inkling 2, 1024 otherwise); rounded down to whole attention waves with INT8 and other quantized KV. Where offered, Gemma 4 auto chooses the largest 2048/1024/512/256/128 chunk fitting the complete requested context and headroom without shrinking context.",
       placeholder: "model default",
       more: true,
     },
@@ -260,7 +275,7 @@ const PREFIX_CACHE: FormSection = {
       kind: "number",
       flag: "--cache-next-turn-ms",
       label: "Next-turn prefill (ms)",
-      help: "After a reply, once idle this long, prefill the conversation's next turn as its next request will render it; any request that arrives takes over at once. Default 150, 0 turns it off; on Qwen3.8-Flash-Next the default is 0, and it is refused with the reproducible and lossless routes.",
+      help: "After a reply, once idle this long, prefill the conversation's next turn as its next request will render it; any request that arrives takes over at once. Default 150, 0 turns it off; on Inkling 2 the default is 1000 (0 with the lossless route); on Qwen3.8-Flash-Next it is 0, and it is refused with the reproducible and lossless routes.",
       placeholder: "model default",
       min: 0,
     },
@@ -395,6 +410,18 @@ const EXPERTS: FormSection = {
       label: "Expert RAM locked for the GPU (MiB)",
       help: "At most this much of the experts' RAM is page-locked for the GPU; the rest stays in RAM and the CPU serves it (auto: what Windows allows, the GPU's shared memory).",
       placeholder: "auto (default)",
+      more: true,
+    },
+    {
+      kind: "select",
+      flag: "--cpu-rates",
+      label: "CPU expert rates",
+      help: "Qwen3.8-Flash-Next: where the CPU expert team's rates come from at startup. Saved takes the rates stored beside the expert state with no readings (a first start, or a deleted file, still measures and stores them); Measure reads them at every start, each reading waiting up to 20 s for a quiet CPU. The rates decide which experts the CPU serves, never the output.",
+      options: [
+        { value: "saved", label: "Saved" },
+        { value: "measure", label: "Measure at every start" },
+      ],
+      unsetLabel: "Saved (default)",
       more: true,
     },
     {
@@ -573,6 +600,14 @@ const THINKING: FormSection = {
       min: 1,
     },
     {
+      kind: "number",
+      flag: "--max-thinking-budget",
+      label: "Most thinking per request",
+      help: "No request thinks past this many tokens, whatever budget it sends (Claude Code sends 31,999), the default or none. Unset: a request's own budget stands as sent.",
+      placeholder: "no ceiling",
+      min: 1,
+    },
+    {
       kind: "select",
       flag: "--reasoning-loop",
       label: "Reasoning-loop guard",
@@ -679,6 +714,28 @@ const CLIENTS: FormSection = {
       help: "Requests allowed to wait for a lane.",
       placeholder: "16 (default)",
       min: 0,
+    },
+    {
+      kind: "number",
+      flag: "--decision-lanes",
+      label: "Decision lanes",
+      help: "Lanes beside the concurrency that only /v1/decide questions take, so a question does not wait for a generating request to finish. Each costs GPU memory like any lane, taken from the KV pool; concurrency plus decision lanes is at most 8.",
+      placeholder: "0 (default)",
+      min: 0,
+      max: 7,
+      more: true,
+    },
+    {
+      kind: "select",
+      flag: "--prefill-groups",
+      label: "Prefill groups",
+      help: "on: prompts that arrive together prefill their last parts in one call where the model allows it, so they all finish sooner and the last one starts answering earlier, while the first ones start a little later than alone; off: one prompt per call.",
+      options: [
+        { value: "on", label: "on" },
+        { value: "off", label: "off" },
+      ],
+      unsetLabel: "on (default)",
+      more: true,
     },
     {
       kind: "select",

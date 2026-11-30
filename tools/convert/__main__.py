@@ -16,7 +16,7 @@ from .graft import Graft
 from .official_recipes import RECIPES
 from .pipeline import DEFAULT_MAX_BUFFERED_BYTES, convert
 from .proposal import DEFAULT_RANKING, add_official_proposal, add_token_rank
-from . import inkling2_loop, qwen4_exp
+from . import dspine, inkling2_loop, qwen4_exp
 from .screen import add_screen_heads
 from .gemma4 import build_model as build_gemma4
 from .qwen3_5 import build_model
@@ -133,8 +133,8 @@ def main(argv=None):
     parser.add_argument(
         "--components",
         default="text",
-        help="comma-separated text,vision,mtp,dflash,dflash2; dflash2 alone writes a Qwen4Exp "
-        "DFlash2 companion artifact (--model: the target checkpoint)",
+        help="comma-separated text,vision,mtp,dflash,dflash2; dflash2 alone writes a Qwen4Exp or Inkling 2 "
+        "DFlash2 companion artifact (--model: the target checkpoint, its config and tokenizer)",
     )
     parser.add_argument(
         "--graft",
@@ -227,15 +227,21 @@ def main(argv=None):
     with ExitStack() as stack:
         base = stack.enter_context(SafetensorsSource(args.model))
         if inkling2_loop.is_inkling2_loop(base.config):
-            # Inkling2Loop converts from its own checkpoint only: no GGUF, graft, n-gram or companion options.
+            # Inkling2Loop converts from its own checkpoint only (or writes a DFlash2 companion): no GGUF, graft or
+            # n-gram options.
             if graft_paths or args.gguf or args.mmproj or args.screen_heads or args.ngram_out or args.ngram_reuse:
                 raise ValueError("Inkling2Loop takes no --graft, --gguf, --mmproj, --screen-heads or n-gram options")
             if "dspark" in components and "dspark" not in paths:
                 paths["dspark"] = Path(base.root) / "mtp.safetensors"
         sources = SourceInputs(base, paths, stack)
+        if dspine.is_dspine(base.config):
+            # A DSpine drafter converts from its own checkpoint to a standalone artifact: --components dspine only.
+            if components != ("dspine",) or graft_paths or args.gguf or args.mmproj or args.proposal or \
+                    args.screen_heads or args.ngram_out or args.ngram_reuse or overrides:
+                raise ValueError("a DSpineDraftModel checkpoint converts with --components dspine and no other options")
         inkling = inkling2_loop.is_inkling2_loop(base.config)
         qwen4 = qwen4_exp.is_qwen4_exp(base.config)
-        companion = "text" not in components
+        companion = "text" not in components and components != ("dspine",)
         if graft_paths and (qwen4 or companion or args.gguf):
             raise ValueError("--graft copies a drafter into a Qwen3.5 artifact converted from its checkpoint")
         if set(graft_paths) & (set(components) | set(paths)):
@@ -246,7 +252,7 @@ def main(argv=None):
         ]
         if companion and (
             components != ("dflash2",)
-            or not qwen4
+            or not (qwen4 or inkling)
             or args.gguf
             or args.mmproj
             or args.proposal
@@ -256,8 +262,8 @@ def main(argv=None):
             or overrides
         ):
             raise ValueError(
-                "without text, --components dflash2 writes a Qwen4Exp DFlash2 companion: --model is "
-                "the target checkpoint and --source dflash2=PATH the drafter; no GGUF, proposal, "
+                "without text, --components dflash2 writes a Qwen4Exp or Inkling 2 DFlash2 companion: --model "
+                "is the target checkpoint and --source dflash2=PATH the drafter; no GGUF, proposal, "
                 "n-gram or resource options apply"
             )
         gguf_store = None
@@ -273,7 +279,13 @@ def main(argv=None):
 
             mmproj = stack.enter_context(GGUFSource(args.mmproj))
         ngram_out = None
-        if inkling:
+        if components == ("dspine",):
+            if not dspine.is_dspine(base.config):
+                raise ValueError("--components dspine converts a DSpineDraftModel checkpoint (--model)")
+            model = dspine.build_model(base)
+        elif inkling and companion:
+            model = inkling2_loop.build_dflash2_companion(base, sources["dflash2"])
+        elif inkling:
             model = inkling2_loop.build_model(
                 base,
                 components=components,

@@ -107,6 +107,10 @@ infernix_add_test(infernix_qwen3_5_prefix_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_prefix_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime)
 
+infernix_add_test(infernix_qwen3_5_prefill_group_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_prefill_group_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+
 infernix_add_test(infernix_qwen3_5_preemption_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_preemption_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime infernix::json)
@@ -171,6 +175,8 @@ set_tests_properties(infernix_qwen3_5_ablate_real_test infernix_qwen3_5_ablate_m
 infernix_add_test(infernix_qwen3_5_score_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_score_real.cpp"
   LIBRARIES infernix_engine)
+# The same checks on the offloaded artifact (the 122B-A10B): its scoring keeps the 16,384-token default chunk.
+add_test(NAME infernix_qwen3_5_score_offloaded_real_test COMMAND infernix_qwen3_5_score_real_test offloaded)
 
 infernix_add_test(infernix_qwen3_5_lossless_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_lossless_real.cpp"
@@ -190,6 +196,10 @@ add_test(NAME infernix_qwen3_5_speculation_invariance_real_test
   COMMAND infernix_qwen3_5_speculation_invariance_real_test mtp mtp-cut mtp-sampled dflash2 dflash2-ngram
   dflash2-ngram15 dflash2-ngram16 dflash2-ngram63)
 set_tests_properties(infernix_qwen3_5_speculation_invariance_real_test PROPERTIES SKIP_RETURN_CODE 77)
+# The same against a DSpine drafter artifact (INFERNIX_TEST_DSPINE_DRAFTER, for the 27B; skipped without it).
+add_test(NAME infernix_qwen3_5_speculation_invariance_dspine_real_test
+  COMMAND infernix_qwen3_5_speculation_invariance_real_test dspine dspine-ngram)
+set_tests_properties(infernix_qwen3_5_speculation_invariance_dspine_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
 infernix_add_test(infernix_qwen3_5_readout_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_readout_real.cpp"
@@ -306,6 +316,14 @@ infernix_add_test(infernix_qwen3_5_tokenizer_golden_real_test
   NEEDS_SOURCE_DIR)
 set_tests_properties(infernix_qwen3_5_tokenizer_golden_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# Video messages against the reference processor's whole prompt ids (candidates VK-03): skips without
+# INFERNIX_TEST_VIDEO_RESOURCES_DIR (generate_video_golden.py writes the directory from an artifact); CPU only.
+infernix_add_test(infernix_qwen3_5_video_golden_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_video_golden_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime infernix::json
+  NEEDS_SOURCE_DIR)
+set_tests_properties(infernix_qwen3_5_video_golden_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # A reply sent back as history against its generated ids (candidates ZH-03): empty reasoning keeps 198 198,
 # through the real Frontend on the same INFERNIX_TEST_TOKENIZER_DIR; CPU only.
 infernix_add_test(infernix_qwen3_5_echoed_empty_reasoning_test
@@ -339,10 +357,12 @@ set(infernix_qwen3_5_real_tests
   infernix_qwen3_5_native_transactions_test
   infernix_qwen3_5_prefix_real_test
   infernix_qwen3_5_agent_continuation_real_test
+  infernix_qwen3_5_prefill_group_real_test
   infernix_qwen3_5_preemption_real_test
   infernix_qwen3_5_grammar_real_test
   infernix_qwen3_5_tools_real_test
   infernix_qwen3_5_score_real_test
+  infernix_qwen3_5_score_offloaded_real_test
   infernix_qwen3_5_vision_workspace_test
   infernix_qwen3_5_dflash2_real_test
   infernix_qwen3_5_dflash_prefill_real_test

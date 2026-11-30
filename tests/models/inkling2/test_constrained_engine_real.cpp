@@ -7,6 +7,9 @@
 // 3. Beside unconstrained requests (C = 4, graphs): each constrained request gives its solo tokens, and each
 //    unconstrained one its own.
 // 4. --lm-head-draft (the drafter's shortlist) beside DSpark gives the reference's tokens.
+// 4b. DSpark rounds of several rows (graphs, C = 4, auto, auto with a skewed deal and 7 drafts): constrained requests
+//    drafting beside an unconstrained one, each row's verify columns under its own masks, give their solo tokens; under
+//    the skewed deal rows verified none and all of their drafts.
 // 5. Token constraints (TokenConstraint, /v1/decide's generated primitives) on a prompt that opens the answer: every
 //    token in its step's set, forced steps exact, one draw a step; step 0's restricted probabilities, mass, observed
 //    log-probabilities and captured logits against an unconstrained readout of the same position; graphs, C = 4
@@ -20,6 +23,8 @@
 //   INFERNIX_INKLING2_ARTIFACT  an artifact converted with the inkling2_mini recipe (its DSpark drafter included)
 
 #include "infernix/engine.h"
+#include "models/inkling2/drafter_choice.h"
+#include "models/inkling2/program/test_taps.h"
 
 #include <nlohmann/json.hpp>
 
@@ -62,7 +67,7 @@ infernix::EngineOptions engine_options(const std::filesystem::path& artifact, bo
     options.context_cache.host_capacity_bytes = std::size_t{2} << 30U;
     options.use_cuda_graph       = graphs;
     if (dspark) {
-        options.speculative.backend           = infernix::SpeculativeBackend::DSpark;
+        infernix::test::inkling2::use_drafter(options.speculative);
         options.speculative.draft_tokens_auto = automatic;
         options.speculative.draft_tokens      = 7;
     }
@@ -357,6 +362,46 @@ int main() {
                 require_same(label + ": " + all[i].name, reference[i], result.generated_token_ids);
             }
         }
+        for (const int mode : {0, 1, 2}) {
+            // Rounds of several rows draft together (graphs, C = 4): three constrained requests beside an unconstrained
+            // one, then the rest beside the other; each row's verify columns sample under its own masks. Auto, auto
+            // with the skewed deal (testing::set_skewed_dealing: rows, constrained ones too, verify none and all of
+            // their drafts; it must have dealt both) and 7 drafts.
+            const bool automatic = mode != 2;
+            const bool skewed    = mode == 1;
+            infernix::models::inkling2::testing::set_skewed_dealing(skewed);
+            const infernix::models::inkling2::testing::Dealing dealt = infernix::models::inkling2::testing::dealing();
+            infernix::Engine engine(engine_options(artifact, true, 4, true, automatic));
+            const std::string label =
+                skewed ? "dspark rows (auto, skewed deal)" : automatic ? "dspark rows (auto)" : "dspark rows (7 drafts)";
+            std::vector<infernix::GenerationHandle> handles;
+            handles.push_back(engine.submit(engine.prepare(chat(kTexts[0])), unconstrained(0)));
+            for (std::size_t i = 0; i < 3; ++i) { handles.push_back(engine.submit(engine.prepare(all[i].prompt), all[i].options)); }
+            require_same(label + ", C = 4: unconstrained 0", plain[0], handles[0].wait().generated_token_ids);
+            for (std::size_t i = 0; i < 3; ++i) {
+                const auto result = handles[i + 1].wait();
+                report(label + ", C = 4: " + all[i].name, result);
+                require_same(label + ", C = 4: " + all[i].name, reference[i], result.generated_token_ids);
+            }
+            handles.clear();
+            for (std::size_t i = 3; i < all.size(); ++i) { handles.push_back(engine.submit(engine.prepare(all[i].prompt), all[i].options)); }
+            handles.push_back(engine.submit(engine.prepare(chat(kTexts[1])), unconstrained(1)));
+            for (std::size_t i = 3; i < all.size(); ++i) {
+                const auto result = handles[i - 3].wait();
+                report(label + ", C = 4: " + all[i].name, result);
+                require_same(label + ", C = 4: " + all[i].name, reference[i], result.generated_token_ids);
+            }
+            require_same(label + ", C = 4: unconstrained 1", plain[1], handles.back().wait().generated_token_ids);
+            const infernix::models::inkling2::testing::Dealing after = infernix::models::inkling2::testing::dealing();
+            std::cout << label << ": " << after.unequal_rounds - dealt.unequal_rounds << " rounds of unequal widths, "
+                      << after.empty_rows - dealt.empty_rows << " rows verified none of their drafts, "
+                      << after.full_rows - dealt.full_rows << " all of them\n";
+            if (skewed) {
+                require(after.empty_rows > dealt.empty_rows && after.full_rows > dealt.full_rows,
+                        label + ": no row verified none or all of its drafts");
+            }
+            infernix::models::inkling2::testing::set_skewed_dealing(false);
+        }
         {
             // --lm-head-draft shortlists the drafter's proposals only: the masks read the target's whole head.
             infernix::EngineOptions options             = engine_options(artifact, true, 1, true, true);
@@ -411,6 +456,49 @@ int main() {
                     same_draws("token constraint C = 4: " + std::to_string(i), token_reference[i], handles[i + 1].wait());
                 }
                 require_same("token constraint C = 4: " + all[0].name, reference[0], handles.back().wait().generated_token_ids);
+            }
+        }
+        // Full-vocabulary sampling (top_k 0, candidates JM-40): the eager Engine's tokens are the reference; graphs at
+        // C = 4 beside top-k 20 requests, and DSpark (auto, graphs; each verify column draws as plain decoding), give
+        // them, and the top-k 20 requests keep theirs.
+        {
+            const auto whole = [](std::size_t i) {
+                infernix::RequestOptions options        = unconstrained(i);
+                options.execution.sampling.top_k        = 0;
+                return options;
+            };
+            std::vector<Tokens> full;
+            {
+                infernix::Engine engine(engine_options(artifact, false, 1));
+                for (std::size_t i = 0; i < kTexts.size(); ++i) {
+                    full.push_back(engine.generate(engine.prepare(chat(kTexts[i])), whole(i)).generated_token_ids);
+                }
+            }
+            std::size_t same = 0;
+            while (same < full[0].size() && same < plain[0].size() && full[0][same] == plain[0][same]) { ++same; }
+            std::cout << "full vocabulary against top-k 20 (same seed): the first " << same << " of " << full[0].size()
+                      << " tokens agree\n";
+            {
+                infernix::Engine engine(engine_options(artifact, true, 4));
+                std::vector<infernix::GenerationHandle> handles;
+                for (std::size_t i = 0; i < kTexts.size(); ++i) {
+                    handles.push_back(engine.submit(engine.prepare(chat(kTexts[i])), whole(i)));
+                    handles.push_back(engine.submit(engine.prepare(chat(kTexts[i])), unconstrained(i)));
+                }
+                for (std::size_t i = 0; i < kTexts.size(); ++i) {
+                    require_same("full vocabulary, graphs C = 4: " + std::to_string(i), full[i],
+                                 handles[2 * i].wait().generated_token_ids);
+                    require_same("top-k 20 beside full vocabulary, C = 4: " + std::to_string(i), plain[i],
+                                 handles[2 * i + 1].wait().generated_token_ids);
+                }
+            }
+            {
+                infernix::Engine engine(engine_options(artifact, true, 1, true, true));
+                for (std::size_t i = 0; i < kTexts.size(); ++i) {
+                    const auto result = engine.generate(engine.prepare(chat(kTexts[i])), whole(i));
+                    report("full vocabulary, dspark " + std::to_string(i), result);
+                    require_same("full vocabulary, dspark: " + std::to_string(i), full[i], result.generated_token_ids);
+                }
             }
         }
     } catch (const std::exception& error) {

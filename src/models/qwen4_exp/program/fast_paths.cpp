@@ -546,6 +546,18 @@ constexpr std::array kQualified{
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, true, KvCacheStorage::Vq2}},
     Qualification{FastPath::F16AccumulatePrefill, {DenseKernels::Mxfp8, true, KvCacheStorage::Q4KeyVq2Value}},
+    // prefill-groups on NVIDIA's NVFP4-QAD Dense8 (MXFP8 dense, 4-bit experts; FP4-Local --expert-a4-activations shares
+    // the configuration), by the owner's decision (2026-11-29) ahead of a gate, where measured faster by the whole
+    // workload's time: -pg 32,128;200,128 at 2 and 4 requests, plain and DFlash2, two ABBA rounds (RTX 5090), the
+    // makespan lower in 16 of 16 cell-rounds on BF16 KV (-2.4 to -8.2 %) and on INT8 KV (-1.8 to -7.6 %). The formats
+    // below INT8's precision by the owner's rule of 2026-11-01 (the path changes no KV arithmetic).
+    Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::BFloat16}},
+    Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::Int8Group64}},
+    Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8E4M3Row256}},
+    Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::Nvfp4Group16}},
+    Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::Fp8KeyNvfp4Value}},
+    Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::Vq2}},
+    Qualification{FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, KvCacheStorage::Q4KeyVq2Value}},
 };
 
 const char* dense_name(DenseKernels dense) {
@@ -626,6 +638,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::DFlash2Pairs: return options.speculative.backend == SpeculativeBackend::DFlash2;
     case FastPath::FreeCacheResume: return options.context_cache.enabled;
     case FastPath::Preemption: return true;
+    // Prefill groups across width-routed expert jobs: several prompts at once.
+    case FastPath::PrefillGroups: return options.max_concurrency > 1;
     case FastPath::BatchedDecode:
     case FastPath::BatchedA8Decode:
     case FastPath::BatchedA4Decode:
@@ -657,7 +671,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // The wide route of NVFP4 W4A16 experts: recipe C's weight-only export (FP8-row dense) and NVIDIA
     // FP4-Local's banks at their default 16-bit activations (MXFP8 dense). GGUF and block-FP8 experts
     // also take 16-bit activations but have no such kernel.
-    // Its narrow form (decode and verification widths, GPU kernels and CPU engine) serves the same banks.
+    // Its narrow form (decode and verification widths, GPU kernels and CPU engine) serves the same banks; registered
+    // nowhere: it decoded slower than the default route (FP4-Local -10.8 % in the 2026-10-25 pass, Dense8 -9..-10 %).
     case FastPath::ExpertA4Residual:
     case FastPath::ExpertA4Residual3:
     case FastPath::ExpertA4ResidualDecode:
@@ -727,6 +742,7 @@ bool FastPathSelection::request_invariant() const noexcept {
         // between requests. ggml-bf16-prefill routes a prompt's GGUF projections by its calls' widths, whose
         // boundaries prefix-cache resumes move; f16-accumulate-prefill likewise its FP8 and MXFP8 projections,
         // and router-mma the router. screened-lm-head screens a round only when every row of it may be screened.
+        // prefill-groups gives a grouped prompt's expert jobs the other prompts' entries.
         // gdn-f16-accumulate couples nothing: without free-cache-resume a prompt's calls start on the prefill chunk
         // grid, and the chunked GDN gives the same bits for calls cut there (64-token multiples) as for one call, in
         // either arithmetic (test_gated_delta_net split_bits_case, the Flash-Next and 27B geometries).
@@ -736,7 +752,7 @@ bool FastPathSelection::request_invariant() const noexcept {
                path == FastPath::ExpertA4ResidualDecode ||
                path == FastPath::Fp8A8Pair || path == FastPath::Fp8A8PairBlock32 ||
                path == FastPath::GgmlBf16Prefill || path == FastPath::F16AccumulatePrefill ||
-               path == FastPath::RouterMma || path == FastPath::ScreenedLmHead;
+               path == FastPath::RouterMma || path == FastPath::ScreenedLmHead || path == FastPath::PrefillGroups;
     });
 }
 

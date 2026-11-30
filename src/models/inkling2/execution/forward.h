@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace infernix::models::inkling2 {
@@ -26,19 +27,29 @@ namespace infernix::models::inkling2 {
 inline constexpr std::int32_t kMaxForwardColumns = ops::w4a4_moe::kMaxColumns;
 
 // One lane's state image (design §7.2): each visit's four conv rings ([kRingPositions][width] BF16: K and V inputs
-// 1024 wide, the post-attention and post-MLP inputs 2304) and each sliding visit's window K (BF16) and V (FP16)
-// ([kKvHeads][kWindowRingPages][64][128] each). Offsets are 16-bit words from the image's start.
+// 1024 wide, the post-attention and post-MLP inputs 2304) and, with BF16 windows, each sliding visit's window K (BF16)
+// and V (FP16) ([kKvHeads][kWindowRingPages][64][128] each). Offsets are 16-bit words from the image's start. Quantized
+// windows (design §7.6) live outside the image instead (StateView::window_codes).
 struct VisitState {
     std::int64_t key_ring = 0, value_ring = 0, attention_ring = 0, mlp_ring = 0;
-    std::int64_t window_k = -1, window_v = -1; // sliding visits
+    std::int64_t window_k = -1, window_v = -1; // sliding visits with BF16 windows
+    std::int32_t window    = -1;               // sliding visits: their window's index, in visit order
     std::int32_t full_slot = -1;               // full visits: their K/V pool, in visit order
 };
 struct StateLayout {
     std::vector<VisitState> visits;
-    std::int64_t lane_words  = 0;
-    std::int32_t full_visits = 0;
+    std::int64_t lane_words     = 0;
+    std::int32_t full_visits    = 0;
+    std::int32_t sliding_visits = 0;
 };
-[[nodiscard]] StateLayout state_layout(const TextConfig& config);
+[[nodiscard]] StateLayout state_layout(const TextConfig& config, ops::inkling2::KvCodec window_codec);
+
+// A quantized window ring's rows in one plane (one visit's K or V of one lane): kKvHeads x kWindowRingPages x 64.
+inline constexpr std::int64_t kWindowRows = std::int64_t{ops::inkling2::kKvHeads} * ops::inkling2::kWindowRingPages *
+                                            ops::inkling2::kKeyUnit;
+// A lane's quantized window bytes: the codes, and the side records, of every sliding visit's two planes.
+[[nodiscard]] std::int64_t window_code_bytes(const StateLayout& layout, ops::inkling2::KvCodec window_codec);
+[[nodiscard]] std::int64_t window_side_bytes(const StateLayout& layout, ops::inkling2::KvCodec window_codec);
 
 // The state a call runs against: the lanes' images and the full visits' paged K/V, every full visit reading the
 // lanes' block table rows (they append the same positions).
@@ -53,6 +64,12 @@ struct StateView {
     ops::inkling2::KvCodec codec = ops::inkling2::KvCodec::Bf16;
     std::vector<std::uint8_t*> side_k, side_v; // per full slot: [pool_pages][kKvHeads][64][the form's side bytes]
     std::uint32_t* unpackable = nullptr;       // bf16p: [lanes] flags of rows with no packed form
+    // The sliding windows' storage (design §7.6): BF16 words in the images, or a quantized codec's codes and side
+    // records, each [lanes][2 * sliding visits][kWindowRows][its bytes] (plane 2 w + 0 window w's K, + 1 its V).
+    ops::inkling2::KvCodec window_codec = ops::inkling2::KvCodec::Bf16;
+    std::uint8_t* window_codes          = nullptr;
+    std::uint8_t* window_side           = nullptr;
+    std::int32_t window_planes          = 0;
 };
 
 // One call: each column's token, lane and position (a lane's columns consecutive, positions ascending by 1; lane -1
@@ -68,6 +85,9 @@ struct CallPlan {
     std::vector<std::int32_t> tokens, lane, position;
     std::vector<std::int32_t> first;
     bool prompt = false;
+    // Attention's CTAs are sized for groups of at least this many columns (at most 16): a graph captured from this call
+    // then replays for any other split of its columns among its lanes, no lane wider (a DSpark round's per-row widths).
+    std::int32_t group_width = 0;
     [[nodiscard]] std::int32_t columns() const noexcept { return static_cast<std::int32_t>(tokens.size()); }
     [[nodiscard]] std::int32_t lanes() const noexcept { return static_cast<std::int32_t>(first.size()); }
 };
@@ -81,6 +101,9 @@ struct ForwardBuffers {
     // and V), with the {ring, history, width} descriptors conv_history reads.
     std::uint16_t* history = nullptr;
     std::uint16_t *staging_k = nullptr, *staging_v = nullptr;
+    // A quantized window codec's staging codes and side records ([lanes][kKvHeads][staging pages][64][bytes], K and
+    // V): the prompt call's new rows, encoded once from their own values, copied back to the state's ring after.
+    std::uint8_t *staging_codes[2] = {}, *staging_side[2] = {};
     std::int64_t* history_rings = nullptr;
     std::uint16_t *e = nullptr, *h6 = nullptr, *hp = nullptr, *h12[3] = {}, *h18[3] = {};
     float* cand = nullptr;
@@ -98,7 +121,7 @@ struct ForwardBuffers {
     // words), then W_o's and the head's over the same memory; null without a8.
     std::int32_t* x8 = nullptr;
     std::uint16_t* final_hidden = nullptr;
-    // DSpark's context features (--spec dspark): each column's partial block sums entering the drafter's target visits
+    // The drafter's context features (--spec dspark or dflash2): each column's partial block sums entering its target visits
     // (5, 23, 41) and its final-normed state, BF16 [columns][4][H]; null without the drafter.
     std::uint16_t* features = nullptr;
     float* logits = nullptr;          // [columns][V]
@@ -136,9 +159,13 @@ public:
     // `activation`: the routed experts' (--a16-activations: ExpertActivation::A16; A8 with `a8`). `a8`
     // (--a8-activations, LOSSY): the attention input and output projections (K2, W_o) and the head, whose 8-bit
     // weights it needs, take 8-bit activations (projections_mma's x8) in every call, prompt or decode; the message
-    // gates and the router keep 16-bit ones (as Basalt runs them).
+    // gates and the router keep 16-bit ones (as Basalt runs them). `window_codec`: the sliding windows' storage
+    // (StateView::window_codec; its layout()).
+    // `bf16_logits` (--logits-dtype bf16): the head's products rounded to BF16 before the softcap, as Transformers' BF16
+    // model writes its head's output (lm_head(x).float(), then the FP32 softcap); the logits stay FP32.
     Forward(const Parameters& parameters, std::int32_t max_lanes, std::int32_t capacity = kMaxForwardColumns,
-            ops::w4a4_moe::ExpertActivation activation = ops::w4a4_moe::ExpertActivation::Checkpoint, bool a8 = false);
+            ops::w4a4_moe::ExpertActivation activation = ops::w4a4_moe::ExpertActivation::Checkpoint, bool a8 = false,
+            ops::inkling2::KvCodec window_codec = ops::inkling2::KvCodec::Bf16, bool bf16_logits = false);
 
     // Uploads the call's tokens and column map (synchronous copies) and fixes the call's width.
     void prepare(const CallPlan& call);
@@ -154,7 +181,8 @@ public:
                                                   bool features = false,
                                                   ops::w4a4_moe::ExpertActivation activation =
                                                       ops::w4a4_moe::ExpertActivation::Checkpoint,
-                                                  bool a8 = false);
+                                                  bool a8 = false,
+                                                  ops::inkling2::KvCodec window_codec = ops::inkling2::KvCodec::Bf16);
     void embed(cudaStream_t stream);
     void visit(std::uint32_t visit, const StateView& state, const VisitInputs& in, cudaStream_t stream);
     void visit(std::uint32_t v, const StateView& state, cudaStream_t stream) { visit(v, state, inputs(v), stream); }
@@ -166,6 +194,10 @@ public:
     // The head again over columns [first, first + count) (at most kMaxForwardColumns) of the last finish's final
     // hidden rows, into logits rows 0..: a wide call's logits a slice at a time.
     void head(std::int32_t first, std::int32_t count, cudaStream_t stream);
+    // The head over the last finish's columns `columns` (ascending, at most kMaxForwardColumns), each column's logits
+    // in row r of buffers().logits for columns[r]: a prompt call of several lanes, each lane's last column. It moves
+    // those columns' final hidden rows to rows 0.., overwriting the rows before them.
+    void head_rows(std::span<const std::int32_t> columns, cudaStream_t stream);
     // The head's raw products W_head x (FP32, no softcap) of `count` BF16 rows x [count][H] (at most
     // kMaxForwardColumns) into out [count][V]: the DSpark drafter's base logits. With x8 (count 8-bit input rows of
     // ops::inkling2::projection_a8_column_words(H) words) a Q8 head runs on 8-bit inputs: tensor cores at the block's
@@ -191,6 +223,9 @@ public:
         b_.moe.error   = word;
         b_.guess.error = word;
     }
+    // After a call that set the error word (and once it has finished): the MoE workspaces' cross-call counters, which
+    // a CTA that gave up never counted itself in, start from zero again (ops::w4a4_moe::moe_clear_counters).
+    void clear_moe_counters(cudaStream_t stream) const;
     [[nodiscard]] const StateLayout& layout() const noexcept { return layout_; }
     [[nodiscard]] std::int32_t columns() const noexcept { return columns_; }
     [[nodiscard]] VisitInputs inputs(std::uint32_t visit) const;
@@ -233,6 +268,8 @@ private:
     std::int32_t capacity_  = 0;
     ops::w4a4_moe::ExpertActivation activation_ = ops::w4a4_moe::ExpertActivation::Checkpoint;
     bool a8_                 = false;
+    bool bf16_logits_        = false;
+    ops::inkling2::KvCodec window_codec_ = ops::inkling2::KvCodec::Bf16;
     std::int32_t max_groups_ = 0;
     std::int32_t staging_pages_ = 0;
     std::int32_t columns_   = 0;

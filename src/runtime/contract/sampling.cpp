@@ -11,7 +11,9 @@ namespace {
 // The fast sampling pipeline's candidate width: what top_k 0 means for a model that serves no wider one.
 constexpr std::int32_t kFastTopK = 20;
 
-void validate(const ResolvedSamplingParameters& sampling, std::int32_t max_top_k) {
+// max_top_k is the model's candidate ceiling (20, or 64 for a family that serves the wide sampler); full_vocabulary
+// additionally admits top_k 0 (no limit) for a family whose sampler takes the whole vocabulary.
+void validate(const ResolvedSamplingParameters& sampling, std::int32_t max_top_k, bool full_vocabulary) {
     if (!std::isfinite(sampling.temperature) || !std::isfinite(sampling.top_p) ||
         !std::isfinite(sampling.min_p) || !std::isfinite(sampling.presence_penalty) ||
         !std::isfinite(sampling.frequency_penalty) || !std::isfinite(sampling.repetition_penalty)) {
@@ -20,8 +22,9 @@ void validate(const ResolvedSamplingParameters& sampling, std::int32_t max_top_k
     if (sampling.temperature < 0.0F || sampling.temperature > kMaxSamplingTemperature) {
         throw std::invalid_argument("temperature must be in [0,10]");
     }
-    if (sampling.top_k < 1 || sampling.top_k > max_top_k) {
-        throw std::invalid_argument("resolved top_k must be in [1," + std::to_string(max_top_k) + "]");
+    if (sampling.top_k < (full_vocabulary ? 0 : 1) || sampling.top_k > max_top_k) {
+        throw std::invalid_argument(std::string("resolved top_k must be in [") +
+                                    (full_vocabulary ? "0," : "1,") + std::to_string(max_top_k) + "]");
     }
     if (sampling.top_p < 0.0F || sampling.top_p > 1.0F) {
         throw std::invalid_argument("top_p must be in [0,1]");
@@ -69,16 +72,21 @@ ResolvedSamplingParameters resolve_sampling(const ModelSamplingDefaults& default
             "repetition_penalty is not supported by this model's sampling pipeline");
     }
     // Zero keeps its public meaning (use the model's default candidate width), as does -1, the
-    // "disabled" value of vLLM and SillyTavern's text-completion slider. Then runtimes see
+    // "disabled" value of vLLM and SillyTavern's text-completion slider, except on a family whose sampler takes the
+    // whole vocabulary (ModelSamplingDefaults::full_vocabulary): there 0 means no limit and stays 0. Then runtimes see
     // only concrete values: the 20-wide pipeline's cap, or for a model with a wider ceiling the
     // preset's top_k (64 for Gemma 4) when it carries one. A top_k above the model's ceiling is
     // clamped to it: front ends send sliders that reach 100 and beyond, and the ceiling is the
     // sampler's candidate width, which no request can widen.
     if (resolved.top_k == 0 || resolved.top_k == -1) {
-        resolved.top_k = defaults.max_top_k > kFastTopK && preset.top_k > 0 ? preset.top_k : kFastTopK;
+        if (defaults.full_vocabulary) {
+            resolved.top_k = 0;
+        } else {
+            resolved.top_k = defaults.max_top_k > kFastTopK && preset.top_k > 0 ? preset.top_k : kFastTopK;
+        }
     }
-    resolved.top_k = std::min(resolved.top_k, defaults.max_top_k);
-    validate(resolved, defaults.max_top_k);
+    if (resolved.top_k > 0) { resolved.top_k = std::min(resolved.top_k, defaults.max_top_k); }
+    validate(resolved, defaults.max_top_k, defaults.full_vocabulary);
     return resolved;
 }
 

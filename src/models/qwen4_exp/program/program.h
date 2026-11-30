@@ -91,6 +91,7 @@ struct HybridPrefixCacheStats {
     std::uint64_t blocks_duplicate        = 0;
     std::uint64_t taps_created            = 0;
     std::uint64_t taps_skipped            = 0;
+    std::uint64_t taps_retried            = 0; // taps refused for room, then taken at a later call boundary
     std::uint64_t endpoints_created       = 0;
     std::uint64_t host_image_writes       = 0;
     std::uint64_t host_block_writes       = 0;
@@ -253,6 +254,16 @@ struct PrefillProgress {
     std::optional<PromptReadout> readout;
 };
 
+// Several lanes' prefill units in one prompt call (Program::advance_prefill_group): each lane's progress in the call's
+// order, none with a pending batch of its own; the lanes that completed their prompt sample together, `pending`'s rows
+// those lanes in the call's order (`completed`: their indices in it).
+struct PrefillGroupProgress {
+    std::vector<PrefillProgress> lanes;
+    std::optional<PendingBatch> pending;
+    std::vector<std::uint32_t> completed;
+    runtime::ExecutionTiming timing;
+};
+
 struct CommitRowResult {
     runtime::CommitDisposition disposition = runtime::CommitDisposition::Active;
     GenerationTimings timings;
@@ -377,6 +388,8 @@ struct ProgramOptions {
     // Without a usable saved state, seed the frames from the calibrated expert order (false: --expert-state
     // off, an empty cache).
     bool expert_seed = true;
+    // EngineOptions::cpu_rates_saved: a saved quiet settle of the CPU team's rates stands without readings.
+    bool cpu_rates_saved = true;
     // The SSD tier reads each record's tail from this expert stripe (EngineOptions::expert_stripe_path).
     std::filesystem::path expert_stripe;
     // Device memory left free for the display and other programs once the fixed allocations and
@@ -454,14 +467,19 @@ struct ProgramOptions {
     //   more rows do;
     // - free_cache_resume (free-cache-resume): prefill calls, taps and resumes at any position, sibling
     //   coalescing, and endpoints and blocks holding decode-computed state; without it every call
-    //   boundary, tap and resume is a multiple of 16 tokens (the GDN prefill's sub-chunk) and only
-    //   prompt blocks and taps are published;
+    //   boundary and tap is a multiple of 16 tokens (the GDN prefill's sub-chunk), a request resumes
+    //   only on the prefill-chunk grid (resume_grid: the chunk, at least 16) and only prompt blocks and
+    //   taps are published;
     // - preemption (preemption): KV pages grow per unit and a short pool pauses residents (replay
     //   recomputes generated tokens as prefill); without it a request holds its whole extent from
     //   admission.
     bool pair_speculation  = false;
     bool free_cache_resume = false;
     bool preemption        = false;
+    // prefill-groups (FastPath::PrefillGroups): prompts admitted together prefill their last units in one call also
+    // where its routed-expert jobs take their kernels by their entry counts (Program::prefill_joins); without it only
+    // where none does, and each prompt keeps its own calls' bits.
+    bool prefill_groups = false;
     // sampled-mtp-drafts (FastPath::SampledMtpDrafts): a sampled row's MTP drafts are drawn from the
     // draft head's top tokens under its sampler and verified by sparse rejection sampling, and its
     // one-row rounds verify every draft (no cumulative cut). Greedy rows are unchanged.
@@ -701,6 +719,21 @@ public:
     // `masks` (null when no row is constrained) supplies the rows' grammar masks for this call.
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed_timing = nullptr,
                                                   runtime::TokenMaskProvider* masks = nullptr);
+    // The Engine's prefill companions (engine-architecture "Prefill groups"): whether `companion`'s next prefill unit
+    // may join the prompt call of `units` (the lanes already in it, the first the primary, each prefilling). Every
+    // lane's unit must complete its prompt as advance_prefill would run it alone: its last call, or its pair call (the
+    // generation opener's tap captured in place). The call stays within the static arena's columns and below a
+    // streamed call's width. Where no routed expert job of the call takes its kernel by the call's width
+    // (Forward::routes_by_width), each lane keeps its own calls' bits, on every route; elsewhere a group forms only with
+    // the prefill-groups fast path (ProgramOptions::prefill_groups), which couples the grouped prompts. Never with MTP,
+    // causal scoring, vision, a Replay or a layer walk in progress.
+    [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const;
+    // Each sequence's next prefill unit (as advance_prefill would run it alone) in one prompt call, `sequences[0]` the
+    // primary and the rest admitted by prefill_joins: per layer each unit's mixers on their own columns, one MoE over
+    // all of them (Forward::run_joint). Every lane completes and samples; `masks` rows are `sequences` positions.
+    [[nodiscard]] PrefillGroupProgress advance_prefill_group(std::span<const SequenceHandle> sequences,
+                                                             runtime::ExecutionTiming* failed_timing = nullptr,
+                                                             runtime::TokenMaskProvider* masks       = nullptr);
     [[nodiscard]] PendingBatch decode(std::span<const SequenceHandle> sequences,
                                       std::span<const runtime::RoundBudget> budgets,
                                       runtime::ExecutionTiming* failed_timing = nullptr,

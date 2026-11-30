@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace infernix::models::inkling2 {
 namespace {
@@ -17,14 +19,11 @@ constexpr std::int32_t kKv     = ik::kDSparkKvHeads * ik::kDSparkHeadDim; // 102
 constexpr std::int32_t kI      = ik::kDSparkIntermediate;
 constexpr std::int32_t kB      = ik::kDSparkBlock;
 constexpr std::int32_t kFRing  = 16; // the Markov context ring's rows a lane (> a verify call's columns)
-constexpr std::int32_t kSplitKeys = 128;
 
 std::size_t align(std::size_t v) { return (v + 255) / 256 * 256; }
 
-std::int32_t full_splits(std::uint32_t max_context) {
-    return static_cast<std::int32_t>((static_cast<std::uint64_t>(max_context) + kB + kSplitKeys - 1) / kSplitKeys);
-}
-constexpr std::int32_t kSlidingSplits = (ik::kDSparkWindow + kB + kSplitKeys - 1) / kSplitKeys; // 9
+std::int32_t full_splits(std::uint32_t max_context) { return ik::dspark_attention_splits(false, max_context); }
+const std::int32_t kSlidingSplits = ik::dspark_attention_splits(true, 0); // 9
 
 // The drafter's device buffers in order, each through add(pointer, bytes).
 struct Layout {
@@ -40,6 +39,23 @@ struct Layout {
     float* inv_freq       = nullptr;
     std::int32_t* head_x8 = nullptr; // the block's final rows as 8-bit head inputs (Forward::project_head)
 };
+
+// A row's draft workspace: each buffer and its bytes (a slice a row, in this order).
+std::vector<std::pair<void**, std::size_t>> workspace_items(Layout& b, std::uint32_t max_context, std::uint32_t vocab) {
+    const auto item = [](auto*& pointer, std::size_t bytes) {
+        return std::pair<void**, std::size_t>{reinterpret_cast<void**>(&pointer), bytes};
+    };
+    return {item(b.block_in, kB * kH * 2),    item(b.residual, kB * kH * 2),   item(b.normed, kB * kH * 2),
+            item(b.q, kB * kQ * 2),           item(b.k, kB * kKv * 2),         item(b.v, kB * kKv * 2),
+            item(b.qr, kB * kQ * 2),          item(b.attention, kB * kQ * 2),  item(b.a, kB * kH * 2),
+            item(b.y, kB * kH * 2),           item(b.gate, kB * kI * 2),       item(b.up, kB * kI * 2),
+            item(b.h, kB * kI * 2),           item(b.final_rows, kB * kH * 2),
+            item(b.base, static_cast<std::size_t>(kB) * vocab * 4), // a block's rows (a round of several rows' head)
+            item(b.attention_scratch,
+                 ik::dspark_attention_scratch_bytes(std::max(full_splits(max_context), kSlidingSplits))),
+            item(b.markov_scratch, ik::dspark_markov_scratch_bytes(static_cast<std::int32_t>(vocab))),
+            item(b.head_x8, static_cast<std::size_t>(kB) * ik::projection_a8_column_words(kH) * 4)};
+}
 
 template <class Add>
 void walk(std::int32_t lanes, std::uint32_t max_context, std::int32_t capacity, std::uint32_t vocab, Layout& b,
@@ -58,16 +74,10 @@ void walk(std::int32_t lanes, std::uint32_t max_context, std::int32_t capacity, 
         add(b.ctx_k[l], T * kKv * 2);
         add(b.ctx_v[l], T * kKv * 2);
     }
-    add(b.round, sizeof(ik::DSparkRound));
-    add(b.block_in, kB * kH * 2), add(b.residual, kB * kH * 2), add(b.normed, kB * kH * 2);
-    add(b.q, kB * kQ * 2), add(b.k, kB * kKv * 2), add(b.v, kB * kKv * 2), add(b.qr, kB * kQ * 2);
-    add(b.attention, kB * kQ * 2), add(b.a, kB * kH * 2), add(b.y, kB * kH * 2);
-    add(b.gate, kB * kI * 2), add(b.up, kB * kI * 2), add(b.h, kB * kI * 2), add(b.final_rows, kB * kH * 2);
-    add(b.base, static_cast<std::size_t>(ik::kMarkovSteps) * vocab * 4);
-    add(b.attention_scratch, ik::dspark_attention_scratch_bytes(std::max(full_splits(max_context), kSlidingSplits)));
-    add(b.markov_scratch, ik::dspark_markov_scratch_bytes(static_cast<std::int32_t>(vocab)));
-    add(b.tokens, kB * 4), add(b.probabilities, kB * 4), add(b.inv_freq, ik::kDSparkHeadDim / 2 * 4);
-    add(b.head_x8, static_cast<std::size_t>(kB) * ik::projection_a8_column_words(kH) * 4);
+    add(b.round, L * sizeof(ik::DSparkRound));
+    // A row's workspace, a lane's each (Layout's pointers are row 0's; row r's is r slices past: workspace_bytes).
+    for (const auto& [pointer, bytes] : workspace_items(b, max_context, vocab)) { add(*pointer, L * align(bytes)); }
+    add(b.tokens, L * kB * 4), add(b.probabilities, L * kB * 4), add(b.inv_freq, ik::kDSparkHeadDim / 2 * 4);
 }
 
 // A BF16 or 8-bit (Q8_G32_FP16 RowSplit, converted at load: plan_load's drafter_q8_objects) matrix as one segment of
@@ -114,7 +124,7 @@ Drafter::Drafter(const Parameters& parameters, const Forward& forward, std::int3
     : p_(parameters), d_(parameters.dspark.value()), forward_(forward), lanes_(lanes), capacity_(capacity),
       full_splits_(full_splits(max_context)),
       vocab_(parameters.model.config().text.vocab_size),
-      pinned_(align(sizeof(ik::DSparkRound)) + align(kB * 4) + align(kB * 4)) {
+      pinned_(align(lanes * sizeof(ik::DSparkRound)) + 2 * align(static_cast<std::size_t>(lanes) * kB * 4)) {
     if (d_.layers.size() != 3 || !d_.layers[0].sliding || d_.layers[1].sliding || !d_.layers[2].sliding) {
         throw std::invalid_argument("inkling2 dspark: the drafter is 3 layers, sliding, full, sliding");
     }
@@ -139,32 +149,71 @@ Drafter::Drafter(const Parameters& parameters, const Forward& forward, std::int3
         lane_words_[l] = l == 1 ? 0 : static_cast<std::int64_t>(ik::kDSparkKvHeads) * ik::kDSparkRing *
                          ik::kDSparkHeadDim;
     }
-    if (full.k == nullptr || full.v == nullptr || full.table == nullptr || full.table_stride <= 0) {
+    const bool int8 = full.int8.active();
+    if ((!int8 && (full.k == nullptr || full.v == nullptr)) ||
+        (int8 && (full.int8.codes_v == nullptr || full.int8.side_k == nullptr || full.int8.side_v == nullptr)) ||
+        full.table == nullptr || full.table_stride <= 0) {
         throw std::invalid_argument("inkling2 dspark: the full layer's context needs the Program's pages");
     }
     full_       = full;
     cache_k_[1] = full.k; // the full layer's cache: the pool's planes, through the lanes' block-table rows
     cache_v_[1] = full.v;
-    f_ring_ = b.f_ring, round_ = b.round, block_in_ = b.block_in, residual_ = b.residual, normed_ = b.normed;
-    q_ = b.q, k_ = b.k, v_ = b.v, qr_ = b.qr, attention_ = b.attention, a_ = b.a, y_ = b.y;
-    gate_ = b.gate, up_ = b.up, h_ = b.h, final_ = b.final_rows, base_ = b.base;
-    attention_scratch_ = b.attention_scratch, markov_scratch_ = b.markov_scratch;
-    tokens_ = b.tokens, probabilities_ = b.probabilities, inv_freq_ = b.inv_freq, head_x8_ = b.head_x8;
+    f_ring_ = b.f_ring, round_ = b.round;
+    tokens_ = b.tokens, probabilities_ = b.probabilities, inv_freq_ = b.inv_freq;
+    // Each row's workspace: its slice of every workspace buffer.
+    rows_.resize(static_cast<std::size_t>(lanes));
+    for (std::int32_t r = 0; r < lanes; ++r) {
+        Layout row = b;
+        for (const auto& [pointer, bytes] : workspace_items(row, max_context, vocab_)) {
+            *pointer = static_cast<std::uint8_t*>(*pointer) + static_cast<std::size_t>(r) * align(bytes);
+        }
+        rows_[static_cast<std::size_t>(r)] = {row.block_in, row.residual,   row.normed, row.q,    row.k,  row.v,
+                                              row.qr,       row.attention, row.a,      row.y,    row.gate, row.up,
+                                              row.h,        row.final_rows, row.base,  row.attention_scratch,
+                                              row.markov_scratch, row.head_x8};
+        // The block's rows 1 .. 7: the mask embedding, once (row 0, the anchor's, is rewritten each round).
+        for (int i = 1; i < kB; ++i) {
+            CUDA_CHECK(cudaMemcpy(row.block_in + static_cast<std::size_t>(i) * kH, d_.mask_embedding, kH * 2,
+                                  cudaMemcpyDeviceToDevice));
+        }
+    }
+    // A round of several rows takes consecutive rows' slices of the row buffers as one [rows x 8] buffer each: every
+    // slice is its payload exactly (a multiple of the 256-byte alignment).
+    if (lanes > 1) {
+        const Workspace &w0 = rows_[0], &w1 = rows_[1];
+        const auto exact = [](const void* a, const void* b, std::size_t bytes) {
+            return static_cast<const std::uint8_t*>(b) - static_cast<const std::uint8_t*>(a) == static_cast<std::ptrdiff_t>(bytes);
+        };
+        const std::size_t x8 = static_cast<std::size_t>(kB) * ik::projection_a8_column_words(kH) * 4;
+        if (!exact(w0.block_in, w1.block_in, kB * kH * 2) || !exact(w0.residual, w1.residual, kB * kH * 2) ||
+            !exact(w0.normed, w1.normed, kB * kH * 2) || !exact(w0.q, w1.q, kB * kQ * 2) || !exact(w0.k, w1.k, kB * kKv * 2) ||
+            !exact(w0.v, w1.v, kB * kKv * 2) || !exact(w0.qr, w1.qr, kB * kQ * 2) ||
+            !exact(w0.attention, w1.attention, kB * kQ * 2) || !exact(w0.a, w1.a, kB * kH * 2) ||
+            !exact(w0.y, w1.y, kB * kH * 2) || !exact(w0.gate, w1.gate, kB * kI * 2) || !exact(w0.up, w1.up, kB * kI * 2) ||
+            !exact(w0.h, w1.h, kB * kI * 2) || !exact(w0.final_rows, w1.final_rows, kB * kH * 2) ||
+            !exact(w0.head_x8, w1.head_x8, x8)) {
+            throw std::logic_error("inkling2 dspark: the rows' block buffers are not consecutive");
+        }
+    }
     {
         float table[ik::kDSparkHeadDim / 2];
         ik::dspark_inv_freq(static_cast<double>(parameters.model.config().dspark->rope_theta), table);
         CUDA_CHECK(cudaMemcpy(inv_freq_, table, sizeof(table), cudaMemcpyHostToDevice));
     }
-    // The block's rows 1 .. 7: the mask embedding, once (row 0, the anchor's, is rewritten each round).
-    for (int r = 1; r < kB; ++r) {
-        CUDA_CHECK(cudaMemcpy(block_in_ + static_cast<std::size_t>(r) * kH, d_.mask_embedding, kH * 2,
-                              cudaMemcpyDeviceToDevice));
+    auto* host                = static_cast<std::uint8_t*>(pinned_.data());
+    const std::size_t rounds  = align(static_cast<std::size_t>(lanes) * sizeof(ik::DSparkRound));
+    const std::size_t drafts  = align(static_cast<std::size_t>(lanes) * kB * 4);
+    host_round_               = reinterpret_cast<ik::DSparkRound*>(host);
+    host_tokens_              = reinterpret_cast<std::int32_t*>(host + rounds);
+    host_probabilities_       = reinterpret_cast<float*>(host + rounds + drafts);
+    std::fill_n(host_round_, lanes, ik::DSparkRound{});
+}
+
+void Drafter::stage(std::span<const ik::DSparkRound> rounds) {
+    if (rounds.empty() || rounds.size() > static_cast<std::size_t>(lanes_)) {
+        throw std::invalid_argument("inkling2 dspark: a round drafts 1 .. lanes rows");
     }
-    auto* host          = static_cast<std::uint8_t*>(pinned_.data());
-    host_round_         = reinterpret_cast<ik::DSparkRound*>(host);
-    host_tokens_        = reinterpret_cast<std::int32_t*>(host + align(sizeof(ik::DSparkRound)));
-    host_probabilities_ = reinterpret_cast<float*>(host + align(sizeof(ik::DSparkRound)) + align(kB * 4));
-    *host_round_        = {};
+    std::copy(rounds.begin(), rounds.end(), host_round_);
 }
 
 void Drafter::project(ik::ProjectionArgs& args, cudaStream_t stream) const {
@@ -228,118 +277,151 @@ void Drafter::append(std::int32_t first, std::int32_t count, cudaStream_t stream
         r.ring          = d_.layers[l].sliding ? ik::kDSparkRing : 0;
         r.table         = full_.table;
         r.table_stride  = full_.table_stride;
+        r.int8          = d_.layers[l].sliding ? ik::DSparkInt8Cache{} : full_.int8;
         r.inv_freq      = inv_freq_;
         ik::dspark_rotate(r, stream);
     }
 }
 
-void Drafter::draft(std::int32_t steps, cudaStream_t stream) {
+void Drafter::draft(std::int32_t steps, cudaStream_t stream, std::int32_t rows) {
     if (steps < 1 || steps > ik::kMarkovSteps) { throw std::invalid_argument("inkling2 dspark: 1-7 drafts a round"); }
-    CUDA_CHECK(cudaMemcpyAsync(round_, host_round_, sizeof(ik::DSparkRound), cudaMemcpyHostToDevice, stream));
-    // The block's input: the anchor's normed target embedding, then the mask rows; the residual stream starts there.
-    ik::embed(&round_->anchor, 1, p_.embedding, p_.embedding_norm, block_in_, stream);
-    CUDA_CHECK(cudaMemcpyAsync(residual_, block_in_, static_cast<std::size_t>(kB) * kH * 2, cudaMemcpyDeviceToDevice,
+    if (rows < 1 || rows > lanes_) { throw std::invalid_argument("inkling2 dspark: a round drafts 1 .. lanes rows"); }
+    CUDA_CHECK(cudaMemcpyAsync(round_, host_round_, static_cast<std::size_t>(rows) * sizeof(ik::DSparkRound),
+                               cudaMemcpyHostToDevice, stream));
+    draft_blocks(rows, steps, stream);
+}
+
+// The blocks of rows 0 .. blocks - 1 (their round words at round_; their lanes' caches; their drafts into their rows'
+// slots), on consecutive rows' workspace slices as one buffer each: the projections, norms and SwiGLU over all blocks'
+// rows at once, every other launch over the blocks, each block its own round. The projections take the decode route
+// at every width (launches of 16 columns, split K), so a row's drafts are its single-row drafts bit for bit:
+// projections_mma, which never splits K, launched too few CTAs at 24-32 columns (a four-row round's draft 1.54-1.59
+// -> 2.12-2.19 ms at 2K, against 1.04-1.13 on this route; 2026-11-26).
+void Drafter::draft_blocks(std::int32_t blocks, std::int32_t steps, cudaStream_t stream) {
+    ik::DSparkRound* const round = round_;
+    const Workspace& w           = rows_[0];
+    const std::int32_t n         = blocks * kB; // the blocks' rows
+    const auto stride = [&](auto Workspace::*member) -> std::int64_t { // a block's slice (rows 0 and 1's)
+        return blocks == 1 ? 0 : rows_[1].*member - rows_[0].*member;
+    };
+    // Each block's input: the anchor's normed target embedding, then the mask rows; the residual stream starts there.
+    for (std::int32_t b = 0; b < blocks; ++b) {
+        ik::embed(&round[b].anchor, 1, p_.embedding, p_.embedding_norm, w.block_in + static_cast<std::size_t>(b) * kB * kH,
+                  stream);
+    }
+    CUDA_CHECK(cudaMemcpyAsync(w.residual, w.block_in, static_cast<std::size_t>(n) * kH * 2, cudaMemcpyDeviceToDevice,
                                stream));
     for (int l = 0; l < 3; ++l) {
         const DSparkLayerOperands& o = d_.layers[l];
-        ik::DSparkAddNormArgs n;
-        n.residual = residual_;
-        n.x        = l == 0 ? nullptr : y_;
-        n.norm     = o.input_norm;
-        n.normed   = normed_;
-        n.rows     = kB;
-        ik::dspark_add_norm(n, stream);
+        ik::DSparkAddNormArgs nm;
+        nm.residual = w.residual;
+        nm.x        = l == 0 ? nullptr : w.y;
+        nm.norm     = o.input_norm;
+        nm.normed   = w.normed;
+        nm.rows     = n;
+        ik::dspark_add_norm(nm, stream);
         ik::ProjectionArgs qkv{};
-        qkv.columns = kB;
+        qkv.columns = n;
         qkv.k       = kH;
-        qkv.x[0]    = normed_;
-        add_segment(qkv, o.query, 0, q_);
-        add_segment(qkv, o.key, 0, k_);
-        add_segment(qkv, o.value, 0, v_);
-        project(qkv, stream);
+        qkv.x[0]    = w.normed;
+        add_segment(qkv, o.query, 0, w.q);
+        add_segment(qkv, o.key, 0, w.k);
+        add_segment(qkv, o.value, 0, w.v);
+        ik::projections_dmma(qkv, stream);
         ik::DSparkRotateArgs rq;
-        rq.x        = q_;
-        rq.x_stride = kQ;
-        rq.rows     = kB;
-        rq.heads    = ik::kDSparkHeads;
-        rq.norm     = o.query_norm;
-        rq.round    = round_;
-        rq.dense    = qr_;
-        rq.inv_freq = inv_freq_;
+        rq.x          = w.q;
+        rq.x_stride   = kQ;
+        rq.rows       = n;
+        rq.heads      = ik::kDSparkHeads;
+        rq.norm       = o.query_norm;
+        rq.round      = round;
+        rq.block_rows = kB;
+        rq.dense      = w.qr;
+        rq.inv_freq   = inv_freq_;
         ik::dspark_rotate(rq, stream);
-        // The block's own keys and values into the cache at F .. F + 7 (transient: the next rows overwrite them).
+        // Each block's own keys and values into its lane's cache at F .. F + 7 (transient: the next rows overwrite them).
         ik::DSparkRotateArgs rk;
-        rk.x             = k_;
+        rk.x             = w.k;
         rk.x_stride      = kKv;
-        rk.values        = v_;
+        rk.values        = w.v;
         rk.values_stride = kKv;
-        rk.rows          = kB;
+        rk.rows          = n;
         rk.heads         = ik::kDSparkKvHeads;
         rk.norm          = o.key_norm;
-        rk.round         = round_;
+        rk.round         = round;
+        rk.block_rows    = kB;
         rk.cache_k       = cache_k_[l];
         rk.cache_v       = cache_v_[l];
         rk.lane_stride   = lane_words_[l];
         rk.ring          = o.sliding ? ik::kDSparkRing : 0;
         rk.table         = full_.table;
         rk.table_stride  = full_.table_stride;
+        rk.int8          = o.sliding ? ik::DSparkInt8Cache{} : full_.int8;
         rk.inv_freq      = inv_freq_;
         ik::dspark_rotate(rk, stream);
         ik::DSparkAttentionArgs at;
-        at.q           = qr_;
-        at.cache_k     = cache_k_[l];
-        at.cache_v     = cache_v_[l];
-        at.lane_stride = lane_words_[l];
-        at.ring        = o.sliding ? ik::kDSparkRing : 0;
-        at.table       = full_.table;
-        at.table_stride = full_.table_stride;
-        at.splits      = o.sliding ? kSlidingSplits : full_splits_;
-        at.round       = round_;
-        at.scratch     = attention_scratch_;
-        at.out         = attention_;
+        at.q              = w.qr;
+        at.cache_k        = cache_k_[l];
+        at.cache_v        = cache_v_[l];
+        at.lane_stride    = lane_words_[l];
+        at.ring           = o.sliding ? ik::kDSparkRing : 0;
+        at.table          = full_.table;
+        at.table_stride   = full_.table_stride;
+        at.int8           = o.sliding ? ik::DSparkInt8Cache{} : full_.int8;
+        at.splits         = o.sliding ? kSlidingSplits : full_splits_;
+        at.round          = round;
+        at.scratch        = w.attention_scratch;
+        at.out            = w.attention;
+        at.blocks         = blocks;
+        at.q_stride       = static_cast<std::int64_t>(kB) * kQ;
+        at.out_stride     = static_cast<std::int64_t>(kB) * kQ;
+        at.scratch_stride = stride(&Workspace::attention_scratch);
         ik::dspark_attention(at, stream);
         ik::ProjectionArgs wo{};
-        wo.columns = kB;
+        wo.columns = n;
         wo.k       = kQ;
-        wo.x[0]    = attention_;
-        add_segment(wo, o.output, 0, a_);
-        project(wo, stream);
+        wo.x[0]    = w.attention;
+        add_segment(wo, o.output, 0, w.a);
+        ik::projections_dmma(wo, stream);
         ik::DSparkAddNormArgs post;
-        post.residual = residual_;
-        post.x        = a_;
+        post.residual = w.residual;
+        post.x        = w.a;
         post.norm     = o.post_attention_norm;
-        post.normed   = normed_;
-        post.rows     = kB;
+        post.normed   = w.normed;
+        post.rows     = n;
         ik::dspark_add_norm(post, stream);
         ik::ProjectionArgs gu{};
-        gu.columns = kB;
+        gu.columns = n;
         gu.k       = kH;
-        gu.x[0]    = normed_;
-        add_segment(gu, o.gate, 0, gate_);
-        add_segment(gu, o.up, 0, up_);
-        project(gu, stream);
-        ik::dspark_swiglu(gate_, up_, kB, kI, h_, stream);
+        gu.x[0]    = w.normed;
+        add_segment(gu, o.gate, 0, w.gate);
+        add_segment(gu, o.up, 0, w.up);
+        ik::projections_dmma(gu, stream);
+        ik::dspark_swiglu(w.gate, w.up, n, kI, w.h, stream);
         ik::ProjectionArgs down{};
-        down.columns = kB;
+        down.columns = n;
         down.k       = kI;
-        down.x[0]    = h_;
-        add_segment(down, o.down, 0, y_);
-        project(down, stream);
+        down.x[0]    = w.h;
+        add_segment(down, o.down, 0, w.y);
+        ik::projections_dmma(down, stream);
     }
     ik::DSparkAddNormArgs fin;
-    fin.residual = residual_;
-    fin.x        = y_;
+    fin.residual = w.residual;
+    fin.x        = w.y;
     fin.norm     = d_.final_norm;
-    fin.normed   = final_;
-    fin.rows     = kB;
+    fin.normed   = w.final_rows;
+    fin.rows     = n;
     ik::dspark_add_norm(fin, stream);
-    // The target head over the block's rows 1 .. steps (the anchor's row predicts nothing); a Q8 head on 8-bit inputs.
+    // The target head (a Q8 head on 8-bit inputs) over a block's rows 1 .. steps (the anchor's row predicts nothing); a
+    // round of several rows once over every block's rows from the first's row 1 on, so block b's step s is base row
+    // 8 b + s - 1 (the rows between, the next block's anchor, unread).
     const std::optional<DraftHead>& shortlist = p_.model.draft_head(); // --lm-head-draft
-    forward_.project_head(final_ + kH, steps, base_, stream, head_x8_, shortlist ? &shortlist->head : nullptr);
+    forward_.project_head(w.final_rows + kH, blocks == 1 ? steps : n - 1, w.base, stream, w.head_x8,
+                          shortlist ? &shortlist->head : nullptr);
     ik::DSparkMarkovArgs mk;
     mk.projection    = bf16_words(d_.markov_projection);
     mk.bias          = d_.markov_projection_bias;
-    mk.block         = final_;
+    mk.block         = w.final_rows;
     mk.f_ring        = f_ring_;
     mk.f_ring_rows   = kFRing;
     mk.f_lane_stride = static_cast<std::int64_t>(kFRing) * kH;
@@ -354,7 +436,7 @@ void Drafter::draft(std::int32_t steps, cudaStream_t stream) {
         mk.fold = bf16_words(d_.fold);
     }
     mk.fold_bias     = d_.fold_bias;
-    mk.base          = base_;
+    mk.base          = w.base;
     mk.vocab         = static_cast<std::int32_t>(vocab_);
     if (shortlist) {
         mk.fold        = nullptr;
@@ -364,18 +446,29 @@ void Drafter::draft(std::int32_t steps, cudaStream_t stream) {
         mk.vocab       = shortlist->rows;
         mk.row_ids     = shortlist->token_ids;
     }
-    mk.softcap       = p_.model.config().text.final_logit_softcap;
-    mk.round         = round_;
-    mk.tokens        = tokens_;
-    mk.probabilities = probabilities_;
-    mk.scratch       = markov_scratch_;
+    mk.softcap        = p_.model.config().text.final_logit_softcap;
+    mk.round          = round;
+    mk.tokens         = tokens_;
+    mk.probabilities  = probabilities_;
+    mk.scratch        = w.markov_scratch;
+    mk.blocks         = blocks;
+    mk.block_stride   = static_cast<std::int64_t>(kB) * kH;
+    mk.base_stride    = static_cast<std::int64_t>(kB) * mk.vocab;
+    mk.scratch_stride = stride(&Workspace::markov_scratch);
     ik::dspark_markov(mk, steps, stream);
 }
 
-void Drafter::download(std::int32_t steps, cudaStream_t stream) {
-    CUDA_CHECK(cudaMemcpyAsync(host_tokens_, tokens_, static_cast<std::size_t>(steps) * 4, cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(host_probabilities_, probabilities_, static_cast<std::size_t>(steps) * 4,
-                               cudaMemcpyDeviceToHost, stream));
+void Drafter::download(std::int32_t steps, cudaStream_t stream, std::int32_t rows) {
+    if (rows == 1) { // one row: its steps only
+        CUDA_CHECK(cudaMemcpyAsync(host_tokens_, tokens_, static_cast<std::size_t>(steps) * 4, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(host_probabilities_, probabilities_, static_cast<std::size_t>(steps) * 4,
+                                   cudaMemcpyDeviceToHost, stream));
+        return;
+    }
+    // Several rows: their whole slots, in one copy each.
+    const std::size_t bytes = static_cast<std::size_t>(rows) * kB * 4;
+    CUDA_CHECK(cudaMemcpyAsync(host_tokens_, tokens_, bytes, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(host_probabilities_, probabilities_, bytes, cudaMemcpyDeviceToHost, stream));
 }
 
 } // namespace infernix::models::inkling2

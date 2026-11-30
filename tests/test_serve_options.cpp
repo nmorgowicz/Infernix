@@ -346,9 +346,74 @@ int main() {
         }
     }
 
+    // --prefill-groups: on by default; off and on parse, anything else is refused.
+    failures += check(parse({"infernix-serve", "model.ninfer"}).prefill_groups &&
+                          !parse({"infernix-serve", "model.ninfer", "--prefill-groups", "off"}).prefill_groups &&
+                          parse({"infernix-serve", "model.ninfer", "--prefill-groups", "off", "--prefill-groups", "on"})
+                              .prefill_groups,
+                      "--prefill-groups must default to on and parse off and on");
+    {
+        bool rejected = false;
+        try {
+            (void)parse({"infernix-serve", "model.ninfer", "--prefill-groups", "auto"});
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        failures += check(rejected, "--prefill-groups must refuse a value other than on or off");
+    }
+    // --decision-lanes adds decision-only lanes beside --max-concurrency, within the 8-lane limit.
+    {
+        const auto lanes = parse({"infernix-serve", "model.ninfer", "--max-concurrency", "3",
+                                  "--decision-lanes", "1"});
+        failures += check(lanes.max_concurrency == 3 && lanes.decision_lanes == 1 &&
+                              parse({"infernix-serve", "model.ninfer"}).decision_lanes == 0,
+                          "--decision-lanes did not parse beside --max-concurrency (default 0)");
+        failures += check(parse({"infernix-serve", "model.ninfer", "--max-concurrency", "7",
+                                 "--decision-lanes", "1"})
+                                  .decision_lanes == 1,
+                          "seven general lanes and one decision lane were refused");
+        failures += check(parse_error({"infernix-serve", "model.ninfer", "--max-concurrency", "7",
+                                       "--decision-lanes", "2"})
+                                  .find("at most 8") != std::string::npos,
+                          "more than eight lanes in all were accepted");
+        failures += check(serve_usage_text("infernix-serve").find("--decision-lanes") !=
+                              std::string::npos,
+                          "serving help omits --decision-lanes");
+    }
     failures += check(parse({"infernix-serve", "model.ninfer", "--expert-tail-skip", "7"}).expert_tail_skip == 7 &&
                           parse({"infernix-serve", "model.ninfer"}).expert_tail_skip == 0,
                       "--expert-tail-skip did not parse (default off)");
+    failures += check(parse({"infernix-serve", "model.ninfer"}).cpu_rates_saved &&
+                          !parse({"infernix-serve", "model.ninfer", "--cpu-rates", "measure"}).cpu_rates_saved &&
+                          parse({"infernix-serve", "model.ninfer", "--cpu-rates", "saved"}).cpu_rates_saved,
+                      "--cpu-rates did not parse (default saved)");
+    {
+        bool rejected = false;
+        try {
+            (void)parse({"infernix-serve", "model.ninfer", "--cpu-rates", "sometimes"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "--cpu-rates accepted a value other than saved or measure");
+    }
+    {
+        // Only Qwen3.8-Flash-Next reads the stored CPU rates: given to any other model, --cpu-rates is refused by
+        // name instead of doing nothing; its default is no reason to refuse.
+        const auto refused_for = [&](const char* architecture, std::vector<std::string> arguments) {
+            try {
+                infernix::serve::refuse_unsupported_options(parse(arguments), architecture);
+            } catch (const std::invalid_argument& error) {
+                return std::string(error.what()).find("--cpu-rates") != std::string::npos;
+            }
+            return false;
+        };
+        failures += check(!refused_for("Qwen4ExpForCausalLM", {"infernix-serve", "model.ninfer", "--cpu-rates", "measure"}),
+                          "Flash-Next refused --cpu-rates");
+        for (const char* architecture : {"Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM", "Inkling2LoopForCausalLM"}) {
+            failures += check(refused_for(architecture, {"infernix-serve", "model.ninfer", "--cpu-rates", "saved"}),
+                              (std::string(architecture) + " accepted --cpu-rates, which it never reads").c_str());
+            failures += check(!refused_for(architecture, {"infernix-serve", "model.ninfer"}),
+                              (std::string(architecture) + " refused the --cpu-rates default").c_str());
+        }
+    }
     failures += check(parse({"infernix-serve", "model.ninfer", "--expert-a4-activations"}).expert_a4_activations &&
                           !parse({"infernix-serve", "model.ninfer"}).expert_a4_activations,
                       "--expert-a4-activations did not parse (default off)");
@@ -432,6 +497,25 @@ int main() {
                          "drafter.infernix"});
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "--draft-model admitted without --spec dflash2");
+    }
+    // A DSpine drafter: its own artifact by path, which --spec dspine requires.
+    const auto dspine = parse({"infernix-serve", "model.ninfer", "--spec", "dspine", "--draft-tokens", "auto",
+                               "--ngram-draft-tokens", "auto", "--draft-model", "dspine.ninfer"});
+    failures += check(dspine.speculative.backend == infernix::SpeculativeBackend::DSpine &&
+                          dspine.speculative.draft_model == std::filesystem::path("dspine.ninfer") &&
+                          dspine.speculative.draft_tokens_auto && dspine.speculative.ngram_draft_tokens_auto,
+                      "--spec dspine did not keep its drafter, --draft-tokens auto and --ngram-draft-tokens auto");
+    for (const std::vector<std::string>& refused :
+         {std::vector<std::string>{"infernix-serve", "model.ninfer", "--spec", "dspine", "--draft-tokens", "7"},
+          std::vector<std::string>{"infernix-serve", "model.ninfer", "--spec", "dspine", "--draft-tokens", "7",
+                                   "--draft-model", "dspine.ninfer", "--lm-head-draft"},
+          std::vector<std::string>{"infernix-serve", "model.ninfer", "--spec", "dspine", "--draft-tokens", "7",
+                                   "--draft-model", "dspine.ninfer", "--draft-tree-nodes", "auto"}}) {
+        bool rejected = false;
+        try {
+            (void)parse(refused);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "--spec dspine admitted a missing drafter, --lm-head-draft or trees");
     }
     // DFlash2 tree table: entry c applies to rounds of c rows and the last entry to larger batches.
     using TreeTable  = std::array<std::uint32_t, infernix::kMaximumConcurrency>;
@@ -584,7 +668,22 @@ int main() {
         (void)parse({"infernix-serve", "model.ninfer", "--gemma4-q5-prefill", "int8"});
     } catch (const std::invalid_argument&) { q5_int8_rejected = true; }
     failures += check(q5_int8_rejected, "--gemma4-q5-prefill int8 was accepted");
+    failures += check(!parse({"infernix-serve", "model.ninfer"}).kv_window_cache &&
+                          !parse({"infernix-serve", "model.ninfer", "--kv-window-dtype", "auto"}).kv_window_cache &&
+                          parse({"infernix-serve", "model.ninfer", "--kv-window-dtype", "bf16"}).kv_window_cache ==
+                              infernix::KvCacheStorage::BFloat16 &&
+                          parse({"infernix-serve", "model.ninfer", "--kv-window-dtype", "int8"}).kv_window_cache ==
+                              infernix::KvCacheStorage::Int8Group64,
+                      "--kv-window-dtype did not parse (default auto)");
+    {
+        bool threw = false;
+        try {
+            (void)parse({"infernix-serve", "model.ninfer", "--kv-window-dtype", "nvfp4"});
+        } catch (const std::invalid_argument&) { threw = true; }
+        failures += check(threw, "--kv-window-dtype nvfp4 was accepted");
+    }
     const std::string kv_help = serve_usage_text("infernix-serve");
+    failures += check(kv_help.find("--kv-window-dtype") != std::string::npos, "serve help omits --kv-window-dtype");
     failures += check(kv_help.find("nvfp4") != std::string::npos &&
                           kv_help.find("k8v4") != std::string::npos &&
                           kv_help.find("vq2") != std::string::npos &&
@@ -1427,6 +1526,25 @@ int main() {
                           "--default-thinking-budget was lowered where it leaves the answer its room");
         failures += check(settle_thinking_budget(large_default, std::nullopt, 1023) == 16384U,
                           "--default-thinking-budget changed below the answer room's threshold");
+        // --max-thinking-budget: the ceiling over a client's own budget, the default and none at all.
+        const auto ceiling = parse({"infernix-serve", "model.ninfer", "--max-thinking-budget", "4096"});
+        failures += check(ceiling.max_thinking_budget == 4096U &&
+                              !parse({"infernix-serve", "model.ninfer"}).max_thinking_budget &&
+                              settle_thinking_budget(ceiling, 31999U, 65536) == 4096U &&
+                              settle_thinking_budget(ceiling, 1000U, 65536) == 1000U &&
+                              settle_thinking_budget(ceiling, std::nullopt, 65536) == 4096U &&
+                              settle_thinking_budget(ceiling, std::nullopt, 1023) == 4096U &&
+                              settle_thinking_budget(ceiling, std::nullopt, 4096) == 3072U,
+                          "--max-thinking-budget did not cap every budget at 4,096 (or leave a lower one)");
+        {
+            bool rejected = false;
+            try {
+                (void)parse({"infernix-serve", "model.ninfer", "--max-thinking-budget", "0"});
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            failures += check(rejected, "--max-thinking-budget 0 was accepted");
+        }
         failures += check(settle_thinking_budget(large_default, std::nullopt, long_prompt) == 9109U,
                           "--default-thinking-budget ignored the room the context leaves");
         failures += check(settle_thinking_budget(defaults, 8192U, 8192) == 6144U &&
@@ -1443,6 +1561,17 @@ int main() {
                               settle_thinking_budget(no_room_default, 20000U, 8192) == 20000U &&
                               !settle_thinking_budget(no_room, std::nullopt, 8192),
                           "--no-thinking-answer-room changed a budget");
+        // The cm2 roleplay profiles (--default-thinking-budget 8192, --default-max-tokens 16384) compose with the
+        // server ceiling: a 4,096 ceiling cuts the profile's 8,192 default and a client's own 8,192 alike, and without
+        // a ceiling the default stands inside the answer room.
+        const auto cm2 = parse({"infernix-serve", "model.ninfer", "--default-thinking-budget", "8192",
+                                "--default-max-tokens", "16384", "--max-thinking-budget", "4096"});
+        const auto cm2_no_ceiling = parse({"infernix-serve", "model.ninfer",
+                                           "--default-thinking-budget", "8192", "--default-max-tokens", "16384"});
+        failures += check(settle_thinking_budget(cm2, std::nullopt, 16384) == 4096U &&
+                              settle_thinking_budget(cm2_no_ceiling, std::nullopt, 16384) == 8192U &&
+                              settle_thinking_budget(cm2, 8192U, 16384) == 4096U,
+                          "the cm2 profile's 8,192 default did not compose with --max-thinking-budget");
         // Once the prompt is prepared (settle_thinking): a Qwen prompt that does not start in reasoning runs without a
         // budget and one that does settles it, as before; an Inkling 2 prompt opens reasoning in the output, so every
         // request settles one, thinking off included (it runs at effort none with a thinking request's controls).
@@ -1474,6 +1603,12 @@ int main() {
                           "an Inkling 2 request did not get the answer room");
         settled = settle(turn, large_default, inkling);
         failures += check(settled.controls.budget == 6144U, "--default-thinking-budget did not reach Inkling 2");
+        // The Gemma generation-opener summary (our 3d169d33) takes the same settle path; the cm2 server's ceiling
+        // bounds its 8,192 default.
+        const infernix::PromptSummary gemma_ceiling_opener{.opens_reasoning = true, .prompt_tokens = 1000};
+        settled = settle(turn, cm2, gemma_ceiling_opener);
+        failures += check(settled.enabled && settled.controls.budget == 4096U,
+                          "a Gemma generation-opener prompt did not take the settled budget under the ceiling");
         GenerationRequest own = turn;
         own.thinking_budget   = 1500;
         settled = settle(own, defaults, inkling);

@@ -13,7 +13,7 @@ Run the commands below from the repository root.
 
 The offline upgrade tool supports the official Qwen3.6/3.8-27B groupwise-int and NVFP4 artifacts,
 and Qwen3.6-35B-A3B groupwise-int. Update your checkout to the current `master` and
-[rebuild Infernix](../README.md#quick-start-windows), then run with Python 3.11:
+[rebuild Infernix](../README.md#build-from-source), then run with Python 3.11:
 
 ```bash
 python3 tools/upgrade_ninfer_v2_to_v3.py \
@@ -187,6 +187,58 @@ The recipe stores the drafter as NInfer's official Qwen3.8-27B artifact stores i
 BF16 dynamic-convolution kernel projections, selector projection and codebooks, norms and base
 kernels. The drafter reuses the main artifact's token embedding and its text or proposal head, so
 the companion holds none of them (776 MB). See [container §4.3](maintainer/artifact-container.md#43-companion-artifacts).
+
+A DSpine drafter (Tencent's `Qwen3.8-27B-DSpine-b16`) converts from its own checkpoint into a standalone artifact
+that runs beside a Qwen3.8-27B artifact (`--spec dspine --draft-model FILE`, [DSpine](maintainer/dspine.md)):
+`--components dspine`, `--model` naming the drafter's checkpoint:
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen3.8-27B-DSpine-b16 \
+  --components dspine \
+  --recipe qwen3_8_27b_dspine_nvfp4 \
+  --name Qwen3.8-27B-DSpine-b16-Infernix \
+  --out models/Qwen3.8-27B-DSpine-b16-Infernix.infernix
+```
+
+The converter derives the code bridge's projection (the gate, predecessor-gate and value weights, one below the
+other) and its sender table (each token's normalized code times the predecessor-gate and value weights, formed in
+FP64 and rounded to BF16 once) from the checkpoint. `qwen3_8_27b_dspine_q8` stores every layer projection and the
+feature projection `q8_g32_fp16`, the context K/V sharing the layer's K/V words, and the bridge BF16 (2.27 GiB:
+NInfer-all's `dspine_q8` byte for byte but for the sender table's rounding, in 0.006 % of its bytes).
+`qwen3_8_27b_dspine_nvfp4_mlp` stores the layers' MLP in NVFP4 (16-bit activations; 1.64 GiB), and
+`qwen3_8_27b_dspine_nvfp4` the attention output, MLP and feature projection too (1.53 GiB); both keep the fused
+query/key/value in Q8, which the drafter's query/key/value Op and the fused context materialization read.
+`qwen3_8_27b_dspine_nvfp4` is the recommended one: on an RTX 5090 it decoded fastest of the three in every measured
+case (0.9-2.2 % faster than Q8, 0-0.5 % faster than NVFP4-MLP) and leaves the most VRAM for KV cache, with 0.4-1.0 %
+fewer accepted drafts than Q8 on varied text. The drafter only proposes tokens the model verifies, so its format
+changes acceptance and speed, never output.
+
+Inkling 2 Mini's DFlash2 drafter ([incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2))
+converts the same way into a companion of any Inkling 2 Mini artifact (`--spec dflash2 --draft-model FILE`), with
+`--model` naming an Inkling 2 Mini checkpoint or a folder holding only its `config.json` and tokenizer (no weights
+are read from it) and the recipe `inkling2_mini_dflash2_nvfp4_mlp` (the recommended one, published in the `drafter`
+folder of [wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix/tree/main/drafter)):
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Inkling-2-Mini \
+  --source dflash2=/path/to/Inkling-2-Mini-DFlash2 \
+  --components dflash2 \
+  --recipe inkling2_mini_dflash2_nvfp4_mlp \
+  --name Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix \
+  --out models/Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix
+```
+
+The drafter's blocks start from the main artifact's normed token embeddings and draft from its text head or the
+`--lm-head-draft` shortlist, so the companion holds neither. The converter checks the drafter's `target_config`
+(architecture, hidden size, vocabulary, layers and the loop's 48 visits) against the checkpoint's, and the engine
+checks it against the artifact's at load. `inkling2_mini_dflash2_nvfp4_mlp` stores every layer's MLP (gate/up and
+down) in NVFP4 (`nvfp4_mse`, run with 16-bit activations) and the rest as the Flash-Next recipe does (515 MB);
+`inkling2_mini_dflash2` stores it all that way, the MLP in `q8_g32_fp16` (635 MB). Against the Q8 companion the
+NVFP4-MLP one took the same wall time over the agentic replay (-0.08 %), leaves 1.3 % more KV tokens and drafts 2-3 %
+faster, but accepts slightly fewer drafts: on short prompts it ran 0.9-1.8 % slower
+([measured](inkling2-mini.md#speed-and-memory-against-dspark)).
 
 ## Change part of a recipe
 

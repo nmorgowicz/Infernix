@@ -508,10 +508,19 @@ void test_library() {
     dense.has_mtp      = true;
     dense.has_proposal = true;
     dense.family       = "qwen3.8-27b";
+    dense.quantization = "NVFP4 + FP8";
     dense.bytes        = 23719715844; // neroued/Qwen3.8-27B-nvfp4-NInfer
     const Args dense_args = default_args(scan, dense);
-    check(contains(dense_args, {"--ngram-draft-tokens", "auto"}) && contains(dense_args, {"--prefill-chunk", "4096"}),
-          "Qwen3.8-27B defaults follow the README's recommended settings");
+    check(contains(dense_args, {"--ngram-draft-tokens", "auto"}), "Qwen3.8-27B defaults follow the recommended settings in docs/cli.md");
+    // The NVFP4 27B's DFlash2 drafts from its screened full head; a 27B of other weights keeps the proposal head.
+    check(!has_flag(dense_args, "--lm-head-draft") && !defaults_use_proposal_head(dense),
+          "the NVFP4 27B leaves --lm-head-draft off");
+    ScannedModel groupwise = dense;
+    groupwise.quantization = "Q4_G64";
+    check(has_flag(default_args(scan, groupwise), "--lm-head-draft") && defaults_use_proposal_head(groupwise),
+          "a groupwise 27B keeps its proposal head");
+    // The default chunk: 4096 slowed decoding beside a long prompt about 3x and continuing turns' TTFT 1.8x (VK-01).
+    check(!has_flag(dense_args, "--prefill-chunk"), "the 27B prefills at the server's default chunk");
     check(!has_flag(dense_args, "--host-context-mib"), "the Engine sizes every model's Host tier (auto)");
     check(!has_flag(dense_args, "--draft-model"), "bundled drafters take no --draft-model");
     ScannedModel gemma;
@@ -535,6 +544,58 @@ void test_library() {
           "a Gemma artifact with its assistant drafts one token per round");
     // Every KV page stays on the GPU: the server sizes the context to what its KV cache holds.
     check(contains(dense_args, {"--max-context", "auto"}), "the 27B context is the server's to size");
+
+    // A DSpine drafter (a standalone artifact; its own config records the target's width, vocabulary and layers):
+    // it drafts for the Qwen3.8-27B with --spec dspine, never for Flash-Next, and is never a default.
+    Json dspine_directory = {
+        {"components",
+         {{"dspine",
+           {{"config",
+             {{"architectures", Json::array({"DSpineDraftModel"})},
+              {"hidden_size", 5120},
+              {"vocab_size", 248320},
+              {"num_target_layers", 64}}}}}}},
+        {"objects", Json::array()},
+        {"files", Json::array({{{"path", nullptr}, {"payload_bytes", 1647574528}}})},
+        {"metadata", {{"name", "Qwen3.8-27B-DSpine-b16-Infernix"}}}};
+    const std::array<std::uint8_t, 16> dspine_id{8};
+    ParsedEntry dspine = parse_artifact_directory("Z:/models/drafter/dspine.infernix", dspine_id, dspine_directory, 4096);
+    check(dspine.drafter && dspine.drafter->kind == "dspine" && dspine.drafter->target_hidden_size == 5120 &&
+              dspine.drafter->target_layers == 64 && dspine.drafter->target_vocab == 248320 &&
+              !dspine.drafter->target_architecture,
+          "a DSpine drafter takes its target's dimensions from its own config");
+    ScannedModel q27        = dense;
+    q27.accepts_draft_model = true;
+    q27.num_layers          = 64;
+    q27.vocab_size          = 248320;
+    q27.architecture        = "Qwen3_5ForCausalLM";
+    ScannedModel q27_other  = q27;
+    q27_other.num_layers    = 48;
+    if (dspine.drafter) {
+        check(drafter_fits(q27, *dspine.drafter), "a DSpine drafter fits the Qwen3.8-27B");
+        check(!drafter_fits(q27_other, *dspine.drafter), "a target of another layer count does not take it");
+        check(!drafter_fits(model, *dspine.drafter), "Flash-Next takes no DSpine drafter");
+        check(drafter.drafter && !drafter_fits(q27, *drafter.drafter) && drafter_fits(model, *drafter.drafter),
+              "the 27B takes no DFlash2 companion; Flash-Next does");
+        ScannedDrafter offered     = *dspine.drafter;
+        offered.compatible_models  = {q27.key};
+        LibraryScan q27_scan       = scan;
+        q27_scan.drafters.push_back(offered);
+        const Args q27_args = default_args(q27_scan, q27);
+        check(!has_flag(q27_args, "--draft-model") && contains(q27_args, {"--spec", "auto"}) &&
+                  !has_flag(q27_args, "--lm-head-draft"),
+              "DSpine is opt-in: the NVFP4 27B's defaults keep DFlash2 on its screened full head");
+    }
+    const std::vector<std::string> q27_specs = spec_values(q27);
+    check(std::find(q27_specs.begin(), q27_specs.end(), "dspine") != q27_specs.end() &&
+              std::find(q27_specs.begin(), q27_specs.end(), "dflash2") != q27_specs.end(),
+          "the 27B offers dspine beside its bundled DFlash2");
+    ScannedModel q27_plain = q27;
+    q27_plain.has_dflash2  = false;
+    const std::vector<std::string> plain_specs = spec_values(q27_plain);
+    check(std::find(plain_specs.begin(), plain_specs.end(), "dflash2") == plain_specs.end(),
+          "a 27B without a bundled DFlash2 drafter offers no dflash2");
+    check(supports_option(q27, "--draft-model"), "the 27B takes --draft-model");
 }
 
 // Which options each model type takes (option_support.h): the table, the default arguments and a saved configuration.
@@ -550,10 +611,11 @@ void test_option_support() {
     const ScannedModel dense = kind("qwen3_5_text"), moe = kind("qwen3_5_moe_text"), moe_off = kind("qwen3_5_moe_text", true);
     ScannedModel next         = kind("qwen4_exp_text", true);
     next.accepts_draft_model  = true;
-    ScannedModel inkling = kind("inkling2_loop_text");
-    inkling.family       = "inkling2-mini";
-    inkling.num_experts  = 128;
-    inkling.has_dspark   = true;
+    ScannedModel inkling        = kind("inkling2_loop_text");
+    inkling.family              = "inkling2-mini";
+    inkling.num_experts         = 128;
+    inkling.has_dspark          = true;
+    inkling.accepts_draft_model = true; // its DFlash2 companion, as classify_family marks it
     check(model_kind(dense) == ModelKind::Qwen35Dense && model_kind(moe) == ModelKind::Qwen35Moe &&
               model_kind(moe_off) == ModelKind::Qwen35MoeOffloaded && model_kind(next) == ModelKind::FlashNext &&
               model_kind(inkling) == ModelKind::Inkling2 && model_kind(kind("other")) == ModelKind::Unknown,
@@ -568,15 +630,17 @@ void test_option_support() {
     row("--lora", true, false, false, false, true);
     row("--ablate", true, true, true, true, true);
     row("--q8-weights", false, false, false, false, true);
+    row("--kv-window-dtype", false, false, false, false, true);
     row("--expert-state", false, false, true, true, false);
+    row("--cpu-rates", false, false, false, true, false);
     row("--expert-tail-skip", false, false, true, true, false);
     row("--embedding-host", true, true, false, false, true);
     row("--rope-yarn-factor", true, true, true, true, false);
-    row("--logits-dtype", true, true, true, true, false);
+    row("--logits-dtype", true, true, true, true, true);
     row("--cache-host-state", true, true, true, false, false);
     row("--device-snapshot-slots", true, true, true, false, false);
-    row("--cache-next-turn-ms", true, true, true, true, false);
-    row("--draft-model", false, false, false, true, false);
+    row("--cache-next-turn-ms", true, true, true, true, true);
+    row("--draft-model", true, false, false, true, true); // dense: a DSpine drafter (the Qwen3.8-27B)
     row("--draft-tree-nodes", true, true, true, false, false);
     row("--ngram-draft-tokens", true, true, true, true, false);
     row("--ngram-archive-mib", true, true, true, false, false);
@@ -597,12 +661,21 @@ void test_option_support() {
     check(!supports_option(inkling, "--lm-head-draft"), "--lm-head-draft needs Inkling's proposal/token_rank");
     ScannedModel ranked = inkling;
     ranked.has_proposal = true;
-    check(supports_option(ranked, "--lm-head-draft"), "an Inkling artifact with its ranking takes --lm-head-draft");
+    ranked.has_dspark   = false;
+    check(!supports_option(ranked, "--lm-head-draft"),
+          "an Inkling artifact with a ranking but no DSpark drafter does not take --lm-head-draft");
+    ranked.has_draft_companion = true;
+    check(supports_option(ranked, "--lm-head-draft"),
+          "an Inkling artifact with a ranking and a DFlash2 companion in the library takes --lm-head-draft");
+    ranked.has_draft_companion = false;
+    ranked.has_dspark          = true;
+    check(supports_option(ranked, "--lm-head-draft"),
+          "an Inkling artifact with its ranking and DSpark drafter takes --lm-head-draft");
     check(!supports_context_auto(next) && !supports_context_auto(moe_off) && supports_context_auto(dense) &&
               supports_context_auto(inkling),
           "--max-context auto where experts stay in VRAM");
     const std::vector<std::string> specs = spec_values(inkling);
-    check(specs == std::vector<std::string>{"off", "auto", "dspark"}, "Inkling's --spec values");
+    check(specs == std::vector<std::string>{"off", "auto", "dflash2", "dspark"}, "Inkling's --spec values");
 
     // A saved configuration: what the model does not take is gone, and its neighbours and values stay.
     Args saved = {"--kv-dtype", "int8", "--preserve-thinking", "--ngram-draft-tokens", "12", "--spec", "mtp",
@@ -623,8 +696,42 @@ void test_option_support() {
     Args defaults = default_args(scan, inkling);
     check(contains(defaults, {"--max-context", "auto"}), "Inkling's context is the server's to size");
     check(contains(defaults, {"--spec", "auto"}) && contains(defaults, {"--draft-tokens", "auto"}), "Inkling drafts with DSpark");
-    check(!has_flag(defaults, "--lm-head-draft"), "the ranking is offered, not defaulted");
+    check(!has_flag(defaults, "--lm-head-draft"), "no proposal head without the artifact's ranking");
     check(strip_unsupported_options(defaults, inkling).empty(), "Inkling's defaults hold only what it takes");
+    ScannedModel ranked_inkling = inkling;
+    ranked_inkling.has_proposal = true;
+    ranked_inkling.has_dspark   = true;
+    check(has_flag(default_args(scan, ranked_inkling), "--lm-head-draft"),
+          "an Inkling artifact with its ranking and DSpark drafter defaults to the proposal head");
+    {
+        // A DFlash2 companion of this model in the library: it is named (--spec auto then drafts with it), and the
+        // shortlist serves its drafts even without DSpark.
+        LibraryScan with_companion;
+        ScannedDrafter companion;
+        companion.path              = "models/Inkling-2-Mini-DFlash2-Infernix.infernix";
+        companion.kind              = "dflash2";
+        companion.compatible_models = {ranked_inkling.key};
+        with_companion.drafters.push_back(companion);
+        ScannedModel bare           = ranked_inkling;
+        bare.has_dspark             = false;
+        bare.has_draft_companion    = true;
+        const Args with             = default_args(with_companion, bare);
+        check(contains(with, {"--draft-model", "models/Inkling-2-Mini-DFlash2-Infernix.infernix"}) &&
+                  contains(with, {"--spec", "auto"}) && has_flag(with, "--lm-head-draft"),
+              "an Inkling artifact without DSpark and with a DFlash2 companion in the library defaults to it, with the "
+              "proposal head");
+        // With its bundled DSpark drafter the companion is not named: --spec auto drafts with DSpark, which won the
+        // agentic replay.
+        ScannedModel bundled        = ranked_inkling;
+        bundled.has_dspark          = true;
+        bundled.has_draft_companion = true;
+        const Args kept             = default_args(with_companion, bundled);
+        check(!has_flag(kept, "--draft-model") && contains(kept, {"--spec", "auto"}) && has_flag(kept, "--lm-head-draft"),
+              "an Inkling artifact with DSpark keeps it beside a DFlash2 companion in the library");
+    }
+    ranked_inkling.has_dspark = false;
+    check(!has_flag(default_args(scan, ranked_inkling), "--lm-head-draft"),
+          "no proposal head without the DSpark drafter it shortlists for");
     Json library_row = option_support_json(inkling);
     check(library_row["context_auto"].get<bool>() && library_row["unsupported"].is_array(), "the form's view");
 }
@@ -1242,6 +1349,10 @@ void test_library_sidecars() {
 // LoRA adapters (--lora) in the model folders: a folder with adapter_config.json and adapter_model.safetensors, the
 // models of the base it names, and the Hub's adapter search.
 void test_library_adapters() {
+    // Two owners' adapters of one name download into folders of their own.
+    check(adapter_folder_name("alice/qwen-lora") == "alice--qwen-lora" &&
+              adapter_folder_name("bob/qwen-lora") != adapter_folder_name("alice/qwen-lora"),
+          "an adapter's download folder names its owner");
     const std::filesystem::path root = std::filesystem::temp_directory_path() / "infernix-launcher-test-adapters";
     std::error_code ignored;
     std::filesystem::remove_all(root, ignored);

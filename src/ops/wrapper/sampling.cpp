@@ -38,7 +38,8 @@ std::size_t sampling_workspace_capacity_bytes(std::int32_t token_domain, std::in
 
 void sample(const Tensor& logits, Tensor& out, std::int32_t token_domain,
             const SamplingConfig* configs, const Tensor& logical_positions, std::int32_t purpose,
-            WorkspaceArena& workspace, cudaStream_t stream, std::int32_t top_k_capacity) {
+            WorkspaceArena& workspace, cudaStream_t stream,
+            std::int32_t top_k_capacity, bool full_vocabulary_rows) {
     require_capacity(top_k_capacity, "sample");
     if (logits.dtype != DType::BF16 && logits.dtype != DType::FP32) {
         throw std::invalid_argument("sample: logits must be BF16 or FP32");
@@ -78,7 +79,7 @@ void sample(const Tensor& logits, Tensor& out, std::int32_t token_domain,
         sampling_workspace_capacity_bytes(token_domain, logits.ne[1], logits.ne[1], top_k_capacity);
     const DeviceSpan scratch = bytes == 0 ? DeviceSpan{} : workspace.alloc_bytes(bytes);
     detail::sample_batch_launch(logits, out, token_domain, configs, logical_positions, purpose,
-                                scratch, stream, top_k_capacity);
+                                scratch, stream, top_k_capacity, full_vocabulary_rows);
 }
 
 void increment_token_counts(const Tensor& token_ids, Tensor& token_counts, cudaStream_t stream) {

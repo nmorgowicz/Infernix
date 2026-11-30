@@ -265,6 +265,9 @@ the pool) and every unit settles back to it, so no unit needs new pages and the 
 never chooses a victim. Admission waits for the extent instead. Without `free-cache-resume` the
 Program likewise splits prefill and publishes and resumes cached state only on the prefill chunk
 grid, and publishes no decode-computed endpoint ([numerical policy](model-quality.md#67-fast-path-registry)).
+Inkling 2 pauses on every route: its replay recomputes the prompt on the prompt route and the reply with decode-route
+calls of up to 16 positions, the bits each position first had, and its decode-route blocks and endpoints are cached
+under keys only resumes ask for ([Inkling 2 design §7.5](inkling2_mini-design.md#75-preemption-and-replay)).
 
 ### 3.2 Outstanding capacity
 
@@ -296,9 +299,9 @@ response events.
 A worker cycle first advances context transactions and terminal states and processes
 cancellation, ends a service turn that has served its slice, and while a turn is held under KV
 pressure tries a complete resume of its owner if it is paused. It then acquires unit permits row by
-row for resident requests (the turn's owner first, then original ticket order), uses the remaining
-headroom to try fresh admission when no turn is held, and then executes the runnable control and decode
-work and one prefill/Replay chunk. A protected resume gets the chunk first; decode batches use the
+row for resident requests (the turn's owner first, then a protected recovery, then decisions, then
+original ticket order), uses the remaining headroom to try fresh admission when no turn is held, and
+then executes the runnable control and decode work and one prefill/Replay chunk. A protected resume gets the chunk first; decode batches use the
 actual `B`.
 
 **Prefill order.** Among the other resident prefills and Replays, the chunk goes to the least remaining
@@ -309,8 +312,40 @@ its first token keeps the chunk, because its key falls by each token it prefills
 half of each, so prompts that arrive together reach their first tokens one after another (T, 2T, ... for
 equal prompts of time T, where a rotation gave them all about N x T), and a short prompt beside a long one
 goes first. A waiting lane outranks any newcomer once other lanes have prefilled twice its remaining
-prompt, which bounds its wait. Only the order of chunks changes: each request keeps its own chunk grid,
-so no output bit depends on it.
+prompt, which bounds its wait. A prefilling or replaying decision goes ahead of this order unless a lane
+that is not a decision has passed that bound (resource-scheduling §5.4). Only the order of chunks changes:
+each request keeps its own chunk grid, so no output bit depends on it.
+
+**Prefill groups.** A Program whose prompt calls take several lanes (Inkling 2, Qwen3.8-Flash-Next and Qwen3.5:
+`prefill_joins`, `advance_prefill_group`) runs the permit's unit with companions: each other prefilling lane
+whose whole remaining prompt is one unit the Program admits joins the permit's prompt call, on a unit
+reservation of its own taken after the cycle's other rows'. A companion never reclaims, pauses or waits for
+capacity, and none joins during a service turn or a hand-over; a Replay, the next-turn pass and a lane
+waiting for its grammar never join. The lanes that complete sample together and commit as one pending
+batch; each lane's prefill time is the whole call's, and prompts admitted in one cycle reach their first
+tokens together instead of one call apart. `EngineOptions::prefill_groups` (`--prefill-groups off`) takes no
+companions: one prompt a call.
+- Inkling 2 admits a unit of any width, the call within the prefill chunk. Its prompt route computes every
+  column from its own inputs, so each lane's bits are its unit alone's (the forward test's prompt lanes case),
+  and a narrow call's time is mostly its fixed part, so the group's first tokens come about when one call's would.
+- Qwen3.8-Flash-Next admits a lane whose unit ends its prompt (its last call, or its pair call with the
+  generation opener's tap), the group within the static arena's 512 columns and below a streamed call's width,
+  without MTP. Each lane's mixers run on its own columns and one MoE runs over all of them, so a layer's routed
+  experts are staged, copied or CPU-served once for the group (Flash-Next design §19.3.57). Where no routed
+  expert job takes its kernel by the call's width (W4A16, GGUF and block-FP8 experts) each lane's bits are its
+  unit alone's on every route (`infernix_qwen4_exp_prefill_group_real_test`); where some do (W4A4 experts,
+  `expert-a4-residual`) groups form only with the request-coupling `prefill-groups` fast path (registered on
+  QAD Dense8's configuration, model-quality 6.7). Each lane brings CPU-served misses of its own, so a joint call costs far more than one call: the group
+  finishes sooner than its calls one after another and the last prompt's first token comes earlier, but the
+  first prompts' come later than alone (§19.3.57).
+- Qwen3.5 (resident models, text prompts, no MTP) admits a lane whose whole remaining prompt is one pass of the
+  prefill chunk, an exact prefix-cache tap inside it only where the pass's pair window takes it (QK-02), the group
+  within the prefill chunk. Each lane's mixer runs on its own columns with its own state (`TextContext::prefill_group`)
+  and one MLP over all of them, so a short call's dense weights are read once for the group: one 64-column prompt
+  call of the 27B took 0.54 of two 32-column calls (0.53 on the 35B-A3B). The MLP's dense kernels go by the call's
+  width (`ops/linear.h`), so groups form only with the request-coupling `prefill-groups` fast path; the last layer
+  runs untrimmed and one head samples every finishing lane. A pair window without room cuts that lane's pass at its
+  tap, as alone, and the lane stays prefilling (`infernix_qwen3_5_prefill_group_real_test`).
 
 The Program's `reserve_units` atomically acquires the typed incremental demand of one call set; the
 Engine calls it row by row to form the runnable subset. One row lacking resources does not stop other

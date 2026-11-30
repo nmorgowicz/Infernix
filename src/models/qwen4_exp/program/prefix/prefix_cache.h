@@ -53,6 +53,7 @@ struct PrefixCacheCounters {
     std::uint64_t blocks_duplicate            = 0;
     std::uint64_t taps_created                = 0;
     std::uint64_t taps_skipped                = 0;
+    std::uint64_t taps_retried                = 0; // taps refused for room, then taken at a later call boundary
     std::uint64_t endpoints_created           = 0;
     std::uint64_t endpoint_skipped_mtp        = 0;
     std::uint64_t endpoint_mismatch_fallbacks = 0;
@@ -260,6 +261,8 @@ public:
     // The publication of a landed capture (absent while it is in flight); forget it when done.
     [[nodiscard]] std::optional<runtime::prefix_cache::PublishResult> capture_result(std::uint64_t id) const;
     void forget_capture(std::uint64_t id) noexcept;
+    // The capture results kept (testing::known_captures).
+    [[nodiscard]] std::size_t known_captures() const noexcept { return published_.size(); }
 
     // ---- restores (one admission staged at a time) --------------------------------------------
     void open_restore(cudaStream_t producer);
@@ -332,6 +335,7 @@ private:
         Capture capture;
         runtime::prefix_cache::HostImageReservation image;
         std::vector<cudaEvent_t> events; // decoder layers, then MTP
+        bool forgotten = false;          // forget_capture before it landed: published without a capture result
     };
     struct StagedCapture {
         runtime::prefix_cache::HostImageReservation image;

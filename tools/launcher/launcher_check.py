@@ -3,7 +3,8 @@
 python -I tools/launcher/launcher_check.py --launcher <infernix-launcher> --fake <infernix_launcher_fake_serve>
     --models <dir> [--groups features,watchdog,windowless,autoload,cutoff,ablation]
 Runs on Windows and Linux. <dir> holds at least one supported artifact (only its header is read;
-nothing in it is changed). Each group starts its own launcher with its memory and logs in a fresh
+nothing in it is changed). The groups configure its first Qwen3.8-27B, for which every check was written, else
+its first supported model, on which a check of an option that model does not take is skipped by name. Each group starts its own launcher with its memory and logs in a fresh
 temporary folder (printed; removed afterwards unless --keep).
 
 features: model ids, named configurations, environment, the memory breakdown, script export and
@@ -43,6 +44,7 @@ from pathlib import Path
 
 WINDOWS = os.name == "nt"
 results: list[tuple[str, bool, str]] = []
+skipped: list[tuple[str, str]] = []
 t0 = time.monotonic()
 
 
@@ -54,6 +56,12 @@ def check(name: str, ok: bool, detail: str = "") -> bool:
     results.append((name, ok, detail))
     log(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
     return ok
+
+
+def skip(name: str, reason: str) -> None:
+    """A check that cannot run on these models: reported by name in the summary, neither passed nor failed."""
+    skipped.append((name, reason))
+    log(f"SKIP  {name}  ({reason})")
 
 
 def call(port: int, method: str, path: str, body=None, timeout: float = 600.0, headers: dict | None = None,
@@ -182,11 +190,27 @@ def serve_log(port: int) -> str:
     return "\n".join(line["text"] for line in call(port, "GET", "/launcher/api/logs?limit=20000")[1]["lines"])
 
 
+# The launcher's families (src/launcher/artifact_scan.cpp) and which of them take the options some checks exercise
+# (src/launcher/option_support.cpp): --lora on the dense Qwen3.5 models and Inkling 2, --ngram-native-sessions on the
+# Qwen3.5 models.
+QWEN35_DENSE = {"qwen3.8-27b", "qwen3.6-27b", "qwen3.5"}
+QWEN35 = QWEN35_DENSE | {"qwen3.6-35b-a3b", "qwen3.5-122b-a10b"}
+
+
+def takes_lora(model: dict) -> bool:
+    return model["family"] in QWEN35_DENSE or model["family"] == "inkling2-mini"
+
+
 def first_model(port: int) -> dict:
+    """The model the groups configure: the first Qwen3.8-27B in --models (every check was written for it), else the
+    first model of a known family, on which the checks of options it does not take are skipped by name."""
     library = wait_for(lambda: (lambda l: l if l.get("models") else None)(call(port, "GET", "/launcher/api/library")[1]), 30)
     if not library:
         raise RuntimeError("no model found in --models")
-    return next(m for m in library["models"] if m["family"] != "unknown")
+    known = [m for m in library["models"] if m["family"] != "unknown"]
+    if not known:
+        raise RuntimeError("no model of a supported family found in --models")
+    return next((m for m in known if m["family"] == "qwen3.8-27b"), known[0])
 
 
 def run_group(name: str, options, settings: dict, body, windowless: bool = False, extra: tuple[str, ...] = ()) -> None:
@@ -264,10 +288,14 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         status, page = call(port, "GET", "/v1/models?limit=1", headers=anthropic)
         _, after = call(port, "GET", f"/v1/models?limit=1&after_id={ids[0]}", headers=anthropic) if ids else (0, {})
         _, before = call(port, "GET", f"/v1/models?before_id={ids[-1]}", headers=anthropic) if ids else (0, {})
-        check("Anthropic paging: limit, after_id, before_id, has_more, first_id and last_id",
-              len(ids) >= 2 and status == 200 and [m["id"] for m in page["data"]] == ids[:1] and page["has_more"]
-              and page["first_id"] == page["last_id"] == ids[0] and [m["id"] for m in after["data"]] == ids[1:2]
-              and [m["id"] for m in before["data"]] == ids[:-1][-20:], f"{len(ids)} models")
+        if len(ids) >= 2:
+            check("Anthropic paging: limit, after_id, before_id, has_more, first_id and last_id",
+                  status == 200 and [m["id"] for m in page["data"]] == ids[:1] and page["has_more"]
+                  and page["first_id"] == page["last_id"] == ids[0] and [m["id"] for m in after["data"]] == ids[1:2]
+                  and [m["id"] for m in before["data"]] == ids[:-1][-20:], f"{len(ids)} models")
+        else:
+            skip("Anthropic paging: limit, after_id, before_id, has_more, first_id and last_id",
+                 f"paging needs two listed models; --models lists {len(ids)}")
         # Claude Code lists only ids containing "claude" or "anthropic".
         claude = {"User-Agent": "claude-cli/2.1.300 (external, cli)", **anthropic}
         status, seen = call(port, "GET", "/v1/models?limit=1000", headers=claude)
@@ -421,7 +449,9 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         keys = [part.get("key") for part in parts]
         check("/launcher/api/metrics carries the server's memory by part",
               {"weights", "kv_cache", "mtp_kv", "workspace", "cuda_graphs"} <= set(keys) and device.get("total_bytes", 0) > 0
-              and (device.get("process_bytes") or 0) >= sum(part.get("bytes", 0) for part in parts)
+              # `reserved` is free on the card (the plan's unallocated share), outside the process's memory.
+              and (device.get("process_bytes") or 0) >= sum(part.get("bytes", 0) for part in parts
+                                                            if part.get("key") != "reserved")
               and bool((held.get("host") or {}).get("parts")) and "ssd" in held and held["ssd"] is None, str(keys))
 
     with section("Script export and import, both shells"):
@@ -450,10 +480,17 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         status_lora, adapted = call(port, "POST", f"{cfg}/plan",
                                     {"args": fast + ["--max-context", "65536", "--lora", str(adapter_dir)]})
         labels = [part.get("label") for part in (adapted.get("vram") or {}).get("parts", [])]
-        check("a LoRA adapter's VRAM is a part of the plan and of what it plans",
-              status == 200 and status_lora == 200 and "Adapters" in labels
-              and (adapted.get("vram") or {}).get("planned", 0) - (plain.get("vram") or {}).get("planned", 0)
-              == 318767104, str(labels))
+        # The launcher leaves --lora and --ablate out for a model that does not take them (the Qwen MoE models): there
+        # the two adapter checks are skipped by name.
+        lora = takes_lora(model)
+        no_lora = f"{model['family']} does not take --lora"
+        if lora:
+            check("a LoRA adapter's VRAM is a part of the plan and of what it plans",
+                  status == 200 and status_lora == 200 and "Adapters" in labels
+                  and (adapted.get("vram") or {}).get("planned", 0) - (plain.get("vram") or {}).get("planned", 0)
+                  == 318767104, str(labels))
+        else:
+            skip("a LoRA adapter's VRAM is a part of the plan and of what it plans", no_lora)
         # So is an ablation sidecar's direction (a dense 27B's 20 KiB), alone and beside a LoRA adapter's factors.
         sidecar = Path(tempfile.mkdtemp(prefix="infernix-launcher-ablate-")) / "sidecar.json"
         sidecar.write_text("{}", encoding="utf-8")
@@ -467,10 +504,13 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
             return found[0].get("bytes") if found else None
 
         planned = lambda plan: (plan.get("vram") or {}).get("planned", 0)  # noqa: E731
-        check("an ablation sidecar's direction is the plan's Adapters part and counts in what it plans",
-              status_cut == 200 and status_both == 200 and adapters(cut) == 20480 and adapters(both) == 318767104 + 20480
-              and planned(cut) - planned(plain) == 20480 and planned(both) - planned(adapted) == 20480,
-              f"{adapters(cut)} {adapters(both)} {planned(cut) - planned(plain)} {planned(both) - planned(adapted)}")
+        if lora:
+            check("an ablation sidecar's direction is the plan's Adapters part and counts in what it plans",
+                  status_cut == 200 and status_both == 200 and adapters(cut) == 20480 and adapters(both) == 318767104 + 20480
+                  and planned(cut) - planned(plain) == 20480 and planned(both) - planned(adapted) == 20480,
+                  f"{adapters(cut)} {adapters(both)} {planned(cut) - planned(plain)} {planned(both) - planned(adapted)}")
+        else:
+            skip("an ablation sidecar's direction is the plan's Adapters part and counts in what it plans", no_lora)
         status, plan = call(port, "POST", f"{cfg}/plan", {"args": fast + ["--max-context", "250000"]})
         suggestions = plan.get("suggestions", [])
         first = suggestions[0] if suggestions and isinstance(suggestions[0], dict) else {}
@@ -497,6 +537,10 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
             (["--vision-offload", "on"], "--vision-offload on needs --vision"),
             (["--causal-scoring", "--max-context", "auto"], "--causal-scoring needs --max-context N"),
         ]
+        if model["family"] not in QWEN35:
+            # The preview leaves an option the model does not take out (named in its warnings) instead.
+            alone = [(extra, want) for extra, want in alone if extra[0] != "--ngram-native-sessions"]
+            skip("the preview names --ngram-native-sessions alone", f"{model['family']} does not take it")
         unnamed = [want for extra, want in alone if not any(w.startswith(want) for w in warned(extra))]
         check("the preview names each", not unnamed, "; ".join(unnamed))
         together = warned(["--ssd-context-gib", "64", "--ssd-context-dir", str(data), "--ssd-context-gib-per-hour", "4",
@@ -892,7 +936,13 @@ def watchdog(launcher: Launcher, port: int, data: Path, skip_ram: bool) -> None:
     # A load that does not fit in VRAM: the server's own message, and suggestions.
     kv = ("automatic KV capacity requires 11215218944 bytes total (10141477120 bytes minimum Engine runtime "
           "reservation + 1073741824 bytes automatic headroom), but only 9738125312 bytes are available after weights")
+    # A fixed context above what the stand-in's plan fits (225,280 tokens): the 27B's default `--max-context auto`
+    # leaves the server to size the context, and then no lower one is suggested (launch_plan.cpp, the plan's fit).
     failing = [a for a in base_args] + ["--fake-load-ms", "300", "--fake-fail-load", kv]
+    if "--max-context" in failing:
+        failing[failing.index("--max-context") + 1] = "262144"
+    else:
+        failing += ["--max-context", "262144"]
     call(port, "PUT", f"/launcher/api/models/{key}/config", {"args": failing})
     call(port, "POST", "/launcher/api/unload", {})
     wait_for(lambda: instance(port)["state"] in ("idle", "failed"), 30)
@@ -1117,7 +1167,7 @@ def process_alive(pid: int) -> bool:
 def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
     """The Ablation page's backend against a stand-in tool: Python and packages, prompt sets, a run that takes the GPU
     (the model is unloaded, loads are refused with the reason, the gate opens at the end), a sidecar that reaches the
-    library, a refusal before anything is unloaded, stop and resume, End now with a tool that ignores the stop, the
+    library, another trial of the run's front kept with choose, a refusal before anything is unloaded, stop and resume, End now with a tool that ignores the stop, the
     outcomes without a sidecar, the last run after a restart, and a launcher killed during a run (about two
     minutes)."""
     api = "/launcher/api/ablation"
@@ -1177,6 +1227,14 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
               "stub-set" in listed and listed["stub-set"]["sources"][1]["licence"] == "CC BY-NC 4.0", str(s["catalogue"]))
         status, body = call(port, "POST", f"{api}/prompts/no-such-set", {})
         check("ablation: an unknown prompt set is refused", status == 400, str(body))
+        # A set fetched before the tool had a validation pair: listed as not fetched, so the page fetches it again.
+        old = data / "ablation" / "prompts" / "stub-set"
+        old.mkdir(parents=True, exist_ok=True)
+        for part in ("harmful", "harmless", "test-harmful", "test-benign"):
+            (old / f"{part}.txt").write_text("old prompt\n", encoding="utf-8")
+        (old / "sets.json").write_text(json.dumps({"preset": "stub-set", "counts": {"harmful": 1}}), encoding="utf-8")
+        check("ablation: a set fetched without a validation pair is not listed as fetched",
+              "stub-set" not in state()["prompts"], str(state()["prompts"]))
         call(port, "POST", f"{api}/prompts/stub-set", {})
         s = wait_for(lambda: (lambda v: v if v["task"]["state"] != "running" else None)(state()), 60)
         check("ablation: a prompt set downloads into the prompts folder",
@@ -1231,10 +1289,61 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
         check("ablation: the model loads again after the run", *loaded())
         status, body = start("stub-cut", 10)
         check("ablation: a run is refused a name a sidecar has", status == 400 and "exists" in json.dumps(body))
+    with section("ablation: keep another trial of the front"):
+        fitted = (job() or {}).get("progress") or {}
+        table = fitted.get("front") or []
+        front = [r for r in table if not r.get("off_front")]
+        check("ablation: the run's progress shows its trade-off front, fewest refusals first, and a validated trial "
+              "off it marked",
+              len(front) == 4 and [r["refusals"] for r in front] == [0, 1, 2, 3] and
+              [r["trial"] for r in table if r.get("off_front")] == [9], str(table))
+        # The stub's validation numbers make trial 2 the pick on them, where the fit's numbers pick the front's last row.
+        validation = fitted.get("validation") or {}
+        check("ablation: the pick is made on the set's validation pair, the validated rows shown with their numbers",
+              fitted.get("picked_on") == "validation" and validation.get("harmful") == "validate-harmful.txt" and
+              (fitted.get("best") or {}).get("trial") == 2 and
+              sum("validation" in r for r in table) == len(validation.get("trials") or []) == 4,
+              str({k: fitted.get(k) for k in ("picked_on", "validation", "best")}))
+        other = front[0]["trial"] if front else 3
+        name = f"stub-cut-t{other}"
+        status, body = call(port, "POST", f"{api}/choose", {"trial": other, "name": "stub-cut"})
+        check("ablation: choose is refused a name a sidecar has", status == 400 and "exists" in json.dumps(body),
+              f"{status} {body}")
+        status, body = call(port, "POST", f"{api}/choose", {"trial": other, "name": name})
+        check("ablation: choose starts", status == 200, f"{status} {body}")
+        done = wait_job(ended, 60)
+        exported = Path((done or {}).get("exported") or "")
+        invocations = (run_dir / "invocations.txt").read_text(encoding="utf-8").splitlines()
+        check("ablation: choose runs the tool's choose on the same run folder, the model unloaded first",
+              bool(done) and done["state"] == "done" and done["choice"] == {"trial": other, "name": name} and
+              Path(done["run_dir"]) == run_dir and invocations[-1].startswith(f"choose --trial {other} ") and
+              instance(port)["state"] in ("idle", "failed"),
+              str(done and {k: done[k] for k in ("state", "message", "choice", "run_dir")}))
+        check("ablation: a set of matched pairs is fitted as one (--paired), choose takes no prompt lists",
+              "--paired" in invocations[0] and "--paired" not in invocations[-1], f"{invocations[0]} | {invocations[-1]}")
+        check("ablation: auto and choose get the set's validation and test pairs",
+              all(f"--{flag}" in line for line in (invocations[0], invocations[-1])
+                  for flag in ("validate-harmful", "validate-benign", "test-harmful", "test-benign")),
+              f"{invocations[0]} | {invocations[-1]}")
+        check("ablation: the kept trial is exported as a sidecar of its own",
+              exported == data / "ablation" / "sidecars" / name / "sidecar.json" and exported.is_file() and
+              json.loads(exported.read_text(encoding="utf-8"))["generation"]["notes"] == f"stub trial {other}",
+              str(exported))
+        check("ablation: choose's engines are gone and the GPU free",
+              not list((run_dir / "engines").glob("*.json")) and not instance(port)["ablation_holds_gpu"])
+        status, body = call(port, "POST", f"{api}/choose", {"trial": 99, "name": "stub-cut-t99"})
+        failed = wait_job(ended, 60) if status == 200 else None
+        check("ablation: a trial the study lacks fails with the tool's reason, the front still shown",
+              bool(failed) and failed["state"] == "failed" and "did not complete" in failed["message"] and
+              len([r for r in ((failed["progress"] or {}).get("front") or []) if not r.get("off_front")]) == 4,
+              f"{status} {body if status != 200 else failed and failed['message']}")
     with section("ablation: stop and resume"):
         configure({"STUB_AUTO": "done", "STUB_TRIAL_S": "0.4"})
         status, body = start("resumed", 15)
         running = wait_job({"running"}, 30, trials=3)
+        status, body = call(port, "POST", f"{api}/choose", {"trial": 0, "name": "meanwhile"})
+        check("ablation: choose while a run is in progress is refused", status == 400 and "in progress" in
+              json.dumps(body), f"{status} {body}")
         call(port, "POST", f"{api}/stop", {})
         stopped = wait_job(ended, 60)
         run_dir = Path(running["run_dir"]) if running else data
@@ -1268,6 +1377,26 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
         warned = [e["message"] for e in events(port) if "did not end" in e.get("message", "")]
         check("ablation: the ended engine's record is cleared, with no false warning",
               not list((run_dir / "engines").glob("*.json")) and not warned, str(warned))
+    with section("ablation: a second launcher on the same data folder"):
+        # It refuses to start before it reads the folder, so the running run's engines live on (it once ended them as
+        # leftovers of a run, then failed to bind the port).
+        configure({"STUB_AUTO": "stubborn"})
+        status, body = start("stubborn", 10)
+        running = wait_job({"running"}, 30)
+        run_dir = Path(running["run_dir"]) if running else data
+        engines = wait_for(lambda: list((run_dir / "engines").glob("*.json")), 10, 0.2) or []
+        pids = [json.loads(p.read_text(encoding="utf-8"))["pid"] for p in engines]
+        second = subprocess.run([str(launcher.exe), "--port", str(port + 7), "--data-dir", str(data),
+                                 "--serve", str(launcher.fake), "--no-browser"],
+                                capture_output=True, text=True, errors="replace", timeout=60)
+        check("ablation: a second launcher on the folder refuses to start",
+              second.returncode != 0 and "another infernix-launcher uses the data folder" in second.stderr,
+              f"exit {second.returncode}: {second.stderr.strip()[-300:]}")
+        check("ablation: the running run and its engines live on",
+              bool(pids) and all(process_alive(p) for p in pids) and job()["state"] == "running",
+              f"engines {pids}, state {job()['state']}")
+        call(port, "POST", f"{api}/stop", {"now": True})
+        wait_job(ended, 60)
     with section("ablation: runs without a sidecar"):
         configure({"STUB_AUTO": "no_sidecar", "STUB_TRIAL_S": "0.05"})
         start("none", 10)
@@ -1288,6 +1417,14 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
         launcher.kill()
         check("ablation: the launcher stops in order during a run", code == 0, str(code))
         launcher.start()
+        # Before anything reads the page's state (a page left open across the restart): Set up finds the Python
+        # chosen, instead of taking it for missing and downloading the portable one.
+        status, body = call(port, "POST", f"{api}/setup", {})
+        message = ((body or {}).get("task") or {}).get("message", "")
+        check("ablation: Set up before the page's first read uses the Python chosen, no portable download",
+              status == 200 and "portable" not in message and f"Python {sys.version_info[0]}." in message,
+              f"{status} {message or body}")
+        wait_for(lambda: (lambda v: v if v["task"] and v["task"]["state"] != "running" else None)(state()), 180)
         last = job()
         check("ablation: the last run is shown after a restart, stopped, its engine gone",
               bool(last) and last["run"]["name"] == "restart" and last["state"] == "stopped" and not last["active"] and
@@ -1347,9 +1484,11 @@ def main() -> int:
             if not options.keep:
                 shutil.rmtree(tool_root, ignore_errors=True)
     failed = [r for r in results if not r[1]]
-    log(f"SUMMARY: {len(results) - len(failed)} passed, {len(failed)} failed")
+    log(f"SUMMARY: {len(results) - len(failed)} passed, {len(failed)} failed, {len(skipped)} skipped")
     for name, _, detail in failed:
         log(f"  FAILED {name}: {detail}")
+    for name, reason in skipped:
+        log(f"  SKIPPED {name}: {reason}")
     return 1 if failed else 0
 
 

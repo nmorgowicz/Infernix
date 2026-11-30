@@ -1,6 +1,7 @@
 #include "serve/request_log.h"
 #include "product/constraint_observation.h"
 #include "product/logging/pretty_format.h"
+#include "product/kv_window_options.h"
 #include "product/logits_options.h"
 #include "product/speculative_options.h"
 
@@ -97,6 +98,8 @@ Json tool_call_parse_json(const infernix::ToolCallParseDiagnostics& diagnostics)
                 {"schema_mismatch_arguments", diagnostics.schema_mismatch_arguments},
                 {"duplicate_parameters_repaired", diagnostics.duplicate_parameters_repaired},
                 {"arguments_unwrapped", diagnostics.arguments_unwrapped},
+                {"required_arguments_missing", diagnostics.required_arguments_missing},
+                {"notation_calls", diagnostics.notation_calls},
                 {"fallback_reason",
                  infernix::tool_call_parse_fallback_reason_name(diagnostics.fallback_reason)},
                 {"tolerant_recovered", diagnostics.tolerant_recovered},
@@ -592,6 +595,7 @@ std::string format_server_start_json(
              {"kv_capacity_page_groups", memory.kv_capacity_page_groups},
              {"kv_capacity_max_page_groups", memory.kv_capacity_max_page_groups},
              {"max_concurrency", engine_options.max_concurrency},
+             {"decision_lanes", engine_options.decision_lanes},
              {"max_pending_requests", engine_options.max_pending_requests},
              {"pending_timeout_ms", engine_options.pending_timeout_ms},
              {"prefill_chunk", engine_options.prefill_chunk},
@@ -604,6 +608,7 @@ std::string format_server_start_json(
              {"kv_cache", kv_cache_json_name(engine_options.kv_cache)},
              {"gemma4_qk", infernix::gemma4_qk_name(engine_options.gemma4_qk)},
              {"gemma4_q5_prefill", infernix::gemma4_q5_prefill_name(engine_options.gemma4_q5_prefill)},
+             {"kv_window_cache", product::kv_window_dtype_name(engine_options.kv_window_cache)},
              {"logits_dtype", product::logits_dtype_name(engine_options.logits_dtype)},
              {"vision", engine_options.enable_vision},
              {"cuda_graph", engine_options.use_cuda_graph},
@@ -1192,9 +1197,8 @@ std::string JsonlRequestLog::rotate_locked() {
         // first: PATH moves aside before any retained file is touched, so a failed rotation loses nothing (it
         // used to shift and delete the oldest, and with keep 1 the only retained file, at every attempt).
         const std::string staged = path_ + ".rotating";
-        std::filesystem::rename(path_, staged, error);
-        if (!error) {
-            // Shift PATH.(keep-1) .. PATH.1 up by one, overwriting the oldest, then retire the moved PATH.
+        // Shift PATH.(keep-1) .. PATH.1 up by one, overwriting the oldest, then retire the staged file as PATH.1.
+        const auto retire_staged = [&](std::error_code& retire_error) {
             for (std::uint32_t index = rotation_.keep - 1; index >= 1; --index) {
                 std::error_code shift_error;
                 if (!std::filesystem::exists(rotated_path(index), shift_error)) { continue; }
@@ -1203,7 +1207,14 @@ std::string JsonlRequestLog::rotate_locked() {
             }
             std::error_code remove_error;
             std::filesystem::remove(rotated_path(1), remove_error);
-            std::filesystem::rename(staged, rotated_path(1), error);
+            std::filesystem::rename(staged, rotated_path(1), retire_error);
+        };
+        // A staged file an earlier rotation could neither retire nor move back (both renames failed) is retired
+        // first, so this rotation's rename does not replace it; while it cannot be, PATH stays where it is.
+        if (std::error_code exists_error; std::filesystem::exists(staged, exists_error)) { retire_staged(error); }
+        if (!error) { std::filesystem::rename(path_, staged, error); }
+        if (!error) {
+            retire_staged(error);
             if (error) { // keep appending to it under its own name
                 std::error_code back_error;
                 std::filesystem::rename(staged, path_, back_error);

@@ -105,8 +105,8 @@ int main() {
                           overridden.frequency_penalty == -1.0F && overridden.seed == 123,
                       "explicit zero sampling overrides were not normalized to the target cap");
 
-    // A top_k above the model's ceiling is clamped to it, never refused; an in-range value and the
-    // zero default are untouched; a negative value is still refused.
+    // A top_k above the model's ceiling is clamped to it, never refused (the operator-approved S17 request bounds,
+    // 2026-11-28); an in-range value and the zero default are untouched; a negative value is still refused.
     infernix::ModelSamplingDefaults wide;
     wide.thinking = wide.non_thinking = {.temperature = 1.0F, .top_k = 64, .top_p = 0.95F};
     wide.max_top_k                    = 64;
@@ -132,6 +132,14 @@ int main() {
     failures += check(throws_invalid([&] { (void)resolved_top_k(wide, -2); }) &&
                           throws_invalid([&] { (void)resolved_top_k(dense, -100); }),
                       "a top_k below -1 was accepted");
+    // A family whose sampler takes the whole vocabulary (ModelSamplingDefaults::full_vocabulary, Inkling 2) keeps
+    // zero: no limit. Its optional ceiling still clamps a larger explicit top_k (S17).
+    infernix::ModelSamplingDefaults whole = dense;
+    whole.full_vocabulary                 = true;
+    failures += check(resolved_top_k(whole, 0) == 0 && resolved_top_k(whole, -1) == 0,
+                      "a full-vocabulary family's top_k 0 was capped");
+    failures += check(resolved_top_k(whole, 21) == 20,
+                      "a full-vocabulary family did not clamp top_k to its executable candidate domain");
     overrides.top_k = 0;
 
     // Temperature and the presence/frequency penalties accept their documented bounds exactly and

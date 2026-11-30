@@ -9387,8 +9387,19 @@ elastic pool does the same job with no kernel change:
     - When an admission's reservation is short after cache eviction, the pool grows in 64-page
       units.
     - Growth first uses memory the control law would give the frames anyway. The rest it takes from
-      the frames (`ExpertResidency::resize`, one 64 MiB frame chunk over so that much is
-      unmapped), as many as the growth needs: a fixed pool at the capacity takes them all.
+      the frames in bytes the pools actually unmap (`ExpertResidency::shrink_bytes`, which never grows a
+      pool), as many as the growth needs: a fixed pool at the capacity takes them all. Until 2026-11-29
+      it gave frames at the average frame (`resize`, one 64 MiB chunk a pool over). After a grow that
+      stopped part way (the first, smallest-stride pools grown, the rest not; GitHub #92: 11,415 frames
+      in 17,792 MiB against 19,060 MiB at the average) the even split of `resize` then grew the pools
+      under their share into the memory just freed, and the growth found none. The offloaded Qwen3.5
+      MoE's `ExpertOffload::take_frames` takes its KV growth the same way.
+    - When the device refuses a chunk in that spare memory, the growth takes all of it from the
+      frames and maps again; only a refusal there stands. Before 2026-11-28 the refusal ended the
+      growth. Under WDDM at 85 MiB free the device refused even a 2 MiB chunk where the control law
+      counted 68-133 frames spare. An idle Engine with 24 GiB of frames then answered a 79K-token turn
+      of the agentic replay with HTTP 503 ("more than an idle Engine has"); the pool stood at 1,216
+      of its 8,194 pages and was 24 pages short.
     - Growth is refused while frames are lent. The quote and the prefix selection count what one
       growth could add.
     - When only a prefill's loans are lent (the stream's ring, wide arena and walk area and the wide
@@ -10741,7 +10752,11 @@ Also measured and rejected (2026-10-10, Dense8, against the PDL pair):
   link and the SSD tier, so nothing measured them. **The bound
   (2026-11-12, the fix sweep's FS-02):** 10 s without progress (`wait_job_count`: each change of the count
   restarts it), the host heartbeat's bound; it was 2 s of elapsed time, which fired on 11-08 under contention and
-  failed every request of a healthy Engine. ninferpro measured -0.7..-1.4 % forward time on its dp4a kernels (12 columns level,
+  failed every request of a healthy Engine. **Since 2026-11-24 (candidates JM-02)** a wait that has lasted 1 ms reads
+  the call's error word once a millisecond (mapped host memory: one PCIe read a waiting CTA a millisecond, never on a
+  wait that ends sooner) and gives up when it is set, so a failed call's later waits (other CTAs, later layers of
+  the graph) cost a millisecond each, not their own bound (`wait_job_count`, the A16 ring's down wait; the Inkling
+  2 MoE's `wait_count` the same). ninferpro measured -0.7..-1.4 % forward time on its dp4a kernels (12 columns level,
   18 grid-wide ahead). Measured here against the grid-wide wait (2026-11-08, a temporary switch since
   removed; three ABBA blocks of fresh processes, BF16 KV, the same tokens): FP4-Local with DFlash2 and
   n-gram auto conv 213.6 -> 215.4 tok/s (+0.6..+1.1 % in each block), struct 474.8 -> 477.7
@@ -10993,7 +11008,9 @@ width the other way; beside `expert-a4-residual` every width takes the same term
 summation differs (exact against the tensor core's FP32 order). Op checks: `test_offloaded_moe_a4r_cpu`
 (encoding against a binary64 oracle, exact row sums, ISAs, team, FP64 expert, error against the exact
 route), the W4A16 layer cases of `test_offloaded_moe_wide` (N1, N2) and `test_offloaded_moe_layer`
-(every placement and CPU share). Not yet built, gated or timed.
+(every placement and CPU share). Built; not gated; timed slower than the default route (FP4-Local decode -10.8 %
+in the 2026-10-25 fast-path pass, `abc0a0646`; Dense8 -9 to -10 % in an earlier run), so it stays an unregistered
+candidate.
 
 **The prefill hyper-connection up projection fused with its collapse: adopted (bit-exact).** For
 Q8_G32_FP16 W_up and more than 96 columns, one Q8 MMA tile computes 16 features x 4 streams of u
@@ -11326,10 +11343,19 @@ rotated; every kept variant exact on the Op tests and the teacher-forced identit
   - llama.cpp's export transforms are undone exactly and checked (`tools/convert/qwen4_exp_gguf.py`):
     the `+1` on zero-centred norm gammas (g − 1 must be a BF16 value), the GDN value heads in ggml's
     tiled order (rows permuted back: whole rows, exact), `A_log` stored as `−exp(A_log)` (kept as
-    FP32 A and used directly), the indexer's fused q/k projection (concatenated again). The output
-    projection's *columns* cannot be permuted back (its K-blocks span two heads), so `ssm_out`
-    stays in GGUF order, the config records `gdn_output_order: ggml_tiled`, and `ggml_linear` reads
-    its input blocks through that permutation.
+    FP32 A and used directly), the indexer's fused q/k projection (concatenated again). A GGUF block
+    `ssm_out`'s *columns* cannot be permuted back (its K-blocks span two heads), so it stays in GGUF
+    order, the config records `gdn_output_order: ggml_tiled`, and `ggml_linear` reads its input blocks
+    through that permutation. Every other `ssm_out` (Q8_0, F32, F16, BF16) is a native projection the
+    engine reads as stored, so the importer moves its columns to Hugging Face order (whole 32-column
+    blocks within a 128-column head, exact; `gdn_output`).
+  - The same recipe takes the GSQ-RCO IQ3_XXS imports (IQ2_XXS and IQ2_XS routed gate/up) and Unsloth's
+    Dynamic GGUFs (Q5_0 routed down in `ggml_expert_q5_0_v1`; every `ssm_out`, the hyper-connection down
+    matrices and dense Q8_0 rows of any K as `q8_g32_fp16` words, padded to whole 128-element units; a
+    Q6_K token embedding). Unsloth stores the hyper-connection inject rows as plain F32 (BF16 values) beside
+    a Q8_0 down: they are stored exactly as their own parent and the engine runs them as their own
+    projection on the mixer's composed route (`ops::hyper_connection_mix_split`). `--lossless` refuses
+    IQ2_XXS, IQ2_XS and Q5_0 expert records at load (no lossless arms yet).
   - The GGUF has no MTP head (llama.cpp's exporter drops it). `--model` names a Qwen checkpoint for
     the `mtp.*` tensors, config and tokenizer; `tools/convert/fetch_tensors.py` range-reads just those
     from Qwen/Qwen3.8-Flash-Next-FP8 at a pinned revision (~2.7 GB).
@@ -11772,7 +11798,9 @@ the same key takes two readings back to back (the first draws the CPU and memory
 probe's spinning SMs draw the link out of its); when their best lies within 10 % of the reference either way, the
 readings end there and the startup line says "confirmed against N from <date>". Below the band (memory still slow) or
 above it (a changed machine) they settle as before, and the full settle rewrites the reference; a confirmed start never
-writes it (it would ratchet down by up to 10 % a start). The session always takes this start's readings. Without an
+writes it (it would ratchet down by up to 10 % a start). The session takes this start's readings. That describes
+`--cpu-rates measure`: since `c36cb109a` the default (`saved`) takes a stored entry as the session's rates with no
+readings at all (`cpu_rates.cpp`; the 122B's offload always reads, and other models refuse the flag). Without an
 expert state file (`--expert-state off`, the bench) nothing changes. The PCIe link probe is not cached: it runs at every
 start (41dd1824's 200 ms of spinning SMs, then its best copy), about 0.2 s. FP4-Local, alternated starts (RTX 5090,
 i9-13900K): banks (`--host-context-mib 7500`) 19.0 / 18.8 / 19.1 s against 23.0 / 23.1 / 22.8 s; the SSD tier (16384)
@@ -13651,7 +13679,7 @@ layer the mixer of the head chunk on its columns, the tap's copy of that layer's
 mixer of the tail chunk on its columns, then one MoE over both chunks' columns. Each mixer step runs as its
 chunk-major call runs it, so the layer's KV, GDN, PLE and QSA state at the tap and at the prompt's end are the
 cut's bit for bit. Inside the one MoE the router and the shared expert also run on each chunk on its own
-(`Forward::moe`, `chunk_columns`): their routes go by the columns they are given (a Q8 or FP8 projection is SIMT to
+(`Forward::moe`, `CallChunks`): their routes go by the columns they are given (a Q8 or FP8 projection is SIMT to
 8 columns and tensor-core beyond, model-quality.md 6.7; `router-mma` from 256), so each chunk gets its own call's.
 The first form ran them over both chunks, and on recipe C (FP8 dense) a restarted Engine's resume at a pair call's
 tap then left the capturing run's tokens at the 29th (X12, 2026-11-11). The routing, the routed experts and the
@@ -13663,7 +13691,7 @@ DFlash2 ring takes the head's positions, the tap copies the drafter's group, the
 the call's logits are enqueued (the drafter resets the Forward's workspace). The tail's staged inputs have a second
 small io image (`pair_io`, the io prefix of 8 columns).
 
-The expert cache sees the two calls. The route log holds every column, and `ExpertResidency::after_round` runs the
+The expert cache sees the two calls. The route log holds every column, and `ExpertResidency::after_parts` runs the
 head's columns and then the tail's as two policy rounds (`route_round`), each with the promotions its own call
 starts (`advance_prefill`: none for a wide head, the decode rate for the tail, a call the CPU serves): the LFRU's
 counts, ages and admissions, the adaptive tier's rounds and the SSD tier's clock advance as after the two calls,
@@ -13708,6 +13736,88 @@ next turns' routes differ (a route trace of recipe C: the prompt columns' expert
 70 % of them in the deep layers), and the two arms' expert-cache hit rates differ request by request with the text
 they generate (recipe C: one turn 86 against 93 %, another 5.6 points the other way; over a pass 92.8 against
 93.0 %).
+
+### 19.3.57 Prefill groups: prompts admitted together in one call (2026-11-29; candidates KJ-02)
+
+A narrow prompt call is mostly its routed experts: a warm 32-token call of QAD Dense8 spent 131 of its 140 ms of GPU
+time in them (94 %; `stage_kernel`, the wait for the misses the CPU serves, 115 ms), and four 32-token prompts
+submitted at once reached their first tokens at 153, 294, 451 and 595 ms, one call apart (`infernix_bench -n 1
+--concurrency 4`, warm expert state, RTX 5090, 2026-11-29). The Engine's prefill groups (engine-architecture "Prefill
+groups", Inkling 2's since 2026-11-24) let the permit's lane take companions into its prompt call; Flash-Next now
+takes them too (`program/prefill_group.cpp`, `Forward::run_joint`).
+
+**The call.** Each lane's unit is what `advance_prefill` would run alone, and must end its prompt: its last call, or
+its pair call (§19.3.56). The units' inputs are staged in the one io image at their columns (each chunk's ids,
+positions, n-gram rows and its own `[w, 3]` RoPE block at its first column; its slot, table row, block start and logit
+column in a row of its own, so `io_rows` is twice the lanes), and `Forward::run_joint` runs per layer each chunk's
+mixer on its own columns, as its own call runs it (a pair call's tap copies its head's state between its two
+mixers, as in `run_split`), then one MoE over every chunk's columns: the router and the dense shared expert per chunk
+(`CallChunks`), the routed experts over all, so a layer's experts are staged, copied or CPU-served once for the
+group. The last layer runs untrimmed (the trimmed call's kept columns are the untrimmed call's). Each chunk's finish
+writes its lane's logits in a column of its own; the completed lanes sample together and commit as one pending
+batch. The expert cache runs each call's round in column order with the promotions its own call starts
+(`ExpertResidency::after_parts`, which the pair call's two rounds now also use), the prompt seeding counts each lane's
+columns, and DFlash2 takes each lane's positions into its ring after the call (one context call a lane: a pair
+lane's head, its tap's copy of the drafter group, then its tail). A group stays within the static arena's 512
+columns (no wide workspace), below a streamed call's width (576 on the NVFP4 banks) and the DFlash2 window, and forms
+without MTP (its cells read every column), causal scoring, the lossless route, vision or a Replay.
+
+**Bits.** Every mixer step and the state it leaves are each lane's own call's, and so are the router's and the
+shared expert's. The routed experts act column by column, so wherever no expert job takes its kernel by its entry
+count (`Forward::routes_by_width`: the exact W4A16 limbs, the GGUF and block-FP8 integer tiles) each lane's KV, GDN,
+PLE and QSA state, taps and logits are its alone call's bit for bit, on every route (the FP8 import's and the GGUF
+imports' default routes, and FP4-Local's and recipe C's reproducible route). On W4A4 experts (Dense8, recipe A, the
+QAD artifacts) a job of more than 8 entries takes the FP4 tensor-core route, exact only where FP32 holds the sums,
+and under `expert-a4-residual` (FP4-Local, recipe C) its A4 terms: a grouped lane's job holds the other lanes'
+entries, so its columns can take another kernel than alone. There a group forms only with the request-coupling
+`prefill-groups` fast path (`ProgramOptions::prefill_groups`). Startup logs which holds (`--log-level debug`:
+`prefill groups: exact up to N columns`, or with the path `coupled up to 512 columns ... past N`; `routes_by_width`
+is asked as a prefill call, since ggml-bf16-prefill's wide tiles are a prefill route: a GGUF import's groups are
+exact up to 511 columns). `infernix_qwen4_exp_prefill_group_real_test` compares
+each grouped prompt's readout, greedy reply and next-turn resume with its alone run's: bit for bit where the path
+is off, counted where it runs. With the path forced on QAD Dense8 the eight grouped prompts of one run (four token
+prompts, three chat prompts in pair calls, their next turns resumed from the taps the joint call captured, and the
+DFlash2 pass) all equalled their alone runs bit for bit: an observation, not a guarantee.
+
+**Measured (QAD Dense8, `prefill-groups` off and on).** `infernix_bench -p 32,200 -n 1 -r 4 --concurrency C --rows
+distinct`, BF16 KV, a fresh copy of the artifact's warm expert state each run, two rounds in ABBA order, RTX 5090,
+2026-11-29; first-token times from submission, the mean over the C requests and the last, and the repetition's
+makespan (ms, round 1 / round 2):
+
+| Cell | Mean, off → on | Last, off → on | Makespan, off → on |
+|---|---|---|---|
+| plain C2 P32 | 272 → 252 / 226 → 234 | 362 → 252 / 300 → 234 | 362 → 252 / 300 → 234 |
+| plain C2 P200 | 635 → 674 / 546 → 631 | 841 → 674 / 730 → 631 | 841 → 674 / 730 → 631 |
+| plain C4 P32 | 398 → 413 / 369 → 396 | 632 → 469 / 587 → 423 | 632 → 469 / 587 → 423 |
+| plain C4 P200 | 1054 → 1047 / 975 → 1000 | 1673 → 1358 / 1557 → 1319 | 1673 → 1358 / 1557 → 1319 |
+| DFlash2 C2 P32 | 232 → 236 / 224 → 232 | 307 → 236 / 298 → 232 | 307 → 236 / 298 → 232 |
+| DFlash2 C2 P200 | 564 → 650 / 546 → 638 | 756 → 650 / 728 → 638 | 756 → 650 / 728 → 638 |
+| DFlash2 C4 P32 | 704 → 407 / 700 → 383 | 1126 → 507 / 1114 → 465 | 1126 → 507 / 1114 → 465 |
+| DFlash2 C4 P200 | 999 → 1005 / 991 → 1007 | 1597 → 1321 / 1579 → 1329 | 1597 → 1321 / 1579 → 1329 |
+
+The last prompt's first token and the makespan fall in every cell (−12 to −30 %; DFlash2 C4 P32 −55 and −58 %,
+whose off arm took about 280 ms a call against about 155 in the other cells: not explained). The mean rises in five
+cells in both rounds (C2 P200 by 6-17 %), falls in both only in DFlash2 C4 P32, and is mixed in the other two, because the joint call costs far more than one call: each lane brings misses of its
+own for the CPU to serve (three 32-token prompts in one call about 390 ms against 152 ms alone; two 200-token prompts
+630-670 ms against 365-430), so the first prompts wait for the whole group. The first round's plain C2 off run came
+right after the build and read about 20 % slow (its first prompt 183 ms against 153); a second pair of rounds gave
+the same picture.
+
+With generation (`-pg 32,128;200,128`, the same arms; the whole workload's time, the measure the owner's
+scheduling rule reads) the makespan falls in all sixteen cell-rounds: plain C2 P32 1193 → 1149 / 1163 → 1129 ms,
+C2 P200 1714 → 1617 / 1634 → 1545, C4 P32 2608 → 2508 / 2490 → 2423, C4 P200 3710 → 3416 / 3505 → 3249; DFlash2 C2 P32
+993 → 954 / 975 → 949, C2 P200 1671 → 1552 / 1627 → 1535, C4 P32 2635 → 2542 / 2631 → 2569, C4 P200 3708 → 3406 /
+3687 → 3403 (−2.4 to −8.2 %), and so does every cell's mean completion; each row's decode time is level. The exact
+groups trade alike: FP4-Local on the reproducible route (W4A16 experts, groups with no path; the arms differ only by
+a measurement switch since removed), prefill only, the mean first token rises in every cell (C2 P200 683 → 781 /
+676 → 783 ms, C4 P200 1210 → 1242 / 1206 → 1243) while the last and the makespan fall (C4 P200 1908 → 1656 /
+1923 → 1640); with 128 tokens the makespan falls by 1.1-3.3 % in all eight cell-rounds (C4 P200 3735 → 3657 /
+3722 → 3649). The exact
+groups are on. `prefill-groups`'s own gate, written before these runs, read the mean first-token time of prefill-only
+bursts, which rose; by the owner's decision (2026-11-29) it is registered where the whole workload's time fell on BF16
+and INT8 KV: QAD Dense8's configuration (model-quality 6.7), where INT8 KV's makespan fell by 1.8-7.6 % in all
+sixteen cell-rounds (plain C4 P200 3272 → 3026 / 3267 → 3019 ms). `--prefill-groups off` (EngineOptions::
+prefill_groups) turns every group off, the exact ones included.
 
 ## 20. Documentation and authority changes
 

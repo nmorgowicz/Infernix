@@ -2,6 +2,7 @@
 #include "infernix/engine.h"
 #include "models/gemma4/program/kv_layout.h"
 #include "runtime/contract/sampling.h"
+#include "infernix/ops/lossless_ops.h"
 
 #include <cuda_runtime.h>
 
@@ -44,17 +45,12 @@ int main() {
         defaults.thinking.top_k = cap;
         defaults.non_thinking.top_k = cap;
         for (const auto mode : {infernix::SamplingMode::Thinking, infernix::SamplingMode::NonThinking}) {
-            for (const std::int32_t top_k : {0, cap}) {
+            // S17 (2026-11-28): a top_k above the model's ceiling is clamped to it, never refused.
+            for (const std::int32_t top_k : {0, cap, cap + 1, 1000}) {
                 const auto resolved = infernix::runtime::resolve_sampling(
                     defaults, mode, infernix::SamplingOverrides{.top_k = top_k}, false);
                 failures += check(resolved.top_k == cap, "model-specific top-k cap was not retained");
             }
-            bool refused = false;
-            try {
-                (void)infernix::runtime::resolve_sampling(
-                    defaults, mode, infernix::SamplingOverrides{.top_k = cap + 1}, false);
-            } catch (const std::invalid_argument&) { refused = true; }
-            failures += check(refused, "runtime accepted top-k above the loaded model's ceiling");
         }
     }
     // CPU-only sizing: every width gets its own reservation for the complete rounded
@@ -96,6 +92,9 @@ int main() {
     failures += check(auto_invalid && auto_error.find("only for Gemma4") != std::string::npos,
                       "non-Gemma Engine accepted automatic prefill chunks");
     options.prefill_chunk_auto = false;
+    // The noise twin's default groups are every group the lossless ops have (Inkling 2's included).
+    failures += check(options.lossless_noise_units == infernix::ops::kAllLosslessNoiseUnits,
+                      "EngineOptions::lossless_noise_units does not default to every noise group");
     // Both artifact extensions name the same container; any other is rejected before reading.
     for (const char* artifact : {"absent-artifact.infernix", "absent-artifact.ninfer"}) {
         bool invalid_argument  = false;
@@ -215,6 +214,13 @@ int main() {
     failures += check(q8_invalid && q8_text.find("--q8-weights applies to Inkling 2") != std::string::npos,
                       "--q8-weights was accepted for an artifact other than Inkling 2");
     options.q8_weights = false;
+    // --kv-window-dtype stores Inkling 2's sliding windows: every other artifact refuses it.
+    options.kv_window_cache = infernix::KvCacheStorage::Int8Group64;
+    bool window_invalid     = false;
+    const std::string window_text = construction_error(options, window_invalid);
+    failures += check(window_invalid && window_text.find("--kv-window-dtype applies to Inkling 2") != std::string::npos,
+                      "--kv-window-dtype was accepted for an artifact other than Inkling 2");
+    options.kv_window_cache.reset();
     // --no-fast-path leaves a path out of the default route's selection: the reproducible route refuses it.
     options.fast_path_exclusions = {infernix::FastPath::PromptPv8};
     bool excluded_invalid        = false;

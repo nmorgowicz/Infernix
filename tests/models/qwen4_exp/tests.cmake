@@ -120,6 +120,15 @@ infernix_add_test(infernix_qwen4_exp_queued_growth_real_test
 set_tests_properties(infernix_qwen4_exp_queued_growth_real_test
   PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 1800)
 
+# An idle Engine's KV pool growth whose chunk the device refuses in the memory the free-memory reading offered (a test
+# seam; under WDDM it refused a request that fit, HTTP 503, 2026-11-28) takes the memory from the expert frames: the
+# request completes and keeps its ids.
+infernix_add_test(infernix_qwen4_exp_kv_growth_refusal_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_growth_refusal_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+set_tests_properties(infernix_qwen4_exp_kv_growth_refusal_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 1800)
+
 # Non-finite logits after a request published prefix-cache entries (a test hook): its entries are
 # withdrawn, a retry resumes from nothing and equals a cache-off run, and a saved cache file cannot
 # bring them back (hybrid-prefix-cache-spec §7.8, candidates SQ-01).
@@ -183,8 +192,19 @@ infernix_add_test(infernix_qwen4_exp_prefix_state_test
   LIBRARIES infernix_model_runtime)
 set_tests_properties(infernix_qwen4_exp_prefix_state_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
+# ExpertResidency::shrink_bytes on an unevenly mapped cache (three record strides, a grow its limit stopped after the
+# first pool): the bytes asked for unmapped and no pool grown, where frames at the average frame freed less (GPU with
+# VMM, synthetic: no model; skips without one).
+infernix_add_test(infernix_qwen4_exp_expert_residency_shrink_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_residency_shrink.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+set_tests_properties(infernix_qwen4_exp_expert_residency_shrink_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+  LABELS "gpu" TIMEOUT 600)
+
 # The prefix cache through the public Engine on the real artifact (INFERNIX_QWEN4_ARTIFACT): tap,
-# Host-block and endpoint resumes against cold and lane-resident runs, plain and MTP.
+# Host-block and endpoint resumes against cold and lane-resident runs, plain and MTP; and the capture results it keeps
+# do not grow over 17 requests, pairs cancelled 400 ms after submission among them (--capture-growth runs that case
+# alone).
 infernix_add_test(infernix_qwen4_exp_prefix_cache_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_cache_real.cpp"
   LIBRARIES infernix_engine)
@@ -192,11 +212,15 @@ set_tests_properties(infernix_qwen4_exp_prefix_cache_real_test PROPERTIES SKIP_R
 
 # A continuation resumed after speculative decoding against a cold run, MTP and DFlash2 (INFERNIX_QWEN4_DFLASH2),
 # on the reproducible route (bit-identical) and the default route (a teacher-forced log-probability bound).
+# The DFlash2 case is an entry of its own (as in every test here that has one): it skips without
+# INFERNIX_QWEN4_DFLASH2, and inside the MTP entry that skip read as a pass.
 infernix_add_test(infernix_qwen4_exp_resume_cold_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_resume_cold_real.cpp"
   LIBRARIES infernix_engine
-  ARGS mtp dflash2)
-set_tests_properties(infernix_qwen4_exp_resume_cold_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+  ARGS mtp)
+add_test(NAME infernix_qwen4_exp_resume_cold_dflash2_real_test COMMAND infernix_qwen4_exp_resume_cold_real_test dflash2)
+set_tests_properties(infernix_qwen4_exp_resume_cold_real_test infernix_qwen4_exp_resume_cold_dflash2_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 infernix_add_test(infernix_qwen4_exp_resume_width_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_resume_width_real.cpp"
   LIBRARIES infernix_engine)
@@ -208,6 +232,18 @@ infernix_add_test(infernix_qwen4_exp_prefill_width_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_width_real.cpp"
   LIBRARIES infernix_engine)
 set_tests_properties(infernix_qwen4_exp_prefill_width_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+
+# Prefill groups (KJ-02): prompts admitted together prefill their last units in one joint call, each keeping its own
+# readout, reply and taps bit for bit (real artifact).
+infernix_add_test(infernix_qwen4_exp_prefill_group_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_group_real.cpp"
+  LIBRARIES infernix_engine)
+set_tests_properties(infernix_qwen4_exp_prefill_group_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+# The same with the prefill-groups fast path as a candidate: on W4A4 and expert-a4-residual artifacts its groups form
+# and their differences from the alone runs are counted; elsewhere it is the exact entry's run again.
+add_test(NAME infernix_qwen4_exp_prefill_group_candidate_real_test COMMAND infernix_qwen4_exp_prefill_group_real_test)
+set_tests_properties(infernix_qwen4_exp_prefill_group_candidate_real_test PROPERTIES
+  ENVIRONMENT "INFERNIX_QWEN4_GROUP_CANDIDATE=1" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
 # --ablate (docs/ablate.md) on the reproducible route: a negligible cut keeps the plain run's bits on every cut path, a
 # cut of the last layer's lanes or layer 0's moves the first-token readouts, a strong cut's decode agrees with its
@@ -223,16 +259,21 @@ set_tests_properties(infernix_qwen4_exp_ablate_real_test PROPERTIES SKIP_RETURN_
 infernix_add_test(infernix_qwen4_exp_startup_capture_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_startup_capture_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime
-  ARGS plain mtp dflash2)
-set_tests_properties(infernix_qwen4_exp_startup_capture_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+  ARGS plain mtp)
+add_test(NAME infernix_qwen4_exp_startup_capture_dflash2_real_test
+  COMMAND infernix_qwen4_exp_startup_capture_real_test dflash2)
+set_tests_properties(infernix_qwen4_exp_startup_capture_real_test infernix_qwen4_exp_startup_capture_dflash2_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
 # The decode and verification expert calls' fork route at every width up to eight columns, MTP and DFlash2
 # (INFERNIX_QWEN4_DFLASH2): no call offered it may lose it to the staging slots (NVFP4-QAD's shared job, design §6.1.3).
 infernix_add_test(infernix_qwen4_exp_fork_route_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fork_route_real.cpp"
   LIBRARIES infernix_engine infernix_ops
-  ARGS mtp dflash2)
-set_tests_properties(infernix_qwen4_exp_fork_route_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+  ARGS mtp)
+add_test(NAME infernix_qwen4_exp_fork_route_dflash2_real_test COMMAND infernix_qwen4_exp_fork_route_real_test dflash2)
+set_tests_properties(infernix_qwen4_exp_fork_route_real_test infernix_qwen4_exp_fork_route_dflash2_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
 # A long prompt's layer walk while another lane decodes, with SSD-only experts (issue #5): both
 # requests complete with their solo ids and no call reports a silent host.
@@ -257,11 +298,14 @@ set_tests_properties(infernix_qwen4_exp_preemption_real_test PROPERTIES SKIP_RET
 infernix_add_test(infernix_qwen4_exp_wide_plan_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_wide_plan_real.cpp"
   LIBRARIES infernix_engine
-  ARGS banks tier mtp dflash2 two-lanes scoring a8 bf16p chat reproducible kv-bf16 kv-fp8 kv-nvfp4 kv-k8v4 kv-vq2
+  ARGS banks tier mtp two-lanes scoring a8 bf16p chat reproducible kv-bf16 kv-fp8 kv-nvfp4 kv-k8v4 kv-vq2
        kv-k4v2 long cut)
 add_test(NAME infernix_qwen4_exp_wide_plan_a4_real_test
   COMMAND infernix_qwen4_exp_wide_plan_real_test a4 a4-residual a4-residual-3)
+# dflash2 apart: it skips without INFERNIX_QWEN4_DFLASH2, which inside the main entry read as a pass.
+add_test(NAME infernix_qwen4_exp_wide_plan_dflash2_real_test COMMAND infernix_qwen4_exp_wide_plan_real_test dflash2)
 set_tests_properties(infernix_qwen4_exp_wide_plan_real_test infernix_qwen4_exp_wide_plan_a4_real_test
+  infernix_qwen4_exp_wide_plan_dflash2_real_test
   PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
 # MTP drafts (one-hot and sampled-mtp-drafts) and a DFlash2 companion drafter (--draft-model) against

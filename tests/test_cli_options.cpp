@@ -306,6 +306,43 @@ int run_tests() {
                       "CLI admitted --draft-model without --spec dflash2");
     failures += check(infernix::cli::usage_text("infernix-cli").find("--draft-model FILE") != std::string::npos,
                       "CLI help omits --draft-model");
+    // A DSpine drafter: its own artifact by path, which --spec dspine requires; chains from the full head.
+    const auto dspine = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dspine",
+                               "--draft-tokens", "auto", "--draft-model", "dspine.ninfer"});
+    failures += check(dspine.speculative.backend == infernix::SpeculativeBackend::DSpine &&
+                          dspine.speculative.draft_model == std::filesystem::path("dspine.ninfer") &&
+                          dspine.speculative.draft_tokens_auto,
+                      "CLI did not keep --spec dspine with its --draft-model and --draft-tokens auto");
+    const auto dspine_fixed = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dspine",
+                                     "--draft-tokens", "15", "--draft-model", "dspine.ninfer"});
+    failures += check(dspine_fixed.speculative.draft_tokens == 15, "CLI did not keep --spec dspine --draft-tokens 15");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dspine",
+                                       "--draft-tokens", "7"});
+                      }),
+                      "CLI admitted --spec dspine without --draft-model");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dspine",
+                                       "--draft-tokens", "16", "--draft-model", "dspine.ninfer"});
+                      }),
+                      "CLI admitted --spec dspine --draft-tokens 16");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dspine",
+                                       "--draft-tokens", "7", "--draft-model", "dspine.ninfer", "--lm-head-draft"});
+                      }),
+                      "CLI admitted --spec dspine --lm-head-draft");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dspine",
+                                       "--draft-tokens", "7", "--draft-model", "dspine.ninfer",
+                                       "--draft-tree-nodes", "12"});
+                      }),
+                      "CLI admitted --spec dspine with tree verification");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dspine",
+                                       "--draft-tokens", "7", "--draft-model", "dspine.ninfer", "--spec-min-p",
+                                       "0.5"});
+                      }),
+                      "CLI admitted --spec dspine --spec-min-p");
     const infernix::cli::Options configured =
         parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--thinking-budget", "37"});
     failures += check(configured.thinking_budget == 37,
@@ -318,11 +355,14 @@ int run_tests() {
                                        "--thinking-budget", "0"});
                       }),
                       "zero --thinking-budget was accepted");
-    failures += check(rejects([] {
-                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
-                                       "--thinking-budget", "8", "--no-thinking"});
-                      }),
-                      "--thinking-budget was accepted with --no-thinking");
+    // Beside --no-thinking the budget is decided with the model (Inkling 2's lowest effort still thinks, and the budget
+    // caps it; a Qwen prompt with thinking off is refused once prepared), so the options parse.
+    {
+        const infernix::cli::Options both = parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
+                                                   "--thinking-budget", "8", "--no-thinking"});
+        failures += check(both.thinking_budget == 8 && both.enable_thinking == false,
+                          "--thinking-budget beside --no-thinking did not parse");
+    }
     const infernix::cli::Options with_effort =
         parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--thinking-budget", "8",
                "--reasoning-effort", "medium"});
@@ -443,7 +483,22 @@ int run_tests() {
     failures += check(rejects([] {
                           (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--gemma4-q5-prefill", "int8"});
                       }), "--gemma4-q5-prefill must refuse unknown modes");
+    failures += check(!parse({"infernix-cli", "model.ninfer", "--prompt", "hello"}).kv_window_cache &&
+                          !parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--kv-window-dtype", "auto"})
+                               .kv_window_cache &&
+                          parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", "int8",
+                                 "--kv-window-dtype", "bf16p"})
+                                  .kv_window_cache == infernix::KvCacheStorage::Bf16Packed,
+                      "--kv-window-dtype did not parse (default auto)");
+    {
+        bool threw = false;
+        try {
+            (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--kv-window-dtype", "fp8"});
+        } catch (const std::invalid_argument&) { threw = true; }
+        failures += check(threw, "--kv-window-dtype fp8 was accepted");
+    }
     const std::string help = infernix::cli::usage_text("infernix-cli");
+    failures += check(help.find("--kv-window-dtype") != std::string::npos, "CLI help omits --kv-window-dtype");
     failures +=
         check(help.find("nvfp4") != std::string::npos && help.find("k8v4") != std::string::npos &&
                   help.find("vq2") != std::string::npos && help.find("k4v2") != std::string::npos &&

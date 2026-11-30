@@ -357,7 +357,8 @@ the request-coupling paths (two-row MTP rounds: two concurrent requests decode 8
 16-bit and 125 -> 162 with 4-bit expert activations; free cache resume; preemption), sampled MTP
 drafts, and `expert-a4-residual` for long prefills with 16-bit expert activations, on every KV
 format ([model quality §6.7](maintainer/model-quality.md#67-fast-path-registry)).
-`--fast-path expert-a4-residual-decode` (a candidate, not yet qualified or timed) takes the same two
+`--fast-path expert-a4-residual-decode` (a candidate, not qualified; timed slower than the default route:
+FP4-Local decode -10.8 % in the 2026-10-25 fast-path pass, Dense8 -9 to -10 % in an earlier run) takes the same two
 NVFP4 terms in decode and verification calls with 16-bit expert activations, on the GPU and for
 CPU-served misses alike (exact sums, so where an expert runs changes no bit). Its exact route is
 deterministic and gives each request the same bits alone and with up to eight concurrent requests.
@@ -581,6 +582,19 @@ infernix-serve <artifact>.infernix --ngram-volume <volume>.ngram --kv-dtype int8
     9,000.
   - A request running alone at `--max-concurrency 2` therefore has a slightly smaller expert
     cache than at 1 (estimated ~0.5 % slower decode at 16K and ~1.5 % at 64K).
+  - Prompts that arrive together can prefill their last calls in one call (a prefill group, up to 512 tokens in all,
+    without MTP): each prompt's own steps run on its own tokens and each layer's routed experts are served once for
+    the group, so the group finishes sooner than its calls one after another (with 128 tokens generated a request,
+    2-8 % sooner on QAD Dense8 with the fast path below, 1-3 % on FP4-Local's reproducible route) and the last
+    prompt's first token comes earlier, while the
+    first prompts' come later than alone
+    ([design §19.3.57](maintainer/qwen3_8-flash-next-design.md#19357-prefill-groups-prompts-admitted-together-in-one-call-2026-11-29-candidates-kj-02)).
+    Groups form by default only where every prompt keeps its bits (16-bit expert activations on their exact routes:
+    the FP8 import, the GGUF imports, FP4-Local and recipe C under `--reproducible`). On the 4-bit-activation
+    artifacts (NVIDIA's Dense8 and QAD, recipe A) and under `expert-a4-residual` a group is the `prefill-groups` fast
+    path, which couples the grouped prompts: on by default on NVIDIA's QAD Dense8 (and FP4-Local with
+    `--expert-a4-activations`, the same kernels), where it was timed faster; elsewhere `--fast-path prefill-groups`
+    tries it. `--prefill-groups off` turns groups off on every artifact.
 - The engine starts six CPU worker threads for missed experts (up to 16 per layer call). They
   spin while decoding. More
   workers measured slower: the CPU and the PCIe stage share the host's memory bandwidth.
@@ -1123,7 +1137,7 @@ warms up over the first few hundred tokens of a session.
 The speed figures in this guide were measured before 2026-10-07 on an artifact converted from
 `RadixArk/Qwen3.8-Flash-Next-NVFP4` instead of NVIDIA's checkpoint. Re-measured on NVIDIA's, the
 README's context-length decode came out 1.6-4.1 % lower and the agentic replay level; the
-[README benchmarks](../README.md#qwen38-flash-next-nvfp4-infernix-vs-strata-strata-nvfp4-and-basalt) are the current figures.
+[engine comparisons](performance/engine-comparison.md#qwen38-flash-next-nvfp4-infernix-vs-strata-and-basalt) are the current figures.
 Recipe A (bit-exact) decodes about 18 % slower than recipe B and reaches the first token 6-8 %
 later at 8K, level from 128K (the bit-exact
 [model card's performance table](https://huggingface.co/Wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix#performance)).

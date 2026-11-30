@@ -3,8 +3,9 @@
 DFlash backends propose several tokens with one masked-block forward, conditioned on committed
 target hidden features. The target verifies the proposal causally and remains the output authority.
 Infernix implements DFlash and DFlash2 as optional components of the
-[Qwen3.5 model](qwen3_5-model.md), and DFlash2 for Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`) as a
-companion artifact loaded beside the main one ([Qwen3.8-Flash-Next](#qwen38-flash-next)). Their
+[Qwen3.5 model](qwen3_5-model.md), and DFlash2 for Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`) and Inkling 2 Mini
+(`Inkling2LoopForCausalLM`) as a companion artifact loaded beside the main one
+([Qwen3.8-Flash-Next](#qwen38-flash-next), [Inkling 2 Mini](#inkling-2-mini)). Their
 private config and bindings select the stored weights; startup chooses one backend, draft width
 and proposal head.
 
@@ -20,19 +21,19 @@ convolution tap/group dimensions and selector rank/top-k. The hidden width and e
 semantics come from the target. Exact fields are parsed in
 [`config.cpp`](../../src/models/qwen3_5/config.cpp).
 
-| Quantity | Official 35B-A3B DFlash | Official 27B DFlash2 | Flash-Next DFlash2 (incoai) |
-|---|---:|---:|---:|
-| Hidden width H | 2048 | 5120 | 2560 |
-| Draft layers | 6 | 5 | 5 |
-| Intermediate width | 6144 | 17408 | 7680 |
-| Q heads / KV heads / head dimension | 32 / 8 / 128 | 32 / 8 / 128 | 32 / 8 / 128 |
-| Target block IDs | `[1,6,11,16,22,27,32,37]` | `[5,19,33,47,61]` | `[5,15,25,35,45]` |
-| Attention pattern | Five local layers, then one full layer | Five local layers | Five local layers |
-| Sliding-window scalar S | 4096 | 2048 | 2048 |
-| Norm epsilon / RoPE theta | `1e-6` / `1e7` | `1e-6` / `1e7` | `1e-6` / `1e4` |
-| Dynamic convolution | — | Two taps, group width 16 | Two taps, group width 16 |
-| Candidate selector | Per-position argmax | Top-16 conditional path, rank 256 | Top-16 conditional path, rank 256 |
-| Training block (anchor + masks) | — | — | 8 |
+| Quantity | Official 35B-A3B DFlash | Official 27B DFlash2 | Flash-Next DFlash2 (incoai) | Inkling 2 Mini DFlash2 (incoai) |
+|---|---:|---:|---:|---:|
+| Hidden width H | 2048 | 5120 | 2560 | 2304 |
+| Draft layers | 6 | 5 | 5 | 5 |
+| Intermediate width | 6144 | 17408 | 7680 | 6912 |
+| Q heads / KV heads / head dimension | 32 / 8 / 128 | 32 / 8 / 128 | 32 / 8 / 128 | 32 / 8 / 128 |
+| Target block IDs | `[1,6,11,16,22,27,32,37]` | `[5,19,33,47,61]` | `[5,15,25,35,45]` | visits `[5,23,41]` and the final state |
+| Attention pattern | Five local layers, then one full layer | Five local layers | Five local layers | Five local layers |
+| Sliding-window scalar S | 4096 | 2048 | 2048 | 2048 |
+| Norm epsilon / RoPE theta | `1e-6` / `1e7` | `1e-6` / `1e7` | `1e-6` / `1e4` | `1e-6` / `1e4` |
+| Dynamic convolution | — | Two taps, group width 16 | Two taps, group width 16 | Two taps, group width 16 |
+| Candidate selector | Per-position argmax | Top-16 conditional path, rank 256 | Top-16 conditional path, rank 256 | Top-16 conditional path, rank 256, softcap 30 after the correction |
+| Training block (anchor + masks) | — | — | 8 | 8 |
 
 The current Engine accepts startup draft count K in `1..15` and concurrency B in `1..8`. The
 physical block width is `W=K+1`, containing one anchor and K masks. K is a runtime choice, not a
@@ -191,22 +192,23 @@ For each mask hidden h_i, the selected head produces stable top-16 unary scores 
 token IDs C_i. An indexed proposal head remaps shortlist rows before codebook access. Unary top-16
 selection does not apply target penalties, temperature or top-k/top-p/min-p.
 
-Qwen3.8-27B's full head (FP8 row or q8, 248,320 x 5,120) is screened (since 2026-11-09, candidates RV-41): at load
-the engine fits a 2-bit copy of it (`ops::screened_head_fit`, 357.6 MB of VRAM, beside the KV cache's share), and a
-round of at most 16 mask columns (one request's) takes its top 16 from `ops::screened_head_topk`: every row scored by
-the copy, the rows near each column's best rescored exactly in FP32 and the 16 best kept. They are the full head's top
-16 whenever the copy selects them; otherwise a lower row stands in for a missed one, which can only change which
-drafts are proposed. On the reproducible route greedy output is unchanged (verification decides it); on the default
-route, whose verification is not invariant to the draft width, changed drafts can change greedy text, as any change
-of drafts can there. Sampled requests keep the target distribution (the drafts' own q is what the acceptance test
-reads), though their tokens may differ. A column's
-candidates depend on that column alone; on the reproducible route every row drafts alone, so each of its rounds takes
-the screen and a request's drafts never depend on the batch. A batched round on the default route of 17-32 mask
-columns (three or more requests drafting seven tokens, or two drafting more than eight) takes it in two calls of at
-most 16 columns (since 2026-11-12, candidates ZK-07), which still read less than the full head's one: serving three
-lanes, such a round's head took 559 against 894 us (-37 %, Nsight Systems kernel times). The drafts of those rounds
-change from the full head's exact top 16 to the screened one's, as narrower rounds' already are. Wider rounds,
-`--lm-head-draft`'s shortlist head and the lossless route keep `linear_topk`.
+Qwen3.8-27B's full head (FP8 row, q8 or NVFP4, 248,320 x 5,120) is screened (since 2026-11-09, candidates RV-41;
+the NVFP4 head of NVIDIA's NVFP4-QAD since 2026-11-27): at load
+the engine fits a 2-bit copy of it (`ops::screened_head_fit`, 357.6 MB of VRAM, beside the KV cache's share), and
+every round takes its top 16 from `ops::screened_head_topk`: every row scored by the copy, the rows near each column's
+best rescored exactly in FP32 and the 16 best kept. They are the full head's top 16 whenever the copy selects them;
+otherwise a lower row stands in for a missed one, which can only change which drafts are proposed. On the
+reproducible route a request's tokens are unchanged, greedy and sampled (verification decides them; a sampled row's
+are its Gumbel-max draws); on the default route, whose verification is not invariant to the draft width, changed
+drafts can change greedy text, as any change of drafts can there, and sampled requests keep the target distribution
+(the drafts' own q is what the acceptance test reads) though their tokens may differ. A column's candidates depend on
+that column alone; on the reproducible route every row drafts alone (at most 15 mask columns), so a request's drafts
+never depend on the batch. The screen runs in passes of up to 32 columns, each streaming the whole copy (since
+2026-11-27): a batched round of up to four requests drafting seven tokens is one pass, eight requests two. Before,
+the op took at most 16 columns a call, a batched round of 17-32 mask columns took two calls (2026-11-12, candidates
+ZK-07: serving three lanes, such a round's head took 559 against 894 us for the full head's, Nsight Systems kernel
+times), and wider rounds (five or more requests) took `linear_topk` over the full head. `--lm-head-draft`'s shortlist
+head and the lossless route keep `linear_topk`.
 
 Measured (RTX 5090, 2026-11-09, `infernix_bench -p 512 -n 256 --spec dflash2 --draft-tokens auto`, INT8 KV, ABBA x3):
 the screen and its top 16 take 264 + 39 us a round against `linear_topk`'s 757 us. On the reproducible route, where
@@ -216,6 +218,37 @@ the draft width), so acceptance moved both ways: NVIDIA +7.2 % (acceptance 2.05 
 both), official -0.4 % (1.73 -> 1.66) for one prompt each. Greedy output on the reproducible route stayed identical
 at ~150, ~2,000 and ~20,000-token prompts on all three, with acceptance equal in 7 of the 9 and 1.7-2.2 % lower in
 two.
+
+The NVFP4 head (NVIDIA's NVFP4-QAD, 715 MB: E2M1 codes, an E4M3 scale per 16 weights and the matrix multiplier) is
+fitted and rescored from the same decoded values its A16 projection reads. Measured on QAD-Exact (RTX 5090,
+2026-11-27, INT8 KV): cold op times (`infernix_linear_topk_bench`) at 7, 16 and 32 columns were 515, 742 and 1,137 us
+for `linear_topk` over the full head, 240, 273 and 420 us screened, and 218, 267 and 422 us for `--lm-head-draft`'s Q4
+proposal head. End to end (`infernix_decode_quality_gen`, `--draft-tokens auto --ngram-draft-tokens auto`, one
+request, 24 code segments of 1,280 + 384 tokens and 24 thinking-on chats of 400 tokens), on the reproducible route,
+where every arm decoded the same greedy text and two passes agree within 0.4 %: the screened full head against it
+unscreened +1.9 % on code and +1.8 % on chats, against `--lm-head-draft` +4.3 % and +0.6 % (on code the screened arm
+proposed 12,263 drafts against 12,820 and had 7,424 accepted against 7,344). Without `--lm-head-draft` the proposal
+head is not loaded, so the screen's 357.6 MB costs no KV against it (314,688 tokens either way at two lanes, 268,480
+at eight).
+
+The 32-column passes (2026-11-27; cold op times, RTX 5090): a pass costs 240, 273, 337 and 420 us at one to four
+8-column tiles on the NVFP4 head (it is no longer bound by the copy's bytes past two tiles: the four-tile kernel holds
+255 registers and its partial sums take the item's own ring stage after a barrier), so rounds of 21, 35, 56 and 120
+columns took 337, 633, 728 and 1,524 us against the 16-column calls' 513, 775, 1,035 and 2,089 us, `linear_topk` over
+the full head's 920, 1,283, 1,492 and 2,300 us and the Q4 proposal head's 388, 494, 668 and 1,207 us (the FP8 head:
+355, 648, 740 and 1,514 us screened, its `linear_topk` 887, 925, 1,125 and 1,947 us; q8 alike). The screen leads the
+proposal head at 17-24 columns, ties it at 25-32 and trails it by 60-140 us a round at 33-56 (five to eight requests).
+End to end on the default route (`infernix_decode_quality_gen ... concurrency=N`, code and sampled docs, 24 segments
+of 1,280 + 384 tokens at N <= 4 and 48 at N >= 5, two passes in reverse arm order; the arms decode different texts,
+about +-3 % a cell), at three to eight requests on QAD-Exact the passes against the 16-column calls (and their
+`linear_topk` past 32 columns) were +1.8 % for DFlash2's full head (-0.2 to +3.4 % a cell) and +2.2 % for DSpine
+(+0.2 to +5.8 %, no cell slower). The two builds also differ by the main branch's other changes between them; at one
+request, where both run the same screen kernels and the default route repeats, the newer drafted the same tokens and
+ran 0.1-0.2 % faster. Against `--lm-head-draft` the screened full head was +1.8 % over code and sampled docs at one to
+eight requests on QAD-Exact (code +1.0 to +5.5 %, docs -2.5 to +6.5 %) and +1.7 % on NVIDIA's NVFP4, whose head is
+FP8 (code +0.1 to +5.1 %, docs -2.6 to +2.5 %), each cell's two arms in one session; its sampled docs at two to four
+requests were slower in all five cells (-0.9 to -2.6 %). Since 2026-11-27 the recommended 27B NVFP4 setting leaves
+`--lm-head-draft` off; the groupwise 27B (a q8 head) was not measured and keeps it.
 
 Let predecessor/successor codebooks have shape `[vocab_size,R]` and the hidden projection have
 shape `[R,H]`. The current selector receives its projected hidden g_i as BF16, candidate scores as
@@ -400,8 +433,10 @@ has the 27B drafter's mathematics at the geometry above; the fused Ops register 
   prefix cache's state image (the drafter group), with its frontier in the image header; a tap
   inside a layer walk copies the ring as it stood before the span, which only costs acceptance after
   a resume from it.
-- **Rounds.** One-row rounds speculate; two-row rounds only with the `dflash2-pairs` fast path (an
-  unqualified candidate, `--fast-path dflash2-pairs`; `adaptive-speculation` is MTP's), whose rounds
+- **Rounds.** One-row rounds speculate; two-row rounds only with the `dflash2-pairs` fast path (on by
+  default on every configuration and KV format by the owner's decision of 2026-10-24, ahead of its quality
+  gate, which has not run: Dense8, two requests, INT8 KV, decode +28 % median;
+  [model quality §6.7](model-quality.md#67-fast-path-registry); `adaptive-speculation` is MTP's), whose rounds
   of two rows share one proposal and verify one width of at most two drafts per row (2 x 3 columns,
   inside the column-invariant routes; three drafts reach 8 columns, which cost MTP pair rounds 3.1
   plain rounds). With `--draft-tokens auto` the width is the k maximizing (both rows' expected tokens
@@ -433,6 +468,111 @@ has the 27B drafter's mathematics at the geometry above; the fused Ops register 
   (the drafter's Op sequence, no state) and
   [`program/dflash2_program.cpp`](../../src/models/qwen4_exp/program/dflash2_program.cpp) (ring,
   features, io, graphs).
+
+## Inkling 2 Mini
+
+The Inkling 2 drafter ([incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2)) is the
+same mathematics at Inkling 2 Mini's widths, with three differences: its features are DSpark's (the inputs of layer
+visits 5, 23 and 41 and the final-normed state, concatenated: no stream mean), its block's inputs are the target's
+normed embeddings, and its selector applies a softcap of 30 to each edge after adding the correction
+(`selector_softcap_mode` `after_correction`; `candidate_selector_path`'s `edge_softcap`). `tools.convert --components
+dflash2 --recipe inkling2_mini_dflash2_nvfp4_mlp` writes the recommended companion (the MLP NVFP4, below, the other
+projections Q8 as Flash-Next's; the codebooks cut to the real 200,058-token vocabulary), `--recipe
+inkling2_mini_dflash2` an all-Q8 one; `--spec dflash2 --draft-model FILE` loads it beside any Inkling 2 artifact, and DSpark
+is then not bound. Its context ring holds committed positions only (a verify call's committed columns are written at
+its round's commit). The rounds are Inkling 2's ([design §13.8](inkling2_mini-design.md#138-the-dflash2-companion---spec-dflash2---draft-model)):
+a draft is kept only when it equals the target's own draw, so speculation never changes the output.
+
+Since verification is equality with the target's draw, a whole-vocabulary sampled row's drafts (`full_vocabulary`,
+`top_k 0`) can be coupled with the draws themselves (`candidate_selector_path`'s `couple_draws`, which Inkling's
+drafter passes): draft i is the candidate maximizing edge/T + the Gumbel noise sample() gives that token at verify
+column i (keyed at the produced position, `sampling_full_noise`). It is an exact draw from q, so q and the drafts' law
+are unchanged; the draft is the target's draw wherever the two laws agree at that noise, instead of only when the
+target draws the drafter's argmax. At 7 drafts a round and temperature 1 (the real test's four prompts, 256 tokens
+each, the same tokens either way) it raised the tokens a round from 3.14 to 3.48. The default top-20 rows keep greedy
+drafts: coupling them by sample()'s inverse-CDF uniform over the candidates in descending order of q lowered the tokens
+a round from 3.49 to 3.33 there, likely because a rank is shared only up to the smaller of the two laws' probabilities
+(a drafter less confident than the target at its likeliest token gives up the target's own draw there). Served (one request, short prompts, 512 tokens,
+`--lm-head-draft`, two runs each), the coupled whole-vocabulary drafts decoded at 341.3 tok/s against the greedy
+drafts' 324.3 (+5.3 %; the two arms' top-20 and greedy phases, identical in what they draft, differed by 0.1-0.3 %).
+
+The recommended companion's MLP is NVFP4 (recipe `inkling2_mini_dflash2_nvfp4_mlp`, 16-bit activations; the all-Q8
+`inkling2_mini_dflash2` is the other recipe): the gate/up runs as
+the NVFP4 linear ([13824, 2304]) then `silu_mul` over its two halves, and the down through
+`linear_dynamic_grouped_conv_add`'s NVFP4 route, the NVFP4 linear ([2304, 6912]) into the projected matrix then the Q8
+route's finish. Their sliced-K schedules take at most 4 K-warps (a block K of 256: 2304 and 6912 are no multiples of
+512), and widths to 8 take the 8-token tile (the 1-2 column GEMV and SIMT schedules read K in phases of 512). At 8
+columns NVFP4 A16 against Q8 A16 on a shape both register ([5120, 6144], linear_bench) took 17.0 against 23.1 us,
+23.1 against 25.0 at 16 and 64.1 against 66.1 at 64; at Inkling's shapes (other benches: SwiGLU fused for Q8, the
+NVFP4 linear without silu_mul) 17.0 us against 23.7 for the gate/up and 12.9 against 19.6 (with its finish) for the
+down at 8 columns, about even at 32-64. Served before the cheaper rounds below (2026-11-26, draft 0.761 against
+0.785 ms) it ran 0.5-0.9 % faster than the Q8 companion one request at a time on short prompts, level on long ones,
+within the spread at four and eight short requests and 4.1 % faster with four questions on a 122K-token prefix, with
+the same acceptance on short prompts (0.9 % lower on long ones) but 1.4-2.0 % fewer tokens a round at a fixed 7
+drafts. After them (2026-11-27, `main` at `313d35ff2`) the agentic replay (three seeds, each companion first in some)
+took the same wall time with either (-0.08 % with NVFP4-MLP: -0.21, -0.07 and +0.04 % by seed), and the sweep
+(alternating runs, two each, draft 0.685-0.696 against 0.709-0.712 ms) had it 0.9 % slower on eight short prompts one
+at a time and 1.8 % slower with four at once (both beyond the runs' spread; it accepted 2,357 drafts there against
+2,373), 0.6 % faster with four questions on a ~30K-token prefix and level on the 122K-token prefix and with eight at
+once. The NVFP4-MLP recipe is the recommended one, chosen by that replay's wall time (a tie) and for its size (515
+against 635 MB) and KV pool (554,560 against 547,456 tokens at eight lanes); the real test's CPU oracle decodes only
+BF16 and Q8 weights, so it runs on that companion with `INFERNIX_INKLING2_DFLASH2_ENGINE_ONLY`. The attention output (9.4 M
+parameters a layer against the MLP's 47.8 M) and the feature projection (21 M, once a round) would save about a fifth
+and a tenth of the MLP's 0.024 ms more; q/k/v and the context projections stay Q8 either way
+(`attn_input_proj`'s drafter form and `context_kv_materialize` read Q8).
+
+Four changes made a DFlash2 round cheaper (2026-11-27, from an nsys profile of the round: draft 583 us of device time
+one request at a time, the commit context 50 us). The commit context (the gather of a verify call's accepted columns
+and their materialization into the rings) is captured as one CUDA graph per row count beside the draft graphs, with
+its words staged in pinned memory (eager without CUDA graphs); the drafts it leads to are unchanged (the same accepted
+and drafted counts one request at a time). Its graphs (one per row count, up to eight) raise the startup's graph
+allowance by 24 MiB, 1,536 tokens of the KV pool (547,456 against 548,992 at eight lanes). The ten conv prepares a draft run Flash-Next's fused prepare kernel, at
+H 2304 with 6 warps a CTA and up to 16 columns a chunk (6.75 against 12.9 us at block 8 and one to four rows, 8.8
+against 12.9-14.9 at five to eight). The feature projection ([2304, 9216]) has its own Q8 shape with Flash-Next's
+sliced-K schedule (8 columns 17.5-18.9 against 27.2 us, 16: 21.1-21.6 against 89.2, 32: 31.4 against 90.6, 64: 49.8
+against 88.7). `logits_topk` takes a group's top sixteen with one warp a 512-row group and column (sixteen warp-wide
+maxima over 16 keys a lane) instead of a 128-row sort, the same candidates by construction (it was 15.9 us at one
+row's 7 columns, 33.7 at four rows'; at Qwen3.8-Flash-Next's full 248,320-row head, which a text head without a
+fused selection also drafts from, 11.0-11.1 against 40.1-41.2 us at 7 columns and 42.9-44.3 against 282-285 at 56).
+Served (one request at a time eight short prompts, then four questions on a ~30K-token and on a 122K-token prefix,
+then four short requests at once; alternating runs, two each, the same texts), the draft's device time fell from
+0.674-0.679 to 0.586-0.587 ms and output tok/s by wall rose 1.6 % on the short prompts (the only phase beyond the
+runs' spread), 0.6 % on the ~30K-token prefix, 0.5 % on the 122K-token prefix and 3.6 % with four requests at once
+(within the spread: 551.5-589.0 against 584.0-596.9).
+The new kernels change the drafter's bits (2,373 against 2,364 accepted drafts on the short prompts), not the output.
+The attention output and MLP down projections run 144 CTAs on 170 SMs (16 output rows each); 16 K-warps and
+double-buffered stages for them measured slower and level, and a split-K across CTAs (about 50 us a draft at most)
+was not built.
+
+The draft length (`--draft-tokens auto`) is `calibrated_draft_length` over the request's deciles, with one-row costs
+in plain one-row rounds that follow the request's context (`kDFlash2ContextCosts`, linear in log2 of the context
+between anchors, the end anchors beyond them): to 4,096 tokens 0.12 a verified draft and 0.16 for the proposal; at
+25,856 tokens a verify call's fixed 0.203 beyond a plain round, 0.129 a draft and 0.098 the proposal; at 122,486
+tokens 0.183, 0.156 and 0.071. The two long anchors are fitted (2026-11-27, on the cheaper rounds above) to wall round
+times at fixed lengths 1-7 against plain rounds there, one request at a time. Rounds of several rows take their width
+from the device times they measure. With the fixed costs everywhere (2026-11-26, wall tok/s over eight short prompts
+one at a time, four questions on a 122K-token prefix one at a time, and four short requests at once), auto beat every
+fixed length from 3 to 7 one request at a time by 5-8 % (the best fixed lengths 4 and 3) and tied fixed 3 at four
+requests. Against the fixed costs everywhere (2026-11-27, alternating runs, three each), the context's costs decoded
+0.7 % faster on the 122K-token prefix (every run above the fixed costs' runs, by 0.05 tok/s at the closest), 0.1 %
+with four questions on a ~30K-token prefix and 3.0 % with four short requests at once (both within the spread); short
+prompts run the same rounds. Between 4,096 and 25,856 tokens the interpolated costs were not measured on their own:
+in the agentic replay DFlash2's requests of 8K-32K decoded as before (131.5 tok/s both times) while the longer ones
+gained 1.1-1.2 %. Three other one-row costs were measured and not kept, each faster in some phases and
+slower beyond the runs' spread in another (alternating runs, two each):
+
+| One-row costs | 8 short prompts | 8 prompts, `top_k 0` | 122K-token prefix | 4 requests at once |
+|---|---|---|---|---|
+| Fitted to the round times at fixed 1-7 drafts (short context): 1.351 + 0.107 a draft, of which 0.129 the proposal | +0.9 % | +1.1 % | -1.4 % | +1.1 % (within the spread) |
+| The device times each context bucket measures (the proposal and the verify call at each width) | -5.2 % | -0.9 % | +1.2 % | +3.2 % |
+| Fitted by context, the short anchor too (at ~270 tokens 0.215 + 0.106 a draft, 0.107 the proposal) | +0.1 % | not run | +0.9 % | -2.0 % |
+
+The short-context fits are a short context's: at 122K a verified draft costs 0.156 plain rounds there against 0.106
+(each verify column attends over the whole context), so they under-cost a draft and the rounds verify too many
+(acceptance 0.46 against 0.49). The device times leave out what a draft costs the host (its commit, the read-back), so
+the rounds verified too many drafts on short prompts (35 % accepted against 48 %). The short anchor's fit verified
+more drafts on the eight short prompts (5,090 against 4,952) for no more accepted (2,370 against 2,373): level one
+request at a time, slower with four at once.
 
 ## Execution flow
 

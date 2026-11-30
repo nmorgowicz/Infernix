@@ -1,5 +1,6 @@
 #include "options.h"
 #include "product/config/config_file.h"
+#include "product/kv_window_options.h"
 #include "product/logits_options.h"
 #include "product/speculative_options.h"
 
@@ -115,6 +116,7 @@ constexpr std::array kCliOptions{
     CliOption{"--gemma4-q5-prefill"},
     CliOption{"--allow-shared-memory", false},
     CliOption{"--shared-memory-placement"},
+    CliOption{"--kv-window-dtype"},
     CliOption{"--logits-dtype"},
     CliOption{"--spec"},
     CliOption{"--draft-tokens"},
@@ -196,8 +198,8 @@ std::string usage_text(const char* argv0) {
            "       [--max-context N|auto] [--kv-capacity N|auto] [--prefill-chunk N|auto] [--max-new N]\n"
            "       [--device N]\n"
            "       [--kv-dtype bf16|bf16p|int8|fp8|nvfp4|k8v4|vq2|k4v2] [--logits-dtype fp32|bf16]\n"
-           "       [--gemma4-qk bf16|fp8]\n"
-           "       [--spec auto|off|mtp|dflash|dflash2|dspark --draft-tokens "
+           "       [--gemma4-qk bf16|fp8] [--kv-window-dtype auto|bf16|bf16p|int8]\n"
+           "       [--spec auto|off|mtp|dflash|dflash2|dspark|dspine --draft-tokens "
            "N|auto]\n"
            "       [--draft-model FILE]\n"
            "       [--lm-head-draft] [--spec-min-p P] [--draft-tree-nodes auto|N] [--draft-tree-paths N]\n"
@@ -232,7 +234,9 @@ std::string usage_text(const char* argv0) {
            "                           false; a repeatable option an array); model = \"PATH\"\n"
            "                           names the model; keys in a [cli] table apply only here,\n"
            "                           [serve] only to infernix-serve. Options on the command\n"
-           "                           line override the file\n"
+           "                           line override the file, except that a repeatable\n"
+           "                           option's values add to the file's and a flag the file\n"
+           "                           sets stays set\n"
            "\n"
            "CONTEXT\n"
            "  --max-context N|auto     max context tokens (default 2048); numeric stays fixed\n"
@@ -313,6 +317,11 @@ std::string usage_text(const char* argv0) {
            "  --allow-shared-memory    Gemma4 only: start even when weights plus runtime do not fit the\n"
            "                           free VRAM; the shortfall lives in shared GPU memory (much slower)\n"
            "  --shared-memory-placement P  runtime (default) | blind: which allocations stay resident\n"
+           "  --kv-window-dtype T      Inkling 2's sliding windows (the last 1,088 positions\n"
+           "                           of its 40 sliding visits, 170 MiB a lane as bf16):\n"
+           "                           auto (default: bf16 under --kv-dtype bf16, bf16p\n"
+           "                           under bf16p, int8 under every other) | bf16 | bf16p\n"
+           "                           (138 MiB, bf16's values) | int8 (88 MiB)\n"
            "  --logits-dtype T         fp32 (default) | bf16: the head's logits the sampler,\n"
            "                           greedy choice, draft acceptance and scoring read;\n"
            "                           bf16 rounds each once, as Transformers returns them\n"
@@ -389,17 +398,24 @@ std::string usage_text(const char* argv0) {
            "                           always keep it in host memory)\n"
            "\n"
            "SPECULATIVE DECODING (auto by default)\n"
-           "  --spec auto|off|mtp|dflash|dflash2|dspark\n"
+           "  --spec auto|off|mtp|dflash|dflash2|dspark|dspine\n"
            "                           speculative backend. auto (the default, with\n"
            "                           --draft-tokens auto): the drafter measured fastest for\n"
-           "                           the artifact: Inkling 2 dspark; Qwen3.8-Flash-Next dflash2 with\n"
+           "                           the artifact: Inkling 2 dspark (faster in agentic\n"
+           "                           use), dflash2 with --draft-model (faster on short\n"
+           "                           contexts) or, without dspark, its companion alone\n"
+           "                           beside the model;\n"
+           "                           Qwen3.8-Flash-Next dflash2 with\n"
            "                           --draft-model or its companion artifact alone in the\n"
            "                           model's folder, else mtp; offloaded-expert Qwen3.5\n"
            "                           (122B) mtp; other Qwen3.5/3.6 dflash2, then mtp, then\n"
            "                           dflash, as bundled; plain decode without one and on\n"
-           "                           --lossless. off: plain decode\n"
+           "                           --lossless. off: plain decode. dspine (Qwen3.5/3.6,\n"
+           "                           never auto): a DSpine drafter artifact named by\n"
+           "                           --draft-model, verified as dflash2's drafts\n"
            "  --draft-tokens N|auto    drafts per round: mtp 1-7 (Qwen3.5/3.6 1-5),\n"
-           "                           dflash/dflash2 1-15 (Qwen3.8-Flash-Next dflash2 1-7)\n"
+           "                           dflash/dflash2/dspine 1-15 (Qwen3.8-Flash-Next dflash2\n"
+           "                           1-7)\n"
            "                             N     every round drafts and verifies N\n"
            "                             auto  mtp: each round picks 0-7 from recent\n"
            "                                   acceptance; dflash/dflash2: each round drafts\n"
@@ -407,9 +423,12 @@ std::string usage_text(const char* argv0) {
            "                                   and verifies as many as the drafts'\n"
            "                                   probabilities favour (Qwen3.5/3.6: where\n"
            "                                   qualified, else the fastest fixed length)\n"
-           "  --draft-model FILE       Qwen3.8-Flash-Next dflash2 (or auto): the DFlash2\n"
-           "                           drafter's companion artifact (auto finds one alone\n"
-           "                           beside the model; Qwen3.5/3.6 artifacts bundle theirs)\n"
+           "  --draft-model FILE       Qwen3.8-Flash-Next and Inkling 2 dflash2 (or auto): the\n"
+           "                           DFlash2 drafter's companion artifact (auto finds one\n"
+           "                           alone beside the model, on Inkling 2 only without\n"
+           "                           dspark; Qwen3.5/3.6 artifacts bundle theirs; Inkling 2\n"
+           "                           then loads no DSpark); dspine: the DSpine drafter\n"
+           "                           artifact (required)\n"
            "  --lora PATH              apply a LoRA adapter at runtime: a Hugging Face PEFT\n"
            "                           adapter directory (or its adapter_model.safetensors,\n"
            "                           adapter_config.json beside it); Qwen3.5 dense models\n"
@@ -625,6 +644,8 @@ Options parse_options(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("--shared-memory-placement must be runtime or blind");
             }
+        } else if (arg == "--kv-window-dtype") {
+            options.kv_window_cache = product::parse_kv_window_dtype(value(arg));
         } else if (arg == "--logits-dtype") {
             options.logits_dtype = product::parse_logits_dtype(value(arg));
         } else if (arg == "--spec") {
@@ -811,9 +832,8 @@ Options parse_options(int argc, char** argv) {
         throw std::invalid_argument("--reasoning-effort cannot be combined with --no-thinking");
     }
     if (options.reasoning_effort == ReasoningEffort::None) options.enable_thinking = false;
-    if (options.enable_thinking == false && options.thinking_budget) {
-        throw std::invalid_argument("--thinking-budget cannot be combined with --no-thinking");
-    }
+    // --thinking-budget beside --no-thinking is refused once the prompt shows the model cannot think there (main):
+    // Inkling 2's lowest effort may still think, and its budget caps that turn.
     if (options.greedy) { options.sampling.temperature = 0.0F; }
     return options;
 }

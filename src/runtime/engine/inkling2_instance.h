@@ -4,6 +4,7 @@
 // parameters, its own frontend and its Program. The Engine drives it with the common EngineCore.
 
 #include "artifact/reader.h"
+#include "core/vram_budget.h"
 #include "infernix/types.h"
 #include "models/inkling2/execution/parameters.h"
 #include "models/inkling2/frontend/frontend.h"
@@ -11,7 +12,9 @@
 #include "models/inkling2/program/program.h"
 #include "runtime/engine/kv_capacity.h"
 
+#include <filesystem>
 #include <memory>
+#include <vector>
 
 namespace infernix {
 struct DeviceContext;
@@ -42,15 +45,28 @@ struct ConstructedInkling2 {
     EngineOptions options;
 };
 
+// What a start's KV pool, the Program's other buffers and the headroom must fit in, read from `vram` (`retry`: the
+// startup retry's extra headroom): the value the pool is sized in, kv_sizing_bytes less the adapters. An automatic
+// pool sized to it always fits; it is not free_device_bytes, against which a start whose OS budget was below free
+// device memory refused its own automatic pool (the headroom comes off free device memory, the budget margin off the
+// budget). For an explicit capacity the two are the same value.
+[[nodiscard]] std::uint64_t inkling2_kv_fit_bytes(const VramSnapshot& vram, bool automatic, std::uint64_t headroom,
+                                                  std::uint64_t retry, std::uint64_t adapter_bytes);
+
 // True when the artifact's text component is Inkling2LoopForCausalLM.
 [[nodiscard]] bool artifact_is_inkling2(const artifact::Reader& reader);
 // True when the artifact bundles the DSpark drafter (its dspark component).
 [[nodiscard]] bool artifact_has_inkling2_drafter(const artifact::Reader& reader);
+// The DFlash2 companion artifacts of this Inkling 2 model in its folder (.infernix / .ninfer files whose dflash2
+// component targets it), sorted.
+[[nodiscard]] std::vector<std::filesystem::path> inkling2_dflash2_companions_beside(const std::filesystem::path& artifact_path,
+                                                                                   const artifact::Directory& target);
 
-// The options this slice runs (models/inkling2/program/program.h): the prefix cache, the n-gram archive, preemption and
-// next-turn prefill off, the context limit's KV reserved for every lane; --spec auto drafts with the bundled DSpark
-// drafter when `bundled_drafter` (generation, not --lossless); refuses what it cannot run.
-[[nodiscard]] EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_drafter);
+// The options this slice runs (models/inkling2/program/program.h): the n-gram archive off; refuses what it cannot run.
+// --spec auto (generation, not --lossless) drafts with the DFlash2 companion --draft-model names, else the bundled
+// DSpark drafter when `bundled_drafter`, else the one of `dflash2_companions`.
+[[nodiscard]] EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_drafter,
+                                                       const std::vector<std::filesystem::path>& dflash2_companions = {});
 
 // With `plan` (Engine::plan) the construction stops before any weight is read: the device plan lands in *plan and the
 // result is empty.

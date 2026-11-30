@@ -343,6 +343,8 @@ struct HybridPendingTap {
 struct HybridLaneState {
     bool active  = false;
     bool publish = false;
+    // RequestPlanSummary::publish_endpoint: false, its finish publishes no endpoint.
+    bool publish_endpoint = true;
     // Root path of full blocks this sequence pins, in prompt order. Blocks past the reuse
     // frontier are appended as the sequence commits them.
     std::vector<runtime::prefix_cache::NodeRef> path;
@@ -428,6 +430,14 @@ public:
 
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle, runtime::ExecutionTiming*,
                                                   runtime::TokenMaskProvider*);
+    // KJ-02 (prefill.cpp): prefill groups, as Program::prefill_joins and Program::advance_prefill_group.
+    [[nodiscard]] bool prefill_groups() const noexcept;
+    // The lane's next prefill pass when it may join a group: its whole remaining prompt in one pass of the prefill
+    // chunk (a pair window around its last exact tap, if any); its width, else none.
+    [[nodiscard]] std::optional<std::uint32_t> group_unit(std::uint32_t lane) const;
+    [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const;
+    [[nodiscard]] PrefillGroupProgress advance_prefill_group(std::span<const SequenceHandle>, runtime::ExecutionTiming*,
+                                                             runtime::TokenMaskProvider*);
     [[nodiscard]] ReplayProgress advance_replay(SequenceHandle, runtime::ExecutionTiming*);
     [[nodiscard]] PendingBatch decode(std::span<const SequenceHandle>,
                                       std::span<const runtime::RoundBudget>,
@@ -558,6 +568,8 @@ public:
     const bool vision_enabled;
     const bool use_cuda_graph;
     const bool causal_scoring;
+    // KJ-02: the prefill-groups fast path is selected (SequencePlanImpl::prefill_groups).
+    const bool prefill_groups_selected;
     const std::size_t kv_payload_bytes;
     // The persistent arena's parts by use (PersistentLayout::kv_bytes, state_image_bytes, drafter_bytes).
     const std::size_t persistent_kv_bytes;
@@ -674,6 +686,8 @@ public:
     std::array<std::uint64_t, kMaximumConcurrency> lane_epochs{};
 
     std::optional<PinnedHostBuffer> round_host;
+    // KJ-02: a prefill group's host rows (prefill.cpp advance_prefill_group), where prefill groups may form.
+    std::optional<PinnedHostBuffer> group_host;
     std::optional<PinnedHostBuffer> score_logprobs_host;
     TokenId* host_tokens = nullptr;
     std::optional<PinnedHostBuffer> ordinary_host;
@@ -810,7 +824,7 @@ public:
     [[nodiscard]] std::uint32_t dflash_ring_window() const noexcept {
         if (!is_masked_draft_backend(speculative_backend)) { return 0U; }
         const auto& draft = parameters.model.config().draft;
-        if (!draft || !draft->dflash2 || draft->local_layer_count() != draft->num_hidden_layers ||
+        if (!draft || (!draft->dflash2 && !draft->dspine) || draft->local_layer_count() != draft->num_hidden_layers ||
             !draft->sliding_window) {
             return 0U;
         }

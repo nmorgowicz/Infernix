@@ -18,6 +18,7 @@
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/engine_plan.h"
 #include "runtime/engine/expert_memory.h"
+#include "infernix/ops/kernel_images.h"
 #include "runtime/expert_offload/drafter_pool.h"
 #include "runtime/expert_offload/expert_residency.h"
 #include "runtime/expert_offload/memory_plan.h"
@@ -88,6 +89,13 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
                                         "offloaded), and Infernix applies LoRA adapters to the dense Qwen3.5-family "
                                         "models (the 27B) and Inkling 2 only");
         }
+    }
+    // Qwen3.8-Flash-Next's Program reads no use_cuda_graph: its rounds replay CUDA graphs on every route but the lossless
+    // one, which runs them eagerly already; a scoring Program runs no rounds. Refused rather than silently ignored.
+    if (architecture == models::Architecture::Qwen4Exp && !options.use_cuda_graph &&
+        options.purpose == EnginePurpose::Generation && !options.lossless) {
+        throw std::invalid_argument("--no-cuda-graph: Qwen3.8-Flash-Next runs its decode rounds as CUDA graphs (its "
+                                    "--lossless route runs them eagerly)");
     }
     // The lossless route computes the model's own forward correctly rounded; a cut is not part of it. Refused here,
     // before anything loads.
@@ -310,23 +318,6 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
 }
 
 namespace {
-
-// What a start resolves its KV capacity in (kv_available_bytes): an automatic capacity leaves `headroom` of
-// free device memory and, of the OS budget, the expert frames' margin (size_expert_frames) with the retry's
-// extra headroom, so a budget below free memory is not stacked on the display headroom (it cost up to 960 MiB
-// of KV with a display: 24.10 GiB free against 21.88 the budget left planned 20.88, now 21.82). Past the
-// budget (--vram-past-budget) the source's free memory is already the widened budget less usage, whose
-// allowance kept its own margin (kPastBudgetMargin): the headroom alone comes off it, as before.
-std::size_t kv_sizing_bytes(const VramSnapshot& s, bool automatic, std::size_t headroom, std::size_t retry_headroom) {
-    std::optional<std::uint64_t> budget_left;
-    if (s.has_budget && s.budget_allowance == 0) {
-        budget_left = s.local_budget > s.local_usage ? s.local_budget - s.local_usage : 0U;
-    } else if (s.has_budget) {
-        return free_device_bytes(s);
-    }
-    return kv_available_bytes(automatic, s.device_free, budget_left, headroom,
-                              static_cast<std::size_t>(expert_offload::kVramBudgetMarginBytes) + retry_headroom);
-}
 
 std::size_t current_free_device_bytes(int device, bool past_budget) {
     return free_device_bytes(open_vram_budget_source(device, past_budget)->query());
@@ -593,6 +584,7 @@ void resolve_auto_speculative_backend(EngineOptions& options, models::Architectu
     case SpeculativeBackend::DFlash: chosen = "dflash"; break;
     case SpeculativeBackend::DFlash2: chosen = "dflash2"; break;
     case SpeculativeBackend::DSpark: chosen = "dspark"; break;
+    case SpeculativeBackend::DSpine: chosen = "dspine"; break; // never chosen: its artifact is named
     case SpeculativeBackend::None:
         // Nothing to draft with: plain decode, and every drafter setting goes with the drafter (copy
         // proposals stay where the model verifies them alone).
@@ -641,6 +633,7 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
                                ignored.c_str());
         }
         options.max_concurrency      = 1;
+        options.decision_lanes       = 0;
         options.max_pending_requests = 1;
         options.kv_capacity         = options.max_context_auto ? KvCapacityPolicy::automatic()
                                                                : KvCapacityPolicy::explicit_capacity(options.max_context);
@@ -655,6 +648,10 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument("Engine max_concurrency must be in [1,8]");
+    }
+    if (options.decision_lanes >= options.max_concurrency) {
+        throw std::invalid_argument(
+            "Engine decision_lanes must leave at least one general lane (less than max_concurrency)");
     }
     // The Engine resolves --spec auto from the artifact's drafters first (resolve_auto_speculative_backend);
     // an unresolved one means it could not read them.
@@ -750,13 +747,21 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     }
     // Inkling 2's options are normalized apart (inkling2_instance.cpp): every artifact reaching here refuses it.
     if (options.q8_weights) { throw std::invalid_argument("--q8-weights applies to Inkling 2 artifacts only"); }
+    if (options.kv_window_cache) {
+        throw std::invalid_argument("--kv-window-dtype applies to Inkling 2 artifacts only (their sliding windows)");
+    }
     // An automatic draft length chooses up to the model's most drafts unless given a ceiling: MTP on
     // Qwen3.8-Flash-Next verifies 8 columns column-invariantly, the Qwen3.5 planner captures 5, Gemma 4's
     // assistant drafts 6 (the ninfer.spo measurement; its launchers default to 1). The
     // block drafters propose their whole block: Qwen3.8-Flash-Next's DFlash2 7; the Qwen3.5 planner
     // resolves its DFlash and DFlash2 blocks per configuration (resolve_auto_draft_length).
     const bool block_drafter = options.speculative.backend == SpeculativeBackend::DFlash ||
-                               options.speculative.backend == SpeculativeBackend::DFlash2;
+                               options.speculative.backend == SpeculativeBackend::DFlash2 ||
+                               options.speculative.backend == SpeculativeBackend::DSpine;
+    // A DSpine drafter runs beside a Qwen3.5-family model (docs/maintainer/dspine.md).
+    if (options.speculative.backend == SpeculativeBackend::DSpine && qwen4_exp) {
+        throw std::invalid_argument("--spec dspine applies to Qwen3.5-family artifacts only");
+    }
     if (options.speculative.draft_tokens_auto) {
         if (options.speculative.backend != SpeculativeBackend::Mtp && !block_drafter) {
             throw std::invalid_argument("--draft-tokens auto requires --spec mtp, dflash, dflash2 or auto");
@@ -868,7 +873,9 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
         // One resident snapshot per request lane keeps every live conversation's latest
         // endpoint restorable without PCIe traffic; one more slot stages taps and endpoints while
         // their Host copies are written. Without a Host tier these slots are the only snapshot
-        // storage, so one more is kept for shared prefixes.
+        // storage, so one more is kept for shared prefixes. Decision lanes hold no conversation
+        // (a decision publishes no endpoint), so they add no slot; a Gemma instance keeps its own
+        // snapshot accounting instead.
         if (!qwen4_exp && !gemma4) {
             // With offloaded experts and a Host tier one slot (candidates §22 VM-03, 2026-10-27): each further slot
             // is 146.5 MiB of the 122B's frames, and the VRAM defaults measured its one-request decode +1.0-1.7 %
@@ -877,9 +884,10 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
             // lanes one slot against five gave 14,272 more tokens and, where two agent conversations did not fit
             // the pool together, continuing turns of 1.9 s mean and 9.2 s worst against 2.5-2.6 s and 16.5 s
             // (hybrid spec §16.13); an image restores from the Host tier in a few milliseconds, pipelined behind
-            // the first pass. Without a Host tier the slots are the only snapshot storage: one per lane and two.
-            hybrid.device_snapshot_slots =
-                hybrid.device_snapshot_slots.value_or(host_tier ? 1U : concurrency + 2U);
+            // the first pass. Without a Host tier the slots are the only snapshot storage: one per general lane
+            // and two (decision lanes hold no conversation).
+            hybrid.device_snapshot_slots = hybrid.device_snapshot_slots.value_or(
+                host_tier ? 1U : concurrency - options.decision_lanes + 2U);
         }
         // Taps without a Host tier would evict other conversations' resident snapshots.
         hybrid.max_new_taps = hybrid.max_new_taps.value_or(host_tier ? 8U : 2U);
@@ -1138,7 +1146,8 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     std::string pinned_refusal; // a start meets it in the load, after the dense weights' check
     if (plan_only) {
         const artifact::MaterializationPlan& placement = plan.materialization();
-        planned_weights = placement.device_capacity_bytes;
+        // A DSpine drafter artifact's weights sit beside the model's, in their own allocation.
+        planned_weights = placement.device_capacity_bytes + plan.draft_device_bytes();
         // The ladder's chunk alignment beyond the arena (an overlay window borrows evicted chunks: no staging).
         if (ladder) { planned_beside_weights = EvictableWeightPool::mapped_bytes(planned_weights) - planned_weights; }
         planned->vram.weights_bytes = planned_weights;
@@ -1228,7 +1237,8 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     std::uint64_t dense_bytes = 0;
     if (expert_ram) {
         spill_source              = open_vram_budget_source(device.device, options.vram_past_budget);
-        dense_bytes               = plan_only ? planned_weights : plan.materialization().device_capacity_bytes;
+        dense_bytes               = plan_only ? planned_weights
+                                              : plan.materialization().device_capacity_bytes + plan.draft_device_bytes();
         const VramSnapshot before = spill_source->query();
         const std::uint64_t headroom =
             runtime::expert_offload::display_headroom(before.display, false, options.vram_headroom_bytes);
@@ -1252,15 +1262,19 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     std::uint64_t pinned_in_load = 0;
     if (!plan_only) {
         if (!spill_source) { spill_source = open_vram_budget_source(device.device, options.vram_past_budget); }
-        dense_bytes    = plan.materialization().device_capacity_bytes;
+        dense_bytes    = plan.materialization().device_capacity_bytes + plan.draft_device_bytes();
         pinned_in_load = plan.materialization().pinned_capacity_bytes + tail_mirror;
         spill.emplace(*spill_source);
         spill->begin();
     }
     if (plan_only && !pinned_refusal.empty()) { plan_refuse(*planned, std::move(pinned_refusal)); }
+    // The kernel images load beside the weights: the RAM plan above counted them as the process's growth.
+    std::optional<ops::KernelImagesLoad> kernel_images;
+    if (!plan_only) { kernel_images.emplace(device.device); }
     auto model = plan_only ? models::qwen3_5::plan_model(std::move(plan))
                           : models::qwen3_5::materialize_model(std::move(plan), device, &options.startup_observer);
     device.synchronize();
+    if (kernel_images) { report_kernel_images(options, kernel_images->finish()); }
     if (spill) {
         // The upload's staging slots count as page-locked too: they are released before this reading, but a
         // release the OS has not yet taken off the process's use must not read as a spill.
@@ -1292,9 +1306,9 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         }
     }
     // The native Parameters allocate the DFlash2 full head's screen (models::qwen3_5::execution::Parameters::
-    // draft_screen, 357.6 MB for the 27B's head) outside the weights' arena, after the check above: the same guard
-    // reads its step, so a screen the driver placed in shared system memory fails the start by name instead of
-    // slowing every proposal round.
+    // draft_screen, 357.6 MB for the 27B's head), the DSpine head-write table and the adapters outside the weights'
+    // arena, after the check above: the same guard reads their step, so one the driver placed in shared system memory
+    // fails the start by name instead of slowing every proposal round.
     if (spill) { spill->begin(); }
     auto instance = std::make_unique<ModelInstance>(std::move(model), options);
     // The adapter's VRAM as allocated (or, for Engine::plan, as it would be): the lossless route's layout is larger.
@@ -1314,14 +1328,23 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     if (spill) {
         const std::uint64_t screen = instance->parameters.draft_screen.bytes;
         const std::uint64_t lora   = instance->parameters.allocated_adapter_bytes();
-        const std::uint64_t beside = screen + lora;
+        // --spec dspine's head-write table (the drafter's rank x the vocabulary in BF16, 243 MiB for the 27B's),
+        // which dspine_path reads every round.
+        const std::uint64_t dspine = instance->parameters.dspine_head_write_storage.bytes;
+        const std::uint64_t beside = screen + lora + dspine;
         if (const std::uint64_t spilled = beside != 0 ? spill->end(beside, 0) : 0; spilled != 0) {
             // --ablate's direction counts beside a LoRA adapter's factors (Parameters::allocated_adapter_bytes).
-            const char* adapter = instance->parameters.lora_factors.bytes != 0 ? "the LoRA adapter's factors"
-                                                                               : "the ablation sidecar's direction";
-            const std::string named = screen != 0 && lora != 0 ? std::string("the DFlash2 draft screen and ") + adapter
-                                      : screen != 0            ? std::string("the DFlash2 draft screen")
-                                                               : std::string(adapter);
+            std::vector<std::string> parts;
+            if (screen != 0) { parts.emplace_back("the DFlash2 draft screen"); }
+            if (dspine != 0) { parts.emplace_back("the DSpine drafter's head-write table"); }
+            if (lora != 0) {
+                parts.emplace_back(instance->parameters.lora_factors.bytes != 0 ? "the LoRA adapter's factors"
+                                                                                : "the ablation sidecar's direction");
+            }
+            std::string named;
+            for (std::size_t i = 0; i < parts.size(); ++i) {
+                named += (i == 0 ? "" : i + 1 == parts.size() ? " and " : ", ") + parts[i];
+            }
             const char* what = named.c_str();
             throw std::runtime_error(std::to_string(spilled >> 20) + " MiB of " + what + " (" +
                                      std::to_string(beside >> 20) +
@@ -1418,6 +1441,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         std::size_t free_bytes =
             plan_only ? planned_free_after_weights(sizing_now, planned_weights,
                                                    planned_beside_weights + instance->parameters.draft_screen_bytes() +
+                                                       instance->parameters.dspine_head_write_bytes() +
                                                        instance->parameters.adapter_bytes())
                       : sizing_now;
         // Other processes' VRAM by NVML, which counts every process (the OS budget does not): its device-wide use
@@ -1552,9 +1576,22 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
                 options.max_context = *probe.max_context;
                 instance->resize_context(options);
             }
-            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                               "--max-context auto: %u tokens, the largest context the KV cache holds here",
-                               options.max_context);
+            // The model's positions bound it (plan_qwen3_5_context): its native context, more only with YaRN.
+            const double positions =
+                static_cast<double>(instance->parameters.model.config().text.max_position_embeddings) *
+                std::max(1.0, static_cast<double>(options.rope_yarn_factor));
+            if (static_cast<double>(options.max_context) >= positions) {
+                publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                                   options.rope_yarn_factor > 1.0F
+                                       ? "--max-context auto: %u tokens, the positions --rope-yarn-factor allows"
+                                       : "--max-context auto: %u tokens, the model's native context (more needs "
+                                         "--rope-yarn-factor)",
+                                   options.max_context);
+            } else {
+                publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                                   "--max-context auto: %u tokens, the largest context the KV cache holds here",
+                                   options.max_context);
+            }
         }
         auto planned_sequence = plan_sequence(options);
         if (!planned_sequence) {
@@ -1666,6 +1703,40 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
                 publish_diagnostic(observer, level, "%s", text.c_str());
             });
     }
+    if (options.decision_lanes != 0) {
+        // Decision lanes are ordinary lanes (a StateImage, buffers and Graph rows each), so their
+        // Device memory comes out of the KV budget: an automatic pool is that much smaller, an
+        // explicit one needs that much more free memory. Say how much, from the same planner.
+        EngineOptions general   = options;
+        general.max_concurrency = options.max_concurrency - options.decision_lanes;
+        general.decision_lanes  = 0;
+        const SequenceCapacityCurve with =
+            models::qwen3_5::make_sequence_planner(instance->parameters, device, options)
+                .capacity_curve();
+        const SequenceCapacityCurve without =
+            models::qwen3_5::make_sequence_planner(instance->parameters, device, general)
+                .capacity_curve();
+        const std::size_t lane_bytes =
+            with.minimum_device_reservation_bytes > without.minimum_device_reservation_bytes
+                ? with.minimum_device_reservation_bytes - without.minimum_device_reservation_bytes
+                : 0U;
+        const std::uint64_t lane_tokens =
+            with.bytes_per_additional_main_page_group == 0
+                ? 0U
+                : static_cast<std::uint64_t>(lane_bytes) / with.bytes_per_additional_main_page_group *
+                      with.main_page_tokens;
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
+            "decision lanes: %u of %u lanes take only decisions; they take %.0f MiB of Device memory "
+            "(about %llu KV tokens), %s; KV capacity is %u tokens",
+            options.decision_lanes, options.max_concurrency,
+            static_cast<double>(lane_bytes) / static_cast<double>(1U << 20U),
+            static_cast<unsigned long long>(lane_tokens),
+            options.kv_capacity.mode == KvCapacityMode::Automatic
+                ? "taken from the automatic KV pool"
+                : "beside the explicit --kv-capacity",
+            instance->kv_capacity_resolution.resolved_tokens);
+    }
     LoadSummary::PrefixCacheRestore restore;
     if (options.context_cache.enabled) {
         instance->program->set_hybrid_cost(hybrid_cache_cost(context_cost.model));
@@ -1686,9 +1757,19 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
             }
         }
         if (!file.empty()) {
+            // A DSpine drafter's ring rides in every snapshot: it belongs to that drafter artifact.
+            std::string cache_signature = signature;
+            if (const auto& draft = instance->model->info().draft_artifact_id) {
+                cache_signature += ";draft=";
+                for (const std::byte byte : *draft) {
+                    constexpr char kHex[] = "0123456789abcdef";
+                    cache_signature += kHex[std::to_integer<unsigned>(byte) >> 4U];
+                    cache_signature += kHex[std::to_integer<unsigned>(byte) & 15U];
+                }
+            }
             const runtime::prefix_cache::PersistResult loaded =
                 instance->program->attach_hybrid_cache_file(
-                    file, hybrid_cache_fingerprint(options, signature, device.props),
+                    file, hybrid_cache_fingerprint(options, cache_signature, device.props),
                     options.startup_observer);
             restore = LoadSummary::PrefixCacheRestore{
                 .attempted           = true,

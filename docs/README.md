@@ -13,12 +13,12 @@ run the CLI or HTTP server.
 | [HTTP serving](serving.md) | OpenAI Responses/Chat Completions, Anthropic Messages, state, streaming, token counting, authentication, and tool calls |
 | [Qwen3.8-Flash-Next](qwen3_8-flash-next.md) | requirements, conversion (recipes A and B, the GSQ-RCO IQ3_S GGUF import), recommended flags, the n-gram table in RAM, measured speed and quality of the offloaded-expert model |
 | [Qwen3.5-122B-A10B](qwen3_5-122b.md) | Ornith-1.5-122B-NVFP4 and its UNCENSORED export with offloaded experts (in progress): requirements, conversion and verification, running, measured speed |
-| [Inkling 2 Mini](inkling2-mini.md) | Thinking Machines' looped model resident on one RTX 5090: requirements, running, what is not supported yet, DSpark and `--lm-head-draft`, precision routes, KV formats, images, conversion and the token ranking |
+| [Inkling 2 Mini](inkling2-mini.md) | Thinking Machines' looped model resident on one RTX 5090: requirements, running, what is not supported yet, DSpark, the DFlash2 companion and `--lm-head-draft`, precision routes, KV formats, images, conversion and the token ranking |
 | [Ngram copy proposals](ngram.md) | optional copy acceleration alongside MTP, DFlash or DFlash2 at any concurrency |
 | [Ablation sidecars](ablate.md) | `--ablate`: directional ablation (refusal removal) applied to any model at runtime; the sidecar format, what it cuts, memory and speed |
 | [Fitting an ablation sidecar](ablate-fitting.md) | `tools/ablate`: fitting a refusal-ablation sidecar for your own setup and evaluating it; prompt sets, requirements, time, reading the results |
 | [LoRA adapters](lora.md) | `--lora`: a Hugging Face PEFT adapter applied to the Qwen3.8-27B artifacts at runtime; what it may adapt, how the term is computed, memory |
-| [Performance](performance.md) | RTX 5090 measurement coverage, per-model serving results, methodology, and publication rules |
+| [Performance](performance.md) | RTX 5090 measurement coverage, per-model serving results, [engine comparisons](performance/engine-comparison.md), methodology, and publication rules |
 | [Quality](quality.md) | output quality of Infernix and other engines against the exact model (KL divergence on WikiText-2): results, statistics, engine settings, and how to repeat the runs |
 | [Weight conversion](weight-conversion.md) | official recipes, custom formats and sources, conversion methods, optional components and artifact output |
 | [Gemma 4 HF BF16 → IQ3 creation](weight-conversion.md#create-the-smaller-iq3-files-from-hf-bf16) | the complete BF16 fine-tune → IQ3 `.ninfer` path: which presets need the own-model Q8_0 and `llama-imatrix` (GPTQ tiers use Hessians instead), required tools and interpreter, exact commands, the hash-verified shared-input manifest (`tools/convert/gemma4_build_inputs.json`, `gemma4_build_inputs verify|fetch`), measured time/VRAM/RAM/disk per step and what 16/24 GB cards cost the imatrix pass; supported (`iq3-xs`, `iq3-xxs`) versus research-only presets |
@@ -61,6 +61,7 @@ other references own narrower contracts:
 | [Storage layouts](maintainer/storage-layouts.md) | packing, plane offsets, padding, encoded sizes and view addressing |
 | [Qwen3.5 model](maintainer/qwen3_5-model.md) | Dense/MoE mathematics, instance config, logical parameters, MTP, Vision and state semantics |
 | [DFlash and DFlash2](maintainer/dflash.md) | conditioning, masked draft computation, proposal distributions and backend state |
+| [DSpine](maintainer/dspine.md) | the standalone DSpine drafter beside a Qwen3.5-family model: its artifact, causal block, code bridge, refinement and state |
 | [Constrained decoding](maintainer/constrained-decoding.md) | GBNF/JSON/choice/regex, tool policies, masks, speculative transactions and observations |
 | [Tree verification](maintainer/tree-verification.md) | DFlash2 and DFlash per-round draft trees, tree acceptance and its exactness, automatic and per-batch-size tree widths, accepted-path compaction |
 | [Resource scheduling and context cache](maintainer/resource-scheduling-and-context-cache.md) | core design for incremental resources, admission, preemption and Replay recovery |

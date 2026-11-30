@@ -365,7 +365,7 @@ from the first implementation.
 | L21 | On MoE models verifying all drafts every round lost to MTP; a per-request length calibrated by confidence deciles won +8-11 %; device-side IF nodes stopping drafting past the confidence cut +2.2 %; trees and copies lost on the Flash-Next MoE (FN §19.2, [DFlash](dflash.md), [tree verification](tree-verification.md)) | calibrated length from day one; IF nodes for the Markov steps; trees deferred ([§13.4](#134-draft-length-and-verification)) |
 | L22 | Capturing every graph at startup: first request +5.1 % (1.0-1.5 MiB each); idle graphs cost (90 tree graphs, 1.3 %) (FN §19.3.37) | all (B, T) graphs at startup; no graph per unused width |
 | L23 | Flash-Next's prefill is bit-identical across chunk widths, so it defaults to 16K chunks (pp32768 5,567 → 11,211 tok/s from 1K to 16K); wider steps while no lane decodes +9.3 %; merging the prompt's last two calls saves 9-12 ms of TTFT (FN §19.3.24, §19.3.45, §19.3.56) | prefill Ops are chunk-width invariant per column ([§14.1](#141-chunk-width-invariance)) |
-| L24 | 8-bit activations for dense decode projections lost 15-27 % end to end (FN §19.3.31) | decode projections stay A16 (also under D7) |
+| L24 | 8-bit activations for dense decode projections lost 15-27 % end to end (FN §19.3.31) | the default's decode projections stay A16 (also under D7); the opt-in `--a8-activations` gives every dense Q8 projection 8-bit inputs at every width ([§11](#11-dense-projections-and-the-head), 2026-11-23) |
 | L25 | Exact BF16 KV packed as `bf16p` (784 of 1,024 B per token per head) holds 1.31× the tokens at level speed (FN §19.3.48) | `bf16p` is a second-wave KV profile ([§7.6](#76-kv-profiles)) |
 | L26 | Op timing: CUDA events quantize at 2.048 µs, eager benches overstate narrow kernels 1.5×, nsys node tracing inflates graph launch, the first bench run reads 0.5-1.5 % slow, clocks after a faster decode slow the next prefill 6 % | op timing by nsys kernel spans in graph replay with PDL; interleaved A/B, first run discarded |
 | L27 | Measure an op-level prototype before quoting an end-to-end gain (a split-K last wave estimated at -6..-9 % measured +5..+13 % slower) | every fusion choice left open below names its op benchmark ([§21](#21-implementation-plan)) |
@@ -411,7 +411,7 @@ routes this design has not built yet (prefill, DSpark, prefix reuse, vision, str
 | A sliding visit's prefill attends over a staging ring: the window before the chunk copied in, the chunk's keys appended, the window that ends the chunk copied back to the sequence's ring | `executor.cpp` `visit()` (`ring_copy`, `prefill_ring`) | the M8 prefill route over the StateImage's 17-page window ring ([§9.3](#93-prefill)) |
 | A named tool choice forced by the prompt: it ends with `<|message_model|>NAME<|content_invoke_tool_json|>`, the turn resumes inside the call's JSON and the decoder starts in it | `inkling_output.h` `InklingToolCallDecoder` | needs the tool choice at preparation (PromptOptions has none today); with it, a required choice of one name needs no grammar |
 | The prompt opens the answer's text block for typed decisions and reranking (the token read is the answer's) | `docs/inkling2.md` | a readout recipe for the frontend, if typed decisions come to this family |
-| DSpark drafts for one decoding request at a time, up to 3 drafts a round: a controller picks the width from how far the request's drafts survive and the round times it measured at each width, and a round verifies only through its first draft at probability ≤ 0.5. Reported: greedy 1.14-1.41×, temperature 1 0.99-1.24×, 1.46-2.68 tokens a round | `runtime/engine/inkling2_core.cpp` `round_drafts`, `spark_controller`; `docs/inkling2.md` | §13.4's confidence-calibrated length with the measured cost line covers both rules; its short chains and modest gains are a bound for its W4A8 arithmetic and 15-20 launches a visit, not for this design's draft cost (§13.5). The lone-request rule is the cost line's answer at C > 1 until M6 measures otherwise |
+| DSpark drafts for one decoding request at a time, up to 3 drafts a round: a controller picks the width from how far the request's drafts survive and the round times it measured at each width, and a round verifies only through its first draft at probability ≤ 0.5. Reported: greedy 1.14-1.41×, temperature 1 0.99-1.24×, 1.46-2.68 tokens a round | `runtime/engine/inkling2_core.cpp` `round_drafts`, `spark_controller`; `docs/inkling2.md` | §13.4's confidence-calibrated length with the measured cost line covers both rules; its short chains and modest gains are a bound for its W4A8 arithmetic and 15-20 launches a visit, not for this design's draft cost (§13.5). The lone-request rule held until 2026-11-25; rounds of several rows now draft together (§13.7) |
 | Rollback is a frontier move over rings sized to the window plus a verify block (window + 32) | `tests/models/inkling2/test_dspark_kernels.cpp` | as [§7.2](#72-stateimage)-[§7.3](#73-speculative-rollback) (1088 = 1024 + 64, conv rings of 32) |
 | Prefix reuse resumes only where a state was kept: a sequence's state when its request ends, a checkpoint of its window rings where the prompt's last user turn closes, and pinned host images at shared-prefix ends and of a sequence's state before another request takes it | `docs/inkling2.md` "Prefix reuse"; `inkling2_core.cpp` (Qwen3.5's `RewriteCheckpointKind::TurnClosure`) | the hybrid prefix cache's endpoint and output-boundary snapshots ([§7.4](#74-prefix-cache)); M4's frontend supplies the turn-closure rewrite checkpoint as Qwen3.5's does |
 
@@ -547,7 +547,7 @@ per visit:  [attention mixer] → [projection q,k,v,r,gate,sink(,taps)] → [att
 | Frontend | `src/models/inkling2/frontend/` | renderer, output session, image preprocessing (the pre-tokenizer is the shared core's `Inkling` pipeline) |
 | Shared BPE core | `src/text/tokenizer.{h,cpp}` (moved from `qwen3_5/frontend/`) | the byte-level BPE tokenizer with two fixed pipelines (`TokenizerPipeline::Qwen`: NFC and Qwen's split; `Inkling`: no normalizer, the o200k-style split with case classes, `ignore_merges`), each pipeline's description in `tokenizer.json` checked against it. Two explicit consumers justify the move |
 | Ops | `src/ops/w4a4_sparse_moe/`; `src/ops/inkling2/` (`visit.cu`: the mixers, message gates, short convs and the experts' rows fused at the K1/K4-K5 boundaries of [§8.2](#82-the-visit-chain); `attention.cu`: the attention prologue and decode/verify attention); contracts `include/infernix/ops/{w4a4_sparse_moe,inkling2_visit,inkling2_attention}.h` | [§9](#9-attention-ops)-[§12](#12-residual-mixing-message-gates-and-short-convolutions); the fused kernels made separate `attn_res_mix`/`short_conv` Ops unnecessary |
-| Kernel cores reused | `ops/offloaded_sparse_moe/cuda/narrow_a4_mma.cuh`, `narrow_rows_a4.cuh`, `wide_expert.cuh`; `ops/linear/bf16_p12/`; `ops/common/{rowsplit_ring,mbarrier,mma}.cuh`; `ops/kernel/sampling.cuh` | the expert cores move to `ops/common/` once two Ops use them; the offloaded Op keeps its planning |
+| Kernel cores reused | `ops/offloaded_sparse_moe/cuda/narrow_a4_mma.cuh`, `wide_expert.cuh`; `ops/linear/bf16_p12/`; `ops/common/{rowsplit_ring,mbarrier,mma}.cuh`; `ops/kernel/sampling.cuh` | the expert cores move to `ops/common/` once two Ops use them; the offloaded Op keeps its planning |
 | Runtime reuse | `src/runtime/prefix_cache/`, `src/runtime/speculative/` (calibrated length), Scheduler, EngineCore | model-agnostic, unchanged |
 | Converter | `tools/convert/inkling2_loop.py` + recipe `inkling2_mini` | [§18](#18-artifact-and-conversion) |
 | Tests | `tests/ops/` per Op; `tests/models/inkling2/` | [§16](#16-numerics-and-qualification) |
@@ -564,7 +564,7 @@ throughout, and the rule is explicit implementations per supported architecture.
 | Store | Content | Per token | Notes |
 |---|---|---:|---|
 | Main Text (paged, P = 64) | global KV of the 8 full-attention visits | INT8-G64 16.5 KiB; BF16 32 KiB | visit-indexed layers 0-7 = (5), (11, p1..p3), (17, p1..p3), (23) |
-| Draft Full (paged) | DSpark layer 1 context K/V | BF16 4 KiB | only with `--spec dspark`; BF16 as vLLM's SM12x draft KV |
+| Draft Full (paged) | DSpark layer 1 context K/V | INT8-G64 2.06 KiB; BF16 4 KiB with BF16 pools | only with `--spec dspark` (INT8 since 2026-11-26, §13.6) |
 | StateImage | rings and seeds below | fixed per lane | [§7.2](#72-stateimage) |
 
 ### 7.2 StateImage
@@ -583,10 +583,11 @@ so a rejected draft never overwrites a position a later query needs and rollback
 A window ring is whole pages, so a 64-key unit of attention is one contiguous page (position p in page (p / 64) mod 17,
 at row p mod 64); 1088 = 1024 + 64 lets a call append up to 65 positions a lane before a write reaches a key the call's
 first query reads. A conv ring of 32 slots (p at slot p mod 32) holds 3 taps of history plus the call's columns, up to
-29 a lane. Each lane's image is contiguous (the kernels take a lane stride), so a snapshot is one copy. The ring holds
-BF16 K and FP16 V in every KV profile ([§7.6](#76-kv-profiles): `--kv-dtype` selects the full visits' pools only; the
-INT8 column above was the plan's, not built). The size is close to the 27B's StateImage (186.8 MiB), so the prefix
-cache's slot and Host-tier policies apply as they are.
+29 a lane. Each lane's image is contiguous (the kernels take a lane stride), so a snapshot is one copy. The window
+rings take the window codec ([§7.6](#76-kv-profiles)), `--kv-window-dtype`'s or by default the KV profile's: BF16 K and
+FP16 V under `bf16`, the packed form under `bf16p`, INT8-G64 under every other profile (the column above); a quantized ring's codes and side records sit
+beside the image in their own per-lane planes, copied with it. The BF16 size is close to the 27B's StateImage
+(186.8 MiB), so the prefix cache's slot and Host-tier policies apply as they are.
 
 ### 7.3 Speculative rollback
 
@@ -603,27 +604,30 @@ form Qwen3.8-Flash-Next's binding takes:
 
 - **Pages.** The full visits' pools are one core `DeviceKVPagePool` of page-major planes (`[pages][8][64][row]`: a
   page is one contiguous run in each plane, so Host records copy whole pages), the lanes' block-table rows a
-  `KVExecutionTablePool`. With DSpark the pool has two more planes, the drafter's full layer's K and V (BF16), read
-  and written through the same rows, so a cached page carries the drafter's context with the model's. A lane
-  reserves its whole context at its binding and maps a page when a call (or a draft's block rows) first writes into
-  it; an unmapped row names a scratch page. Every lane's context fits the pool, so a binding always gets its pages
-  (evicting cached blocks, or waiting for a Host write to land): no request is paused.
+  `KVExecutionTablePool`. With DSpark the pool has the drafter's full layer's K and V too: two BF16 planes with BF16
+  pools, four with every other format (INT8-G64 codes and side records, `ops::inkling2::DSparkInt8Cache`), read
+  and written through the same rows, so a cached page carries the drafter's context with the model's. The lanes share
+  the pool (`--kv-capacity`, at least one `--max-context`): a binding reserves its first unit (a resume: through its
+  paused frontier and one round), `reserve_units` each later one (a prompt chunk, a decode round with a DSpark round's
+  block rows, forced tokens), and a lane maps a page from its reservation when a call (or a draft's block rows) first
+  writes into it; an unmapped row names a scratch page, and a write past the reservation is a logic error. A shortage
+  the cache cannot cover (cached blocks evicted, Host writes landed) goes to the Engine, which pauses a resident (§7.5).
 - **Snapshots are Host-born.** A tap copies the lane's StateImage (window rings, conv rings) and the drafter's sliding
   rings straight to reserved Host slabs, and its partial page as the tail record; the lane's next call waits for the
   copy. No Device snapshot slots. An image copied after a call ending at `end` serves every frontier in
   `[end - 29, end]` (the conv rings' 32 slots hold the 3 taps before it; 15 with DSpark, whose Markov ring keeps 16
   rows), so a tap splits a prompt call only when it lies further back; the prompt-end tap is the image after the
   prompt's last call, labelled `n - 1`.
-- **Only prompt-computed state is published**: blocks whose 64 positions were prefilled, and taps. No endpoint and no
-  decode-computed block (they would make a resumed request's output depend on what the cache held), so a resumed
-  request's output equals a cold run's, bit for bit, on every route: the prompt route is chunk-invariant. The
-  drafter's context depends on its call widths (projections_dmma at 16 columns or fewer, projections_mma above),
-  which changes drafts only.
+- **Only prompt-computed state is shared**: blocks whose 64 positions were prefilled, and taps. A decode-computed block
+  or endpoint under the shared keys would make a resumed request's output depend on what the cache held, so a resumed
+  request's output equals a cold run's, bit for bit, on every route: the prompt route is chunk-invariant. A pause's
+  decode-route blocks and endpoint take keys of their own (§7.5). The drafter's context depends on its call widths
+  (projections_dmma at 16 columns or fewer, projections_mma above), which changes drafts only.
 - **Persistence** (`--prefix-cache-file`): the common file format, Inkling's magic and geometry (slab, page record,
   the image's parts); the fingerprint adds the KV format, drafter, `--q8-weights`, `--a16-activations`, `--lossless`
   and vision.
 - **SSD tier** (`--ssd-context-gib`; [spec §5.7](hybrid-prefix-cache-spec.md)): the shared `SsdTier` over whole Host
-  slabs. An image is many times a prompt's blocks (190 MiB against 2 MiB per 64 tokens), so a small Host tier holds few
+  slabs. An image is many times a prompt's blocks (107-190 MiB against 1-2 MiB per 64 tokens), so a small Host tier holds few
   snapshots: a capture counts its image, tail and path blocks in the room it needs, and when that room is short lands
   the captures and block writes in flight (write-back takes a snapshot only once it and its path are on the Host),
   then starts and waits for the write-backs, so the last request's snapshot is written rather than displaced. A
@@ -631,9 +635,47 @@ form Qwen3.8-Flash-Next's binding takes:
   model's 2 GB/s (a modelled break-even, not timed) a default-route prompt under about 2,800 tokens is re-prefilled
   instead; the lossless route's model (about 0.27 s a call, 3.1 ms a token and 0.89 us a query-key pair) prefers the
   read at any length.
-- **Not built yet**: next-turn prefill, tool-call holds, queue holds and prefetching for waiting requests.
+- **Queue holds** (spec §9.6): the snapshot each queued request would resume from, a paused one's over its ledger.
+- **In-flight coalescing** (spec §12.2, as the Qwen families coalesce; `await_sibling`, 2026-11-26): a fresh request that
+  shares more with a lane still prefilling its prompt than the cache serves now waits (no sources; the Engine quotes
+  it again at each of the sibling's prefill boundaries) for that lane's snapshot at their divergence: the block
+  boundary below it, added to the sibling's taps as an exact boundary tap, or a planned exact tap near it. It waits
+  only when the prefill it saves exceeds the split it adds and twice the sibling's predicted prefill to it is within
+  half the queue timeout. **Matched-end taps**: a lane bound below the end of its matched cached blocks (another
+  prompt shared them and diverged there, with no state to resume at that end) snapshots that end as a boundary, so the
+  next prompt diverging there resumes there. A split's price is the call it adds, whose narrow remainder walks every
+  key before it on the prompt kernel's few CTAs (§9.3): ~10 ms and 1.0 us a key before it (a 1-column call after
+  122,000 positions: 134.9 ms, 2026-11-26; a 56-token tail there 160 ms served), not the cost model's 30 ms. The cost
+  model also counts attention now: 1.0 ns a (query, key) pair (from the owner's configuration's INT8 prefill rates with
+  §9.3's far-unit skip: a cold 122,215-token prompt at 8,905 tokens a second, 7,544 tokens after 114,688 at 5,475),
+  which reprices source choice and snapshot eviction for every KV format from an INT8 fit. Resumed requests keep their
+  cold bits (the prefix cache test's case 13: sequential and concurrent questions over one document, the followers
+  and the third question resuming at the divergence). Measured (2026-11-26, RTX 5090, the owner's configuration,
+  seeded, two servers an arm): four questions at once on a cached 122K-token document with no state at its end (each
+  re-prefilling from a snapshot 7.5K tokens back) 1.2-7.1 s to their first tokens (mean 4.19 s, the same build
+  without either change) against 1.4-2.0 s (mean 1.70 s, coalesced, another run of the build with both); two questions
+  one after the other there 1,252 / 1,244 → 1,414 / 187 ms (the first pays the matched-end tap's split, ~160 ms, the
+  second resumes at it); four at once after them (both arms after the same two) 1,244-7,144 → 185-745 ms (mean 4,186 →
+  460 ms), the four's wall 13.1 → 7.0 s; a cold prompt unchanged.
+- **Next-turn prefill** (hybrid-prefix-cache-spec §7.9, built 2026-11-26): the frontend renders a finished turn's
+  history as the next request will (a probe message after the reply, the prompt cut after its opener token, so the
+  reply's block must end with `<|content_model_end_sampling|>`), and the Engine's idle pass prefills it as a
+  background request, which reuses and publishes like any other: the planner's prompt-tail tap is the history's end,
+  where the next request resumes. The pass computes on the prompt route, so a turn resumed from it equals an uncached
+  run (`infernix_inkling2_prefix_cache_real_test`'s case 14 on the default, DSpark and reproducible routes, with a
+  request arriving mid-pass admitted within a call). Measured (the owner's configuration, two servers an arm, three
+  conversations each on a cached ~122K-token document, ~0.7-1.2K-token replies): turn 2's first token 159 ms against
+  200-221 ms without the pass when it came 3 s after the reply, but 258-288 ms against 201-221 ms when it came 0.2 s
+  after (it waits for the running pass's unit, the whole reply, then resumes in a narrow call, ~125 ms at 122K). So
+  the quiet period defaults to 1 s here (Qwen3.5's 150 ms): a client answering within it never meets a pass; one
+  arriving in the next ~0.2 s (the reply's prefill at 122K) still does. Measured at 1 s (each phase its own
+  question): 0.2 s after the reply level with no pass (355 / 202 ms both), 1.1 s after it 194-213 against 196-213 ms
+  (+7.5 % at worst), 3 s after it 158-159 against 200-228 ms (−21 to −30 %). The gain reaches clients that send the
+  reply back as rendered (its reasoning included). Off by default on `--lossless`.
+- **Not built yet**: tool-call holds and prefetching for waiting requests.
 
-Sizes: an image is 190 MiB (BF16 rings) plus 9 MiB of drafter rings; restoring one takes ~8 ms over the PCIe link,
+Sizes: an image is 190 MiB with BF16 windows, 107 MiB with INT8 windows (by default every profile but `bf16` and
+`bf16p`) and 158 MiB with `bf16p` windows, plus 9 MiB of drafter rings; restoring a BF16 one takes ~8 ms over the PCIe link,
 against ~0.25 s to recompute 4K tokens.
 
 The alternative (TokenSpeed's): window K/V in a paged pool whose pages behind the window are freed unless a cached
@@ -643,15 +685,46 @@ and is adopted only if M4's agentic replay shows Host-tier bytes, not hits, limi
 
 ### 7.5 Preemption and Replay
 
-As Qwen3.5: on the reproducible route a request reserves its whole extent and is never paused
-([engine architecture §3.1](engine-architecture.md#31-pause-and-resume)); otherwise Replay rebuilds from the deepest
-snapshot.
+Built 2026-11-25 (the owner's "the KV cache system should work similar to the system for Qwen 27B"; before it every
+lane reserved its whole context, and four 240,000-token INT8 lanes beside the vision tower did not fit the card). The
+Engine's pressure turns pause a resident as for the Qwen families ([engine architecture
+§3.1](engine-architecture.md#31-pause-and-resume)), on every route: Inkling's replay is exact, so no route holds a
+request's whole extent.
+
+- **What a position's bits are.** The prompt route (`CallPlan::prompt`) is chunk-invariant but not the decode route's
+  arithmetic (the forward test reports their difference); decode-route calls of up to 16 columns give single-column
+  decode's bits (decode = verify, any lanes beside). A prompt's positions were computed on the prompt route and its
+  reply's on the decode route, from the prompt's end on.
+- **Pause** (`start_pause`, at a committed boundary): the lane's full blocks through its frontier F are published, its
+  prompt's full blocks under the frontend's keys and every later block under `pause_keys`'s: the chained lookup hash
+  with an extra key of the prompt's length alone (high bit set, never an image key), which no fresh prompt carries.
+  Their bits are those of any request with the same ledger and prompt length, so the key need not name the request.
+  The endpoint at F is captured with the resume-point claim when its key is the prompt's (F within the prompt) or
+  private (a private block on its path); a frontier past the prompt inside the prompt's last block would sit on the
+  shared anchor with decode-computed rows, so it takes no endpoint and the resume replays from the deepest snapshot.
+  The lane is released (its captures stay known for a later withdrawal) and the ResumeState keeps the lane's request
+  (ledger, forced positions, sampling, constraint, counters, timings, keys).
+- **Resume** (`hybrid_sources` with the ResumeState, `start_binding`): the deepest snapshot of the ledger at or below
+  F (the queue holds keep the pause's endpoint cached last); the binding reserves through F and one round, so the
+  replay never needs pages. A resume below F replays (`advance_replay`): prompt-route calls of the prefill chunk below
+  the prompt's end, decode-route calls of up to 16 columns past it, each publishing its blocks under the same keys.
+  The penalty counts are rebuilt from the sampled output (the sampler counts every draw; forced tokens are not
+  counted). A request paused inside its prompt resumes as a prefill and reports only the prompt positions past those
+  it had reported. Without the prefix cache a resume replays the whole ledger.
+- **Sampling** is keyed by (seed, position) and verification samples every column as decoding would, so the drafter's
+  state after a resume changes the drafts only.
 
 ### 7.6 KV profiles
 
-`--kv-dtype` selects the full visits' paged pools only: the 40 sliding visits' window rings in the StateImage stay BF16
-K / FP16 V in every profile (they are a fixed ~170 MiB a lane, independent of context, while the full pools grow with
-it). Every profile decodes into the attention kernels' existing tiles (K as BF16 words, V as FP16), so the decode route's
+`--kv-dtype` selects the full visits' paged pools and, with them, the default window codec of the 40 sliding visits'
+rings (`window_codec()`, owner's mapping 2026-11-24): `bf16` keeps BF16 K / FP16 V windows, `bf16p` packs its windows
+as its pools, and every other profile stores its windows as `int8` (the coarser formats' own codecs would quantize the
+recent keys every query reads; `nvfp4` windows measured 3.5 times `int8`'s KL). `--kv-window-dtype bf16|bf16p|int8`
+(owner 2026-11-25) names the window codec apart from the pools': the window rings and the pools are separate views
+with their own attention instances, so every pool takes every window codec, and a bf16p pool or ring flags a lane's
+unpackable rows alike. The windows are a fixed share a lane,
+independent of context: 170 MiB as BF16, 88 MiB as INT8-G64, 138 MiB as `bf16p`. The lossless route takes `bf16`
+only, so its windows stay BF16. Every profile decodes into the attention kernels' existing tiles (K as BF16 words, V as FP16), so the decode route's
 pinned score chain and the prompt route's MMAs are unchanged; the append (the prologue, or the fused prologue inside
 the attention launch) encodes each new row with a warp and returns its represented words. The contract and byte layouts
 are `inkling2_attention.h`'s `KvCodec`; the codecs are `src/ops/inkling2/kv_codec.cuh`, each the shared codec's
@@ -698,6 +771,46 @@ Measured quality (2026-11-22, RTX 5090, inkling2-mini, `infernix-perplexity` on 
 `bf16p` reading exactly 0 shows the statistic and the reference are sound. The 8-bit profiles and `nvfp4` sit
 within 9.4–10.7 × 10⁻³ of each other, about the level `--q8-weights` reads as well: that is this model's response to
 any small perturbation on this corpus (a floor), not a ranking among them. `k4v2` and `vq2` are clearly above it.
+
+The table above has BF16 windows under every profile. The windows' own effect (2026-11-24, the same quick set, BF16
+references per route; the real INT8 ring gave the emulated ring's total NLL exactly), as each profile now runs it:
+
+| Profile | PPL, BF16 windows → its windows | KL from the same pools with BF16 windows |
+|---|---:|---:|
+| `bf16p` (`bf16p` windows) | 4.03144 → 4.03144 (= `bf16`, no request failed) | 0 |
+| `int8` | 4.0317 → 4.0322 | 1.27 × 10⁻³ |
+| `fp8` | 4.0350 → 4.0333 | 1.19 × 10⁻³ |
+| `k8v4` | 4.0342 → 4.0349 | 1.11 × 10⁻³ |
+| `nvfp4` | 4.0364 → 4.0340 | 0.90 × 10⁻³ |
+| `k4v2` | 4.0462 → 4.0486 | 0.77 × 10⁻³ |
+| `vq2` | 4.0950 → 4.0934 | 0.75 × 10⁻³ |
+
+INT8 windows add about a tenth of the 8-bit pools' own KL, and top-1 agreement drops 0.04–0.27 points; the PPL moves
+both ways by at most 0.0024. Rejected window codecs: `fp8` windows (+1.34 × 10⁻³ under `fp8`), `nvfp4` windows
+(+4.42 × 10⁻³, 3.5 times INT8's). Speed (2026-11-25, RTX 5090, INT8 against BF16 windows over the same pools in one
+binary, 2 runs an arm): plain decode +0.1 to +0.7 % after 2,048 and 10,000 prompt tokens on `int8`, `fp8` and `nvfp4`
+pools, 4 lanes −0.3 to +0.7 %, prefill −0.1 to −0.5 % (the new rows' encode). DSpark speeds move with the text the
+windows' rounding leads to (−4.1 to +12 % over 3 prompts × 3 pools, acceptance −0.025 to +0.038); a round's verify
+time, fitted post hoc against the tokens a round over those 9 cells, is about +0.2 % at an equal count. Against `bf16`
+KV, `int8` (windows included) decodes +0.4 % after 2,048 prompt tokens and −0.2 % after 10,000 and prefills 0.6 % and
+1.5 % slower.
+
+`bf16p` windows (2026-11-25, RTX 5090, `--kv-dtype bf16p`, 2 runs an arm, against `bf16` windows over the same pools in
+one binary). As first built (c0e69d556: the generic quantized instance, whose 16-value decoder walks the exponent
+nibbles a value at a time, and an encoder that searched every base for a wide row) they decoded 3.5 / 3.7 % slower
+after 2,048 / 10,000 prompt tokens, 5.8 % at 4 lanes and about 4 % under DSpark, and prefilled 0.7-0.9 % slower. A lean
+bf16p instance, as `int8`'s (a thread decodes an 8-value piece, `kv_bf16p_piece.cuh`), made decode 1.7-2.0 % faster.
+An attribution run then put most of the rest in the encoder (a second encode of each new row cost 0.17 ms a token, a
+second decode 0.05 ms, against a 0.14 ms gap): it now counts only the bases that can win, 1 and e − 13 for each
+exponent e of a wide row, writing the same bytes (120,000 test rows against the old encoder and a host oracle that
+counts every base), +2.2 to +2.9 % decode against the lean instance alone. What remains against `bf16` windows: decode
+−0.64 / −0.58 %, 4 lanes −1.80 %, prefill −0.34 / −0.25 %, DSpark −0.6 to −1.8 % over 3 prompts; the windows save 32 MiB
+a lane (170 → 138 MiB). Compiling the bf16p encoder out of the generic and rotated instances changed their code:
+`fp8`, `nvfp4` and `k8v4` decode 0.11-0.20 % slower and `vq2` and `k4v2` 0.05-0.15 % faster (4 runs an arm), prefill
+within 0.08 %. The escape census over the quick set (291,842 tokens) found at most 10 escapes in a sliding row and 11
+in a full row (the record holds 14), escapes in 4.8 % of the sliding K rows and 7.7 % of the V rows, and no row
+without a packed form. The other window codecs under a pool not their default (`--kv-window-dtype`) are checked
+(Engine real test 8b), not timed.
 
 ---
 
@@ -807,16 +920,56 @@ the attention output; the cached K/V values are an observable boundary (the KV c
   −0.17 % at two, −0.09 % at four, +0.25 % at eight; infernix_bench C = 4 and 8 ran 0.8 % and 1.3 % faster with the
   separate prologue, hence the one-lane rule. The early pages: −0.43 % at one column at context 128 (2026-11-22).
 - **Shape (L15).** 512-thread CTAs; a unit's K and V pages copied to shared memory by cp.async (one stage; a 2-stage
-  ring for multi-unit full splits is an M5 item); scores a thread per (row group, key) as 4 fold chains, the unit
-  softmax a warp per row, P×V a thread per (row group, 4 dims); accumulators in registers.
+  ring for multi-unit full splits is an M5 item); scores on tensor cores (a warp a 16-row × 8-key tile of q kᵀ,
+  m16n8k16 BF16 MMAs over the head dimension in order), then the bias, scale and mask a thread per (row group, key);
+  the unit softmax a warp per row, writing each p as two FP16 terms (hi = fp16(p), lo = fp16(p − hi)); P×V on tensor
+  cores (warp w the dims 8w … 8w + 7 of every 16-row tile): per 16 keys the lo terms' FP16 MMA and then the hi terms'
+  from zero, and that partial added to the unit's sum rounded to nearest in FP32, so no accumulation crosses a step
+  inside the tensor core; accumulators in registers (2026-11-29, replacing FP32 fma folds of the dot and of p·v:
+  other bits within the same FP64 criterion, every format's worst margin unchanged, 0.709 of it at most; a single
+  FP16 p missed the criterion's 2⁻¹⁶ term, worst 1.1-3.2 of it). The first form (2026-11-26) chained the hi and lo
+  MMAs of every step through one tensor-core accumulator: 295 of the op test's 1,158,144 outputs differed from the
+  FP64 path rounded at the pinned boundaries (the fold 250), and the forward test's free-running greedy check failed
+  at position 31 (the reference's top-2 margin there 1.21 logits; the fold's gap +0.82, the chained form's −0.06).
+  With the steps summed rounded to nearest, 290 differ and every forward-test check passes: free-running 4 of 32
+  argmax differ from the reference (the fold 7, none from position 23 in either), the largest logit difference 8.41
+  (12.04), the next ids' mean NLL −0.091 from the reference's (−0.385). The reproducible route's decode bits change
+  with it (still deterministic, request-invariant and column-invariant); the prompt route and the lossless route
+  are unchanged, and the prefix-cache file's fingerprint carries the binary's identity, so no cached state of the
+  old bits is reused. Its quality record (model-quality 6.1; `infernix-certify decode`, the reproducible route, each
+  WikiText-2 chunk of 512 tokens' second half forced through decode steps, against the lossless reference; 128
+  chunks, 32,640 positions; the variant against the fold build, paired by position with chunk-clustered errors,
+  2026-11-29): INT8 KV mean KL −0.00013 ± 0.00019 (0.013651 → 0.013519), the reference's top token −0.06 ± 0.11
+  points (94.96 → 94.90 %), NLL −0.0011 ± 0.0010; BF16 KV −0.00011 ± 0.00026 (0.013701 → 0.013592), −0.16 ± 0.12
+  points (95.02 → 94.86 %), +0.0007 ± 0.0011: level on every measure. The first 64 chunks alone had BF16's top token
+  −0.47 ± 0.15 points (z −3.1); the next 64, run to check it, gave +0.15 ± 0.18. Measured (the forward test's captured rounds against the fold kernel, 2026-11-29, ABBA): INT8
+  pools after 100,000 positions, 4 lanes 15.87 → 15.00 ms a round at one column a lane (−5.5 %), 27.83 → 21.06 at
+  four (−24 %), 41.46 → 30.93 at eight (−25 %); one lane 7.36 → 7.09 (−3.6 %), 11.81 → 9.85 (−17 %), 16.00 → 12.86
+  (−20 %); BF16 pools, 4 lanes after 2,048 −1.3 % (one column) to −3.7 % (eight), one lane after 4,096 −0.3 % to
+  −3.1 %; no cell slower. The chained form served (the owner's configuration, DSpark auto, seeded): four requests on
+  a ~122K-token prefix 301.3 → 347.6 tok/s (+15.4 %), one 175.1 → 187.8 (+7.2 %). Six or more columns a lane take
+  two 16-row tiles (18+ rows: one lane at 100K, 5 → 6 columns +1.6 ms against +0.5 for 4 → 5); served rounds at
+  128K were K5+ in about 1 %, so 8-row granularity (transposed MMAs) is not built. INT8 pools (and INT8
+  windows) take a staged instance (2026-11-26): a unit's codes and side records are copied by cp.async into a
+  16.5 KB code stage while the unit before it computes, then decoded from the stage into the tile, the same words in
+  the same order as the unstaged decode from global memory, which left a unit's load latency on the chain (one CTA an
+  SM, at the register limit: so a stage, not a register prefetch). Same bits (an 8-column decode call after 100,000
+  positions hashes the same either way; the op test's criteria unchanged). Measured (the forward test's captured
+  rounds, INT8 pools, RTX 5090): 4 lanes after 100,000 positions 17.78 → 15.25 ms at one column a lane, 29.14 → 26.63
+  at four, 41.71 → 39.47 at eight; one lane 7.79 → 7.05 (BF16 pools 7.32); one lane at 4K 5.02 → 4.98 and four at 2K
+  8.46 → 8.43 (not slower, so one instance serves every context, as the captured graphs need). Served (the owner's
+  configuration, DSpark auto, seeded, two servers an arm, two repetitions each): four requests on a ~122K-token prefix
+  230.5 → 246.4 tok/s (+6.9 %) and 276.9 → 300.7 (+8.6 %), every staged server ahead; one request there 165.5 →
+  177.8 and 176.6 (+7 %); four and one ~2K-token requests level (−0.3 to +0.6 %).
 - **Packing.** Per KV head, the 3 query heads × T columns form the rows (3T ≤ 48), so K/V tiles are read once per KV head.
 - **Splits.** Units are fixed absolute 64-key pages, so a query's arithmetic depends only on its own position and lane
   (sliding: one split per unit of its window, ≤ 17; full: 32 splits of ⌈units / 32⌉ units of the row's own key count,
   folded in order inside the split), never on B or T (L16). Grids are (18 or 32) × 8 × lanes; the CTA completing a
   (lane, KV head) counter combines each row's splits in split order and resets the counter.
 - **Route per width.** The reproducible route runs one column-invariant schedule at every T ≤ 16 (each column's score,
-  softmax and P×V in a fixed order whatever the other columns). A tensor-core verify route (from ~8 query rows per KV
-  head, i.e. T ≥ 3) is a fast path, registered where faster (L16).
+  softmax and P×V in a fixed order whatever the other columns). Its MMAs are column-invariant too (an output reads
+  only its own row of q or p), so the tensor cores serve every width, one column included, and there is no separate
+  verify route (L16's fast path was not needed).
 - **Bias.** Each score thread computes its (row, key) bias `bf16(r · P[:, d])`, a 16-deep fma fold, reading P through
   the read-only cache (staging P's slice beside the tile is an M5 item). Distances ≥ 1024 add nothing.
 - **Sink.** The combine adds `exp(sink - m)` to the denominator only.
@@ -831,6 +984,25 @@ bias tile is one [192 × 16] × [16 × 128] MMA into shared memory, gathered alo
 tiles outside the window; full visits skip the bias beyond distance 1024. P×V in FP16 on the exact route, as Qwen's
 prompt attention; longest-first CTA order and proportional shares as the BF16 prompt kernel. One prefill route at every
 width (a width threshold broke prefix restores on Flash-Next: L16).
+
+Built (`attention_prompt.cu`): a CTA per (64 columns, KV head) folds its rows' 64-key units in order, building each
+unit's relative-table slice and the warps' bias fold. A unit whose nearest key is a whole table past the CTA's first
+row (cdmin ≥ 1,024) builds no table and folds no bias, adding +0 as the fold of zeros would (2026-11-26; same bits: the
+forward test's prompt calls of 1, 64 and 4,096 columns after 122,000 positions hash the same with and without it).
+Measured (INT8 pools, RTX 5090): the 4,096-column call 903.8 → 700.2 ms (attention 717 → 513 ms), 64 columns 203.7 →
+153.4, one column 184.8 → 134.9. Served (the owner's configuration, two servers an arm): a cold 122,215-token prompt's
+first token 16.70 → 13.77 s (7,338 → 8,905 tokens a second), a question past a cached 114,688-token snapshot 1,807 →
+1,414 ms, a fully cached one 237 → 186 ms. A quantized pool's units are staged (2026-11-26): one key tile and two code
+planes in shared memory, the next unit's codes and side records copied by cp.async while this unit computes, then
+decoded from the plane into the tile (`decode_unit` over the staged codes: the same words), where the decode from
+global memory left a unit's load latency on the chain. Same bits (the prompt calls of 1 and 4,096 columns after
+122,000 positions hash as before); one column 134.9 → 125.2 ms, 4,096 columns 702 → 668 ms (INT8 pools; BF16 pools
+102 and 580 ms). The narrow calls stay slow: a call of one tile is 8 CTAs (the KV heads), each walking
+every key unit before it, ~0.9 us a key at 122K (attention 114.7 ms of the one-column call), so a resumed request's
+first token at long context waits ~125 ms for its last call, and units narrower than a wave of tiles lose prefill rate
+(§14.5). Splitting a row's keys into fixed absolute segments merged in order would keep calls width-invariant, but at a
+cost: wide calls would merge in place (a second accumulator set, past the kernel's registers) or write per-segment
+partials (0.4-1.5 GB of workspace at 240K for a 4,096-column call); not built.
 
 ### 9.4 Formats
 
@@ -1235,6 +1407,46 @@ text. Measured: a round's draft 2.16 → 1.24 ms (7 drafts, `--q8-weights` and `
 fixtures (conv / struct / prose, auto, -r 2) `--q8-weights` 272.9 / 557.1 / 218.9 → 294.5 / 608.2 / 234.2 tok/s,
 `--a8-activations` 276.1 / 610.3 / 212.7 → 296.5 / 665.1 / 227.6.
 
+The drafter's attention (2026-11-26): its full layer reads every key of the request's context each round (four rows
+at 100K drafted in 9 ms beside a 35 ms verify call). A row's keys are now split into ranges of whole 32-key tiles, at
+least 128 keys a range and at most 42 ranges in the full layer (9 over the sliding layer's 1,032 keys;
+`dspark_attention_splits`); each CTA streams its range's BF16 keys and values through a two-stage `cp.async` ring, the
+softmax in registers, and a merge combines the ranges. Drafts only, as above; the op test's FP64 oracle holds at 2K to
+24K keys (worst 0.04-0.71 of its bound; the bench's longer contexts are timed, not checked). Measured (RTX 5090, op bench, one row's 8 queries): 2K keys 0.068 → 0.027 ms,
+32K 0.461 → 0.135, 100K 1.309 → 0.371 (1.1 TB/s), 200K 2.608 → 0.736; one request on a ~100K-token prompt (the owner's
+configuration, §13.7) decoded 6.6 % faster than the deployed build of 2026-11-25 (243083c14, so the comparison also
+holds the later commits).
+
+Its splits on tensor cores (2026-11-26): scores as Sᵀ = K Qᵀ (m16n8k16 BF16 MMAs, a tile's 32 keys as M and the
+block's 24 query rows as three 8-row N tiles, so nothing is padded), the softmax as before, writing each p as two BF16
+terms (hi = bf16(p), lo = bf16(p − hi)), and P×V as Oᵀ = Vᵀ Pᵀ (warp w the dims 16w … 16w + 15, the hi terms' MMA and
+then the lo terms' per 16 keys); a partial tile's missing V rows are zeros, since their p are 0 and a stale row could
+hold a NaN. The op test's FP64 bound holds as before (worst 0.04-0.71) and a launch over blocks still equals the blocks'
+single launches bit for bit. Measured (RTX 5090, op bench, one row's 8 queries, against the FP32 folds): 2K keys 0.027
+→ 0.019-0.023 ms, 32K 0.132 → 0.098, 100K 0.367 → 0.255, 200K 0.735 → 0.491 (1.67 TB/s of keys and values, about the
+reads' floor on this card). Served (the owner's configuration, seeded, two servers an arm, two repetitions): a
+four-row round's device draft at ~122K 2.78-3.02 → 2.15-2.39 ms and a one-row round's 1.20 → 1.00 ms; four requests on
+a ~122K-token prefix +2.8 % tok/s warm (+1.6 % on the first repetition), one there +0.7 to +1.0 %. At ~2K the draft
+fell only ~0.06 ms of a ~12.7 ms round; the arms' +2.0 to +3.1 % there follows their acceptance (the drafts' bits
+differ: 0.470-0.523 against 0.453-0.501 accepted a draft), so 2K is level within that spread. Both served arms ran a
+build that also held a tensor-core decode and verify attention kernel this engine does not have, so the served figures
+are that build's.
+
+Its full-layer context in INT8 (2026-11-26): with every target pool format but BF16 (bf16p included) the drafter's
+context K and V take the
+INT8-G64 codes and side records of the full visits (`DSparkInt8Cache`: written by `dspark_rotate`, decoded in
+`dspark_attention`'s stage), about 2.06 KiB a token where the two BF16 planes took 4, so the pool holds 10 % more
+tokens (the owner's configuration: 556,224 against 503,680 in the same 9.8 GiB). BF16 pools keep BF16 planes. Drafts
+only. The op test's INT8 writes equal a host encoder bit for bit, and the attention stays within its FP64 bound (worst
+0.79). One row's attention (op bench) is slower at short contexts and faster at long ones: 2K keys 0.0185 → 0.0210 ms,
+8K 0.0308 → 0.0323, 32K 0.0985 → 0.0754, 100K-200K 0.255-0.489 → 0.221-0.418 (about 2.5 µs a row a round at 2K).
+Served (the owner's configuration, seeded, three servers an arm interleaved, two repetitions, against
+a switch that kept the BF16 planes, since removed): tok/s level across the eight phases (mean +0.1 %; four
+level, two +0.6 / +1.4 % and two −1.2 / −1.4 % beyond the arms' spread, each where the arms' drafts differed: same
+accepted counts, a few more drafted), accepted 16,556 of 29,368 drafts against 16,502 of 29,154. A prefix-cache file
+saved by an earlier build, whose pages hold the BF16 planes, is not reused (its fingerprint carries the build's
+identity).
+
 A Q8 head (`--q8-weights`, `--a8-activations`) then runs the drafter's 7 rows on 8-bit inputs (`Forward::project_head`
 with the drafter's own 8-bit input rows: `projections_mma`'s tensor cores instead of the skinny route's FMA chains;
 the only Q8 route that takes the head's unaligned FP32 rows). Drafts only, as above. Measured (2026-11-23, Basalt's
@@ -1243,6 +1455,140 @@ fixtures, auto, -r 2, against the skinny route on the same build): `--q8-weights
 conv 304.9 → 305.5 (within ±10). The policy's cost constants (0.12 a verify column, 0.18 a proposal) were re-tuned
 against the same fixtures (0.17 / 0.29 measured, 0.145 / 0.235, 0.22 / 0.29, and a concave 0.14 / 0.30 + 0.15 for the
 first column): none beat them on both routes once the 8-bit head was in, so they stand.
+
+### 13.7 Rounds of several rows
+
+Built 2026-11-25 (the owner's request after the dashboard showed no drafts at three to four requests decoding at
+100-160K contexts; before it a round of several rows decoded plainly, §3's lone-request rule).
+
+- **Exactness.** The decode route is width-invariant to 128 columns (every decode Op column-invariant, the experts in
+  16-column passes, attention per lane in groups of at most 16), so a lane's verify columns in a call with other lanes'
+  columns are its plain decoding's bit for bit; the forward test's `wide_lanes` checks 8 lanes in calls of 64, 64 and
+  36 columns against single-column decoding. The sampler draws each column 8 rows at a time (its route for the widths
+  plain rounds and a one-row round use). So a round of several rows commits each request's plain tokens on every route
+  that drafts, the reproducible one included.
+- **Shape.** Every row's block is drafted in one chain (`Drafter::draft(steps, stream, rows)`, 2026-11-26): the
+  projections, norms and SwiGLU over all the blocks' rows at once on the decode projection route (16-column launches,
+  so each matrix is read once a 16 rows rather than once a row, and a row's drafts are its single-row drafts bit for
+  bit), the rotations, attention and Markov steps one launch over the blocks (each its own round words, lane, rows,
+  scratch and draft slot), the target head once over the blocks' final rows. Then one verify call takes n (K + 1) columns: each row's
+  pending input and its share of the n × K drafts, the rows in lane order. Its graph is keyed by (rows, K), not by
+  the shares: the forward alone (no launch names a lane: each lane's columns stay one attention group below the conv
+  ring's and window's wide paths) with attention sized for a row's widest group (`CallPlan::group_width`, 8), so any
+  split of the columns replays it (the forward test's `split_replay`: captured at (8, 6, 1, 1), replayed at (4, 4, 4,
+  4) and (7, 5, 3, 1), each split's eager logits bit for bit). The sample follows it eagerly, so a constrained row's
+  masks are filled while it runs. A batch size takes 14 graphs (7 widths, 7 draft lengths); the rounds keep the 42
+  most recently used (three batch sizes), which the graphs' allowance counts (42 × 3 MiB, taken from the automatic KV
+  pool like the rest of the allowance).
+- **Width and shares.** The n × K drafts go one at a time to the row whose expected tokens (`expected_draft_tokens`,
+  each row at most the drafts it has, capped by its budget) the next one raises most: a row's gain falls draft by
+  draft (each reach is the one before it times an acceptance), so this greedy deal is the best at each count, and one
+  pass to n × steps gives every count's. K maximizes the dealt tokens at n × K over the verify call's device time at
+  K. That cost line moves with the context (attention is per lane and reads its keys once for all its columns; the
+  experts' union grows per column), so the rounds measure it themselves: per row count and per bucket of the rows'
+  longest context (2K, 4K, ... 128K and beyond), EWMAs of the plain round's device time and of each width's verify
+  call, interpolated between measured widths. Every 8th round verifies K + 1 drafts of each row, which keeps the
+  longer widths' cost measured and every row's acceptance (a row dealt no drafts observes none). A row's next draft is
+  2 past what it verified, as a one-row round's. (Keyed by row count alone, costs measured at 100K steered 2K rounds,
+  which kept drafting at 18 % acceptance and ran 17 % slower than plain, 2026-11-26.) A row count whose drafted
+  rounds commit fewer tokens per host millisecond than its plain rounds decodes plainly, drafting again every 16
+  rounds; a plain round every 64 drafted rounds keeps the plain rate measured. Both rates are the mean of a bucket's
+  first 10 samples, then the EWMA (2026-11-26): an EWMA seeded at full weight by a cold bucket's first round that
+  started low recovered by a tenth a probe, one probe in 16 rounds. Measured (five servers an arm, four ~2K-token
+  requests on each server's cold bucket): the rounds of several rows the rates left plain, the most any of a server's
+  four requests saw, 52-146 (mean 107) → 14-91 (mean 56); 491.3 → 501.4 tok/s (+2.1 %, the ranges overlapping, so
+  not established). A fixed `--draft-tokens N` verifies N of
+  each row every round.
+- **Eligibility.** Every row as a one-row round requires (its one pending input, F ≥ 1, no penalties, no token
+  constraint), with a whole block of context left; a grammar row's columns sample under its own masks and a reasoning
+  ban ends its row at the first close it draws. Otherwise, and without CUDA graphs, the round decodes plainly.
+- **Measured** (2026-11-26, RTX 5090, the owner's configuration: 240K context, 4 lanes, INT8 KV, `--lm-head-draft`, the
+  thinking budget, vision offload; the same build with these rounds on and off, warm-up discarded, B A A B, 512
+  tokens a request): four requests on a shared ~100K-token prefix 138.9 / 138.3 against 123.1 / 123.4 tok/s by wall
+  (+12 %, the worst pair +12.1 %), four ~2K-token requests 472.2 / 466.4 against 421.3 / 432.9 (+8 to +12 %, the
+  worst pair +7.7 %). Each request's tokens are its plain decoding's (the Engine tests, every KV format, grammars,
+  C = 8 at 7 drafts). The forward's cost of a verify column, in plain rounds of the same rows: 0.14-0.25 at one row,
+  0.07-0.10 at two, 0.05-0.07 at four, ~0.04 at eight (4K), 0.08-0.11 at two rows of 100K.
+- **Measured, the rows at once and their shares** (2026-11-26, the same configuration and workloads, seeded so every
+  arm samples the same text; §13.5's attention kernel in both arms). The rows' drafts on streams of their own against
+  one after another: a four-row round's draft 2.7 → 2.0 ms at 100K, 141.2 / 142.4 against 139.3 / 138.6 tok/s (+2.1 %,
+  the worst pair +1.4 %), and 481.1 / 479.4 against 468.6 / 472.4 at 2K (+2.1 %, the worst pair +1.5 %). One chain
+  over the rows against those streams (2026-11-26, two repetitions): a four-row round's device draft 1.54-1.59 →
+  1.04-1.13 ms at ~2K and 3.07-3.38 → 2.62-2.95 ms at ~122K; four ~2K-token requests +2.7 % tok/s warm (+1.4 % on the
+  first repetition), four on a ~122K-token prefix +0.4 % (ranges overlapping) and +1.4 %; at a fixed 3 drafts both
+  accept the same counts in the same rounds (both arms on a build that also held a tensor-core decode and verify
+  attention kernel this engine does not have). The chain's first form ran the wide projections on projections_mma, whose
+  unsplit K launches too few CTAs at 24-32 columns: 2.12-2.19 ms at 2K, −2.0 to −6.7 % tok/s. At 122K about 1.6 ms of
+  the four-row draft is each lane's own full-layer attention (gate: the attention skipped, 3.07-3.30 → 1.49-1.56 ms),
+  which no batching shares. Shares dealt
+  by expected tokens against K each (3 servers an arm, 4 repetitions each, seeds shifted per repetition): at 100K the
+  first repetition 155.6-157.6 against 150.0-151.2 tok/s (+3.9 %, the worst pair +2.9 %), the later ones (the whole
+  prompt cached) +6.9 %, every server ahead of every K-each server at the same repetition; at 2K the later repetitions
+  487.5-514.1 against 474.4-499.9 (+3.1 %, the worst pair +0.7 %), but the first (a cold cost bucket) level on average
+  with a wider spread: 511.3 / 446.0 / 510.8 against 508.7 / 481.0 / 482.0 (−0.2 %; with the first version below, 2 of
+  5 dealt servers ran 9-13 % low against the K-each lows' ~5 %). The low servers left 375 and 143 rounds plain by the
+  rates while the bucket's rates were few (dealt 52 / 375 / 76, K each 29 / 143 / 57). Read from the code, not tested:
+  the rates' EWMAs take a cold bucket's first sample at full weight, and a drafted rate that starts low recovers by a
+  tenth a probe, one probe in 16 rounds. Both arms ran with the group allowance; it costs nothing measured (the
+  forward's 4 lanes × 1-8 columns at 2K, group width 8 against 0: within 0.1 % at every width; the rows rounds'
+  verify times at 100K as before it, within their spread). The deal's expected gain the rounds report: +12 % at four
+  rows of 100K, +6 % at 2K. Only four rows were timed (two and three as the runs' tails; eight not at all). A first version that chose K by K-each tokens and dealt every round (rows dealt
+  none never observed their acceptance) measured +2.5-2.9 % at 100K and 465.0 / 509.3 against 492.3 / 496.2 at 2K.
+  Each request's tokens are its plain decoding's under natural shares and under a test seam's skewed ones (rows
+  verifying none and all of their drafts, grammar rows among them; the Engine and constrained tests).
+- **Not yet:** the drafter's kernels run once a row (its layers' weights read n times; the rows overlap on their
+  streams); one launch over every row's columns is the next step. A row
+  took every draft it had while it could have drafted more in ~20 % of four-row rounds at 100K (its next round drafts
+  2 past those, so the cap follows a round later).
+
+### 13.8 The DFlash2 companion (`--spec dflash2 --draft-model`)
+
+incoai's [Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) is a DFlash2 drafter
+([dflash.md](dflash.md)) trained on Inkling 2 Mini: five sliding-window layers (window 2,048, 32 query and 8 KV heads of
+128, SwiGLU 6,912, RoPE θ 1e4) with two-tap dynamic convolutions, conditioned on DSpark's features (§13.3: the inputs
+of visits 5, 23 and 41 and the final-normed state, `target_layer_ids` [5, 23, 41, 48]), and its candidate selector
+(rank 256, top 16) over the target's head. It loads as a companion artifact (recipe `inkling2_mini_dflash2_nvfp4_mlp`,
+recommended, or the all-Q8 `inkling2_mini_dflash2`) beside any
+Inkling 2 artifact; with it DSpark is not bound: none of its weights, the full layer's context planes in every KV page
+(§13.6) or its tables are built, so the KV pool holds more tokens.
+
+```text
+features f_t (4 × H) as §13.3;  c_t = norm_hidden(W_fc f_t)                      (no per-layer mixing)
+K_ctx^l = rope_1e4(norm_k,l(W_k,l c_t)),  V_ctx^l = W_v,l c_t                    (the block's own K/V words)
+block (positions F..F+7): [normed_embed(anchor), normed_embed(mask 200056) × 7]   (the target's embedding and its norm)
+layer: n = norm(x); (p, d) = conv_attn.prepare(n); q, k, v = W_qkv p; q, k = rope(norm_q q), rope(norm_k k)
+       a = attention(q, [K_ctx ∪ block], window 2048, non-causal); x += conv_attn.finish(W_o a, d)
+       m = norm(x); (p, d) = conv_mlp.prepare(m); x += conv_mlp.finish(W_down (silu(W_gate p) ⊙ W_up p), d)
+h_i = norm_final(x_i), i = 1..7;  u_i = W_head h_i (raw, the real vocabulary);  C_i = top16(u_i)
+E_i[p, c] = 30 tanh((u_i[c] + Σ_r A[pred(p)]_r (W_sel h_i)_r B[C_i[c]]_r) / 30)    (softcap after the correction)
+draft_i = C_i[argmax_c E_i[draft_{i-1}, c]];  confidence_i = softmax(E_i[draft_{i-1}, ·])[draft_i]
+```
+
+Three things differ from the Flash-Next drafter: the block's inputs are the target's *normed* embeddings (SGLang's
+Inkling `get_input_embeddings` applies `embed_norm`), the selector's softcap comes after its correction
+(`selector_softcap_mode` `after_correction`, `candidate_selector_path`'s `edge_softcap`), and the candidates come from
+the real vocabulary (the checkpoint's codebooks are its 201,024-row padded storage; the companion keeps 200,058).
+
+- **Ops.** The Flash-Next drafter's fused Ops at Inkling 2 Mini's widths (`execution/dflash2.cpp`): the context
+  materializer, the dynamic convolutions' prepare and finish, the Q/K/V projection, SwiGLU, sliding-window attention,
+  the final norm over the mask columns, the selector path; the head is the target's (`Forward::project_head`, on 8-bit
+  inputs where the head is 8-bit) with `logits_topk`; the selector's hidden projection Inkling's `projections_dmma`.
+- **Context.** Each lane's five rings (BF16 K, FP16 V, 2,048 slots: exactly the window, 40 MiB a lane) hold committed
+  positions only: a ring slot a rejected verify column overwrote would be one the next block still reads (DSpark's rings
+  keep 128 slots of slack, DFlash2's none). A prefill call's columns and a plain round's are all committed and write
+  their context in the call (the plain rounds' graphs carry it); a verify call writes none, and its round's commit
+  writes each row's committed columns (`dflash2_gather_columns` packs the rows' uneven shares into eight columns a
+  row, then one materializer launch; with CUDA graphs one graph per row count, its words staged in pinned memory). A prefix-cache snapshot carries the rings (10 parts a lane), and captures are
+  exact (`capture_reach` 0: a capture past its tap would lose the tap's oldest keys).
+- **Rounds.** §13.4 and §13.7's rounds unchanged: verification keeps a draft only when it equals the target's own draw
+  at its position, so speculation never changes the output; the calibrated length reads the selector's confidence. The
+  drafter always drafts its whole block (7 drafts at one cost), so no step cap applies; one graph per row count. A
+  whole-vocabulary row's drafts are coupled with its verify columns' Gumbel noise (`couple_draws`,
+  [DFlash](dflash.md#inkling-2-mini)); greedy and top-20 rows draft the selector's greedy path. A one-row round's
+  costs follow its context (`kDFlash2ContextCosts`: to 4,096 tokens 0.12 a verified draft and 0.16 the proposal, in
+  plain rounds; fitted at ~26K and ~122K, where a draft costs more; [DFlash](dflash.md#inkling-2-mini)).
+- **`--lm-head-draft`.** The 65,536-row shortlist of §13.6 without DSpark's Fold: the head's rows alone, 8-bit, their
+  candidates remapped to token ids before the codebooks.
 
 ---
 
@@ -1256,7 +1602,8 @@ K/V through the codec before reading it, so in-chunk and cached keys are the sam
 ([§9.3](#93-prefill)). The model has no recurrent layer whose kernel chunking regroups sums (its convs read a 3-position
 history), so, as TokenSpeed notes for KV-only models, a prefix resumes at any token bit for bit. Then publication and
 resumes are exact at any prefill-computed frontier, chunks can be any width (the default is the fastest measured,
-4,096 columns today, no wider than the context), and the prompt's last two calls merge (L23). Where an Op cannot be made invariant, the Qwen rule
+4,096 columns today, no wider than the context). Unlike Flash-Next (L23), the prompt's last two calls do not merge:
+each call is at most the chunk (`advance_prefill`), so a prompt just past a chunk multiple pays one more call. Where an Op cannot be made invariant, the Qwen rule
 applies instead: a canonical chunk grid and grid-only publication on the reproducible route.
 
 Built (2026-11-21): the first prefill route keeps the decode route's arithmetic at every width instead of a second
@@ -1356,6 +1703,90 @@ tap) are projected into the drafter's context rings (Infernix's DFlash2 ring rul
 token fell 220 → 75 ms). A tap is a Device copy of the StateImage; the rings are whole at any frontier because R ≤ the
 chunk width.
 
+### 14.5 Prompt units beside decoding lanes (measured, not adopted)
+
+The Engine runs a decode round, then one prompt unit, so lanes that decode wait a whole unit each cycle: beside a cold
+122K-token prompt in units of 4,096, three decoding requests got 4.7-5.1 stream events a second (263 alone), stalling
+up to 0.69 s (2026-11-26, RTX 5090, the owner's configuration). Units bounded at 0.2 s of predicted time while another
+lane decodes (~3,500 tokens at the start, ~900 at 115K) gave them 11.1-11.5 events a second, stalling up to 0.27 s
+(fixed 1,024-token units: 14.2, 0.21 s), but the prompt's first token came 14.18 → 16.93-16.98 s (1,024: 17.4 s), and
+its prefill's own device time rose 13.6 % (8,900 → 7,685 tokens a second, the request records), ~2.2 s of the 2.75:
+the prefill ran slower in the smaller units, not just interleaved (likely, unverified: a unit of ~900 columns at 115K
+fills 120 of the prompt kernel's CTAs, under one wave on 170 SMs; §9.3's grid is the call's 64-column tiles × the KV
+heads). Slower overall for a fairer share, so not adopted (candidates PF-01); a prompt kernel that splits a row's keys
+(the narrow call's own fix) would remove the reason.
+
+### 14.6 Prompts that arrive together (prefill groups)
+
+Built 2026-11-26. The Engine gave one prompt unit a cycle, so prompts admitted together reached their first tokens one
+call apart: four ~30-token chats at once 29-30 / 53-70 / 85-114 / 127-153 ms (each call 28 ms), four ~56-token
+questions on a cached ~122K-token document 153-180 / 316-328 / 450-498 / 647-662 ms (each call 150 ms), where one
+alone took 29 and 151-176 ms (the owner's configuration, seeded). A narrow call's time is mostly its fixed part (each
+lane's keys, the weights), so the Engine's prefill groups (engine-architecture "Prefill order") now run a cycle's
+permit with every other lane whose whole remaining prompt is one unit that keeps the call within the prefill
+chunk (any width since 2026-11-29; at most 64 tokens before), in one prompt call
+(`Program::advance_prefill_group`): each lane's columns in tiles of its own (`attention_prompt`'s tile table, at most
+160 tiles of 64; a call of one lane keeps its implicit tiles), the head over the completing lanes' last columns at once
+(`Forward::head_rows`), one sample and one pending batch. Every prompt-route Op computes a column from its own inputs,
+so a lane's bits are its unit alone's: the forward test's prompt lanes case (three lanes after 0, 300 and 2,100
+positions, 200, 37 and 1 columns, every pool format and the INT8 and bf16p windows) compares the final hidden rows,
+the last columns' logits and each lane's state bit for bit. Not on `--lossless` (its calls are one lane's).
+
+Measured (2026-11-26, RTX 5090, INT8 KV). The forward test's prompt lanes profile: a lane joins a narrow call for
+1.3-2.1 ms against its call alone's 33.6 ms at 2K and 142.6 ms at 122K (four lanes of 32 columns at 2K 37.5 ms against
+134.8 one after another, four of 56 at 122K 148.6 against 570.3). Served (the owner's configuration, seeded, two servers
+an arm, two repetitions, against the groups off): four questions on a cached ~122K-token document, one of them
+recomputing 7.5K tokens, first tokens 1,347-1,376 ms against 1,358-1,896 (mean 1,363-1,374 against 1,624-1,625; the
+narrow ones wait for their sibling's blocks and now take its last call); with the document cached 174-353 against
+155-678 ms (mean 303-305 against 415-416; the off arm's 155 ms first request reused a deeper snapshot); four ~2K chats
+30-77 against 29-153 ms (mean 44-63 against 82-90). Tokens a second over the four requests level to +7 %. One request
+alone: level (decode -0.5 % to +0.5 % across two runs, the second with three servers an arm interleaved; first
+tokens equal). At a fixed 3 drafts every request drafted and accepted the same counts in both arms, so the drafter's
+context rows are unchanged.
+
+The 64-token bound went on 2026-11-29: a joining unit always finishes the call's prompts sooner than calls of
+their own, and the owner's rule puts the whole workload's time first (infernix_bench, C = 2 / 4 distinct prompts
+submitted together, one output token, a full-size pool; each request's time to its token, mean and last, ms, the
+bound 64 against none): 200-token prompts 50.4 / 67.4 -> 42.1 / 42.1 at C = 2 and 85.5 / 136.6 -> 55.3 / 61.7 at
+C = 4; 1,000-token 102.4 / 136.4 -> 107.4 / 107.5 and 170.8 / 272.8 -> 191.4 / 204.2; 2,000-token 169.4 / 225.9 ->
+206.6 / 206.6 and 282.6 / 451.8 -> 311.4 / 415.1. The last request's first token comes 8-55 % sooner; from about
+1,000 tokens the mean is 5-22 % later, since the first request now waits for the others' columns.
+
+### 14.7 Prefill units at long context, the prompt attention's launch order and the experts' dispatch
+
+A prompt call's attention launches a CTA per (64 columns, KV head), one CTA an SM (168 registers, ~100 KB of
+shared memory). A 4,096-column call is 512 CTAs on the RTX 5090's 170 SMs: three waves and a fourth of two CTAs.
+Past the first chunks every CTA walks about as many units (a row's keys are the history plus its in-chunk
+triangle), so that fourth wave costs as much as the others. From 16,384 positions on, at the default chunk, a unit
+that does not end the prompt is 3,968 columns (`Program::prefill_unit`): 62 tiles, 496 CTAs in three waves, and 31
+whole tiles of the projections' 128 columns (at 4,032 columns K2 and W_o cost what they cost at 4,096). The last two
+calls split the remainder evenly, in 64s, where a 3,968-column unit would leave less than 2,048. Earlier positions
+keep the 4,096-column chunk: there a call's triangle dominates and an extra call (about 20-25 ms) costs more than
+the waves save. Every chunk gives the same bits, so no output changes.
+
+The CTAs also launch longest tile first, each tile's KV heads together, so a call's waves end on short work; which
+CTA computes a tile changes no bit. The routed experts' dispatch of a call of 1,024 or more entries runs on all
+eight of its CTA's warps (`dispatch_block_segmented`: each warp ranks a contiguous segment of the entries from
+cursors past the earlier segments' counts, so each expert's entries keep their ascending order); narrower calls
+and the fused router keep the one-warp form.
+
+Measured (2026-11-29, RTX 5090). One 4,096-column prompt call (forward test, BF16 pools, alternating arms, the
+logits' and pools' hash equal on both arms in every cell): from position 0 222.7 -> 212.1 ms (the router stage
+13.9 -> 4.3 ms: the dispatch), 2,048 columns 120.1 -> 111.3, after 32,768 positions 333.2 -> 320.4, after
+118,784 positions 608.2 -> 581.4 (attention 422.6 -> 406.5 ms: the launch order). Units of 3,968 columns against 4,096 on the same build: 19,206
+against 18,948 tokens/s from position 0, 14,064 against 12,632 after 32,768, 8,262 against 6,996 after 118,784; INT8
+pools after 118,784 7,310 against 6,170 (4,032 columns: 7,391). The engine (infernix_bench, C = 1, one prompt, two
+runs an arm, arms alternated), prefill tok/s against 4,096-column chunks, BF16 / INT8 KV: pp32768 +1.6 / +2.3 %,
+pp122880 +10.0 / +11.9 %, pp24576 -0.2 / +0.2 %; prompts of 16,384 tokens or fewer run the same calls. Rejected
+forms of the unit rule: 4,032 or 3,968 columns from the start (pp8192 -5.3 %: a 256-column third call), the last
+two calls split evenly from the start (pp8192 -3.6 %), wave units only where they add no call before 8,192 or
+16,384 positions (pp12000 -0.4 %: the shifted columns made a 4,064-column last call, four waves), wave units from
+8,192 positions (pp16384 -0.7 / -0.6 %). Decode is unchanged (forward test captured rounds, main against this
+build: 1 column at 4K +0.04 %, 4 columns -0.01 %, 1 column at 32K +0.04 %). `mlp_entry` at two CTAs an SM
+(96 registers) cut its prompt cost 8.2 -> 6.7 ms a 4,096-column call but spilled (24-56 bytes in three of its four
+instances) and the build with it decoded 0.15-0.19 % slower: not kept; the entry kernel at 96 registers spilled
+more and lost 5 ms.
+
 ---
 
 ## 15. Vision
@@ -1437,7 +1868,7 @@ Transformers' dequantized path; open points are D4.
 
 Request invariance from the start: decode projections under `A16ColumnInvariant`; attention splits from fixed key chunks
 and the row's own length; experts narrow at every decode width (kMaxColumns ≥ 128); per-token quantizers; graphs per
-exact B; chunk-width-invariant prefill; no pausing.
+exact B; chunk-width-invariant prefill; pauses whose replay keeps each position's route (§7.5).
 
 ### 16.3 Op oracles
 
@@ -1539,7 +1970,8 @@ component, kept byte for byte after the converter checks it names the processor 
 |---|---|
 | `--spec` | `off`, `dspark`, `auto` (= `dspark` when the artifact carries the drafter) |
 | `--draft-tokens` | `auto` (calibrated), 1-7 |
-| `--kv-dtype` | the full visits' pools ([§7.6](#76-kv-profiles)): `bf16` (default), `bf16p`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`; the sliding windows stay BF16 K / FP16 V |
+| `--kv-dtype` | the full visits' pools ([§7.6](#76-kv-profiles)): `bf16` (default), `bf16p`, `int8` (recommended), `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`; the sliding windows `bf16` under `bf16`, `bf16p` under `bf16p`, `int8` under every other |
+| `--kv-window-dtype` | the sliding windows ([§7.6](#76-kv-profiles)): `auto` (default: `--kv-dtype`'s mapping above), `bf16`, `bf16p`, `int8`; every pool takes every window codec; the lossless route `bf16` only |
 | `--vision` | images (no video) from an artifact with the vision component; `--vision-max-merged` image tokens an image (default 32,768); `--vision-offload on` streams the tower from pinned host memory |
 | `--prefill-chunk` | default 4,096; a multiple of 128 up to 8,064 ([§14.1](#141-chunk-width-invariance)) |
 | `--reproducible`, `--lossless` | as for every family |
@@ -1650,7 +2082,7 @@ margin) qualify M3-M5 without it, and its kernels run inside the Program M4 buil
 | Shared KV across loop passes | changes the model (the research checkpoint's option) |
 | A persistent decode kernel from the start | Infernix's measured losses (L17); kept as the M8 experiment |
 | Split-K decode GEMVs and split-K last waves | measured losses (L27) |
-| 8-bit activations for dense decode projections | measured losses (L24) |
+| 8-bit activations for dense decode projections on the default route | measured losses (L24); the opt-in `--a8-activations` takes them on purpose ([§11](#11-dense-projections-and-the-head)) |
 
 ---
 

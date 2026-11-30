@@ -1,6 +1,7 @@
 #include "models/inkling2/frontend/frontend.h"
 
 #include "models/inkling2/frontend/constraints.h"
+#include "models/output_text.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "text/grammar.h"
 #include "text/jinja.h"
@@ -52,6 +53,30 @@ Json parse_object(std::string_view json, std::string_view what) {
     return value;
 }
 
+// A text part's text; a LoadedTools part's declarations in Inkling's own declaration form: the template's tool_declare
+// specs ({description, name, parameters, type}, sorted keys, compact), after a line that says they are now available.
+// The official template emits its tool_declare block only before the conversation, so tools that arrive later are
+// declared in the message that brings them.
+std::string part_text(const MessagePart& part) {
+    if (part.kind != MessagePartKind::LoadedTools) { return part.text; }
+    nlohmann::json specs = nlohmann::json::array();
+    for (const std::string& tool : part.tool_jsons) {
+        const Json declaration = parse_object(tool, "a loaded tool declaration");
+        const Json& fn         = declaration.contains("function") ? declaration.at("function") : declaration;
+        nlohmann::json spec    = nlohmann::json::object();
+        spec["description"]    = fn.contains("description") && fn.at("description").is_string()
+                                     ? fn.at("description").get<std::string>()
+                                     : std::string();
+        spec["name"]           = fn.value("name", std::string());
+        spec["parameters"]     = fn.contains("parameters") && !fn.at("parameters").is_null()
+                                     ? nlohmann::json::parse(fn.at("parameters").dump())
+                                     : nlohmann::json::object();
+        spec["type"]           = declaration.value("type", std::string("function"));
+        specs.push_back(std::move(spec));
+    }
+    return "These tools are now also available:\n" + specs.dump();
+}
+
 // One message as the template reads it (its OpenAI-shaped fields); its images, in order, appended to `media` (null:
 // images are refused, the Engine runs without --vision).
 Json message_json(const ChatMessage& message, std::vector<const OwnedMedia*>* media) {
@@ -70,7 +95,7 @@ Json message_json(const ChatMessage& message, std::vector<const OwnedMedia*>* me
         images = true;
     }
     if (message.parts.size() == 1 && !images) {
-        out["content"] = message.parts.front().text;
+        out["content"] = part_text(message.parts.front());
     } else if (message.parts.empty()) {
         out["content"] = "";
     } else {
@@ -80,7 +105,7 @@ Json message_json(const ChatMessage& message, std::vector<const OwnedMedia*>* me
                 parts.push_back({{"type", "image"}});
                 media->push_back(&part.media);
             } else {
-                parts.push_back({{"type", "text"}, {"text", part.text}});
+                parts.push_back({{"type", "text"}, {"text", part_text(part)}});
             }
         }
         out["content"] = std::move(parts);
@@ -115,7 +140,10 @@ std::string tool_name(const Json& tool) {
 DeclaredTool declared_tool(const Json& tool, std::size_t index) {
     const Json& fn = tool.contains("function") ? tool.at("function") : tool;
     DeclaredTool out{.name = tool_name(tool), .declaration_index = index};
-    if (fn.contains("parameters") && !fn.at("parameters").is_null()) { out.parameters = fn.at("parameters").dump(); }
+    if (fn.contains("parameters") && !fn.at("parameters").is_null()) {
+        out.parameters = fn.at("parameters").dump();
+        out.required   = required_properties(fn.at("parameters"));
+    }
     out.strict = fn.contains("strict") && fn.at("strict").is_boolean() && fn.at("strict").get<bool>();
     return out;
 }
@@ -214,9 +242,11 @@ struct Frontend::Impl {
             defaults.token_ids.end()) {
             throw std::invalid_argument("inkling2 generation_config.json must stop at <|content_model_end_sampling|>");
         }
-        // generation_config.json sets temperature 1 alone; the sampler takes at most 20 candidates.
+        // generation_config.json sets temperature 1 alone (the whole vocabulary). The preset keeps top-k 20 (the
+        // shipped default); top_k 0 samples the whole vocabulary (ModelSamplingDefaults::full_vocabulary: every draw,
+        // DSpark's verify columns included, goes through ops::sample).
         const SamplingPreset preset{.temperature = 1.0F, .top_k = 20, .top_p = 1.0F};
-        sampling = {.thinking = preset, .non_thinking = preset};
+        sampling = {.thinking = preset, .non_thinking = preset, .full_vocabulary = true};
         std::vector<TokenId> control;
         if (!options.thinking_budget_message.empty()) {
             for (const int token : tokenizer->encode(options.thinking_budget_message, {.parse_added_tokens = false})) {
@@ -258,8 +288,8 @@ struct Frontend::Impl {
         std::vector<std::int32_t> out;
         for (const OwnedMedia* item : media) {
             const MediaGeometry g = image_geometry(*item);
-            const ImageCells c    = image_cells(g.width, g.height, *vision, max_cells);
-            if (c.resized && item->image_resize_policy == ImageResizePolicy::RejectOversized) {
+            const ImageCells c    = image_cells(g.width, g.height, *vision, max_cells, item->image_max_long_side);
+            if (c.over_budget && item->image_resize_policy == ImageResizePolicy::RejectOversized) {
                 throw RequestError(RequestErrorKind::MediaBudgetExceeded,
                                    "Inkling 2 image: " + std::to_string(g.width) + " x " + std::to_string(g.height) +
                                        " pixels take more than the " + std::to_string(max_cells) +
@@ -271,10 +301,22 @@ struct Frontend::Impl {
     }
 
     // The template's context: messages, the declared tools and the thinking effort; the images, in order, into `media`.
+    // Next-turn history (the Engine's idle prefill of a finished turn, hybrid-prefix-cache-spec §7.9): the conversation
+    // ends with the reply, and a probe message follows it so the template places the reply as the next request will
+    // (a tool result when the reply calls tools, else a user turn); render() cuts after the probe's first token.
     [[nodiscard]] Json context(const PromptInput& input, std::vector<const OwnedMedia*>& media) const {
         const PromptOptions& options = input.options;
-        if (options.continuation != PromptContinuationMode::NewAssistantTurn) {
-            throw std::invalid_argument("Inkling 2 renders a new assistant turn only (no continuation modes yet)");
+        const bool history_only      = options.continuation == PromptContinuationMode::NextTurnHistory;
+        if (options.continuation != PromptContinuationMode::NewAssistantTurn && !history_only) {
+            throw std::invalid_argument("Inkling 2 renders a new assistant turn or a next turn's history only");
+        }
+        const auto has_media = [](const ChatMessage& message) {
+            return std::any_of(message.parts.begin(), message.parts.end(),
+                               [](const MessagePart& part) { return part.kind == MessagePartKind::Media; });
+        };
+        if (history_only && (input.messages.empty() || input.messages.back().role != ChatRole::Assistant ||
+                             std::any_of(input.messages.begin(), input.messages.end(), has_media))) {
+            throw std::invalid_argument("next-turn history requires text messages ending with an assistant reply");
         }
         Json out = parse_object(options.chat_template_kwargs_json, "chat_template_kwargs");
         if (options.reasoning_effort) {
@@ -285,6 +327,12 @@ struct Frontend::Impl {
         Json messages = Json::array();
         for (const ChatMessage& message : input.messages) {
             messages.push_back(message_json(message, vision ? &media : nullptr));
+        }
+        if (history_only) {
+            const ChatMessage& reply = input.messages.back();
+            Json probe{{"role", reply.tool_calls.empty() ? "user" : "tool"}, {"content", ""}};
+            if (!reply.tool_calls.empty()) { probe["tool_call_id"] = reply.tool_calls.front().id; }
+            messages.push_back(std::move(probe));
         }
         out["messages"] = std::move(messages);
         if (!options.tool_jsons.empty()) {
@@ -310,11 +358,32 @@ struct Frontend::Impl {
             throw std::invalid_argument(std::string("chat template: ") + error.what());
         }
         Rendered out;
+        // The answer's opener's two tokens follow the rendered text: its encoding takes the rest of `max_tokens`.
+        const std::size_t opener = input.options.open_answer ? 2U : 0U;
         out.ids = tokenizer
-                      ->encode_with_boundaries(rendered.text, {}, {.parse_added_tokens = true, .max_tokens = max_tokens},
+                      ->encode_with_boundaries(rendered.text, {},
+                                               {.parse_added_tokens = true,
+                                                .max_tokens         = max_tokens > opener ? max_tokens - opener : 0U},
                                                rendered.literal_spans)
                       .input_ids;
         out.text = std::move(rendered.text);
+        if (input.options.continuation == PromptContinuationMode::NextTurnHistory) {
+            // The reply's block ends its turn (<|content_model_end_sampling|>) and the probe's opener follows it: the
+            // prompt keeps that opener, a control token whatever the next request opens with, so the pass's last state
+            // (one token before its end, the opener's message-boundary tap) is where the next request departs.
+            const bool tool  = !input.messages.back().tool_calls.empty();
+            const TokenId op = message_starts[tool ? 3 : 0];
+            const std::string_view spelling = tool ? "<|message_tool|>" : "<|message_user|>";
+            const auto at   = std::find(out.ids.rbegin(), out.ids.rend(), op);
+            const auto text = out.text.rfind(spelling);
+            if (at == out.ids.rend() || at + 1 == out.ids.rend() || *(at + 1) != markers.end_of_turn ||
+                text == std::string::npos) {
+                throw std::invalid_argument("chat template does not close the reply where the next turn begins");
+            }
+            out.ids.resize(static_cast<std::size_t>(out.ids.rend() - at));
+            out.text.resize(text + spelling.size());
+            return out;
+        }
         // PromptOptions::open_answer: the reply's answer opener ends the prompt (the model writes no thinking block
         // first), so the next token is the answer's first.
         if (input.options.open_answer) {
@@ -325,22 +394,26 @@ struct Frontend::Impl {
         return out;
     }
 
-    // The calls a turn may make: the declared and deferred tools, less the withdrawn ones; any name when the client
-    // keeps its own.
+    // The calls a turn may make: the listed tools the conversation did not withdraw, then the deferred ones; any name
+    // when the client keeps its own. withdrawn_tool_names names listed declarations only (PromptOptions): a tool the
+    // conversation redefined is withdrawn as listed and callable through its newer declaration among the deferred
+    // ones, so the withdrawal never reaches them (as Qwen's tool contract).
     [[nodiscard]] std::shared_ptr<const ToolNames> tool_names(const PromptOptions& options) const {
         auto names  = std::make_shared<ToolNames>();
         names->open = options.open_tool_names;
+        const auto withdrawn = [&](const std::string& name) {
+            return std::find(options.withdrawn_tool_names.begin(), options.withdrawn_tool_names.end(), name) !=
+                   options.withdrawn_tool_names.end();
+        };
         std::size_t index = 0;
         for (const auto* list : {&options.tool_jsons, &options.deferred_tool_jsons}) {
+            const bool listed = list == &options.tool_jsons;
             for (const std::string& tool : *list) {
                 DeclaredTool declared = declared_tool(parse_object(tool, "a tool declaration"), index++);
+                if (listed && withdrawn(declared.name)) { continue; }
                 names->declared.insert(declared.name);
                 names->tools.push_back(std::move(declared));
             }
-        }
-        for (const std::string& withdrawn : options.withdrawn_tool_names) {
-            names->declared.erase(withdrawn);
-            std::erase_if(names->tools, [&](const DeclaredTool& tool) { return tool.name == withdrawn; });
         }
         if (names->declared.empty() && !names->open) { return nullptr; }
         return names;
@@ -545,7 +618,9 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool all
 }
 
 std::vector<TokenId> Frontend::tokenize_text(std::string_view text) const {
-    const std::vector<int> ids = impl_->tokenizer->encode(text, {.parse_added_tokens = false});
+    // A marker's text encodes as the marker (Engine::tokenize_text, as Qwen's frontend): a /v1/score continuation can
+    // spell Inkling's answer opener.
+    const std::vector<int> ids = impl_->tokenizer->encode(text);
     return {ids.begin(), ids.end()};
 }
 
@@ -613,6 +688,15 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     settings.tools         = tool_choice.mode == ToolChoiceMode::None ? nullptr : prompt.data().tools;
     settings.grammar       = std::move(matcher);
     settings.answer_opened = prompt.data().answer_opened;
+    // Calls written in the XML notation the model drifts into (candidates JC-01: 18 of 50 calls on Basalt #540's
+    // probe): the turn's callable tools (the policy's, or every declared one when the calls are free), strict ones
+    // left out.
+    if (settings.tools != nullptr) {
+        for (const DeclaredTool& tool : tools ? tools->tools : settings.tools->tools) {
+            if (!tool.strict) { settings.notation_tools.push_back(tool); }
+        }
+        settings.parallel_calls = tool_choice.parallel;
+    }
     return OutputSession(std::move(settings));
 }
 

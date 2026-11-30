@@ -1,5 +1,6 @@
 #include "serve/serve_options.h"
 #include "product/config/config_file.h"
+#include "product/kv_window_options.h"
 #include "product/logits_options.h"
 #include "product/speculative_options.h"
 
@@ -45,6 +46,8 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--vram-past-budget", false},
     ServeOptionArity{"--expert-tail-skip"},
     ServeOptionArity{"--max-concurrency"},
+    ServeOptionArity{"--decision-lanes"},
+    ServeOptionArity{"--prefill-groups"},
     ServeOptionArity{"--max-pending-requests"},
     ServeOptionArity{"--pending-timeout-ms"},
     ServeOptionArity{"--keep-alive-timeout-sec"},
@@ -96,6 +99,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--device"},
     ServeOptionArity{"--ram-free-mib"},
     ServeOptionArity{"--ram-resize"},
+    ServeOptionArity{"--cpu-rates"},
     ServeOptionArity{"--expert-ram-mib"},
     ServeOptionArity{"--expert-ram-layout"},
     ServeOptionArity{"--expert-pin-mib"},
@@ -107,6 +111,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--gemma4-q5-prefill"},
     ServeOptionArity{"--allow-shared-memory", false},
     ServeOptionArity{"--shared-memory-placement"},
+    ServeOptionArity{"--kv-window-dtype"},
     ServeOptionArity{"--logits-dtype"},
     ServeOptionArity{"--spec"},
     ServeOptionArity{"--draft-tokens"},
@@ -122,6 +127,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--ngram-native-sessions", false},
     ServeOptionArity{"--default-max-tokens"},
     ServeOptionArity{"--default-thinking-budget"},
+    ServeOptionArity{"--max-thinking-budget"},
     ServeOptionArity{"--thinking-budget-message"},
     ServeOptionArity{"--no-thinking-answer-room", false},
     ServeOptionArity{"--reasoning-loop"},
@@ -305,7 +311,9 @@ std::string serve_usage_text(const char* argv0) {
            "                             false; a repeatable option an array); model = \"PATH\"\n"
            "                             names the artifact; keys in a [serve] table apply only\n"
            "                             here, [cli] only to infernix. Options on the command\n"
-           "                             line override the file\n"
+           "                             line override the file, except that a repeatable\n"
+           "                             option's values add to the file's and a flag the\n"
+           "                             file sets stays set\n"
            "  --plan FILE                size a start with these options on this machine\n"
            "                             without loading the model (no port is bound, no\n"
            "                             weight is uploaded), write the plan to FILE as\n"
@@ -319,8 +327,17 @@ std::string serve_usage_text(const char* argv0) {
            "                             headroom, page aligned, 9216..131072/native and\n"
            "                             needs --kv-capacity auto\n"
            "  --max-concurrency N        max concurrent sequences, 1-8 (default 1)\n"
+           "  --decision-lanes N         N more lanes that only /v1/decide questions take, so a\n"
+           "                             decision never waits for a generating request; each\n"
+           "                             costs Device memory like any lane (logged at startup);\n"
+           "                             --max-concurrency plus N is at most 8 (default 0)\n"
+           "  --prefill-groups on|off    on (default): prompts admitted together prefill their\n"
+           "                             last units in one call where the model admits it, so\n"
+           "                             the set finishes sooner and the last one's first token\n"
+           "                             comes earlier, the first ones' later; off: one per call\n"
            "  --prefill-chunk N|auto     positive multiple of 128; auto is Gemma4-only\n"
-           "                             (default: Gemma4 128, offloaded Qwen 16384, other Qwen 1024)\n"
+           "                             (default: Gemma4 128, Inkling 2 4096, offloaded Qwen\n"
+           "                             16384, other Qwen 1024)\n"
            "  --use-original-int8-prefill-kernel\n"
            "                             prefill INT8 KV with the original prompt kernel at\n"
            "                             the requested chunk (default: the fast kernel, chunk\n"
@@ -406,6 +423,9 @@ std::string serve_usage_text(const char* argv0) {
            "                             requests; control tokens count toward the\n"
            "                             request output limit, and the answer room\n"
            "                             lowers the cap where it would leave less\n"
+           "  --max-thinking-budget N    no thinking request thinks past N tokens: a budget\n"
+           "                             it sent above N, the default or none at all\n"
+           "                             (default: a request's own budget stands as sent)\n"
            "  --no-thinking-answer-room  thinking may use all of the output limit (default:\n"
            "                             from a limit of 1024, thinking closes early enough\n"
            "                             to leave a quarter for the answer, with no budget,\n"
@@ -497,6 +517,12 @@ std::string serve_usage_text(const char* argv0) {
            "                             available, until --ram-free-mib is, and take it\n"
            "                             back once --ram-free-mib plus 1 GiB stays free;\n"
            "                             off keeps their startup sizes\n"
+           "  --cpu-rates saved|measure  Qwen3.8-Flash-Next: saved (default) takes the CPU\n"
+           "                             expert team's rates from the saved quiet settle\n"
+           "                             beside the expert state when there is one, with\n"
+           "                             no readings at startup; measure reads them at\n"
+           "                             every start (each reading waits up to 20 s for a\n"
+           "                             quiet CPU)\n"
            "  --expert-ram-mib N|auto    Offloaded experts: Host RAM in MiB for the routed\n"
            "                             experts (auto: what --ram-free-mib and the other\n"
            "                             pins leave); less than all of them need reads the\n"
@@ -564,6 +590,11 @@ std::string serve_usage_text(const char* argv0) {
            "  --shared-memory-placement P  runtime (default) | blind: with --allow-shared-memory,\n"
            "                             keep the KV/ring/workspace resident and spill weights, or\n"
            "                             leave the placement to the driver\n"
+           "  --kv-window-dtype T        Inkling 2's sliding windows (the last 1,088 positions of\n"
+           "                             its 40 sliding visits, 170 MiB a lane as bf16): auto\n"
+           "                             (default: bf16 under --kv-dtype bf16, bf16p under bf16p,\n"
+           "                             int8 under every other) | bf16 | bf16p (138 MiB, bf16's\n"
+           "                             values) | int8 (88 MiB)\n"
            "  --logits-dtype T           fp32 (default) | bf16: the head's logits the sampler,\n"
            "                             greedy choice, draft acceptance and constraints read;\n"
            "                             bf16 rounds each once, as Transformers returns them\n"
@@ -636,8 +667,9 @@ std::string serve_usage_text(const char* argv0) {
            "                             reply, prefill that conversation's history as its\n"
            "                             next request will render it (yields to any request\n"
            "                             at its next unit; never changes output). Default\n"
-           "                             150, 0 turns it off; Qwen3.8-Flash-Next: default 0,\n"
-           "                             refused with --reproducible and --lossless\n"
+           "                             150, 0 turns it off; Inkling 2: default 1000 (0 with\n"
+           "                             --lossless); Qwen3.8-Flash-Next: default 0, refused\n"
+           "                             with --reproducible and --lossless\n"
            "  --cache-host-state fp32|fp24|bf16\n"
            "                             host tier form of snapshot recurrent state: fp24\n"
            "                             and bf16 shrink each 27B snapshot by 36 and 72 MiB\n"
@@ -645,19 +677,25 @@ std::string serve_usage_text(const char* argv0) {
            "                             state (default fp32: exact)\n"
            "\n"
            "SPECULATIVE DECODING (auto by default)\n"
-           "  --spec auto|off|mtp|dflash|dflash2|dspark\n"
+           "  --spec auto|off|mtp|dflash|dflash2|dspark|dspine\n"
            "                             speculative decoding backend. auto (the default,\n"
            "                             with --draft-tokens auto): the drafter measured\n"
-           "                             fastest for the artifact: Inkling 2 dspark;\n"
+           "                             fastest for the artifact: Inkling 2 dspark (faster in\n"
+           "                             agentic use), dflash2 with --draft-model (faster on\n"
+           "                             short contexts) or, without dspark, its companion\n"
+           "                             alone beside the model;\n"
            "                             Qwen3.8-Flash-Next dflash2\n"
            "                             with --draft-model or its companion artifact alone\n"
            "                             in the model's folder, else mtp; offloaded-expert\n"
            "                             Qwen3.5 (122B) mtp; other Qwen3.5/3.6 dflash2, then\n"
            "                             mtp, then dflash, as bundled; plain decode without\n"
            "                             one and on --lossless (startup reports the choice).\n"
-           "                             off: plain decode\n"
+           "                             off: plain decode. dspine (Qwen3.5/3.6, never auto):\n"
+           "                             a DSpine drafter artifact named by --draft-model,\n"
+           "                             verified as dflash2's drafts; no trees or\n"
+           "                             --lm-head-draft\n"
            "  --draft-tokens N|auto      drafts per round: mtp 1-7 (Qwen3.5/3.6 1-5),\n"
-           "                             dflash/dflash2 1-15 (Qwen3.8-Flash-Next\n"
+           "                             dflash/dflash2/dspine 1-15 (Qwen3.8-Flash-Next\n"
            "                             dflash2 1-7)\n"
            "                               N     every round drafts and verifies N\n"
            "                               auto  mtp: each round picks 0-7 from recent\n"
@@ -667,9 +705,12 @@ std::string serve_usage_text(const char* argv0) {
            "                                     drafts' probabilities favour (Qwen3.5/3.6:\n"
            "                                     where qualified, else the fastest fixed\n"
            "                                     length)\n"
-           "  --draft-model FILE         Qwen3.8-Flash-Next dflash2 (or auto): the DFlash2\n"
-           "                             drafter's companion artifact (auto finds one alone\n"
-           "                             beside the model; Qwen3.5/3.6 artifacts bundle theirs)\n"
+           "  --draft-model FILE         Qwen3.8-Flash-Next and Inkling 2 dflash2 (or auto): the\n"
+           "                             DFlash2 drafter's companion artifact (auto finds one\n"
+           "                             alone beside the model, on Inkling 2 only without\n"
+           "                             dspark; Qwen3.5/3.6 artifacts bundle theirs; Inkling 2\n"
+           "                             then loads no DSpark); dspine: the DSpine drafter\n"
+           "                             artifact (required)\n"
            "  --lm-head-draft            use the optimized proposal head\n"
            "  --spec-min-p P             mtp (on Qwen3.8-Flash-Next with a fixed\n"
            "                             --draft-tokens N only) and Qwen3.8-Flash-Next dflash2:\n"
@@ -821,6 +862,12 @@ std::string serve_usage_text(const char* argv0) {
 }
 
 void refuse_unsupported_options(const ServeOptions& options, std::string_view architecture) {
+    // Only Qwen3.8-Flash-Next's start reads the stored CPU rates (EngineOptions::cpu_rates_saved); the offloaded
+    // Qwen3.5 MoE settles its CPU team's rates on every start, and the resident models have no CPU team.
+    if (options.cpu_rates_explicit && architecture != "Qwen4ExpForCausalLM") {
+        throw std::invalid_argument("--cpu-rates applies to Qwen3.8-Flash-Next's CPU expert team; " +
+                                    std::string(architecture) + " does not read stored CPU rates");
+    }
     if (architecture != "Inkling2LoopForCausalLM") { return; }
     // The Engine refuses the options it can tell (normalize_inkling2_options); these are the server's own, or have
     // a default the Engine's options cannot tell from a given value.
@@ -829,11 +876,6 @@ void refuse_unsupported_options(const ServeOptions& options, std::string_view ar
     };
     refuse(options.expert_state.has_value(), "--expert-state",
            "applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM");
-    refuse(options.ram_resize_explicit, "--ram-resize",
-           "resizes the RAM tiers of the models that have them; Inkling 2's Host tier keeps its startup size");
-    refuse(options.kv_capacity_explicit && !options.causal_scoring && !options.allow_prefix_reuse, "--kv-capacity",
-           "sizes the prefix cache's KV pool: with --no-prefix-reuse each lane reserves its whole context "
-           "(--max-context) and nothing else");
     refuse(options.reasoning_loop != infernix::ReasoningLoopAction::Off, "--reasoning-loop",
            "stop and conclude: Inkling 2 has no reasoning-loop guard (use off)");
     refuse(options.preserve_thinking.has_value(), "--preserve-thinking",
@@ -915,6 +957,25 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             return arguments[i].c_str();
         };
         if (find_option(arg) == nullptr) { throw std::invalid_argument("unknown argument: " + arg); }
+        // Options parsed outside the chain below: MSVC refuses an if/else-if chain nested more than 128 deep (C1061).
+        if (arg == "--cpu-rates") {
+            const std::string mode = require_value("--cpu-rates");
+            if (mode != "saved" && mode != "measure") { throw std::invalid_argument("--cpu-rates must be saved or measure"); }
+            options.cpu_rates_saved    = mode == "saved";
+            options.cpu_rates_explicit = true;
+            continue;
+        }
+        if (arg == "--decision-lanes") {
+            options.decision_lanes = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--decision-lanes"), "decision-lanes"));
+            continue;
+        }
+        if (arg == "--prefill-groups") {
+            const std::string mode = require_value("--prefill-groups");
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--prefill-groups must be on or off"); }
+            options.prefill_groups = mode == "on";
+            continue;
+        }
         // Split dispatch groups to stay below MSVC's nested-block limit as options grow.
         bool handled = true;
         if (arg == "--host") {
@@ -1290,6 +1351,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("--shared-memory-placement must be runtime or blind");
             }
+        } else if (arg == "--kv-window-dtype") {
+            options.kv_window_cache = product::parse_kv_window_dtype(require_value("--kv-window-dtype"));
         } else if (arg == "--logits-dtype") {
             options.logits_dtype = product::parse_logits_dtype(require_value("--logits-dtype"));
         } else if (arg == "--spec") {
@@ -1336,6 +1399,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument("--default-thinking-budget is out of range");
             }
             options.default_thinking_budget = static_cast<std::uint32_t>(budget);
+        } else if (arg == "--max-thinking-budget") {
+            const std::uint64_t budget = parse_u64(require_value("--max-thinking-budget"), "max-thinking-budget");
+            if (budget == 0 || budget > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("--max-thinking-budget is out of range");
+            }
+            options.max_thinking_budget = static_cast<std::uint32_t>(budget);
         } else if (arg == "--no-thinking-answer-room") {
             options.thinking_answer_room = false;
         } else if (arg == "--thinking-budget-message") {
@@ -1525,6 +1594,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument("--max-concurrency must be in [1,8]");
+    }
+    if (options.decision_lanes > kMaximumConcurrency - options.max_concurrency) {
+        throw std::invalid_argument("--max-concurrency plus --decision-lanes must be at most 8");
     }
     // The HTTP pool starts one worker per admitted or pending request (and the Engine sizes its queue for them).
     if (options.max_pending_requests == 0 || options.max_pending_requests > kMaximumPendingRequests) {

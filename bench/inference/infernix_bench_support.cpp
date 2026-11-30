@@ -1,6 +1,7 @@
 #include "infernix_bench_support.h"
 #include "product/constraint_observation.h"
 #include "product/speculative_options.h"
+#include "product/kv_window_options.h"
 #include "product/logits_options.h"
 #include "product/rope_yarn_options.h"
 
@@ -522,6 +523,7 @@ std::string usage_text(std::string_view program) {
         << "  --embedding-host           Qwen3.5-family artifacts: the token embedding in pinned host memory,\n"
         << "                              read zero-copy (its VRAM goes to the KV cache; same output)\n"
         << "  --concurrency <1..8>     simultaneous requests per repetition (default: 1)\n"
+        << "  --prefill-groups <on|off> concurrent prompts' last units in one call where the model admits it (on)\n"
         << "  --rows <distinct|same>   concurrent rows' prompts: distinct shares of the corpus (default), so a MoE\n"
         << "                           model's rows route as separate requests do, or the first row's prompt\n"
         << "                           repeated (--prompt-ids: same)\n"
@@ -546,6 +548,8 @@ std::string usage_text(std::string_view program) {
         << "  --prefill-chunk <tokens>    multiple of " << kPrefillChunkAlignment
         << " (default: 16384 for Qwen3.8-Flash-Next, 1024 otherwise)\n"
         << "  --kv-dtype <bf16|bf16p|int8|fp8|nvfp4|k8v4|vq2|k4v2>  KV cache storage (default: bf16)\n"
+        << "  --kv-window-dtype <auto|bf16|bf16p|int8>  Inkling 2's sliding windows (default auto:\n"
+        << "                              bf16 under --kv-dtype bf16, bf16p under bf16p, else int8)\n"
         << "  --logits-dtype <fp32|bf16>  the head's logits (default: fp32; bf16 rounds each once,\n"
         << "                              as Transformers returns them, for comparisons)\n"
         << "  --use-original-int8-prefill-kernel  original INT8-KV prompt kernel at the\n"
@@ -562,16 +566,16 @@ std::string usage_text(std::string_view program) {
         << "  --prefill-split-workspace-mib <n>  prompt-attention split workspace (default: "
         << kDefaultPrefillSplitWorkspaceMiB << ";\n"
         << "                              128-384 recommended, 0 = no splitting)\n"
-        << "  --spec <mtp|dflash|dflash2|auto>  speculative backend (default: none); auto (with\n"
+        << "  --spec <mtp|dflash|dflash2|dspark|auto>  speculative backend (default: none); auto (with\n"
         << "                             --draft-tokens auto) lets the Engine pick the artifact's\n"
         << "                             fastest measured drafter, which the report records\n"
         << "  --draft-tokens <n>|auto    MTP 1..7 (Qwen3.5/3.6 1..5); DFlash/DFlash2 1..15\n"
-        << "                             (Qwen3.8-Flash-Next DFlash2 1..7); n drafts n every round,\n"
-        << "                             auto lets MTP (and Qwen3.8-Flash-Next DFlash2) pick each\n"
+        << "                             (Qwen3.8-Flash-Next and Inkling 2 DFlash2, DSpark 1..7); n drafts n\n"
+        << "                             every round, auto lets MTP (and Flash-Next DFlash2, Inkling 2) pick each\n"
         << "                             round's length (0..7; Qwen3.5/3.6 1..5 by adaptive-mtp where\n"
         << "                             qualified, else the model's fastest fixed length)\n"
-        << "  --draft-model <path>       Qwen3.8-Flash-Next DFlash2: the drafter's companion artifact\n"
-        << "  --lora <path>              Qwen3.5 dense: a LoRA adapter applied at runtime (PEFT directory)\n"
+        << "  --draft-model <path>       Qwen3.8-Flash-Next and Inkling 2 DFlash2: the drafter's companion artifact\n"
+        << "  --lora <path>              Qwen3.5 dense and Inkling 2: a LoRA adapter applied at runtime (PEFT directory)\n"
         << "  --ablate <path>            an ablation sidecar applied at runtime, every model (sidecar.json)\n"
         << "  --spec-min-p <p>           MTP (Flash-Next: fixed --draft-tokens only), Flash-Next DFlash2\n"
         << "                             draft-confidence gate 0..1 (default 0: every draft)\n"
@@ -727,6 +731,10 @@ BenchOptions parse_args(int argc, char** argv) {
             }
         } else if (arg == "--concurrency") {
             options.concurrency = parse_u32(value("--concurrency"), "concurrency");
+        } else if (arg == "--prefill-groups") {
+            const std::string mode{value("--prefill-groups")};
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--prefill-groups must be on or off"); }
+            options.prefill_groups = mode == "on";
         } else if (arg == "--rows") {
             const std::string rows{value("--rows")};
             if (rows != "distinct" && rows != "same") { throw std::invalid_argument("--rows must be distinct or same"); }
@@ -775,6 +783,8 @@ BenchOptions parse_args(int argc, char** argv) {
             }
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_cache(value("--kv-dtype"));
+        } else if (arg == "--kv-window-dtype") {
+            options.kv_window_cache = product::parse_kv_window_dtype(value("--kv-window-dtype"));
         } else if (arg == "--logits-dtype") {
             options.logits_dtype = product::parse_logits_dtype(value("--logits-dtype"));
         } else if (arg == "--use-original-int8-prefill-kernel") {
@@ -1146,6 +1156,7 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " expert_pin_mib=" << mib_or_auto(env.expert_pin_bytes)
         << " rope_yarn_factor=" << env.rope_yarn_factor
         << " kv_cache=" << kv_cache_name(env.kv_cache)
+        << " kv_window_cache=" << product::kv_window_dtype_name(env.kv_window_cache)
         << " logits_dtype=" << product::logits_dtype_name(env.logits_dtype)
         << " spec=" << product::speculative_backend_name(env.speculative.backend)
         << " draft_tokens=" << env.speculative.draft_tokens
@@ -1317,6 +1328,7 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"expert_pin_mib\": "
         << (env.expert_pin_bytes ? std::to_string(*env.expert_pin_bytes >> 20) : "null") << ",\n"
         << "    \"kv_cache\": \"" << kv_cache_name(env.kv_cache) << "\",\n"
+        << "    \"kv_window_cache\": \"" << product::kv_window_dtype_name(env.kv_window_cache) << "\",\n"
         << "    \"logits_dtype\": \"" << product::logits_dtype_name(env.logits_dtype) << "\",\n"
         << "    \"speculative_backend\": \""
         << product::speculative_backend_name(env.speculative.backend) << "\",\n"
@@ -1381,7 +1393,8 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         out << ",\n      \"workspace_peak_bytes\": " << result.workspace_peak_bytes
             << ",\n      \"workspace_allocator_peak_bytes\": "
             << result.workspace_allocator_peak_bytes << ",\n"
-            << "      \"execution\": " << execution_json(result.execution) << ",\n";
+            << "      \"execution\": " << execution_json(result.execution) << ",\n"
+            << "      \"prefill_shared_units\": " << result.prefill_shared_units << ",\n";
         append_speculative_json(out, aggregate_speculative(result), "      ");
         out << ",\n      \"repetition_wall_seconds\": [";
         for (std::size_t r = 0; r < result.repetition_wall_seconds.size(); ++r) {

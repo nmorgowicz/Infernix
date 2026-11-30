@@ -6,7 +6,10 @@
 // 2. Graphs: the Engine with CUDA graphs gives the reference's tokens.
 // 3. Request invariance: four sampled requests (temperature 1, a seed each, 24-48 tokens so lanes drop out mid-run in a
 //    known order) give their solo tokens two at once (C = 2), all at once in reverse order (C = 4) and twice over at
-//    once (C = 8).
+//    once (C = 8), prompts admitted together prefilling their last units in one prompt call (prefill groups: how many
+//    did is reported). 3b. Prefill groups at the default chunk: three prompts queued behind a 900-token prompt give
+//    their solo tokens, and at least one prefills in another lane's prompt call (7c: the same under DSpark, with the
+//    parsed reply's reasoning ban in the group).
 // 4. Prefill chunk width: an Engine prefilling 7 columns a call gives the reference's tokens; on a 2,300-token prompt
 //    at context 4,096, chunks of 128, 4,096 (the prompt in one call) and 100 (beside a decoding request) give the
 //    greedy continuation, and chunks of 128, 100, 1,000 and 4,096 the scoring logits (19 positions across the
@@ -22,10 +25,19 @@
 //    tokens equal plain decoding's (the golden continuation, a 160-token greedy reply raw and parsed: the parsed one
 //    samples under its reasoning ban, the four sampled requests alone
 //    and C = 2; under --a16-activations and under --a8-activations the greedy reply equals that route's plain tokens);
-//    the acceptance is reported.
+//    the acceptance is reported. 7b. Rounds of several rows drafting together: the four sampled requests at C = 4 and
+//    the greedy and parsed replies at C = 2 give their plain tokens (auto, auto with a skewed deal and 7 drafts), and
+//    rounds of several rows drafted, auto's at unequal widths and the skewed deal's with rows verifying none and all of
+//    their drafts (also under each --kv-dtype, 8; under int8 also C = 8 with 7 drafts: 64 verify columns).
 // 8. --kv-dtype (the full visits' pools quantized): each format as a variant of 6 (accepted with --reproducible),
 //    DSpark (auto, graphs) giving its plain tokens, and a 10,000-token prompt's greedy continuation the same in chunks
 //    of 4,096 and 1,000; bf16p (lossless) gives bf16's tokens throughout, the others' agreement with BF16's is reported.
+//    8a. The prefill units at long context: a 25,400-token prompt at the default chunk (3,968-column units from
+//    16,384 positions, the last two calls split evenly) continues as in chunks of 1,000.
+//    8b. --kv-window-dtype apart from the pools' format: bf16p windows over bf16 pools and bf16 windows over bf16p pools
+//    give bf16's tokens, bf16p and bf16 windows over int8 and vq2 pools each other's (the golden continuation, C = 4,
+//    a 160-token reply plain and under DSpark, the 10,000-token prompt in chunks of 4,096 and 1,000); int8 windows over
+//    bf16 pools run 6's checks.
 // 9. A stalled MoE call (INFERNIX_INKLING2_STALL_ONLY runs it alone): the request fails with the stall, the next one
 //    gives its solo tokens.
 // Reported, not judged: a chat turn's channels, a turn whose thinking budget (6) injects the control (the mixed-width
@@ -199,11 +211,16 @@ void require_alone(const std::string& label, infernix::Engine& engine, const std
 }
 
 // 9. A stalled MoE call (testing::force_moe_stall writes kErrorDownStalled through the MoE workspace's error word, as a
-//    down CTA that waited past its bound sets it): the request holding the lane fails with the Engine's recoverable
-//    error instead of committing tokens, and the Engine keeps serving: the next request gives its solo tokens.
+//    down CTA that waited past its bound sets it, and leaves the one-column MoE's counters as a stalled call does: that
+//    CTA never counted itself, so its last-CTA reset never ran): the request holding the lane fails with the Engine's
+//    recoverable error instead of committing tokens, and the Engine keeps serving: the next request (one-column decodes
+//    included) gives its solo tokens.
 void stalled_moe(const std::filesystem::path& artifact) {
     namespace inkling_testing = infernix::models::inkling2::testing;
-    infernix::Engine engine(engine_options(artifact, 16, true, 1));
+    // Plain decoding: every decode call is one column, the one-column MoE (moe_single) whose counters a stall leaves.
+    infernix::EngineOptions options = engine_options(artifact, 16, true, 1);
+    options.speculative.backend     = infernix::SpeculativeBackend::None;
+    infernix::Engine engine(options);
     const Tokens solo = engine.generate(engine.prepare(chat(texts()[1])), sampled(1)).generated_token_ids;
     inkling_testing::force_moe_stall(1);
     std::string error;
@@ -285,6 +302,10 @@ int main() {
                 require_same("C = 8, request " + std::to_string(j), reference_tokens[j % texts().size()],
                              handles[j].wait().generated_token_ids);
             }
+            // Reported: how many of those prompts' last units joined another lane's prompt call (prefill groups: the
+            // tokens above are judged; whether lanes arrive in one admission cycle is timing).
+            std::cout << "prefill groups (C = 2, 4 and 8): " << engine.runtime_stats().host_work.prefill_shared_units
+                      << " prefill units ran in another lane's prompt call\n";
             // Reported: a chat turn's channels, and a thinking budget's control.
             infernix::RequestOptions turn;
             turn.execution.requested_output_tokens = 64;
@@ -304,6 +325,28 @@ int main() {
         {
             infernix::Engine engine(engine_options(artifact, 7, true, 8));
             require_alone("prefill chunks of 7", engine, reference_tokens);
+        }
+        {
+            // 3b. Prefill groups at the default chunk: three chat prompts, prepared first and submitted right after a
+            //     900-token prompt (whose unit runs while they queue), are admitted together and prefill in one prompt
+            //     call. Judged: each gives its solo tokens, and at least one unit ran in another lane's call.
+            infernix::Engine engine(engine_options(artifact, 0, true, 4));
+            const Tokens blocker = long_prompt(engine, 900);
+            std::vector<decltype(engine.prepare(chat(texts()[0])))> prompts;
+            for (std::size_t i = 0; i < 3; ++i) { prompts.push_back(engine.prepare(chat(texts()[i]))); }
+            const std::uint64_t before = engine.runtime_stats().host_work.prefill_shared_units;
+            auto first = engine.submit(engine.prepare_tokens(blocker), greedy(2));
+            std::vector<infernix::GenerationHandle> handles;
+            for (std::size_t i = 0; i < 3; ++i) { handles.push_back(engine.submit(std::move(prompts[i]), sampled(i))); }
+            for (std::size_t i = 0; i < 3; ++i) {
+                require_same("prefill group, request " + std::to_string(i), reference_tokens[i],
+                             handles[i].wait().generated_token_ids);
+            }
+            (void)first.wait();
+            const std::uint64_t shared = engine.runtime_stats().host_work.prefill_shared_units - before;
+            std::cout << "prefill groups (three prompts behind a 900-token prompt): " << shared
+                      << " prefill units ran in another lane's prompt call\n";
+            require(shared > 0, "prefill groups: no prompt joined another lane's prompt call");
         }
         if (std::getenv("INFERNIX_INKLING2_NO_DSPARK") == nullptr) {
             // 7. DSpark: verification keeps a draft only when it equals the target's own draw at its position, so
@@ -355,6 +398,91 @@ int main() {
                         require_same(label + ", C = 2, request 0", reference_tokens[0], first.wait().generated_token_ids);
                     }
                 }
+            }
+            // 7b. Rounds of several rows draft together (decode_dspark_rows): four sampled requests at once, and the
+            // 160-token greedy reply beside the parsed one (its reasoning ban, a row of its own), auto, auto with the
+            // skewed deal (testing::set_skewed_dealing: rows verify none and all their drafts) and 7 drafts, give their
+            // plain tokens; rounds of several rows must have drafted (testing::rows_drafted_together), auto's rows at
+            // unequal widths and the skewed deal's rows empty and full (testing::dealing).
+            for (const int mode : {0, 1, 2}) {
+                const bool automatic = mode != 2;
+                const bool skewed    = mode == 1;
+                infernix::EngineOptions options = engine_options(artifact, 0, true, 4);
+                options.speculative.backend           = infernix::SpeculativeBackend::DSpark;
+                options.speculative.draft_tokens_auto = automatic;
+                options.speculative.draft_tokens      = 7;
+                infernix::models::inkling2::testing::set_skewed_dealing(skewed);
+                infernix::Engine engine(options);
+                const std::string label =
+                    std::string("dspark rows (") + (skewed ? "auto, skewed deal" : automatic ? "auto" : "7 drafts") + ")";
+                const std::uint64_t together = infernix::models::inkling2::testing::rows_drafted_together();
+                const infernix::models::inkling2::testing::Dealing dealt = infernix::models::inkling2::testing::dealing();
+                std::vector<infernix::GenerationHandle> handles;
+                for (std::size_t i = 0; i < texts().size(); ++i) {
+                    handles.push_back(engine.submit(engine.prepare(chat(texts()[i])), sampled(i)));
+                }
+                std::vector<infernix::GenerationResult> results;
+                for (std::size_t i = 0; i < handles.size(); ++i) {
+                    results.push_back(handles[i].wait());
+                    require_same(label + ", C = 4, request " + std::to_string(i), reference_tokens[i],
+                                 results.back().generated_token_ids);
+                }
+                for (std::size_t i = 0; i < results.size(); ++i) {
+                    const infernix::SpeculativeStats& s = results[i].speculative;
+                    std::cout << label << ", C = 4, request " << i << ": " << s.rounds << " rounds, " << s.accepted_tokens
+                              << " of " << s.drafted_tokens << " drafts accepted, " << s.fallback_steps << " plain steps\n";
+                }
+                const std::uint64_t drafted_together =
+                    infernix::models::inkling2::testing::rows_drafted_together() - together;
+                std::cout << label << ", C = 4: " << drafted_together << " rows drafted in rounds of several rows\n";
+                require(drafted_together > 0, label + ": no round of several rows drafted");
+                auto reply  = engine.submit(engine.prepare(chat(texts()[1])), long_greedy);
+                auto parsed = engine.submit(engine.prepare(chat(texts()[0])), reasoning);
+                const auto reply_result  = reply.wait();
+                const auto parsed_result = parsed.wait();
+                require_same(label + ", C = 2: a 160-token greedy reply", plain_long, reply_result.generated_token_ids);
+                require_same(label + ", C = 2: a 160-token parsed greedy reply (reasoning ban)", plain_reasoning,
+                             parsed_result.generated_token_ids);
+                std::cout << label << ", C = 2: greedy reply " << reply_result.speculative.accepted_tokens << " of "
+                          << reply_result.speculative.drafted_tokens << " drafts accepted, parsed reply "
+                          << parsed_result.speculative.accepted_tokens << " of "
+                          << parsed_result.speculative.drafted_tokens << "\n";
+                const infernix::models::inkling2::testing::Dealing after = infernix::models::inkling2::testing::dealing();
+                const std::uint64_t unequal = after.unequal_rounds - dealt.unequal_rounds;
+                const std::uint64_t empty   = after.empty_rows - dealt.empty_rows;
+                const std::uint64_t full    = after.full_rows - dealt.full_rows;
+                std::cout << label << ": " << unequal << " rounds of unequal widths, " << empty << " rows verified none of "
+                          << "their drafts, " << full << " all of them\n";
+                if (automatic) { require(unequal > 0, label + ": no round dealt its rows unequal widths"); }
+                if (skewed) { require(empty > 0 && full > 0, label + ": no row verified none or all of its drafts"); }
+                infernix::models::inkling2::testing::set_skewed_dealing(false);
+            }
+            {
+                // 7c. Prefill groups under DSpark (auto, graphs): two sampled prompts and the parsed reply (sampling its
+                //     first token under its reasoning ban) queued behind a 900-token prompt prefill in one prompt call
+                //     (the drafter's context rows appended for every lane in it). Judged: each gives its plain tokens, and
+                //     at least one unit ran in another lane's call.
+                infernix::EngineOptions options = engine_options(artifact, 0, true, 4);
+                options.speculative.backend           = infernix::SpeculativeBackend::DSpark;
+                options.speculative.draft_tokens_auto = true;
+                infernix::Engine engine(options);
+                const Tokens blocker = long_prompt(engine, 900);
+                auto p0 = engine.prepare(chat(texts()[0])), p1 = engine.prepare(chat(texts()[1]));
+                auto p2 = engine.prepare(chat(texts()[0]));
+                const std::uint64_t before = engine.runtime_stats().host_work.prefill_shared_units;
+                auto first  = engine.submit(engine.prepare_tokens(blocker), greedy(2));
+                auto zero   = engine.submit(std::move(p0), sampled(0));
+                auto one    = engine.submit(std::move(p1), sampled(1));
+                auto parsed = engine.submit(std::move(p2), reasoning);
+                require_same("dspark prefill group, request 0", reference_tokens[0], zero.wait().generated_token_ids);
+                require_same("dspark prefill group, request 1", reference_tokens[1], one.wait().generated_token_ids);
+                require_same("dspark prefill group: a 160-token parsed greedy reply (reasoning ban)", plain_reasoning,
+                             parsed.wait().generated_token_ids);
+                (void)first.wait();
+                const std::uint64_t shared = engine.runtime_stats().host_work.prefill_shared_units - before;
+                std::cout << "dspark prefill groups (three prompts behind a 900-token prompt): " << shared
+                          << " prefill units ran in another lane's prompt call\n";
+                require(shared > 0, "dspark prefill groups: no prompt joined another lane's prompt call");
             }
             {
                 // --lm-head-draft: the drafter reads a shortlist, and verification still decides every output. On an
@@ -573,7 +701,7 @@ int main() {
             // implies --q8-weights): request-invariant like the others, refused with --reproducible.
             variant("a8", "--a8-activations", false, [](infernix::EngineOptions& o) { o.a8_activations = true; });
 
-            // 8. --kv-dtype: the full visits' pools in a quantized format (the sliding windows stay BF16 K / FP16 V),
+            // 8. --kv-dtype: the full visits' pools in a quantized format (the sliding windows INT8, bf16p's packed),
             // deterministic and request-invariant, so accepted with --reproducible: the variant's checks above; DSpark
             // (auto, graphs) gives the format's plain tokens; a 10,000-token prompt's greedy continuation is the same in
             // chunks of 4,096 and 1,000. Reported: how long the format's tokens agree with BF16's.
@@ -585,6 +713,23 @@ int main() {
                 ten_k      = long_prompt(engine, kTenThousand);
                 bf16_ten_k = engine.generate(engine.prepare_tokens(ten_k), greedy(32)).generated_token_ids;
                 bf16_long_reply = engine.generate(engine.prepare(chat(texts()[1])), greedy(160)).generated_token_ids;
+            }
+            // 8a. The prefill units at long context (Program::prefill_unit: from 16,384 positions, units of 3,968
+            // columns, the last two calls split evenly where a unit would leave less than 2,048): a 25,400-token
+            // prompt (4 x 4,096, 3,968, 2,560 and 2,488 columns) continues as in chunks of 1,000 (every chunk gives the
+            // same bits).
+            {
+                constexpr std::size_t kUnitsPrompt     = 25400;
+                constexpr std::uint32_t kUnitsContext  = 25600 + 256;
+                Tokens units_prompt, units_default;
+                {
+                    infernix::Engine engine(engine_options(artifact, 0, true, 1, kUnitsContext));
+                    units_prompt  = long_prompt(engine, kUnitsPrompt);
+                    units_default = engine.generate(engine.prepare_tokens(units_prompt), greedy(16)).generated_token_ids;
+                }
+                infernix::Engine engine(engine_options(artifact, 1000, true, 1, kUnitsContext));
+                require_same("a 25,400-token prompt: the default prefill units = chunks of 1,000", units_default,
+                             engine.generate(engine.prepare_tokens(units_prompt), greedy(16)).generated_token_ids);
             }
             for (const infernix::KvCacheStorage storage :
                  {infernix::KvCacheStorage::Int8Group64, infernix::KvCacheStorage::Fp8E4M3Row256,
@@ -598,9 +743,11 @@ int main() {
                 infernix::EngineOptions plain = engine_options(artifact, 0, true, 1);
                 set(plain);
                 Tokens plain_reply;
+                std::vector<Tokens> plain_sampled;
                 {
                     infernix::Engine engine(plain);
                     plain_reply = engine.generate(engine.prepare(chat(texts()[1])), greedy(160)).generated_token_ids;
+                    plain_sampled = alone(engine);
                     if (lossless) {
                         require_same(name + ": the golden continuation", continuation,
                                      engine.generate(engine.prepare_tokens(prompt), greedy(8)).generated_token_ids);
@@ -626,6 +773,50 @@ int main() {
                     std::cout << name << ", dspark (auto, graphs): " << s.rounds << " rounds, " << s.accepted_tokens
                               << " of " << s.drafted_tokens << " drafts accepted\n";
                 }
+                {
+                    // 7b under the format: the four sampled requests at once draft in rounds of several rows and give
+                    // the format's plain tokens.
+                    infernix::EngineOptions rows = engine_options(artifact, 0, true, 4);
+                    set(rows);
+                    rows.speculative = spec.speculative;
+                    infernix::Engine engine(rows);
+                    const std::uint64_t together = infernix::models::inkling2::testing::rows_drafted_together();
+                    std::vector<infernix::GenerationHandle> handles;
+                    for (std::size_t i = 0; i < texts().size(); ++i) {
+                        handles.push_back(engine.submit(engine.prepare(chat(texts()[i])), sampled(i)));
+                    }
+                    for (std::size_t i = 0; i < handles.size(); ++i) {
+                        require_same(name + ", dspark rows, C = 4, request " + std::to_string(i), plain_sampled[i],
+                                     handles[i].wait().generated_token_ids);
+                    }
+                    require(infernix::models::inkling2::testing::rows_drafted_together() > together,
+                            name + ", dspark rows: no round of several rows drafted");
+                }
+                if (storage == infernix::KvCacheStorage::Int8Group64) {
+                    // The widest round: eight requests with 7 drafts each (8 x 8 = 64 verify columns, every sample
+                    // chunk), INT8 pools (the owner's format).
+                    infernix::EngineOptions rows = engine_options(artifact, 0, true, 8);
+                    set(rows);
+                    rows.speculative                   = spec.speculative;
+                    rows.speculative.draft_tokens_auto = false;
+                    infernix::Engine engine(rows);
+                    const std::uint64_t together = infernix::models::inkling2::testing::rows_drafted_together();
+                    std::vector<infernix::GenerationHandle> handles;
+                    for (int copy = 0; copy < 2; ++copy) {
+                        for (std::size_t i = 0; i < texts().size(); ++i) {
+                            handles.push_back(engine.submit(engine.prepare(chat(texts()[i])), sampled(i)));
+                        }
+                    }
+                    for (std::size_t j = 0; j < handles.size(); ++j) {
+                        require_same(name + ", dspark rows (7 drafts), C = 8, request " + std::to_string(j),
+                                     plain_sampled[j % texts().size()], handles[j].wait().generated_token_ids);
+                    }
+                    std::cout << name << ", dspark rows (7 drafts), C = 8: "
+                              << infernix::models::inkling2::testing::rows_drafted_together() - together
+                              << " rows drafted in rounds of several rows\n";
+                    require(infernix::models::inkling2::testing::rows_drafted_together() > together,
+                            name + ", dspark rows (7 drafts), C = 8: no round of several rows drafted");
+                }
                 Tokens ten_k_reply;
                 for (const std::uint32_t chunk : {4096U, 1000U}) {
                     infernix::EngineOptions options = engine_options(artifact, chunk, true, 1, kTenThousandContext);
@@ -645,6 +836,109 @@ int main() {
                     }
                 }
             }
+
+            // 8b. --kv-window-dtype: the sliding windows' format apart from the pools'. A run gives the golden prompt's
+            // continuation, the four sampled requests at once in reverse order (C = 4, graphs), a 160-token greedy reply
+            // plain and under DSpark (auto, graphs: the same), and the 10,000-token prompt's greedy continuation in
+            // chunks of 4,096 and 1,000 (the same). bf16 and bf16p windows hold the same values, so the two over one
+            // pool give the same tokens: bf16's over bf16 and bf16p pools, each other's over int8 and vq2 pools. int8
+            // windows over bf16 pools (other bits) run the variant's checks (6) and a run of their own.
+            struct WindowRun {
+                Tokens golden;
+                std::vector<Tokens> sampled;
+                Tokens reply;
+                Tokens ten_k;
+            };
+            const auto window_run = [&](infernix::KvCacheStorage pool, infernix::KvCacheStorage window) {
+                const std::string name = std::string("kv ") + infernix::kv_cache_cli_name(pool) + " with " +
+                                         infernix::kv_cache_cli_name(window) + " windows";
+                const auto set = [&](infernix::EngineOptions& o) {
+                    o.kv_cache        = pool;
+                    o.kv_window_cache = window;
+                };
+                WindowRun out;
+                infernix::EngineOptions plain = engine_options(artifact, 0, true, 4);
+                set(plain);
+                {
+                    infernix::Engine engine(plain);
+                    out.golden = engine.generate(engine.prepare_tokens(prompt), greedy(8)).generated_token_ids;
+                    std::vector<infernix::GenerationHandle> handles;
+                    for (std::size_t i = texts().size(); i-- > 0;) {
+                        handles.push_back(engine.submit(engine.prepare(chat(texts()[i])), sampled(i)));
+                    }
+                    out.sampled.resize(texts().size());
+                    for (std::size_t j = 0; j < handles.size(); ++j) {
+                        out.sampled[texts().size() - 1 - j] = handles[j].wait().generated_token_ids;
+                    }
+                    out.reply = engine.generate(engine.prepare(chat(texts()[1])), greedy(160)).generated_token_ids;
+                }
+                infernix::EngineOptions spec          = engine_options(artifact, 0, true, 1);
+                set(spec);
+                spec.speculative.backend           = infernix::SpeculativeBackend::DSpark;
+                spec.speculative.draft_tokens_auto = true;
+                spec.speculative.draft_tokens      = 7;
+                {
+                    infernix::Engine engine(spec);
+                    const auto result = engine.generate(engine.prepare(chat(texts()[1])), greedy(160));
+                    require_same(name + ", dspark (auto, graphs): a 160-token greedy reply", out.reply,
+                                 result.generated_token_ids);
+                    std::cout << name << ", dspark (auto, graphs): " << result.speculative.accepted_tokens << " of "
+                              << result.speculative.drafted_tokens << " drafts accepted\n";
+                }
+                for (const std::uint32_t chunk : {4096U, 1000U}) {
+                    infernix::EngineOptions options = engine_options(artifact, chunk, true, 1, kTenThousandContext);
+                    set(options);
+                    infernix::Engine engine(options);
+                    const Tokens reply = engine.generate(engine.prepare_tokens(ten_k), greedy(32)).generated_token_ids;
+                    if (chunk == 4096U) {
+                        out.ten_k = reply;
+                    } else {
+                        require_same(name + ": the 10,000-token prompt in chunks of 1,000 = 4,096", out.ten_k, reply);
+                    }
+                }
+                return out;
+            };
+            const auto same_run = [&](const std::string& label, const WindowRun& a, const WindowRun& b) {
+                require_same(label + ": the golden continuation", a.golden, b.golden);
+                for (std::size_t i = 0; i < a.sampled.size(); ++i) {
+                    require_same(label + ": C = 4, request " + std::to_string(i), a.sampled[i], b.sampled[i]);
+                }
+                require_same(label + ": a 160-token greedy reply", a.reply, b.reply);
+                require_same(label + ": the 10,000-token prompt's greedy continuation", a.ten_k, b.ten_k);
+            };
+            using infernix::KvCacheStorage;
+            const WindowRun bf16_run{continuation, reference_tokens, bf16_long_reply, bf16_ten_k};
+            same_run("kv bf16 with bf16p windows = bf16", window_run(KvCacheStorage::BFloat16, KvCacheStorage::Bf16Packed),
+                     bf16_run);
+            same_run("kv bf16p with bf16 windows = bf16", window_run(KvCacheStorage::Bf16Packed, KvCacheStorage::BFloat16),
+                     bf16_run);
+            same_run("kv int8: bf16p windows = bf16 windows",
+                     window_run(KvCacheStorage::Int8Group64, KvCacheStorage::Bf16Packed),
+                     window_run(KvCacheStorage::Int8Group64, KvCacheStorage::BFloat16));
+            same_run("kv vq2: bf16p windows = bf16 windows", window_run(KvCacheStorage::Vq2, KvCacheStorage::Bf16Packed),
+                     window_run(KvCacheStorage::Vq2, KvCacheStorage::BFloat16));
+            variant("kv bf16 with int8 windows", "--kv-window-dtype", true,
+                    [](infernix::EngineOptions& o) { o.kv_window_cache = infernix::KvCacheStorage::Int8Group64; });
+            const WindowRun int8_windows = window_run(KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64);
+            std::cout << "kv bf16 with int8 windows: a 160-token greedy reply agrees with BF16's for "
+                      << agree(int8_windows.reply, bf16_long_reply) << " tokens (reported)\n";
+        }
+        {
+            // Engine::plan: the readings are filled, a start that fits says so with its VRAM left, and an explicit
+            // configuration that cannot fit (a KV pool of eight 262,144-token contexts) is refused with an error.
+            infernix::EngineOptions fits = engine_options(artifact, 16, false, 1);
+            const infernix::EnginePlan plan = infernix::Engine::plan(fits);
+            require(plan.fits && plan.error.empty() && !plan.gpu.name.empty() && plan.gpu.free_bytes != 0 &&
+                        plan.ram.total_bytes != 0 && plan.vram.left_bytes != 0,
+                    "plan: a start that fits is reported with its readings and VRAM left (" + plan.error + ")");
+            infernix::EngineOptions too_big = fits;
+            too_big.max_context             = 262144;
+            too_big.max_concurrency         = 8;
+            too_big.kv_capacity             = infernix::KvCapacityPolicy::explicit_capacity(8U * 262144U);
+            const infernix::EnginePlan refused = infernix::Engine::plan(too_big);
+            require(!refused.fits && !refused.error.empty(), "plan: eight lanes of 262,144 tokens were reported to fit");
+            std::cout << "plan: fits with " << (plan.vram.left_bytes >> 20U) << " MiB left; eight 262K lanes refused: "
+                      << refused.error << '\n';
         }
         {
             // ScoreOptions::argmax_only (the token-ranking tool's device argmax): each position's top_k = 1 token.
@@ -656,6 +950,19 @@ int main() {
             device.argmax_only = true;
             const Tokens by_host = engine.score_tokens(golden, 1, ranked).top_ids;
             require_same("scoring: argmax_only against top_k = 1", by_host, engine.score_tokens(golden, 1, device).top_ids);
+            // A stalled MoE call fails the scores (the stall word is read after the window), and the next window
+            // scores as before.
+            namespace inkling_testing = infernix::models::inkling2::testing;
+            inkling_testing::force_moe_stall(1);
+            std::string error;
+            try {
+                (void)engine.score_tokens(golden, 1, ranked);
+            } catch (const std::exception& e) { error = e.what(); }
+            inkling_testing::force_moe_stall(0);
+            require(error.find("down pass waited past its bound") != std::string::npos,
+                    "scoring: a stalled MoE call did not fail the scores");
+            require_same("scoring: after the stall", by_host, engine.score_tokens(golden, 1, ranked).top_ids);
+            std::cout << "scoring: a stalled MoE call fails the scores; the next window scores as before\n";
         }
         if (guard != nullptr) {
             infernix::EngineOptions options = engine_options(artifact, 16, false, 1);

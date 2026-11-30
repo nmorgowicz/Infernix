@@ -92,6 +92,11 @@ struct ServeOptions {
     bool q8_weights                = false; // EngineOptions::q8_weights
     bool embedding_host            = false; // EngineOptions::embedding_host
     std::uint32_t max_concurrency      = 1;
+    // --decision-lanes: lanes beside max_concurrency that only /v1/decide questions take
+    // (EngineOptions::decision_lanes; the Engine runs max_concurrency + decision_lanes lanes).
+    std::uint32_t decision_lanes       = 0;
+    // --prefill-groups on|off (infernix::EngineOptions::prefill_groups).
+    bool prefill_groups                = true;
     // At most kMaximumPendingRequests: the HTTP pool starts a worker for each admitted or pending request.
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
@@ -140,6 +145,8 @@ struct ServeOptions {
     std::uint64_t ram_free_bytes           = kDefaultRamFreeBytes;
     bool ram_resize                        = true; // --ram-resize auto|off (infernix::EngineOptions::ram_resize)
     bool ram_resize_explicit               = false; // --ram-resize given (refuse_unsupported_options)
+    bool cpu_rates_saved                   = true; // --cpu-rates saved|measure (infernix::EngineOptions::cpu_rates_saved)
+    bool cpu_rates_explicit                = false; // --cpu-rates given (refuse_unsupported_options: Flash-Next only)
     std::optional<std::uint64_t> expert_ram_bytes; // --expert-ram-mib; empty: the RAM ledger's share
     std::optional<ExpertRamLayout> expert_ram_layout; // --expert-ram-layout (empty: the model's default)
     bool expert_csf = false;                          // --expert-csf
@@ -150,6 +157,7 @@ struct ServeOptions {
     int device                             = 0;
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     ops::Gemma4QkMode gemma4_qk            = ops::Gemma4QkMode::BFloat16;
+    std::optional<KvCacheStorage> kv_window_cache; // EngineOptions::kv_window_cache (--kv-window-dtype; empty: auto)
     LogitsDtype logits_dtype               = LogitsDtype::FP32;
     SpeculativeOptions speculative;
     bool ngram_native_sessions = false;
@@ -180,6 +188,9 @@ struct ServeOptions {
     // or have its Claude-specific parts replaced by a short local-agent preamble.
     ClaudeCodePrompt claude_code_prompt = ClaudeCodePrompt::AsSent;
     std::optional<std::uint32_t> default_thinking_budget;
+    // --max-thinking-budget N: no thinking request's budget exceeds N, whatever it sent (Claude Code sends 31,999), the
+    // default or none at all (settle_thinking_budget). Unset: a request's own budget stands as sent.
+    std::optional<std::uint32_t> max_thinking_budget;
     // The answer room: from kThinkingAnswerRoomMinTokens of output limit (max_tokens, or the context
     // the prompt leaves when that is less), thinking closes early enough to leave a quarter of that
     // limit (at least kThinkingAnswerRoomMinReserve, at most half) for the answer, whether the

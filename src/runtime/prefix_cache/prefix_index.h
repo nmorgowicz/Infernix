@@ -374,8 +374,9 @@ public:
     // Boundary).
     bool supersede(SnapshotRef snapshot, std::span<const TokenId> continuation = {});
     // Undoes a supersede() that returned true when the deeper snapshot was not published after
-    // all (no Device slot, or the publication failed): `snapshot` is its lineage's resume point
-    // again. Endpoints that supersede() superseded as passed stay superseded.
+    // all (no Device slot, the publication failed, or a capture was refused or abandoned): `snapshot`
+    // is its lineage's resume point again, and the Endpoints that supersede() superseded as passed
+    // (and that are still superseded and present) are retained again with it.
     void unsupersede(SnapshotRef snapshot);
 
     // ---- queue holds (§9.6) --------------------------------------------------------------------
@@ -620,7 +621,7 @@ public:
 
     // ---- SSD tier (§5.7) -------------------------------------------------------------------------
     // Host slabs that can be freed without losing anything: free ones, dead blocks', and every Host
-    // copy (block or image) the SSD also holds. Pinned and held entries are counted too.
+    // copy (block or image) the SSD also holds, each slab once. Pinned and held entries are counted too.
     [[nodiscard]] std::uint64_t host_lossless_slabs() const noexcept;
     // The SSD image fates by kind so far (PrefixIndexStats::ssd_by_kind, without computing the rest).
     [[nodiscard]] const std::array<SsdKindStats, kSnapshotKinds>& ssd_kind_stats() const noexcept { return counters_.ssd_by_kind; }
@@ -727,8 +728,9 @@ private:
         std::uint32_t clean_prev    = kNoId;
         std::uint32_t clean_next    = kNoId;
         std::uint8_t clean_list     = 0xff;
-        // Counted in host_clean_nodes_ (Host and SSD Resident).
-        bool clean_counted = false;
+        // Counted in host_clean_nodes_ (Host and SSD Resident), and in host_clean_dead_ (clean and on the dead list).
+        bool clean_counted      = false;
+        bool clean_dead_counted = false;
         // Lowest queue rank of a held snapshot whose anchor path holds this node (kNoHold: none).
         std::uint8_t hold = kNoHold;
     };
@@ -763,6 +765,10 @@ private:
         std::uint64_t last_hit_tick   = 0;
         bool superseded               = false;
         std::uint64_t superseded_tick = 0;
+        // An Endpoint superseded as passed by a supersede() of snapshot `passed_by` (kNoId: none) whose superseded_tick
+        // was `passed_tick`: an unsupersede() of that supersession retains it again.
+        std::uint32_t passed_by   = kNoId;
+        std::uint64_t passed_tick = 0;
         // Nearest snapshot above this one on its path (kNoId: none), whatever its state, and the
         // snapshots whose nearest one this is.
         std::uint32_t ancestor = kNoId;
@@ -1042,6 +1048,8 @@ private:
     // Host slabs whose bytes the SSD tier also holds: blocks, and snapshot images with their tails.
     std::uint64_t host_clean_nodes_       = 0;
     std::uint64_t host_clean_image_slabs_ = 0;
+    // Clean blocks that are also dead (counted in dead_count_ too): host_lossless_slabs counts each once.
+    std::uint64_t host_clean_dead_ = 0;
     // Nodes on the kCold or kCleanWarm list: the clean blocks evict_for_slabs may drop (unheld, under no
     // queue hold, under a live snapshot; a dead clean block is on the dead list instead).
     std::uint64_t host_clean_listed_ = 0;

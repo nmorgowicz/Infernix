@@ -201,6 +201,7 @@ int main() {
                       "server thinking budget missing");
     failures += check(server.at("engine").at("kv_cache") == "fp8-e4m3-row256", "KV type missing");
     failures += check(server.at("engine").at("logits_dtype") == "fp32", "logits dtype missing");
+    failures += check(server.at("engine").at("kv_window_cache") == "auto", "the windows' KV format missing");
     failures +=
         check(server.at("engine").at("draft_tree_nodes") == Json::array({0, 0, 0, 0, 0, 0, 0, 0}) &&
                   server.at("engine").at("draft_tree_auto") == false &&
@@ -862,9 +863,11 @@ int main() {
         .structured_call_count     = 1,
         .empty_arguments_omitted   = 1,
         .schema_mismatch_arguments = 2,
-        .arguments_unwrapped       = 1,
-        .fallback_reason           = infernix::ToolCallParseFallbackReason::None,
-        .tolerant_recovered        = true,
+        .arguments_unwrapped        = 1,
+        .required_arguments_missing = 1,
+        .notation_calls             = 1,
+        .fallback_reason            = infernix::ToolCallParseFallbackReason::None,
+        .tolerant_recovered         = true,
     };
     const Json normalized_tool_done =
         Json::parse(format_request_done_json("serve-test", 3002, context, normalized_tool_outcome));
@@ -878,6 +881,8 @@ int main() {
                     .at("tool_call_parse")
                     .at("schema_mismatch_arguments") == 2 &&
             normalized_tool_done.at("result").at("tool_call_parse").at("arguments_unwrapped") == 1 &&
+            normalized_tool_done.at("result").at("tool_call_parse").at("required_arguments_missing") == 1 &&
+            normalized_tool_done.at("result").at("tool_call_parse").at("notation_calls") == 1 &&
             normalized_tool_done.at("result").at("tool_call_parse").at("fallback_reason") ==
                 "none" &&
             normalized_tool_done.at("result").at("tool_call_parse").at("tolerant_recovered") ==
@@ -1300,6 +1305,26 @@ int main() {
         failures += check(file_bytes(rotated(1)).value_or(0) > 1024 &&
                               file_bytes(rotation_log) == std::uintmax_t{0},
                           "a log already at its limit was not rotated at startup");
+    }
+
+    // A staged file an earlier rotation left behind (its retire and its move back both failed) is retired before the
+    // next rotation stages PATH, so its records are kept, not replaced.
+    reset_rotation_dir();
+    {
+        std::ofstream orphan(rotation_log.string() + ".rotating");
+        orphan << "{\"orphaned\":true}\n";
+    }
+    {
+        JsonlRequestLog writer(rotation_log.string(), {}, {},
+                               RequestLogRotation{.max_bytes = server_start_bytes + request_bytes / 2, .keep = 2});
+        write_server_start(writer);
+        write_request(writer, 1); // past the limit: rotated
+    }
+    {
+        const std::vector<Json> older = read_records(rotated(2));
+        failures += check(!std::filesystem::exists(rotation_log.string() + ".rotating") && older.size() == 1 &&
+                              older[0].value("orphaned", false) && read_records(rotated(1)).size() == 2,
+                          "a rotation replaced a staged file an earlier rotation left, or did not retire it");
     }
 
     // keep 0 deletes the full file instead of retaining it.

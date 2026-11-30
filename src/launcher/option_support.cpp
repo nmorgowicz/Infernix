@@ -32,6 +32,7 @@ constexpr std::array kRules = {
     Rule{"--q8-weights", kInkling},         // normalize_engine_options refuses it elsewhere
     Rule{"--ablate", kQwen | kInkling},
     Rule{"--a8-activations", kQwen | kInkling}, // Gemma runs its artifact-declared projection policies.
+    Rule{"--decision-lanes", kQwen | kInkling}, // Gemma runs one lane: the Engine refuses max_concurrency > 1.
     Rule{"--gemma4-qk", kGemma},
     Rule{"--gemma4-key-only-kv", kGemma},
     Rule{"--gemma4-sliding-kv", kGemma},
@@ -44,18 +45,20 @@ constexpr std::array kRules = {
     Rule{"--expert-csf", kOffload},
     Rule{"--expert-pin-mib", kOffload},
     Rule{"--expert-state", kOffload},
+    Rule{"--cpu-rates", kFlash},             // only Flash-Next's start reads the stored rates
     Rule{"--expert-stripe", kOffload},
     Rule{"--expert-tail-skip", kOffload},   // refused without offloaded experts
     Rule{"--route-trace", kOffload},
     // Memory.
-    Rule{"--ram-resize", kQwen},            // Inkling's Program has no resizable RAM tiers
+    Rule{"--kv-window-dtype", kInkling},    // Inkling's sliding windows; normalize_engine_options refuses it elsewhere
+    Rule{"--ram-resize", kQwen | kInkling}, // the prefix cache's Host tier (and Flash-Next's expert RAM)
     Rule{"--embedding-host", kDense | kMoe | kInkling}, // Flash-Next does not read it; offloaded Qwen pins it anyway
     Rule{"--prefill-split-workspace-mib", kQwen35},
     Rule{"--use-original-int8-prefill-kernel", kQwen35},
     Rule{"--use-original-nvfp4-prefill-kernel", kQwen35},
     // Numerics and routes.
     Rule{"--rope-yarn-factor", kQwen},      // Inkling has no RoPE and refuses it
-    Rule{"--logits-dtype", kQwen | kGemma}, // Gemma accepts BF16 only; Inkling requires its native FP32.
+    Rule{"--logits-dtype", kQwen | kGemma | kInkling}, // Gemma accepts BF16 only; every family reads the head's rounding.
     Rule{"--fast-path", kQwen},             // Inkling registers no selectable fast path
     Rule{"--no-fast-path", kQwen | kGemma}, // Gemma accepts free-cache-resume only.
     Rule{"--no-cuda-graph", kQwen35 | kInkling | kGemma}, // Flash-Next does not read it.
@@ -66,8 +69,6 @@ constexpr std::array kRules = {
     Rule{"--cache-host-state", kQwen35},    // Flash-Next and Inkling refuse everything but fp32
     Rule{"--device-snapshot-slots", kQwen35}, // refused by Flash-Next and Inkling
     Rule{"--cache-tool-hold-secs", kQwen35},  // refused by Flash-Next and Inkling
-    Rule{"--cache-next-turn-ms", kQwen | kGemma}, // Gemma: opt-in; Inkling refuses it.
-    Rule{"--no-queue-holds", kQwen | kGemma},
     Rule{"--context-cost-presets", kQwen},  // Inkling's prefix cache has no cost model
     Rule{"--ssd-context-gib", kQwen | kInkling}, // Gemma's native cache has a Host tier only.
     Rule{"--ssd-context-dir", kQwen | kInkling},
@@ -79,7 +80,7 @@ constexpr std::array kRules = {
     Rule{"--cache-tap-ladder", kQwen | kInkling},
     Rule{"--cache-tap-min-gap", kQwen | kInkling},
     // Speculative decoding.
-    Rule{"--draft-model", kFlash},
+    Rule{"--draft-model", kFlash | kDense | kInkling}, // DFlash2 companions (Flash-Next, Inkling 2), DSpine (dense)
     Rule{"--draft-tree-nodes", kQwen35},    // Flash-Next verifies neural drafts as chains and refuses it
     Rule{"--draft-tree-paths", kQwen},      // Flash-Next: its n-gram trees' paths
     Rule{"--spec-min-p", kQwen},
@@ -155,7 +156,12 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
     if (kind == ModelKind::Unknown) { return true; }
     if (flag == "--expert-a4-activations") { return kind == ModelKind::FlashNext && fp4_local(model); }
     if (flag == "--a16-activations") { return takes_a16(model); }
-    if (flag == "--lm-head-draft") { return kind != ModelKind::Gemma4 && model.has_proposal; }
+    if (flag == "--lm-head-draft") {
+        // On Inkling its proposal/token_rank parameter, and a drafter it shortlists for (DSpark or a DFlash2 companion:
+        // the Engine refuses the flag without one). Gemma keeps its explicit one-draft MTP profile.
+        return kind != ModelKind::Gemma4 && model.has_proposal &&
+               (kind != ModelKind::Inkling2 || model.has_dspark || model.has_draft_companion);
+    }
     if (std::find(kNeedsVision.begin(), kNeedsVision.end(), flag) != kNeedsVision.end() &&
         (kind == ModelKind::Gemma4 || !model.has_vision)) {
         return false;
@@ -169,8 +175,11 @@ std::vector<std::string> spec_values(const ScannedModel& model) {
     if (model.has_mtp) { values.emplace_back("mtp"); }
     if (model_kind(model) == ModelKind::Gemma4) { return values; }
     if (model.has_dflash) { values.emplace_back("dflash"); }
-    if (model.has_dflash2 || model.accepts_draft_model) { values.emplace_back("dflash2"); }
+    // A drafter artifact is a DFlash2 companion except on the Qwen3.8-27B, whose is a DSpine drafter (drafter_fits).
+    const bool dspine_target = model.family == "qwen3.8-27b";
+    if (model.has_dflash2 || (model.accepts_draft_model && !dspine_target)) { values.emplace_back("dflash2"); }
     if (model.has_dspark) { values.emplace_back("dspark"); }
+    if (model.accepts_draft_model && dspine_target) { values.emplace_back("dspine"); }
     return values;
 }
 

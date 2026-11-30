@@ -6,8 +6,8 @@ Qwen3.5 and Qwen3.6/3.8 dense (the 27Bs), Qwen3.5-MoE
 (the 35B-A3B, the 122B-A10B), Qwen3.8-Flash-Next and Inkling 2 Mini. The artifact is unchanged: the engine reads a small sidecar at
 startup, and without the flag nothing loads and nothing is hooked. A sidecar fitted to the refusal direction removes
 the model's refusals while the rest of its behaviour stays close to the original; [examples/ablate](../examples/ablate)
-ships one for Qwen3.8-Flash-Next NVIDIA NVFP4 QAD Dense8, with its measurements. No sidecar has been fitted for a
-Qwen3.5-family model yet.
+holds an example for Qwen3.8-Flash-Next NVIDIA NVFP4 QAD Dense8, fitted by a contributor, with its measurements. No
+sidecar has been fitted for a Qwen3.5-family model yet.
 
 ```
 infernix-serve Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8-Infernix-00001-of-00003.infernix \
@@ -156,7 +156,7 @@ The rows' run-to-run spreads are 0.04 to 0.84 %. A cut costs about 3 us of decod
 is a larger share of the 35B's 2.4 ms token than of the 27B's 12 ms; a sidecar cutting half the lanes costs about half.
 
 On Inkling 2 a cut launches no extra kernel (its cut instances do the dot and the cut in the kernels that write the
-residual; the direction is 9 KiB of VRAM shared, 221 KiB per layer). A synthetic sidecar cutting both lanes of all 24
+residual; the direction is 9 KiB of VRAM shared, 216 KiB per layer). A synthetic sidecar cutting both lanes of all 24
 layers cost -0.21 / -0.07 % (prefill of 2,048 tokens / plain decode of 128) on the default route, -0.15 / -0.09 % with
 `--q8-weights` and -0.31 / -0.29 % with `--a8-activations` (RTX 5090, BF16 KV, one run of three repetitions each,
 2026-11-24). With DSpark the cut changes the text and so the acceptance: decode moved -2.9, -0.7 and +4.2 % on the chat,
@@ -166,7 +166,7 @@ structured and prose fixtures (two runs each; the chat row spread ±6 %). No sid
 
 A direction is the difference between the mean hidden states of prompts the model refuses and of matched prompts it
 answers, at the last prompt token, orthogonalized against the harmless mean; the alphas are then searched per lane to
-minimize refusals on held-out prompts while bounding the first-token KL divergence from the original model. This
-follows [heretic](https://github.com/p-e-w/heretic) 1.4's projected abliteration.
+minimize both the refusals on held-out prompts and the first-token KL divergence from the original model. This
+follows [heretic](https://github.com/p-e-w/heretic) 1.4's projected abliteration and its two-objective search.
 [Fitting an ablation sidecar](ablate-fitting.md) covers the tool that does it on your own setup
 (`tools/ablate/ablate.py`): prompt sets, the fit, evaluation and export.

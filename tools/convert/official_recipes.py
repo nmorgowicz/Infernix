@@ -862,7 +862,9 @@ def _fp4_local_vision(model, recipe, base):
 
 def qwen3_8_flash_next_gsq_rco_iq3s(model, recipe, sources):
     """ISTA-DASLab's GSQ-RCO IQ3_S GGUF of Qwen3.8-Flash-Next, bit-exact
-    (docs/maintainer/qwen3_8-flash-next-design.md §19.3.25). Every GGUF block format is stored verbatim:
+    (docs/maintainer/qwen3_8-flash-next-design.md §19.3.25); the same recipe imports their IQ3_XXS (and
+    ukisai's Swift-1.5 GSQ-RCO IQ3_XXS), whose routed experts add the IQ2_XXS and IQ2_XS gate/up formats
+    (expert banks only: no dense route decodes them). Every GGUF block format is stored verbatim:
     dense matrices of the tiled formats (Q4_K, Q5_K, Q6_K, IQ4_XS) in ``ggml_tiles16_v1`` (the same
     blocks in 16-row tiles, so a tile's block is one contiguous run for the narrow kernels), the
     others and the token embedding (a row gather) in ``ggml_rows_v1``, each in its own per-tensor
@@ -1010,6 +1012,55 @@ def gemma4_fp8_a8(model, recipe, sources):
             continue
         for input_name in parameter.inputs:
             recipe.use(name, input_name, activation_policy="AllowA8")
+def _dspine(model, recipe, *, attention, output, mlp, features):
+    """A DSpine drafter's projections (tools/convert/dspine.py): each role's format, ``q8_g32_fp16`` by absmax groups
+    or ``nvfp4`` (MSE scales, 16-bit activations); the code bridge, norms and derived tables stay BF16. The context
+    K/V roles are Q8 whatever the layer's K/V take (the fused context materialization reads Q8): they share the
+    layer's K/V words when those are Q8, and are stored as their own words otherwise. A drafter only proposes
+    tokens the model verifies, so its precision changes acceptance, never output."""
+
+    if set(model.components) != {"dspine"}:
+        raise ValueError("this recipe converts a DSpine drafter (a DSpineDraftModel checkpoint)")
+    layers = model.components["dspine"]["config"]["num_hidden_layers"]
+
+    def put(names, format):
+        if format == "nvfp4":
+            recipe.assign(list(names), format="nvfp4", method=nvfp4_mse, activation_policy="A16Only")
+        else:
+            for name in names:
+                _assign(recipe, name, format)
+
+    put(["dspine/feature_projection"], features)
+    for layer in range(layers):
+        p = f"dspine/layers/{layer}/"
+        put([p + "attention/query", p + "attention/key", p + "attention/value"], attention)
+        put([p + "attention/output"], output)
+        put([p + "mlp/gate", p + "mlp/up"], mlp)
+        put([p + "mlp/down"], mlp)
+        for role in ("key", "value"):
+            if attention == Q8:
+                recipe.share(p + "attention/context_" + role, p + "attention/" + role)
+            else:
+                _assign(recipe, p + "attention/context_" + role, Q8)
+
+
+def qwen3_8_27b_dspine_q8(model, recipe, sources):
+    """Tencent's Qwen3.8-27B DSpine drafter as NInfer-all's ``dspine_q8`` stores it: every layer projection and the
+    feature projection ``q8_g32_fp16``, the context K/V sharing the layer's K/V words (2.27 GiB)."""
+    _dspine(model, recipe, attention=Q8, output=Q8, mlp=Q8, features=Q8)
+
+
+def qwen3_8_27b_dspine_nvfp4_mlp(model, recipe, sources):
+    """The DSpine drafter with its layers' MLP (gate/up and down) in NVFP4 at 16-bit activations, the attention and
+    feature projections Q8."""
+    _dspine(model, recipe, attention=Q8, output=Q8, mlp="nvfp4", features=Q8)
+
+
+def qwen3_8_27b_dspine_nvfp4(model, recipe, sources):
+    """The DSpine drafter with its attention output, MLP and feature projection in NVFP4 at 16-bit activations: every
+    projection but the fused query/key/value, which stays Q8 (the drafter's attn_input_proj takes a Q8 parent; 5 % of
+    the projections' parameters), its K/V words shared with the context role the fused materialization reads."""
+    _dspine(model, recipe, attention=Q8, output="nvfp4", mlp="nvfp4", features="nvfp4")
 
 
 def inkling2_mini(model, recipe, sources):
@@ -1033,8 +1084,33 @@ def inkling2_mini(model, recipe, sources):
             recipe.group(name, shape=parameter.shape)
 
 
+def inkling2_mini_dflash2(model, recipe, sources):
+    """An Inkling 2 Mini DFlash2 drafter (incoai/Inkling-2-Mini-DFlash2) as a companion artifact (``tools.convert
+    --components dflash2``), stored as the Flash-Next companion is: every projection ``q8_g32_fp16`` except the
+    dynamic-convolution kernel projections and the selector's hidden projection, which stay BF16 with the norms, base
+    kernels and codebooks (the real vocabulary's rows); the context K/V roles share the query block's K/V words. The
+    drafter only proposes tokens the main model verifies, so its precision changes acceptance, never output."""
+
+    if set(model.components) != {"dflash2"} or model.config.get("architectures") != ["Inkling2LoopForCausalLM"]:
+        raise ValueError("this recipe converts an Inkling 2 DFlash2 companion (--components dflash2)")
+    _dflash_drafters(model, recipe)
+
+
+def inkling2_mini_dflash2_nvfp4_mlp(model, recipe, sources):
+    """The Inkling 2 Mini DFlash2 companion with every layer's MLP (gate/up and down) NVFP4 at 16-bit activations
+    (``nvfp4_mse``), the rest as ``inkling2_mini_dflash2`` stores it."""
+
+    inkling2_mini_dflash2(model, recipe, sources)
+    _dflash2_nvfp4_gate_up(model, recipe)
+    layers = model.components["dflash2"]["config"]["num_hidden_layers"]
+    recipe.assign([f"dflash2/layers/{layer}/mlp/down" for layer in range(layers)], format="nvfp4", method=nvfp4_mse,
+                  activation_policy="A16Only")
+
+
 RECIPES = {
     "inkling2_mini": inkling2_mini,
+    "inkling2_mini_dflash2": inkling2_mini_dflash2,
+    "inkling2_mini_dflash2_nvfp4_mlp": inkling2_mini_dflash2_nvfp4_mlp,
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
     "qwen3_8_27b": qwen3_8_27b,
@@ -1060,4 +1136,7 @@ RECIPES = {
     "gemma4_31b_q4_qat": gemma4_31b_q4_qat,
     "gemma4_q4_a8": gemma4_q4_a8,
     "gemma4_fp8_a8": gemma4_fp8_a8,
+    "qwen3_8_27b_dspine_q8": qwen3_8_27b_dspine_q8,
+    "qwen3_8_27b_dspine_nvfp4_mlp": qwen3_8_27b_dspine_nvfp4_mlp,
+    "qwen3_8_27b_dspine_nvfp4": qwen3_8_27b_dspine_nvfp4,
 }

@@ -9,9 +9,15 @@
 #include <map>
 #include <regex>
 #include <sstream>
+#include <string>
+#include <string_view>
 
 namespace infernix::artifact {
 namespace {
+
+// adapter_config.json in its file order: PEFT takes the first rank_pattern / alpha_pattern key that matches a module in
+// the order the file lists them, where a sorted map would try them alphabetically.
+using ConfigJson = nlohmann::ordered_json;
 
 constexpr std::string_view kPrefix  = "base_model.model.";
 constexpr std::string_view kASuffix = ".lora_A.weight";
@@ -28,9 +34,9 @@ std::string lower(std::string text) {
 
 // A configuration value that turns on a feature this route does not implement: a true boolean, or a non-null value
 // that is not an empty list, object or string.
-bool feature_set(const Json& config, const char* key) {
+bool feature_set(const ConfigJson& config, const char* key) {
     if (!config.contains(key)) { return false; }
-    const Json& value = config.at(key);
+    const ConfigJson& value = config.at(key);
     if (value.is_null()) { return false; }
     if (value.is_boolean()) { return value.get<bool>(); }
     if (value.is_array() || value.is_object() || value.is_string()) { return !value.empty(); }
@@ -39,7 +45,7 @@ bool feature_set(const Json& config, const char* key) {
 
 // PEFT's pattern lookup (peft.utils.other.get_pattern_key): the first key of rank_pattern / alpha_pattern that matches
 // the module path as `(.*\.)?(key)$`. `adapter` names the adapter in a refusal.
-const Json* pattern_value(const Json& patterns, const std::string& module, const std::string& adapter) {
+const ConfigJson* pattern_value(const ConfigJson& patterns, const std::string& module, const std::string& adapter) {
     if (!patterns.is_object()) { return nullptr; }
     for (const auto& [key, value] : patterns.items()) {
         try {
@@ -86,13 +92,13 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
         throw ArtifactError("LoRA adapter " + path.string() + " is refused: " + config_path_.string() +
                             " is missing, and the adapter's rank, alpha and options come from it");
     }
-    Json config;
+    ConfigJson config;
     {
         std::ifstream in(config_path_, std::ios::binary);
         std::stringstream text;
         text << in.rdbuf();
         try {
-            config = Json::parse(text.str());
+            config = ConfigJson::parse(text.str());
         } catch (const Json::exception& error) {
             throw ArtifactError("LoRA adapter " + config_path_.parent_path().string() + " is refused: " +
                                 config_path_.string() + " is not JSON (" + error.what() + ")");
@@ -113,6 +119,10 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
     if (feature_set(config, "lora_bias")) { refuse("trains a bias beside lora_B (lora_bias is set)"); }
     if (config.contains("bias") && config.at("bias").is_string() && config.at("bias").get<std::string>() != "none") {
         refuse("trains the base model's biases (bias is '" + config.at("bias").get<std::string>() + "', not 'none')");
+    }
+    // PEFT's bias is one of the strings "none", "all" and "lora_only"; any other value is no adapter PEFT wrote.
+    if (config.contains("bias") && !config.at("bias").is_string() && !config.at("bias").is_null()) {
+        refuse("states bias as " + config.at("bias").dump() + " (PEFT's bias is a string: 'none', 'all' or 'lora_only')");
     }
     // Each of these changes the computation. (layers_to_transform and layers_pattern only restrict which modules carry
     // factors, which the tensors present decide here.)
@@ -142,17 +152,40 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
             refuse("uses a LoRA variant (" + key + " is set) whose computation differs from plain LoRA");
         }
     }
-    rslora_       = config.value("use_rslora", false);
+    // The scalars the factors' scale reads, by PEFT's types: refused by name when the file states another type (a
+    // nlohmann type error would name neither the adapter nor the key).
+    const auto wrong_type = [&](const std::string& key, const ConfigJson& value, const char* want) {
+        throw ArtifactError("LoRA adapter " + config_path_.parent_path().string() + " is refused: its " +
+                            "adapter_config.json states " + key + " as " + value.dump() + ", not " + want);
+    };
+    if (config.contains("use_rslora") && !config.at("use_rslora").is_null() && !config.at("use_rslora").is_boolean()) {
+        wrong_type("use_rslora", config.at("use_rslora"), "true or false");
+    }
+    if (config.contains("lora_alpha") && !config.at("lora_alpha").is_number()) {
+        wrong_type("lora_alpha", config.at("lora_alpha"), "a number");
+    }
+    if (config.contains("r") && !config.at("r").is_number_unsigned()) { wrong_type("r", config.at("r"), "a positive integer"); }
+    for (const char* patterns : {"rank_pattern", "alpha_pattern"}) {
+        if (!config.contains(patterns) || !config.at(patterns).is_object()) { continue; }
+        const bool rank = std::string_view(patterns) == "rank_pattern";
+        for (const auto& [key, value] : config.at(patterns).items()) {
+            if (rank ? !value.is_number_unsigned() : !value.is_number()) {
+                wrong_type(std::string(patterns) + "['" + key + "']", value, rank ? "a positive integer" : "a number");
+            }
+        }
+    }
+    rslora_       = config.contains("use_rslora") && config.at("use_rslora").is_boolean() &&
+              config.at("use_rslora").get<bool>();
     base_model_   = config.value("base_model_name_or_path", std::string{});
     peft_version_ = config.value("peft_version", std::string{});
     const double default_alpha = config.contains("lora_alpha") ? config.at("lora_alpha").get<double>() : 8.0;
     const std::uint64_t default_rank = config.contains("r") ? config.at("r").get<std::uint64_t>() : 8;
-    const Json rank_pattern  = config.contains("rank_pattern") && config.at("rank_pattern").is_object()
+    const ConfigJson rank_pattern  = config.contains("rank_pattern") && config.at("rank_pattern").is_object()
                                    ? config.at("rank_pattern")
-                                   : Json::object();
-    const Json alpha_pattern = config.contains("alpha_pattern") && config.at("alpha_pattern").is_object()
+                                   : ConfigJson::object();
+    const ConfigJson alpha_pattern = config.contains("alpha_pattern") && config.at("alpha_pattern").is_object()
                                    ? config.at("alpha_pattern")
-                                   : Json::object();
+                                   : ConfigJson::object();
 
     file_ = std::make_unique<SafetensorsFile>(weights);
     {
@@ -217,8 +250,8 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path) {
         m.in       = a.shape[1];
         m.out      = b.shape[0];
         // PEFT's per-module rank and alpha: the pattern's when one matches the module path, else r and lora_alpha.
-        const Json* rank_value  = pattern_value(rank_pattern, module, config_path_.parent_path().string());
-        const Json* alpha_value = pattern_value(alpha_pattern, module, config_path_.parent_path().string());
+        const ConfigJson* rank_value  = pattern_value(rank_pattern, module, config_path_.parent_path().string());
+        const ConfigJson* alpha_value = pattern_value(alpha_pattern, module, config_path_.parent_path().string());
         const std::uint64_t rank = rank_value != nullptr ? rank_value->get<std::uint64_t>() : default_rank;
         if (rank != m.rank) {
             throw ArtifactError("LoRA adapter " + weights.string() + " is refused: adapter_config.json gives module '" +

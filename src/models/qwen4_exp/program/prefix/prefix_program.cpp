@@ -23,6 +23,7 @@ std::atomic<std::int64_t> forced_tap_position{-1}; // -1: none
 std::atomic<std::uint32_t> restore_delay_us{0};
 std::atomic<bool> restore_fault{false};
 std::atomic<std::uint64_t> drain_count{0};
+std::atomic<std::uint64_t> captures_known{0};
 std::atomic<std::uint64_t> tap_block_write_count{0};
 std::atomic<std::int64_t> binding_hold_until{0}; // steady_clock ticks; 0: none
 std::atomic<std::uint64_t> held_finish_count{0};
@@ -31,7 +32,17 @@ std::mutex wide_mutex;
 std::vector<WideScope> recorded_wide_scopes;
 std::atomic<std::int32_t> noted_staging_slots{0};
 std::atomic<bool> noted_full_tier{false};
+std::atomic<std::uint64_t> phantom_kv_spare{0};
+std::atomic<std::uint64_t> kv_growth_retry_count{0};
 } // namespace
+
+void set_phantom_kv_spare(std::uint64_t bytes) noexcept { phantom_kv_spare.store(bytes); }
+
+std::uint64_t take_phantom_kv_spare() noexcept { return phantom_kv_spare.exchange(0); }
+
+void count_kv_growth_retry() noexcept { kv_growth_retry_count.fetch_add(1, std::memory_order_relaxed); }
+
+std::uint64_t kv_growth_retries() noexcept { return kv_growth_retry_count.load(std::memory_order_relaxed); }
 
 void note_staging(std::int32_t slots, bool full_tier) noexcept {
     noted_full_tier.store(full_tier);
@@ -86,6 +97,10 @@ std::uint64_t tap_block_writes() noexcept { return tap_block_write_count.load(st
 void count_drain() noexcept { drain_count.fetch_add(1, std::memory_order_relaxed); }
 
 std::uint64_t drains() noexcept { return drain_count.load(std::memory_order_relaxed); }
+
+void record_known_captures(std::uint64_t count) noexcept { captures_known.store(count, std::memory_order_relaxed); }
+
+std::uint64_t known_captures() noexcept { return captures_known.load(std::memory_order_relaxed); }
 
 void set_restore_delay(std::uint32_t microseconds) noexcept { restore_delay_us.store(microseconds); }
 
@@ -903,6 +918,7 @@ HybridPrefixCacheStats ProgramImpl::prefix_stats() const noexcept {
     out.blocks_duplicate        = count.blocks_duplicate;
     out.taps_created            = count.taps_created;
     out.taps_skipped            = count.taps_skipped;
+    out.taps_retried            = count.taps_retried;
     out.endpoints_created       = count.endpoints_created;
     out.host_image_writes       = count.host_image_writes;
     out.host_block_writes       = count.host_block_writes;
@@ -1072,6 +1088,7 @@ void ProgramImpl::prefix_retry_tap(Lane& lane, std::uint32_t B, bool forward) {
     lane.prefix.taps.insert(lane.prefix.taps.begin(),
                             pc::PlannedTap{.position = B, .placement = pc::TapPlacement::Flexible, .boundary = false,
                                            .forward = forward});
+    lane.prefix.retried_tap = true; // its capture counts in taps_retried (prefix_after_prefill_call)
 }
 
 void ProgramImpl::prefix_captured(Lane& lane, std::uint64_t id, std::uint32_t F) {
@@ -1168,9 +1185,14 @@ void ProgramImpl::prefix_after_prefill_call(Lane& lane, std::uint32_t index, boo
     const std::uint32_t B = lane.state_tokens;
     bool boundary = false, forward = false;
     if (prefix_take_taps(lane, B, lane.next_call, boundary, forward) &&
-        prefix_tap_far_enough(lane.prefix.deepest, B, forward) &&
-        !prefix_capture(lane, index, boundary ? pc::SnapshotKind::Boundary : pc::SnapshotKind::Tap, false)) {
-        prefix_retry_tap(lane, B, forward);
+        prefix_tap_far_enough(lane.prefix.deepest, B, forward)) {
+        if (!prefix_capture(lane, index, boundary ? pc::SnapshotKind::Boundary : pc::SnapshotKind::Tap, false)) {
+            prefix_retry_tap(lane, B, forward);
+        } else if (lane.prefix.retried_tap) {
+            // A tap the Host tier refused for room, taken at this later boundary (serving.md's taps_retried).
+            lane.prefix.retried_tap = false;
+            ++prefix_->counters().taps_retried;
+        }
     }
 }
 
@@ -1274,6 +1296,7 @@ void ProgramImpl::prefix_release(Lane& lane) noexcept {
     lane.prefix.abandoned = false;
     lane.prefix.path.clear();
     lane.prefix.taps.clear();
+    lane.prefix.retried_tap = false;
     lane.prefix.exclusions.clear();
     lane.prefix.restore.reset();
     lane.prefix.resume.reset();
@@ -1284,6 +1307,7 @@ void ProgramImpl::prefix_release(Lane& lane) noexcept {
     lane.prefix.close_endpoint = false;
     lane.prefix.follow         = PrefixFollow::Unknown;
     lane.prefix.lineage_echo   = false;
+    testing::record_known_captures(prefix_->known_captures());
 }
 
 // After a non-finite failure, once the lane's pins are released (hybrid-prefix-cache-spec §7.8):

@@ -124,6 +124,8 @@ included), ranks to 128 and its refusals (a rank above 128 by its wording). On I
 (K2's, W_o, the gates' down and their FP32 forget and message rows, a partial 16-row group for the sink) at ranks 16, 64
 and 128: a zero `B` keeps `y`'s bits, rows outside a target stay, and a column equals the column computed alone;
 `infernix_inkling2_lora_binding_test` the PEFT module binding and its refusals (host only);
+`infernix_inkling2_dspark_config_test` (host only) that a DSpark drafter of any geometry or norm epsilon but Inkling 2
+Mini's, which its kernels are built for, is refused at load;
 `infernix_lossless_lora_test` also the FP32 output form against its exact oracle; and
 `infernix_inkling2_adapters_real_test` (a real artifact, generated adapter and sidecar) that a zero adapter keeps the
 logits' bits on the default, reproducible and lossless routes.
@@ -338,7 +340,11 @@ INFERNIX_TEST_ARTIFACT=$PWD/out/qwen3_6_27b.ninfer \
 ```
 
 The causal-scoring integration test uses the same artifact variable and checks a full 1,024-column
-score tile, overlapping target suffixes, and repeated-window State/KV isolation:
+score tile, overlapping target suffixes, and repeated-window State/KV isolation; its entry
+`infernix_qwen3_5_score_offloaded_real_test` runs the same checks on `INFERNIX_TEST_OFFLOADED_ARTIFACT`
+(the 122B-A10B, whose scoring keeps the offloaded default chunk of 16,384) on `--reproducible`: the checks that
+the prompt's hidden states do not move with the tokens after it need column-invariant kernels, which the 122B's
+MoE default route does not have (another target token moves its deep layers by up to 0.4 relative L2):
 
 ```bash
 INFERNIX_TEST_ARTIFACT=$PWD/out/qwen3_8_27b_nvfp4.ninfer \
@@ -384,7 +390,11 @@ expert frames a Vision window may be lent (the image request waits or is refused
 `pair-window-dflash2` and `pair-window-mtp` scenarios compare a chat turn whose opener tap is taken inside
 its last pass with the cut one (the testing seam `set_pair_windows`), then sweep device-memory faults over
 paired turns, and `pair-window-restore` pairs a turn while its resume is still restoring from the Host
-(hybrid spec §7.10).
+(hybrid spec §7.10). Its `decision-lanes` scenario holds both general lanes of three with generating requests: an
+ordinary request stays queued beside the free decision lane, and four decisions in turn (more than the Engine's
+three lanes) each take it and answer while the generations still hold theirs, none charging the waiting request's
+FIFO allowance or queueing behind it, and publish no endpoint snapshot (an ordinary request of its shape does: the
+positive control).
 `infernix_qwen4_exp_memory_exhausted_real_test` and `infernix_qwen3_5_memory_exhausted_real_test` (the
 dense `INFERNIX_TEST_ARTIFACT`) make the N-th CUDA call of the Engine's work report no device memory, over a
 sweep of N from binding through prefill into decode (`tests/memory_exhausted_recovery.h`): the request in
@@ -393,16 +403,40 @@ request and a prefix-cached extension of the failed one return their cold tokens
 completes; and eight failures in a row stop the Engine. After each swept failure no cached block stays
 pinned and no Device state slot is left reserved. `INFERNIX_TEST_OOM_SWEEP_STRIDE=S` adds every S-th count
 up to 4181 to the sweep (28: 166 counts, about 5 minutes on the NVFP4 27B and 15 on FP4-Local).
-`infernix_qwen4_exp_wide_plan_real_test` (scenarios: the expert banks, the SSD tier, MTP, DFlash2 with
-`INFERNIX_QWEN4_DFLASH2` naming the drafter, two lanes, causal scoring, `--a8-activations`, the packed BF16
-KV cache, a chat prompt's pair call, `--reproducible`, every other KV storage, a 48K prompt's 32,768-column
-MoE group, and a walk whose chunks a structural tap cuts below the prefill chunk) and
+`infernix_qwen4_exp_wide_plan_real_test` (scenarios: the expert banks, the SSD tier, MTP, two lanes, causal
+scoring, `--a8-activations`, the packed BF16 KV cache, a chat prompt's pair call, `--reproducible`, every other KV
+storage, a 48K prompt's 32,768-column MoE group, and a walk whose chunks a structural tap cuts below the prefill
+chunk), `infernix_qwen4_exp_wide_plan_dflash2_real_test` (DFlash2, with `INFERNIX_QWEN4_DFLASH2` naming the
+drafter; skipped without it) and
 `infernix_qwen4_exp_wide_plan_a4_real_test` (the expert-A4 routes, which only FP4-Local's W4A16 banks take)
 record every prefill call that runs in the wide workspace lent from the expert frames
 (`testing::record_wide_scopes`) and print its arena, the forward's plan for it (`Forward::plan_run` and its
 siblings, which sizes the arena) and its peak; a scope without a plan, given less than it, or peaking past
 it fails. An entry runs its scenarios one after another in one process (the executable takes any list of
 them), each with its own verdict line, and a failed scenario does not stop the rest.
+`infernix_qwen4_exp_prefill_group_real_test` (`INFERNIX_QWEN4_ARTIFACT`, and `INFERNIX_QWEN4_DFLASH2` for its
+DFlash2 pass) submits four token prompts and then three chat prompts (each a pair call with the generation opener's
+tap) behind a 900-token prompt on a four-lane Engine, so they are admitted together and prefill in prefill groups
+(Flash-Next design §19.3.57), and compares each prompt's readout (256 log-probabilities and the top token), its
+12-token greedy reply and its next turn's resume against the same prompts run one at a time on a fresh Engine.
+It is judged by the Program's startup line (`prefill groups: ...`). Where groups are exact (the FP8 import and the
+GGUF imports on the default route, any W4A16 artifact under `--reproducible`), a group must form, the chat group must
+run a pair call on the default route, and readouts and replies must equal the alone runs' bit for bit; where only
+exact groups may form (W4A4 experts as on Dense8 and QAD, the `expert-a4-residual` configurations) no group may form;
+`infernix_qwen4_exp_prefill_group_candidate_real_test` (`INFERNIX_QWEN4_GROUP_CANDIDATE=1`) adds the `prefill-groups`
+fast path as a candidate, so groups form there and their differences are counted. `INFERNIX_QWEN4_REPRODUCIBLE=1`
+runs the reproducible route (FP4-Local: exact groups, judged bit for bit). With `INFERNIX_QWEN4_DFLASH2` the raw and
+chat scenarios run again under DFlash2.
+`infernix_qwen3_5_prefill_group_real_test` (`INFERNIX_TEST_ARTIFACT`) runs two scenarios on Qwen3.5 with the
+`prefill-groups` fast path as a candidate (its groups couple: the MLP runs over the group's columns): four token prompts
+against the same prompts one at a time, and three chat prompts of about 200 tokens (each prompt's last pass a pair
+window) against the same submission on an Engine with prefill groups off, then each chat's next turn. Groups must form;
+readout differences are counted and one more than 1.0 from its reference fails; replies are counted, never judged
+(concurrent requests decode in batched rounds, whose kernels go by the batch); every next turn must resume as many
+prompt tokens as its reference's (the pair window's tap taken inside the group's call). `INFERNIX_PREFILL_GROUPS_CANDIDATE=0`
+(no path) or `INFERNIX_PREFILL_GROUPS_OFF=1` (`--prefill-groups off`): no group may form, and every readout equals its
+reference's bit for bit. `INFERNIX_PREFILL_GROUP_SPEC=dflash2` runs both scenarios with the artifact's DFlash2 drafter.
+Not covered: a grammar-constrained request in a group, and a discarded row of a group's first-token batch.
 
 These tests start their Engines on one `EngineHost` per process (`tests/models/qwen4_exp/engine_host.h`).
 Each start after the first takes the SSD expert tier's page-locked slots, and the expert records the
@@ -478,26 +512,37 @@ the cold request, and a KV pool for two extents serving four requests without pr
 positional speculation is `none`, `mtp`, `dflash` or `dflash2` (the artifact must hold that
 drafter).
 
+`infernix_qwen3_5_speculation_invariance_dspine_real_test` runs the speculation-invariance test's `dspine` and
+`dspine-ngram` drafters on the 27B (`INFERNIX_TEST_ARTIFACT`) with the DSpine drafter artifact
+`INFERNIX_TEST_DSPINE_DRAFTER` names (skipped without it): every prompt's plain tokens, greedy and with presence
+penalty 1.5.
+
 The resume entries (`infernix_qwen3_5_resume_cold_real_test` and
-`infernix_qwen4_exp_resume_cold_real_test`, arguments `mtp dflash2`) decode 256 tokens with the
+`infernix_qwen4_exp_resume_cold_real_test`, arguments `mtp dflash2`; Qwen4Exp's DFlash2 case is its own entry,
+`infernix_qwen4_exp_resume_cold_dflash2_real_test`) decode 256 tokens with the
 drafter, then compare the continuation resumed from the prefix cache with a cold run: on the
 reproducible route the tokens and the teacher-forced log-probabilities of the 16 tokens past the
 decoded text are bit-identical; on the default route, which resumes from the decode-computed
 endpoint, the mean log-probability difference stays within max(0.5, 4 x) (Qwen3.5) or max(0.1, 4 x)
 (Qwen4Exp) that of a resume from a prefill-made state. A stale state measured 3.99; the NVFP4 27B's
 decode-computed states differ from prefill-made ones by up to 0.185 over ten texts, since its prompt path
-takes 4-bit activations and its decode path 16 (the test's comment has the measurements). The Qwen4Exp entry runs DFlash2 only with `INFERNIX_QWEN4_DFLASH2`.
+takes 4-bit activations and its decode path 16 (the test's comment has the measurements). The Qwen4Exp DFlash2 entry
+runs only with `INFERNIX_QWEN4_DFLASH2`, and reports a skip without it: each Flash-Next test with a DFlash2 case
+(resume, startup capture, fork route, wide plan) registers it as an entry of its own, since a skipped case inside an
+entry that ran others read as a pass.
 Run directly, these entries and the startup-capture one need their arguments: with none they fail (exit 2), and
 when every named case is skipped they report a skip (77), never a pass with nothing checked.
 
-`infernix_qwen4_exp_startup_capture_real_test` (arguments `plain mtp dflash2`; Flash-Next design §19.3.37; the
+`infernix_qwen4_exp_startup_capture_real_test` (arguments `plain mtp`, and `dflash2` in
+`infernix_qwen4_exp_startup_capture_dflash2_real_test`; Flash-Next design §19.3.37; the
 first-use Engine turns startup capture off through `testing::set_startup_capture`) runs two prompts, alone and then together, through an
 Engine that captures each CUDA graph at its first use and one that captures the graph set at startup: on the
 reproducible route the ids must be equal; on both routes no graph may be captured after the startup capture. It
 prints each Engine's construction time and free VRAM. It reads `INFERNIX_QWEN4_ARTIFACT`, `INFERNIX_QWEN4_NGRAM`,
 `INFERNIX_QWEN4_DFLASH2` (dflash2 skips without it) and `INFERNIX_QWEN4_KV`.
 
-`infernix_qwen4_exp_fork_route_real_test` (arguments `mtp dflash2`) starts an Engine per drafter with seven drafts and
+`infernix_qwen4_exp_fork_route_real_test` (argument `mtp`; `dflash2` in
+`infernix_qwen4_exp_fork_route_dflash2_real_test`) starts an Engine per drafter with seven drafts and
 two lanes on the default expert layout and runs a code prompt alone and two together: at every width every decode or
 verification expert call of at most eight columns that has the fork route's side stream must take it (its jobs within
 the staging slots), and an eight-column call must have. It prints the counts per width. The rule needs every routed
@@ -537,6 +582,15 @@ the tokenizer files the golden was made from, not an artifact: `py -3.11 -I
 tests/models/qwen3_5/generate_tokenizer_golden.py <artifact> <golden.json> <dir>` writes them from any
 Qwen3.5-family artifact (and regenerates the golden), and `INFERNIX_TEST_TOKENIZER_DIR=<dir>` runs the
 test (skipped without it, and for a tokenizer.json of another size).
+`infernix_qwen3_5_video_golden_real_test` (CPU) sends video messages through the real Frontend (its FFmpeg decode,
+frame sampling, resize and chat template) and compares the whole prompt with the reference processor's ids: lossless
+FFV1 videos of 2, 3 and 9 frames and 8 frames sampled to 4 (`tests/fixtures/qwen3_5/video_golden.json`). The
+reference is Qwen3VLProcessor as transformers up to 5.9 expands the template's video wrapper (the Qwen3.5-family
+checkpoints' versions; 5.10 and later keep the template's outer `<|vision_start|>`/`<|vision_end|>`, which the golden
+stores as `ids_token_only` for the record). `python -I -B tests/models/qwen3_5/generate_video_golden.py <artifact>
+<golden.json> <dir>` regenerates it with transformers 5.10 or later, torchvision and the ffmpeg command line, and
+writes the resource directory; `INFERNIX_TEST_VIDEO_RESOURCES_DIR=<dir>` runs the test (skipped without it, and for
+a tokenizer.json of another size).
 `infernix_inkling2_tokenizer_golden_real_test` does the same for Inkling 2's pipeline (no normalizer, the
 o200k-style split with case classes, `ignore_merges`): `py -3.11 -I tests/models/inkling2/generate_tokenizer_golden.py
 <checkpoint or artifact> <golden.json> <dir>` writes the fixture (`tests/fixtures/inkling2/tokenizer_golden.json`:
@@ -559,7 +613,9 @@ the prologue bit for bit its emulation, the output against FP64 over the represe
 pool again in every `--kv-dtype` form with its codes and side records bit for bit against a host encoder, bf16p equal
 to the bf16 storage of its words and a row with no packed form flagging its lane alone; the rotated vq2 / k4v2 pools
 against a host emulation of their Hadamard rotation and exhaustive pattern search, their rotated queries bit for bit and
-within FP64 of the rotation, attention against FP64 in the rotated domain). `infernix_w4a4_sparse_moe_test` also
+within FP64 of the rotation, attention against FP64 in the rotated domain) and the `inkling2_dspark` cases (the DSpark
+drafter's Ops against FP64 oracles, and a launch over several rounds' blocks giving each block's own launch bit for
+bit: rotate, attention, the Markov head). `infernix_w4a4_sparse_moe_test` also
 requires the one-column launch (`moe_single`) to give the separate kernels' routing and outputs byte for byte, eagerly
 and in graphs interleaving both paths.
 `infernix_inkling2_chat_template_test` (CPU only) renders `tools/chat_templates/inkling2.jinja` (the checkpoint's,
@@ -586,8 +642,12 @@ in groups) and checks a prompt that opens the answer (it ends with `<|message_mo
 reasoning, and its session publishes the first token as content).
 `infernix_inkling2_forward_real_test` (GPU) runs the forward on `INFERNIX_INKLING2_ARTIFACT` against a CPU reference's
 per-visit dump (`INFERNIX_INKLING2_REFERENCE`, a path prefix of `.bin`/`.json`): teacher-forced stages within 2^-5 of
-their row maximum, the greedy continuation's argmax, decode = verify bit for bit; its header says what it reports
-rather than judges and why. `INFERNIX_INKLING2_PACK` loads with the bf16_p12 packing (its bits must not change:
+their row maximum, the greedy continuation's argmax, decode = verify bit for bit; three lanes' prompt units in one
+prompt call (200, 37 and 1 columns, then 56, 30 and 1, after 0, 300 and 2,100 positions) equal to each lane's call alone
+in final hidden rows, last-column logits and state, bit for bit under every pool format and the INT8 and bf16p windows
+(the Engine's prefill groups); its header says what it reports rather than judges and why.
+`INFERNIX_INKLING2_PROMPT_LANES_PROFILE=n` (with `INFERNIX_INKLING2_PROMPT_WIDTH`, `INFERNIX_INKLING2_CONTEXT`) times
+one prompt call of n lanes against each lane's call alone. `INFERNIX_INKLING2_PACK` loads with the bf16_p12 packing (its bits must not change:
 `INFERNIX_INKLING2_LOGITS_GUARD` compares them); `INFERNIX_INKLING2_Q8` loads with `--q8-weights`' conversion (other
 bits, so the reference criteria do not apply: for its timing, its invariance checks and a census of its FP16 group
 scales). `infernix_inkling2_projections_test` (GPU) requires the fused
@@ -598,14 +658,21 @@ column equal to the same column projected alone.
 `infernix_qwen4_exp_forward_real_test --pack-bf16` loads Flash-Next packed as the Engine does.
 `infernix_inkling2_engine_real_test` (GPU, the same variables) runs Inkling 2 through the public Engine against an eager
 one-request Engine prefilling 16 columns a call: the golden prompt's greedy continuation, CUDA graphs, four sampled
-requests at C = 2, 4 and 8, prefill chunks of 7, and a CausalScoring Engine's logits equal to the forward test's
-(`INFERNIX_INKLING2_LOGITS_GUARD`) byte for byte; on a 2,300-token prompt at context 4,096, wide prefill (chunks of 100,
+requests at C = 2, 4 and 8, prefill chunks of 7, three prompts queued behind a 900-token prompt at the default chunk
+(prefill groups: their solo tokens, and at least one prefilled in another lane's prompt call; again under DSpark with
+the parsed reply's reasoning ban among them), and a CausalScoring Engine's logits equal to the forward test's
+prompt route (`INFERNIX_INKLING2_PROMPT_LOGITS_GUARD`, which the forward test's `INFERNIX_INKLING2_PROMPT_LOGITS_OUT`
+writes; without it that one check is skipped and says so) byte for byte; on a 2,300-token prompt at context 4,096, wide prefill (chunks of 100,
 128, 1,000 and 4,096, one beside a decoding request) gives the greedy continuation and the scoring logits of chunks of
 16 byte for byte; under `--q8-weights` (refused with `--reproducible`) an eager one-request Engine is again the
 reference for graphs, C = 4, chunks of 7 and the long prompt in one call; it reports a chat turn, a thinking-budget
 turn and how far `--q8-weights`' tokens agree with the BF16 weights' without judging them. Each `--kv-dtype` format of
 the full pools runs as such a variant too (accepted with `--reproducible`), with DSpark equal to its plain tokens and a
 10,000-token prompt's continuation the same in chunks of 4,096 and 1,000; bf16p must give bf16's tokens throughout.
+`--kv-window-dtype` apart from the pools' format: bf16p windows over bf16 pools and bf16 windows over bf16p pools must
+give bf16's tokens, and bf16p and bf16 windows over int8 and vq2 pools each other's (the golden continuation, the four
+sampled requests at C = 4, a 160-token reply plain and under DSpark, the 10,000-token prompt in chunks of 4,096 and
+1,000); int8 windows over bf16 pools run as a variant.
 A forced MoE stall (the down pass's error word, through a test seam) must fail its request with the stall's error, and
 the next request must equal an undisturbed run (`INFERNIX_INKLING2_STALL_ONLY=1` runs that case alone).
 `infernix_inkling2_constrained_engine_real_test` (GPU, `INFERNIX_INKLING2_ARTIFACT`) runs constrained requests (JSON
@@ -618,11 +685,48 @@ probabilities, mass, observed log-probabilities, captured logits) must match an 
 position within 2e-4, and graphs, C = 4 beside other requests and a DSpark Engine must give the eager tokens and draws
 bit for bit. It reports a free tools turn's raw text and whether a text turn with a tool declared gives the same tokens
 under Basic protection as free.
+`infernix_inkling2_dflash2_real_test` (GPU, `INFERNIX_INKLING2_ARTIFACT` and `INFERNIX_INKLING2_DFLASH2`, the DFlash2
+companion converted with recipe `inkling2_mini_dflash2` or the recommended `inkling2_mini_dflash2_nvfp4_mlp`, whose
+BF16, Q8 and NVFP4 weights the oracle decodes on the host; `INFERNIX_INKLING2_DFLASH2_ENGINE_ONLY` /
+`_ORACLE_ONLY` run one half) runs the DFlash2 drafter against an FP64 oracle of its
+mathematics on the real context features of two of the repository's documents (700 and 2,300 tokens, read from an
+Engine prefill through a test seam): where the oracle's own BF16 roundings leave its argmax and its margin above twice
+their effect, the draft must be its argmax, and the confidence within twice the roundings' effect, with the text head
+and with `--lm-head-draft`. Through the Engine every request (greedy, top-20 and whole-vocabulary sampling, C = 1, 2, 4
+and 8, graphs and eager, with and without `--lm-head-draft`, a prefix-cache resume) must give plain decoding's tokens;
+then acceptance gates: a request beside three others drafts as alone (within 0.05), the commit-written rings serve at
+least 0.75 of a prefill's, and DFlash2 accepts more than DSpark on a code and a maths prompt. It reports the sampled
+acceptance at a fixed 7 drafts. `INFERNIX_INKLING2_DFLASH2_ENGINE_ONLY` and `_ORACLE_ONLY` run one half. With
+`INFERNIX_INKLING2_DRAFTER=dflash2` the prefix-cache, preemption, constrained-engine and adapter real tests draft with
+that companion instead of DSpark.
 `infernix_inkling2_options_test` (CPU only) passes every launch option Inkling 2 refuses through infernix-serve's parser,
 `normalize_inkling2_options` and `serve::refuse_unsupported_options` (each must be refused by its flag), and the
 configurations its callers start with (the server's and the launcher's defaults, tools/ablate's engines,
 infernix_bench's, the real tests' and infernix-perplexity's options), which must start; a scoring start must report
 the generation options it leaves unused.
+`infernix_inkling2_preemption_real_test` (GPU, `INFERNIX_INKLING2_ARTIFACT`) runs requests that together outgrow a KV
+pool of one 4,096-token context (two 1,500-token prompts with 900-token greedy replies, plain, under DSpark and with
+INT8 KV; three sampled requests under DSpark; two with a presence penalty; the cache off, where a resume replays its
+ledger, plain, under DSpark with INT8 KV and under `--a8-activations`; a 2,600-token prompt prefilled in 512-token chunks
+beside a reply; two 12,000-token prompts with 6,000-token replies in a 32,768-token pool, DSpark and INT8 KV): there must
+be preemptions, and each request's tokens must equal its tokens alone in an Engine whose pool holds every lane. It
+reports the snapshot restores, replays, replayed tokens and time paused, and checks that the owner's launcher configuration of
+2026-11-25 (240,000 tokens, four lanes, INT8 KV, vision offloaded, the embedding on the host, DSpark with
+`--lm-head-draft`) plans, starts and serves a request (`INFERNIX_INKLING2_NO_OWNER_CONFIG` skips that). Its first case
+cancels two requests once one is paused and serves a third: the Program must keep no capture result once idle (neither
+the cancelled pause's nor a released lane's last capture landing after its release; `INFERNIX_INKLING2_ONLY_CANCEL_CASE`
+runs that case alone).
+`infernix_inkling2_prefix_cache_real_test` (GPU, `INFERNIX_INKLING2_ARTIFACT`; its cases listed in its header) resumes
+requests from the prefix cache and requires a cold run's bits; case 14, the idle next-turn prefill on the default,
+DSpark and reproducible routes, requires the next turn to resume at the history's end with an uncached run's tokens and
+a request arriving mid-pass to be admitted within about one call (`INFERNIX_INKLING2_PREFIX_NEXT_TURN_ONLY` runs it
+alone, as `INFERNIX_INKLING2_PREFIX_SSD_ONLY` and `INFERNIX_INKLING2_PREFIX_RAM_ONLY` run theirs).
+`infernix_inkling2_withdraw_real_test` (GPU, `INFERNIX_INKLING2_ARTIFACT`) reports a row as non-finite through
+`runtime::testing::set_nonfinite_fault`, as the other families' withdrawal tests do: a failed prompt's entries leave the
+prefix cache (its retry resumes from nothing and equals a cache-off run, which also reports its
+`cache_created_prompt_tokens`); with two lanes, a request prefilling beside the failure is unaffected and keeps its own
+entries (a prompt publishes at its prefill's end, so this case does not reach the withdrawal's pinned remainder); with
+`--prefix-cache-file`, a restarted Engine resumes the clean prompt and not the failed one.
 `infernix_inkling2_lossless_real_test` (GPU, `INFERNIX_INKLING2_ARTIFACT`) checks the `--lossless` route's cache form
 (generation) against its window form (scoring), the exact oracle: a 1,226-token sequence's logits byte for byte over
 calls of mixed widths (one wider than a sliding visit's ring, single-column decode calls, calls across the ring's wrap

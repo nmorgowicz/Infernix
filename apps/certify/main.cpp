@@ -21,7 +21,7 @@
 //                    [--ngram-draft-tokens N|auto] [--draft-tree-nodes auto|LIST] [--draft-model FILE]
 //                    [--prefix-reuse [--warm-tokens N]] [--kv-tokens N]
 //   route options: [--reproducible] [--fast-path NAME]... [--kv-dtype K] [--logits-dtype fp32|bf16]
-//                  [--prefill-chunk N] [--ngram-volume FILE] [--expert-a4-activations]
+//                  [--prefill-chunk N] [--ngram-volume FILE] [--expert-a4-activations] [--a16-activations]
 //
 // llama.cpp's KL-divergence measurement (llama_kld.h): the same exact reference as llama-perplexity's
 // `_logits_` base file, which llama-perplexity --kl-divergence scores llama.cpp against, and arms that score
@@ -30,9 +30,14 @@
 //                    --tokens-from BASE) [--design --kv-dtype K] [--logits-dtype fp32|bf16]
 //   infernix-certify prefill   <artifact> --llama-base FILE --out PREFIX [route options | --lossless [--noise-seed N]]
 //   infernix-certify decode    <artifact> --llama-base FILE --out PREFIX [route options] [--concurrency N] [--spec ...]
-//                    [--no-cuda-graph] [--observed-only] [--round-logits bf16]
+//                    [--no-cuda-graph] [--observed-only] [--round-logits bf16 [--softcap C]]
 //   infernix-certify llama-compare --llama-base FILE --logits OTHER --out PREFIX
 //   infernix-certify llama-rows --llama-base FILE --rows ROWS|- --out PREFIX [--label TEXT] [--chunks N]
+//                    [--round-logits bf16 [--softcap C]] [--stride S]
+//   --softcap C: the BF16 rounding at a softcapped model's own point, the head's sums before the cap
+//   (llama::round_to_bf16_under_softcap; Inkling 2's cap is 30). --stride S: the rows hold every S-th scored
+//   position of a chunk (n_ctx/2, n_ctx/2 + S, ...) and only those are scored (an engine that can give a row only
+//   one request at a time, e.g. a first token after a cold prefill).
 //   [--threads N]: the CPU threads of the per-row arithmetic (default half the hardware threads).
 //   --text is tokenized whole and cut into --context-token chunks (default 512; the first --chunks N, default
 //   every whole chunk), as llama-perplexity cuts its -f file; an arm's --chunks N scores the base's first N; --tokens-from takes another base file's
@@ -68,6 +73,7 @@
 #include <iterator>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -92,6 +98,14 @@ namespace llama      = infernix::certify::llama;
 constexpr std::uint32_t kTop = 256;
 static_assert(kTop <= infernix::kMaximumScoreTopTokens && kTop <= infernix::kMaximumObservedTokens);
 
+// Top-1 agreement in every arm: the evaluated distribution's most probable token is the reference's, or the
+// reference's ties it at the top. Selection breaks an exact tie by token id, which says nothing about the two
+// distributions (BF16 logits make ties common); the decode arm sees only log-probabilities and so compares them.
+bool top1_agrees(infernix::TokenId evaluated_top, infernix::TokenId reference_top, float evaluated_logprob_of_reference_top,
+                 float evaluated_top_logprob) noexcept {
+    return evaluated_top == reference_top || evaluated_logprob_of_reference_top >= evaluated_top_logprob;
+}
+
 struct Options {
     std::string command;
     std::string artifact;
@@ -102,7 +116,7 @@ struct Options {
     bool lossless              = false; // prefill: score on the exact route (lossless, --design, --noise-seed)
     bool design                = false;
     std::uint64_t noise_seed   = 0;
-    std::uint32_t noise_units  = 0xFFU; // the operation groups the noise applies to (ops::LosslessNoiseUnit)
+    std::uint32_t noise_units  = 0x1FFU; // the operation groups the noise applies to (ops::LosslessNoiseUnit): all
     float noise_scale          = 1.0F;  // its strength
     std::string kv             = "bf16";
     std::string logits         = "fp32"; // --logits-dtype, every route and reference
@@ -117,6 +131,7 @@ struct Options {
     std::uint32_t kv_tokens    = 0;
     std::string ngram_volume;
     bool expert_a4_activations = false;
+    bool a16_activations       = false; // --a16-activations (EngineOptions::expert_a16_activations)
     std::vector<std::uint32_t> windows;
     std::uint32_t capture_tokens = 512;
     std::uint32_t capture_every  = 16;
@@ -134,6 +149,10 @@ struct Options {
     // --round-logits bf16 (prefill, decode and llama-rows): every evaluated logit rounded to nearest-even BF16 before
     // it is scored, so engines whose logits are FP32 and BF16 are compared at one precision.
     bool round_logits = false;
+    // --softcap C with --round-logits bf16: the rounding at a softcapped model's point (0: after every operation).
+    double softcap = 0.0;
+    // llama-rows --stride S: the rows hold every S-th scored position of a chunk.
+    std::uint32_t stride = 1;
     // The llama-kld decode arm: observe 255 tokens and a bucket instead of capturing whole rows, and run
     // without CUDA graphs (the Qwen3.5 family's row capture needs eager rounds).
     bool observed_only = false;
@@ -153,13 +172,13 @@ Integer parse_integer(std::string_view text, const char* label) {
 }
 
 // A comma-separated list of the noise twin's operation groups (ops::LosslessNoiseUnit): elementwise, attention,
-// flash, deltarule, moe, rope, linear, gguf; "all".
+// flash, deltarule, moe, rope, linear, gguf, inkling2; "all".
 std::uint32_t parse_noise_units(std::string_view list) {
     std::uint32_t mask = 0;
     while (!list.empty()) {
         const std::size_t comma = list.find(',');
         const std::string_view name = list.substr(0, comma);
-        if (name == "all") { mask |= 0xFFU; }
+        if (name == "all") { mask |= 0x1FFU; }
         else if (name == "elementwise") { mask |= 1U << 0; }
         else if (name == "attention") { mask |= 1U << 1; }
         else if (name == "flash") { mask |= 1U << 2; }
@@ -168,6 +187,7 @@ std::uint32_t parse_noise_units(std::string_view list) {
         else if (name == "rope") { mask |= 1U << 5; }
         else if (name == "linear") { mask |= 1U << 6; }
         else if (name == "gguf") { mask |= 1U << 7; }
+        else if (name == "inkling2") { mask |= 1U << 8; }
         else { throw std::invalid_argument("--noise-units: unknown group " + std::string(name)); }
         list = comma == std::string_view::npos ? std::string_view{} : list.substr(comma + 1);
     }
@@ -255,6 +275,8 @@ Options parse(int argc, char** argv) {
             out.ngram_volume = value();
         } else if (option == "--expert-a4-activations") {
             out.expert_a4_activations = true;
+        } else if (option == "--a16-activations") {
+            out.a16_activations = true;
         } else if (option == "--windows") {
             out.windows = parse_list(value());
         } else if (option == "--tokens") {
@@ -288,6 +310,12 @@ Options parse(int argc, char** argv) {
             const std::string_view to = value();
             if (to != "bf16" && to != "none") { throw std::invalid_argument("--round-logits takes bf16 or none"); }
             out.round_logits = to == "bf16";
+        } else if (option == "--softcap") {
+            out.softcap = std::stod(std::string(value()));
+            if (!(out.softcap > 0.0) || !std::isfinite(out.softcap)) { throw std::invalid_argument("--softcap takes a positive cap"); }
+        } else if (option == "--stride") {
+            out.stride = parse_integer<std::uint32_t>(value(), "stride");
+            if (out.stride == 0) { throw std::invalid_argument("--stride must be positive"); }
         } else if (option == "--threads") {
             out.threads = std::max(1U, parse_integer<std::uint32_t>(value(), "threads"));
         } else {
@@ -295,6 +323,8 @@ Options parse(int argc, char** argv) {
         }
     }
     if (out.concurrency == 0 || out.concurrency > 8) { throw std::invalid_argument("--concurrency must be 1..8"); }
+    if (out.softcap > 0.0 && !out.round_logits) { throw std::invalid_argument("--softcap needs --round-logits bf16"); }
+    if (out.stride != 1 && out.command != "llama-rows") { throw std::invalid_argument("--stride is llama-rows' option"); }
     return out;
 }
 
@@ -364,6 +394,26 @@ json provenance(const Options& options, const certify::Corpus* corpus) {
     return out;
 }
 
+// An evaluated row at the comparison's logits precision (--round-logits, --softcap), and the record of it.
+void round_row(const Options& options, std::span<float> row) noexcept {
+    if (!options.round_logits) { return; }
+    if (options.softcap > 0.0) {
+        llama::round_to_bf16_under_softcap(row, options.softcap);
+    } else {
+        llama::round_to_bf16(row);
+    }
+}
+
+std::string rounding_label(const Options& options) {
+    if (!options.round_logits) { return "none"; }
+    if (options.softcap > 0.0) {
+        std::ostringstream text;
+        text << "bf16 under softcap " << options.softcap;
+        return text.str();
+    }
+    return "bf16";
+}
+
 // A route's options shared by the arms.
 void apply_route(const Options& options, infernix::EngineOptions& engine_options) {
     engine_options.artifact_path         = options.artifact;
@@ -372,6 +422,7 @@ void apply_route(const Options& options, infernix::EngineOptions& engine_options
     engine_options.fast_paths            = !options.reproducible;
     engine_options.fast_path_candidates  = options.candidates;
     engine_options.expert_a4_activations = options.expert_a4_activations;
+    engine_options.expert_a16_activations = options.a16_activations;
     if (options.prefill_chunk) { engine_options.prefill_chunk = *options.prefill_chunk; }
     if (!options.ngram_volume.empty()) { engine_options.ngram_volume_path = options.ngram_volume; }
 }
@@ -517,7 +568,9 @@ int run_reference(const Options& options) {
                                   perplexity::position_divergence(
                                       std::span<const float>(base.top_logprobs.data() + r * kTop, kTop),
                                       std::span<const float>(scored.candidate_logprobs.data() + r * kTop, kTop),
-                                      scored.top_ids[r * kTop] == base.top_ids[r * kTop], base.target_logprobs[r],
+                                      top1_agrees(scored.top_ids[r * kTop], base.top_ids[r * kTop],
+                                                  scored.candidate_logprobs[r * kTop], scored.top_logprobs[r * kTop]),
+                                      base.target_logprobs[r],
                                       scored.logprobs[r]));
             }
             writer.write(perplexity::ReferenceWindow{.stream_index    = window.index,
@@ -697,7 +750,9 @@ int run_prefill(const Options& options) {
             const std::span<const float> reference_top(ref.top_logprobs.data() + r * kTop, kTop);
             const std::span<const float> evaluated(scored.candidate_logprobs.data() + r * kTop, kTop);
             rows.add(windows[w].index, -1, r + 1,
-                     perplexity::position_divergence(reference_top, evaluated, scored.top_ids[r] == ref.top_ids[r * kTop],
+                     perplexity::position_divergence(reference_top, evaluated,
+                                                     top1_agrees(scored.top_ids[r], ref.top_ids[r * kTop], evaluated[0],
+                                                                 scored.top_logprobs[r]),
                                                      ref.target_logprobs[r], scored.logprobs[r]));
         }
         std::cerr << "prefill window " << w + 1 << "/" << windows.size() << '\n';
@@ -854,6 +909,7 @@ int run_decode(const Options& options) {
             const std::size_t row                 = segment.start + k - 1;
             underflows += draw.mass < 1.0e-37F ? 1U : 0U;
             const std::span<const float> reference_top(ref.top_logprobs.data() + row * kTop, kTop);
+            // top1_agrees without ids: the step reports log-probabilities only (the observed list is the reference's).
             const bool top1 = !draw.observed_logprobs.empty() && draw.observed_logprobs[0] >= draw.top_logprob;
             rows.add(windows[segment.window].index, segment.index, segment.start + k,
                      perplexity::position_divergence(reference_top, draw.observed_logprobs, top1, ref.target_logprobs[row],
@@ -1069,7 +1125,7 @@ int run_llama_prefill(const Options& options) {
         std::vector<llama::Position> scored_rows(positions.size());
         parallel_for(positions.size(), options.threads, [&](std::size_t k) {
             const std::span<float> row(scored.logits.data() + k * vocab, vocab);
-            if (options.round_logits) { llama::round_to_bf16(row); }
+            round_row(options, row);
             scored_rows[k] = llama::compare_logits(row,
                                                    std::span<const std::uint16_t>(base_rows.data() + k * words, words),
                                                    chunk[positions[k] + 1]);
@@ -1085,7 +1141,7 @@ int run_llama_prefill(const Options& options) {
     meta["arm"]           = "llama_prefill";
     meta["chunks_scored"] = chunks;
     meta["kld_definition"] = "full";
-    meta["round_logits"]   = options.round_logits ? "bf16" : "none";
+    meta["round_logits"]   = rounding_label(options);
     meta["fast_path_candidates"] = json::array();
     for (const infernix::FastPath path : options.candidates) { meta["fast_path_candidates"].push_back(infernix::fast_path_name(path)); }
     meta["route"]         = options.lossless ? (options.noise_seed != 0 ? "noise_twin" : (options.design ? "design" : "lossless"))
@@ -1215,7 +1271,7 @@ int run_llama_decode(const Options& options) {
                                 throw std::runtime_error("a decode step captured " + std::to_string(row.size()) +
                                                          " logits; the base has " + std::to_string(header.vocab));
                             }
-                            if (options.round_logits) { llama::round_to_bf16(row); }
+                            round_row(options, row);
                             out.positions[k] = llama::compare_logits(
                                 row, std::span<const std::uint16_t>(base_rows.data() + k * words, words), chunk[half + 1 + k]);
                         });
@@ -1265,7 +1321,7 @@ int run_llama_decode(const Options& options) {
     meta["arm"]              = "llama_decode";
     meta["chunks_scored"]    = results.size();
     meta["kld_definition"]   = options.observed_only ? "observed_bucket" : "full";
-    meta["round_logits"]     = options.round_logits ? "bf16" : "none";
+    meta["round_logits"]     = rounding_label(options);
     meta["cuda_graphs"]      = !options.no_cuda_graph;
     meta["route"]            = options.reproducible ? "reproducible" : "default";
     meta["fast_path_candidates"] = json::array();
@@ -1365,10 +1421,17 @@ int run_llama_rows(const Options& options) {
         if (!file) { throw std::runtime_error("cannot read " + options.rows_file.string()); }
         in = &file;
     }
-    const auto started                         = std::chrono::steady_clock::now();
-    const std::vector<std::uint32_t> positions = llama_positions(header);
-    const auto vocab                           = static_cast<std::size_t>(header.vocab);
-    const std::size_t words                    = header.row_words();
+    const auto started                       = std::chrono::steady_clock::now();
+    const std::vector<std::uint32_t> all_rows = llama_positions(header);
+    // --stride S: the k-th row the stream holds is the chunk's scored row k * S (its base row k * S).
+    std::vector<std::size_t> base_index;
+    std::vector<std::uint32_t> positions;
+    for (std::size_t k = 0; k < all_rows.size(); k += options.stride) {
+        base_index.push_back(k);
+        positions.push_back(all_rows[k]);
+    }
+    const auto vocab        = static_cast<std::size_t>(header.vocab);
+    const std::size_t words = header.row_words();
     llama::Summary summary;
     llama::PositionWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"));
     std::vector<float> logits(positions.size() * vocab);
@@ -1383,9 +1446,10 @@ int run_llama_rows(const Options& options) {
             if (!std::all_of(row.begin(), row.end(), [](float value) { return std::isfinite(value) || value == -INFINITY; })) {
                 throw std::runtime_error("chunk " + std::to_string(c) + " row " + std::to_string(k) + " holds a NaN or +inf logit");
             }
-            if (options.round_logits) { llama::round_to_bf16(row); }
-            scored[k] = llama::compare_logits(row, std::span<const std::uint16_t>(base_rows.data() + k * words, words),
-                                              chunk[positions[k] + 1]);
+            round_row(options, row);
+            scored[k] = llama::compare_logits(
+                row, std::span<const std::uint16_t>(base_rows.data() + base_index[k] * words, words),
+                chunk[positions[k] + 1]);
         });
         for (std::size_t k = 0; k < positions.size(); ++k) {
             summary.add(scored[k]);
@@ -1397,10 +1461,11 @@ int run_llama_rows(const Options& options) {
     json meta             = provenance(options, nullptr);
     meta["arm"]           = "llama_rows";
     meta["kld_definition"] = "full";
-    meta["round_logits"]   = options.round_logits ? "bf16" : "none";
+    meta["round_logits"]   = rounding_label(options);
     meta["label"]         = options.label;
     meta["rows"]          = options.rows_file == "-" ? "-" : std::filesystem::absolute(options.rows_file).string();
     meta["chunks_scored"] = chunks;
+    meta["stride"]        = options.stride;
     llama_base_json(meta, options, header);
     meta["seconds"] = seconds_since(started);
     finish_llama_arm(options, std::move(meta), summary, rows);

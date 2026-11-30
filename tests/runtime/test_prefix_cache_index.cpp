@@ -1167,13 +1167,28 @@ void test_passed_endpoints() {
     index.supersede(tap, std::span<const TokenId>(main.data() + 64 * 2, 30));
     require(index.snapshot(tap).superseded && !index.snapshot(dead).superseded,
             "a continuation still on the endpoint's path must not supersede it");
-    index.note_hit(tap);
 
     // The next request shares 150 tokens and goes on differently.
     std::vector<TokenId> next(main.begin(), main.begin() + 150);
     const auto next_suffix = make_tokens(64 * 5 - 150, 72);
     next.insert(next.end(), next_suffix.begin(), next_suffix.end());
+    // Superseding the tap again while it is superseded does nothing: the endpoint that continuation passes stays
+    // retained, as no undo would ever retain it again (it would carry no passed_by).
+    require(!index.supersede(tap, std::span<const TokenId>(next.data() + 64 * 2, next.size() - 64 * 2)),
+            "a superseded tap was superseded again");
+    require(!index.snapshot(dead).superseded,
+            "a supersession that did not happen superseded the endpoint its continuation passed");
+    index.note_hit(tap);
+
     const auto next_path = insert_sequence(index, backend, next);
+    // A supersession for room that is undone (the capture refused or abandoned) is undone whole: the endpoint it
+    // passed is retained again with the tap (hybrid-prefix-cache-spec §9.3).
+    require(index.supersede(tap, std::span<const TokenId>(next.data() + 64 * 2, next.size() - 64 * 2)),
+            "the tap is superseded");
+    require(index.snapshot(dead).superseded, "the passed endpoint is superseded with it");
+    index.unsupersede(tap);
+    require(!index.snapshot(tap).superseded && !index.snapshot(dead).superseded,
+            "an undone supersession retains the endpoint it passed again");
     index.supersede(tap, std::span<const TokenId>(next.data() + 64 * 2, next.size() - 64 * 2));
     require(index.snapshot(dead).superseded && index.snapshot(tap).superseded,
             "the passed endpoint and the resumed tap must both be superseded");
@@ -2325,6 +2340,22 @@ void test_ssd_held_clean_blocks_are_no_room() {
     index.check_invariants();
 }
 
+// A written block whose last snapshot goes is dead and still clean (its Host and SSD copies stay): it is one slab
+// of lossless room, not two (SsdTier paces write-back on this count).
+void test_ssd_dead_clean_block_counted_once() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(ssd_config(16, 64), backend);
+    const SnapshotRef end = host_endpoint(index, backend, make_tokens(128, 330)); // 2 blocks + 4 image slabs
+    write_back(index);
+    require(index.host_lossless_slabs() == 16, "every used Host slab is clean after the write-back");
+    Withdrawal withdrawal{{}, {end}};
+    require(index.withdraw(withdrawal) == 1 && !index.valid(end), "the snapshot goes");
+    index.check_invariants();
+    require(index.stats().host_free_slabs == 14, "its image slabs are free; its two blocks keep their Host copies");
+    require(index.host_lossless_slabs() == 16,
+            "the two dead clean blocks count once: 14 free + 2, not 18");
+}
+
 void test_ssd_promotion_abort() {
     RecordingBackend backend;
     PrefixCacheIndex index(ssd_config(12, 32), backend);
@@ -3391,6 +3422,7 @@ int main() {
         test_ssd_partial_image();
         test_ssd_eviction_order();
         test_ssd_held_clean_blocks_are_no_room();
+        test_ssd_dead_clean_block_counted_once();
         test_ssd_promotion_abort();
         test_ssd_device_slots();
         test_ssd_random_stress();

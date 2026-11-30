@@ -261,6 +261,46 @@ ExpertResidency::Resize ExpertResidency::resize(std::uint32_t frames, cudaStream
     return out;
 }
 
+ExpertResidency::Shrink ExpertResidency::shrink_bytes(std::uint64_t bytes, cudaStream_t compute, VramBudgetSource& vram) {
+    Shrink out;
+    out.frames = frames();
+    for (const auto& pool : pools_) {
+        if (pool.controller->loaned_frames() != 0) {
+            out.lent = true; // a lease holds frames: the next boundary after its return resizes
+            return out;
+        }
+    }
+    if (bytes == 0 || !elastic()) { return out; } // without VMM a pool keeps its one allocation
+    finish_demotions(compute, true); // held frames return before frames go
+    sync_copies();
+    publish_landed();
+    release_reservations();
+    load_commands_.clear();
+    const std::uint64_t before = pool_bytes();
+    std::uint32_t target       = frames();
+    Resize unused;
+    // Each pass gives the shortfall's frames at the average frame; the pools unmap whole chunks, so a pass can free
+    // nothing yet. Every pass lowers the target, so the loop ends at the shortfall covered or no frames left.
+    while (target != 0) {
+        const std::uint64_t now = pool_bytes();
+        const std::uint64_t freed = before > now ? before - now : 0;
+        if (freed >= bytes) { break; }
+        const std::uint64_t step = std::max<std::uint64_t>(1, (bytes - freed + frame_bytes_ - 1) / frame_bytes_);
+        target = step >= target ? 0U : target - static_cast<std::uint32_t>(step);
+        const auto targets = split_frames(target);
+        for (std::size_t p = 0; p < pools_.size(); ++p) {
+            if (targets[p] < pools_[p].frames) { resize_pool(pools_[p], targets[p], compute, vram, std::nullopt, unused); }
+        }
+    }
+    if (table_dirty_) { upload_table(compute); }
+    issue_loads(compute);
+    sync_queue_pins(); // a shrink may drop queued experts
+    const std::uint64_t after = pool_bytes();
+    out.freed  = before > after ? before - after : 0;
+    out.frames = frames();
+    return out;
+}
+
 void ExpertResidency::resize_pool(Pool& pool, std::uint32_t frames, cudaStream_t compute, VramBudgetSource& vram,
                                   const std::optional<GrowthLimit>& limit, Resize& out) {
     auto& commands = pool.commands;
@@ -749,21 +789,33 @@ void ExpertResidency::enqueue_route_download(cudaStream_t compute, std::int32_t 
 }
 
 void ExpertResidency::after_round(cudaStream_t compute, std::int32_t columns, std::size_t per_layer_budget,
-                                  std::span<const std::uint8_t> live, std::span<const std::int32_t> lanes,
-                                  std::int32_t head_columns, std::size_t head_budget) {
-    const nvtx::ScopedRange range(nvtx::Name::ResidencyAfterRound, nvtx::Category::Moe);
-    if (head_columns < 0 ||
-        (head_columns > 0 && (head_columns >= columns || !live.empty() || landing_per_layer_ > 0))) {
+                                  std::span<const std::uint8_t> live, std::span<const std::int32_t> lanes) {
+    const RoundPart part{.columns = columns, .budget = per_layer_budget};
+    finish_round(compute, {&part, 1}, live, lanes);
+}
+
+void ExpertResidency::after_parts(cudaStream_t compute, std::span<const RoundPart> parts) {
+    if (parts.size() < 2 || landing_per_layer_ > 0 ||
+        std::any_of(parts.begin(), parts.end(), [](const RoundPart& p) { return p.columns <= 0; })) {
         throw std::invalid_argument(
-            "expert residency: a pair round's head lies inside its columns, without live flags or landing frames");
+            "expert residency: a round of several calls has two or more parts of columns, without landing frames");
     }
+    finish_round(compute, parts, {}, {});
+}
+
+void ExpertResidency::finish_round(cudaStream_t compute, std::span<const RoundPart> parts,
+                                   std::span<const std::uint8_t> live, std::span<const std::int32_t> lanes) {
+    const nvtx::ScopedRange range(nvtx::Name::ResidencyAfterRound, nvtx::Category::Moe);
     auto* table = static_cast<std::int32_t*>(table_host_.data());
     for (auto& pool : pools_) { pool.commands.clear(); }
     if (tier_ != nullptr) { tier_->end_round(); }
-    // A pair round's head is a round of its own before the rest, as after the head's own call; the boundary's
-    // evictions and loads below follow both.
-    if (head_columns > 0) { route_round(0, head_columns, head_budget, {}, lanes); }
-    route_round(head_columns, columns - head_columns, per_layer_budget, live, lanes);
+    // Each part is a round of its own, as after its own call; the boundary's evictions and loads below follow all.
+    std::int32_t first = 0;
+    for (const RoundPart& part : parts) {
+        route_round(first, part.columns, part.budget, live,
+                    parts.size() > 1 ? std::span<const std::int32_t>(&part.lane, 1) : lanes);
+        first += part.columns;
+    }
     reserved_.clear();
     landing_per_layer_ = 0;
     if (frozen_ || frames() == 0) { return; }

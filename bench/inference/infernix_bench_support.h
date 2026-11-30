@@ -15,7 +15,7 @@
 
 namespace infernix::bench {
 
-inline constexpr int kSchemaVersion                   = 28;
+inline constexpr int kSchemaVersion                   = 29;
 inline constexpr std::string_view kArtifactType       = "infernix_bench_report";
 inline constexpr std::string_view kDefaultCorpusPath  = "bench/fixtures/bench_corpus.ids";
 inline constexpr int kDecodeSeedTokens                = 1;
@@ -95,6 +95,8 @@ struct BenchOptions {
     std::string constraint_file;
     std::optional<OutputConstraint> constraint;
     std::uint32_t concurrency = 1;
+    // --prefill-groups on|off (EngineOptions::prefill_groups).
+    bool prefill_groups = true;
     // --rows: with --concurrency N, each row's prompt starts its own share of the corpus (distinct, the default),
     // so a MoE model's rows route as concurrent requests do; `same` gives every row the first row's prompt
     // (every row then routes to the same experts). --prompt-ids takes `same` only.
@@ -115,6 +117,7 @@ struct BenchOptions {
     std::vector<FastPath> fast_path_exclusions; // --no-fast-path
     std::uint32_t prefill_chunk       = kDefaultPrefillChunk;
     KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
+    std::optional<KvCacheStorage> kv_window_cache; // --kv-window-dtype (empty: auto)
     LogitsDtype logits_dtype    = LogitsDtype::FP32;
     SpeculativeOptions speculative;
     int device            = 0;
@@ -144,6 +147,8 @@ struct TestResult {
     // The measured repetitions' Engine execution units (RuntimeStats::execution over them: counts
     // and totals as differences, maxima restarted after the warm-ups).
     RuntimeExecutionLatency execution;
+    // The measured repetitions' prefill units that ran in another lane's prompt call (prefill groups).
+    std::uint64_t prefill_shared_units = 0;
 };
 
 // RuntimeStats::execution from `before` to `after`, the maxima `after`'s.
@@ -216,6 +221,7 @@ struct BenchEnvironment {
     bool expert_csf = false;
     std::optional<std::uint64_t> expert_pin_bytes;
     KvCacheStorage kv_cache           = KvCacheStorage::BFloat16;
+    std::optional<KvCacheStorage> kv_window_cache; // --kv-window-dtype (empty: auto)
     LogitsDtype logits_dtype          = LogitsDtype::FP32;
     SpeculativeOptions speculative;
     bool use_cuda_graph                            = true;

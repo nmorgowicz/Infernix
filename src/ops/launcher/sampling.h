@@ -11,11 +11,13 @@
 
 namespace infernix::ops::detail {
 
-// top_k_capacity is kSamplerFastCandidates or kSamplerWideCandidates (validated by the wrapper).
+// top_k_capacity is kSamplerFastCandidates or kSamplerWideCandidates (validated by the wrapper). full_vocabulary_rows
+// declares that a row may set SamplingConfig::full_vocabulary (Inkling 2's top_k 0 route); the default takes the
+// kernels without it.
 void sample_batch_launch(const Tensor& logits, Tensor& out, std::int32_t token_domain,
                          const SamplingConfig* configs, const Tensor& logical_positions,
                          std::int32_t purpose, DeviceSpan workspace, cudaStream_t stream,
-                         std::int32_t top_k_capacity);
+                         std::int32_t top_k_capacity, bool full_vocabulary_rows);
 
 void increment_token_counts_launch(const Tensor& token_ids, Tensor& token_counts,
                                    cudaStream_t stream);

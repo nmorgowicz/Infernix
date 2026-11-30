@@ -120,6 +120,53 @@ public:
         return membership;
     }
 
+    // Decisions (Request::is_decision) enter the fresh queue ahead of the waiting requests that are not
+    // decisions, in arrival order among themselves; the others append. A place in the queue is a priority
+    // to be scanned, not a bypass: placing a request charges nobody. The FIFO allowance follows arrival
+    // (ids follow it): an admission charges each waiting request that arrived before it (admitted), and a
+    // request may not be admitted past one whose allowance is spent (passes_spent). Only the Engine's worker
+    // admits, so only it changes an allowance, and a submission cannot spend one under an admission in
+    // flight. Every waiting request is admitted after at most `concurrency` requests that arrived after it
+    // took a lane it could have used (resource-scheduling §5.1 and §5.4), however many decisions arrive.
+    static void enqueue(std::deque<RequestPtr>& fresh, RequestPtr request, std::uint32_t /*concurrency*/) {
+        if (!request->is_decision()) {
+            fresh.push_back(std::move(request));
+            return;
+        }
+        std::size_t at = fresh.size();
+        while (at > 0 && !fresh[at - 1]->is_decision()) { --at; }
+        fresh.insert(fresh.begin() + static_cast<std::ptrdiff_t>(at), std::move(request));
+    }
+
+    // Whether admitting `request` would pass a waiting request whose allowance is spent: one that arrived
+    // before it and that `concurrency` admissions already passed. Such a request may not take a lane a
+    // waiting request could use; the Engine lets a decision take a decision lane then only while no general
+    // lane is free, uncharged (admitted, `charges` false).
+    [[nodiscard]] static bool passes_spent(const std::deque<RequestPtr>& fresh, const Request& request,
+                                           std::uint32_t concurrency) noexcept {
+        return std::any_of(fresh.begin(), fresh.end(), [&](const auto& waiting) {
+            return waiting->id < request.id && waiting->admission_bypasses >= concurrency;
+        });
+    }
+
+    // The lane a request may bind. The last `decision_lanes` lanes take only decisions; a decision
+    // tries them first, then the general lanes. `is_free(lane)` reports an unoccupied lane.
+    template <class IsFree>
+    [[nodiscard]] static std::optional<std::uint32_t>
+    free_lane(std::uint32_t concurrency, std::uint32_t decision_lanes, bool decision,
+              const IsFree& is_free) {
+        const std::uint32_t general = concurrency - std::min(decision_lanes, concurrency);
+        if (decision) {
+            for (std::uint32_t lane = general; lane < concurrency; ++lane) {
+                if (is_free(lane)) { return lane; }
+            }
+        }
+        for (std::uint32_t lane = 0; lane < general; ++lane) {
+            if (is_free(lane)) { return lane; }
+        }
+        return std::nullopt;
+    }
+
     // The lane whose prefill or Replay unit runs next: the least remaining prompt first, aged
     // (engine-architecture §"Prefill order"). A lane's key is the prompt tokens it still prefills (a
     // Replay counts none: it resumes a request that already had its turn) minus half the tokens other
@@ -128,10 +175,27 @@ public:
     // together reach their first tokens one after another instead of all together, and a short prompt
     // beside a long one goes first; a waiting lane outranks any newcomer once others have prefilled twice
     // its remaining prompt, which bounds its wait. Ties go to the rotation order after the last lane
-    // served. Each unit keeps the request's own chunk grid: only the order of units changes.
+    // served. Each unit keeps the request's own chunk grid: only the order of units changes. A
+    // prefilling or replaying decision (the oldest one) goes ahead of that order, so a decision waits
+    // at most one prefill unit of another request, unless a lane that is not a decision has waited past
+    // its bound (its key below 0: other lanes, decisions included, prefilled more than twice its remaining
+    // prompt while it waited, or a Replay waited at all): the aged order then serves it first, so the
+    // bound holds however many decisions arrive.
     template <class Slots>
     [[nodiscard]] std::optional<std::uint32_t>
     next_prefill(const Slots& slots, std::uint32_t concurrency) const noexcept {
+        std::optional<std::uint32_t> decision;
+        bool overdue = false;
+        for (std::uint32_t lane = 0; lane < concurrency; ++lane) {
+            const auto& request = slots[lane];
+            if (!request || !(request->is_prefilling() || request->is_replaying())) { continue; }
+            if (!request->is_decision()) {
+                overdue = overdue || prefill_key(*request, lane) < 0;
+            } else if (!decision || request->id < slots[*decision]->id) {
+                decision = lane;
+            }
+        }
+        if (decision && !overdue) { return decision; }
         std::optional<std::uint32_t> best;
         std::int64_t best_key = 0;
         for (std::uint32_t offset = 0; offset < concurrency; ++offset) {
@@ -178,11 +242,12 @@ public:
     }
 
     // After lane `lane`'s unit prefilled or replayed `tokens`: every other lane still prefilling or
-    // replaying waited that long.
+    // replaying waited that long. A decision's unit is taken out of order, so it leaves the rotation
+    // where it was.
     template <class Slots>
     void prefill_executed(std::uint32_t lane, std::uint32_t concurrency, const Slots& slots,
-                          std::uint32_t tokens) noexcept {
-        prefill_cursor_ = (lane + 1U) % concurrency;
+                          std::uint32_t tokens, bool decision = false) noexcept {
+        if (!decision) { prefill_cursor_ = (lane + 1U) % concurrency; }
         for (std::uint32_t other = 0; other < concurrency; ++other) {
             const auto& request = slots[other];
             if (other == lane || !request || !(request->is_prefilling() || request->is_replaying())) {
@@ -219,34 +284,51 @@ public:
             return candidates;
         }
         admission_scan_head_ = fresh.front()->id;
-        std::size_t limit    = fresh.size();
-        for (std::size_t i = 0; i < fresh.size(); ++i) {
-            if (fresh[i]->admission_bypasses >= concurrency) {
-                limit = i + 1;
-                break;
-            }
+        // The oldest waiting request whose allowance is spent: nothing that arrived after it may be admitted
+        // charged (passes_spent), so the scan holds it, what arrived before it, and the decisions, which may
+        // still take a decision lane uncharged while no general lane is free.
+        std::optional<std::uint64_t> spent;
+        for (const auto& request : fresh) {
+            if (request->admission_bypasses >= concurrency && (!spent || request->id < *spent)) { spent = request->id; }
         }
+        const auto eligible = [&](const Request& request) {
+            return !spent || request.id <= *spent || request.is_decision();
+        };
         if (admission_scan_requested_) {
             admission_scan_remaining_.clear();
-            for (std::size_t i = 0; i < limit; ++i) {
-                admission_scan_remaining_.push_back(fresh[i]->id);
+            for (const auto& request : fresh) {
+                if (eligible(*request)) { admission_scan_remaining_.push_back(request->id); }
             }
             admission_scan_requested_ = false;
         } else {
             // Cancellation and a newly exhausted bypass allowance can remove eligibility
             // while the pass is in progress. Keep tickets, not queue positions or iterators.
             std::erase_if(admission_scan_remaining_, [&](std::uint64_t id) {
-                return std::none_of(fresh.begin(), fresh.begin() + limit,
-                                    [id](const auto& request) { return request->id == id; });
+                return std::none_of(fresh.begin(), fresh.end(),
+                                    [&](const auto& request) { return request->id == id && eligible(*request); });
             });
         }
         if (admission_scan_remaining_.empty()) { return candidates; }
+        const auto remaining = [&](const RequestPtr& request) {
+            return std::find(admission_scan_remaining_.begin(), admission_scan_remaining_.end(), request->id) !=
+                   admission_scan_remaining_.end();
+        };
         candidates.push_back(fresh.front());
-        std::vector<RequestPtr> younger;
-        for (std::size_t i = 1; i < limit; ++i) {
-            if (std::find(admission_scan_remaining_.begin(), admission_scan_remaining_.end(),
-                          fresh[i]->id) != admission_scan_remaining_.end()) {
-                younger.push_back(fresh[i]);
+        // The spent request itself is always tried, ahead of the capped rest: nothing that arrived after it may
+        // take a lane it could use, so leaving it out would leave a free general lane idle behind it.
+        const auto spent_request = spent ? std::find_if(fresh.begin(), fresh.end(),
+                                                        [&](const auto& request) { return request->id == *spent; })
+                                         : fresh.end();
+        if (spent_request != fresh.end() && spent_request != fresh.begin() && remaining(*spent_request)) {
+            candidates.push_back(*spent_request);
+        }
+        // Behind the head: the decisions first, in queue order (their place is their priority, and ids no
+        // longer follow it), then the other requests in the rotation after the last one checked.
+        std::vector<RequestPtr> decisions, younger;
+        for (std::size_t i = 1; i < fresh.size(); ++i) {
+            if (fresh.begin() + static_cast<std::ptrdiff_t>(i) == spent_request) { continue; }
+            if (eligible(*fresh[i]) && remaining(fresh[i])) {
+                (fresh[i]->is_decision() ? decisions : younger).push_back(fresh[i]);
             }
         }
         std::sort(younger.begin(), younger.end(),
@@ -255,24 +337,30 @@ public:
             return request->id > scan_after_;
         });
         std::rotate(younger.begin(), next, younger.end());
-        const auto count = std::min<std::size_t>(concurrency, younger.size());
-        candidates.insert(candidates.end(), younger.begin(), younger.begin() + count);
+        decisions.insert(decisions.end(), younger.begin(), younger.end());
+        const auto count = std::min<std::size_t>(concurrency, decisions.size());
+        candidates.insert(candidates.end(), decisions.begin(), decisions.begin() + count);
         return candidates;
     }
 
-    void admitted(const std::deque<RequestPtr>& fresh, const Request& admitted,
-                  std::uint32_t concurrency) {
-        for (const auto& skipped : fresh) {
-            if (skipped->id == admitted.id) {
-                service_order_.push_back(admitted.id);
-                return;
-            }
-            if (skipped->admission_bypasses >= concurrency) {
+    // `admitted` leaves the fresh queue and each waiting request that arrived before it is charged one
+    // bypass. `charges` false (a decision bound to a decision lane while no general lane was free: it took
+    // nothing a waiting request could use) charges nobody. The worker checks passes_spent before it binds,
+    // and only the worker changes allowances, so a spent allowance here is a broken invariant.
+    void admitted(const std::deque<RequestPtr>& fresh, const Request& admitted, std::uint32_t concurrency,
+                  bool charges = true) {
+        if (std::none_of(fresh.begin(), fresh.end(), [&](const auto& request) { return request->id == admitted.id; })) {
+            throw std::logic_error("admitted request is absent from the fresh queue");
+        }
+        if (charges) {
+            if (passes_spent(fresh, admitted, concurrency)) {
                 throw std::logic_error("fresh admission exceeded the FIFO bypass allowance");
             }
-            ++skipped->admission_bypasses;
+            for (const auto& skipped : fresh) {
+                if (skipped->id < admitted.id) { ++skipped->admission_bypasses; }
+            }
         }
-        throw std::logic_error("admitted request is absent from the fresh queue");
+        service_order_.push_back(admitted.id);
     }
 
     // Bounded service under KV pressure (resource-scheduling §5.1): while admitted requests
@@ -353,7 +441,9 @@ public:
     // could not pause): the one whose pause costs the fewest tokens to recompute on resume
     // (`replay(lane)`, the Program's pause_replay_tokens: none where the pause publishes the lane's
     // state at its frontier, from the deepest snapshot where it cannot, as a Qwen3.5 prefill whose
-    // DFlash2 ring is not whole), the youngest among equals. None without a turn.
+    // DFlash2 ring is not whole), the youngest among equals. None without a turn. A decision is a
+    // victim only when no other resident can be one: it finishes within a few units, and pausing it
+    // would cost a Replay for nothing.
     template <class Slots, class Replay = UniformPauseCost>
     [[nodiscard]] std::optional<std::uint32_t>
     preemption_victim(const Slots& slots, std::uint32_t concurrency,
@@ -363,6 +453,8 @@ public:
         if (!owner) { return std::nullopt; }
         std::optional<std::uint32_t> chosen;
         std::uint32_t chosen_cost = 0;
+        std::optional<std::uint32_t> chosen_decision;
+        std::uint32_t chosen_decision_cost = 0;
         for (std::uint32_t lane = 0; lane < concurrency; ++lane) {
             const auto& request = slots[lane];
             if (!request || request->id == *owner || request->is_materializing() ||
@@ -371,13 +463,14 @@ public:
                 continue;
             }
             const std::uint32_t cost = replay(lane);
-            if (!chosen || cost < chosen_cost ||
-                (cost == chosen_cost && request->id > slots[*chosen]->id)) {
-                chosen      = lane;
-                chosen_cost = cost;
+            auto& pick      = request->is_decision() ? chosen_decision : chosen;
+            auto& pick_cost = request->is_decision() ? chosen_decision_cost : chosen_cost;
+            if (!pick || cost < pick_cost || (cost == pick_cost && request->id > slots[*pick]->id)) {
+                pick      = lane;
+                pick_cost = cost;
             }
         }
-        return chosen;
+        return chosen ? chosen : chosen_decision;
     }
 
     // A turn grants 30 seconds of useful execution before it passes (the owner's choice, 2026-11-16, candidates

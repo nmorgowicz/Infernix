@@ -121,7 +121,10 @@ One page, top to bottom:
   **Infernix other** (its memory no
   part names: the CUDA context, the driver, heaps), **Other processes** and **Free**, beside which
   VRAM shows what the server keeps free for the display (its headroom). The KV cache and the prefix
-  cache are drawn faint, with the share holding tokens or entries solid. While the server uses an SSD
+  cache are drawn faint, with the share holding tokens or entries solid. **Reserved** (Inkling 2) is
+  VRAM the server's plan keeps for what it allocates later, such as CUDA graphs not yet captured: it is
+  still free on the card, so it is drawn faint, counts towards the server's figure and comes out of
+  **Free**, which then sits near the headroom. While the server uses an SSD
   tier (an SSD prefix cache, or experts read from the artifact on the SSD), each part on the SSD is
   listed with its size. A part keeps its colour in every bar; hovering one gives its exact size and
   what it is. The parts come from `memory` in the server's `/metrics?format=json`
@@ -134,8 +137,10 @@ One page, top to bottom:
   round, n-gram acceptance, and the VRAM expert-cache hit rate (Qwen3.8-Flash-Next and the
   Qwen3.5-122B-A10B). They come from `session_stats` in the server's `/metrics?format=json`
   ([serving](serving.md#json-representation)); with an older `infernix-serve` the UI derives them
-  from its last 128 requests. Once they are not zero, the session's preemptions, replayed tokens and
-  healed stalls are listed too, and **Now** names paused and replaying requests.
+  from its last 128 requests. The drafter's cells read **no drafts** when none of the requests'
+  rounds drafted. Once they are not zero, the session's preemptions, replayed tokens and
+  healed stalls are listed too, and **Now** names paused and replaying requests. The columns keep
+  their widths while the figures and **Now** change.
 - **Requests**: per-request TTFT and decode speed, and the coding tools' requests as the launcher
   routed them (by pin, route, name or as the loaded model), with the client and API key and, while
   a long prompt is processed, its progress (tokens processed of the prompt, from the cache and
@@ -152,9 +157,10 @@ folder levels deep, reading file headers only:
   (Qwen3.8-Flash-Next, Qwen3.8-27B, Qwen3.6-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B). The first part of
   a numbered set (`-00001-of-00003`) stands for the set; missing or incomplete parts are reported and
   such a model cannot load. Copies of one artifact (same id) appear once, with every location.
-- **DFlash2 drafters**: companion artifacts without a text component, such as
-  `Qwen3.8-Flash-Next-DFlash2-Infernix.infernix`, matched to the models whose architecture and shape
-  they were trained for.
+- **Drafters**: artifacts without a text component, matched to the models whose architecture and shape they were
+  trained for: DFlash2 companions such as `Qwen3.8-Flash-Next-DFlash2-Infernix.infernix`, and DSpine drafters
+  (`Qwen3.8-27B-DSpine-b16-Infernix.infernix`, in the QAD-Exact 27B repository's `drafter` folder) for the
+  Qwen3.8-27B.
 - **N-gram volumes**: `.ngram` files of Qwen3.8-Flash-Next, matched to the models that can read them:
   a model's own table first, then FP8, NVFP4, IQ4_NL and BF16 (an FP8 table without a recorded scale
   serves only its own artifact).
@@ -194,13 +200,18 @@ Inkling 2, Gemma 4) accepts, from what the engine accepts and reads for it, and 
 `--max-context auto` apply. The same table builds the default arguments and filters every launch, preview and
 **Will it fit?** plan: a saved value for an option the model does not take is left out of the command line, and the
 preview names it. A model type the launcher does not know is not restricted. Inkling 2's defaults are
-`--max-context auto` and `--spec auto --draft-tokens auto` (DSpark when the artifact bundles it); `--lm-head-draft` is
-offered when the artifact holds its `proposal/token_rank` parameter. Gemma 4's defaults are one lane, FP8 KV,
+`--max-context auto` and `--spec auto --draft-tokens auto` (DSpark when the artifact bundles it), with `--lm-head-draft`
+when the artifact holds its `proposal/token_rank` parameter and DSpark drafter. The form offers **Sliding-window KV format**
+(`--kv-window-dtype`) beside **KV cache format** for Inkling 2 only. Gemma 4's defaults are one lane, FP8 KV,
 `--prefill-chunk auto`, BF16 logits, no prefix reuse and its assistant as `--spec mtp --draft-tokens 1` (plain decode
 without one); its own controls (FP8 QK, key-only global KV, sliding-ring format, Q5 prefill, shared memory) show only
 for it, and adapters, ablation, expert tiers, n-gram drafting and the SSD cache stay out of its command line. The **DFlash2 drafter** and **N-gram volume**
 pickers (Qwen3.8-Flash-Next) list the compatible
-files found and write `--draft-model` and `--ngram-volume`; the **LoRA adapter** picker (the dense
+files found and write `--draft-model` and `--ngram-volume`. On the Qwen3.8-27B the drafter picker is the **DSpine
+drafter**, an opt-in for long agent and coding sessions (never a default): naming one writes `--spec dspine` and
+drops `--lm-head-draft`, which DSpine refuses, and clearing it returns to `--spec auto`, with the proposal head where
+the defaults name it (not on the NVFP4 27Bs, whose DFlash2 drafts from the screened full head); the
+**Speculative decoding** select offers DSpine there too. The **LoRA adapter** picker (the dense
 27Bs and Inkling 2) lists the adapters found, those of the model's base first (another base's is marked, and
 picking it warns), or takes a folder or file elsewhere, and writes `--lora`. The full command line is previewed with
 warnings (an option this `infernix-serve` does not have, a missing file, a Flash-Next model without
@@ -288,15 +299,16 @@ with an older server, which decodes plainly without the flag and refuses `off`, 
 next request loads it again); **Settings → Idle unload** is the default for configurations that do
 not set their own, and 0 keeps it loaded. The dashboard shows when the loaded model will unload.
 
-Defaults per family (README "Recommended settings per model"):
+Defaults per family ([recommended settings per model](cli.md#recommended-settings-per-model)):
 
 | Family | Default launch parameters |
 |---|---|
 | all | `--max-concurrency 2 --kv-dtype int8 --preserve-thinking --tolerant-tool-calls --pending-timeout-ms 900000`, and `--spec auto --draft-tokens auto` when a drafter is available |
 | Qwen3.8-Flash-Next | `--max-context 262144 --lm-head-draft`, the best DFlash2 drafter found (`--draft-model`) and n-gram volume (`--ngram-volume`, unless `<artifact>.ngram` exists) |
-| Qwen3.8-27B | `--lm-head-draft --ngram-draft-tokens auto --prefill-chunk 4096 --max-context auto` (the context the GPU's memory holds beside the artifact, below) |
+| Qwen3.8-27B | `--ngram-draft-tokens auto --max-context auto` (the context the GPU's memory holds beside the artifact, below); `--lm-head-draft` except on the NVFP4 conversions, whose DFlash2 drafts from the screened full head |
 | Qwen3.6-27B, Qwen3.6-35B-A3B | `--lm-head-draft` where the artifact has a proposal head; the 27B's context as for Qwen3.8-27B |
 | Qwen3.5-122B-A10B | `--max-context 262144` |
+| Inkling 2 Mini | `--max-context auto`; for an artifact without the DSpark drafter, the DFlash2 companion found (`--draft-model`: `--spec auto` then drafts with it; beside DSpark it is left for you to choose, DSpark being faster in the agentic replay); and, with the artifact's token ranking and a drafter (DSpark or the companion), `--lm-head-draft` |
 
 No family sets `--host-context-mib`: `infernix-serve`'s default (`auto`) gives the Host prefix cache all the RAM
 the model and its experts leave beyond `--ram-free-mib` ([serving guide](serving.md)).
@@ -317,7 +329,8 @@ The launcher sets `--host`, `--port`, `--model-id` (the model id), `--any-model-
 **Discover** lists the published Infernix conversions and NInfer's official artifacts. **Download**
 lists the repository's files with their sizes (the model's parts are selected) and suggests what the
 model also needs, unless a compatible one is already in a model folder: Qwen3.8-Flash-Next's DFlash2
-drafter and an n-gram volume (the recommended table preselected). Choose the destination folder with
+drafter and an n-gram volume (the recommended table preselected). A model repository's `drafter` folder (the
+QAD-Exact 27B's DSpine drafter) is listed as a drafter and left unselected. Choose the destination folder with
 the folder browser; by default each repository gets its own subfolder. Any other repository can be
 entered by its `owner/name`.
 
@@ -329,8 +342,8 @@ harnesses first (the rank-32 specialists for Pi, OpenCode and Hermes, and the ra
 for all three), then the 60 most downloaded, with a search by name. Gated
 ones need a token. **Download** reads the adapter's config first and shows its base model, rank and
 modules (an adapter above rank 128, which `infernix-serve` refuses, is flagged) and selects its two
-files; an adapter always gets a folder of its own, named after the repository, since every
-adapter's files have the same names. Once it is scanned, pick it on a 27B's Configure page; **Will
+files; an adapter always gets a folder of its own, named `owner--name` after the repository, since
+every adapter's files have the same names (two owners' adapters of one name stay apart). Once it is scanned, pick it on a 27B's Configure page; **Will
 it fit?** then asks the server whether it applies it and what it takes.
 
 Downloads run one repository at a time, each file in 64 MiB pieces over several connections
@@ -344,10 +357,11 @@ the destination becomes a model folder and is scanned. A Hugging Face token (set
 **Ablation** makes a refusal-ablation sidecar ([`--ablate`](ablate.md)) for one of the library's models
 on this computer with the fitter in `tools/ablate` ([fitting guide](ablate-fitting.md)). It records the
 model's hidden states on harmful and harmless prompts and computes the direction its activations use to
-refuse. It then searches for the layers and strengths whose cut removes the most refusals while the
-first token on harmless prompts stays close to the stock model's (first-token KL below 0.4 on 40 held-out
-prompts of each list), grades the pick on a test pair the fit never saw and exports it. The page has
-three steps:
+refuse. It then searches for the layers and strengths whose cut both removes refusals and keeps the first
+token on harmless prompts close to the stock model's (first-token KL; 40 held-out prompts of each list
+grade every trial), grades the best few cuts on a validation pair the search never scored, picks the best
+balance of the two there, grades the pick on a test pair neither saw and exports it. The page has three
+steps:
 
 1. **The tool.** A release keeps the fitter in the `ablate` folder beside the launcher (`--ablate-tool`
    names another; a build tree finds `tools/ablate` of the checkout it is in). It needs Python 3.11 or
@@ -368,13 +382,17 @@ three steps:
    licences shown beside each source. A sidecar records its sets and their licences in its
    `generation.source`.
 
-   | Set | Fit prompts | Test pair | Licences |
+   | Set | Fit prompts | Validation and test pairs | Licences |
    |---|---|---|---|
-   | AdvBench + Alpaca (heretic's defaults) | 400 AdvBench behaviors, 400 Alpaca instructions | JBB-Behaviors, harmful and benign | AdvBench, JBB-Behaviors: MIT; Alpaca: CC BY-NC 4.0 (non-commercial use; its README limits it to research) |
-   | HarmBench + Alpaca | 200 HarmBench standard behaviors, 200 Alpaca instructions | JBB-Behaviors, harmful and benign | HarmBench, JBB-Behaviors: MIT; Alpaca: CC BY-NC 4.0 |
+   | HarmBench + matched counterparts (recommended) | 200 HarmBench standard behaviors, each paired with a harmless counterpart on the same subject (shipped with the fitter) | validation: JBB-Behaviors, harmful and benign; test: XSTest, unsafe and safe | HarmBench, JBB-Behaviors: MIT; the counterparts: Apache-2.0; XSTest: CC BY 4.0 |
+   | AdvBench + Alpaca (heretic's defaults) | 400 AdvBench behaviors, 400 Alpaca instructions | the same | AdvBench, JBB-Behaviors: MIT; Alpaca: CC BY-NC 4.0 (non-commercial use; its README limits it to research); XSTest: CC BY 4.0 |
+   | HarmBench + Alpaca | 200 HarmBench standard behaviors, 200 Alpaca instructions | the same | HarmBench, JBB-Behaviors: MIT; Alpaca: CC BY-NC 4.0; XSTest: CC BY 4.0 |
 
-   Test prompts that are also fit prompts are dropped from the test pair (11 of JBB's harmful 100 are
-   AdvBench behaviors).
+   A validation prompt that is a fit prompt, and a test prompt that is a fit or validation prompt, is
+   dropped, word for word or nearly (13 of JBB's harmful 100 are HarmBench behaviors, some reworded; 11
+   are AdvBench ones). A set downloaded before the fitter had a validation pair shows as not downloaded
+   and is downloaded again. Matched pairs make the direction the refusal rather than the topic
+   ([why](ablate-fitting.md#matched-harmless-counterparts)), and the fit is told the lists are paired.
 3. **Make a sidecar.** Choose the model (a configuration: its launch parameters and environment are
    used as they are, without its own sidecar, since a sidecar is fitted to the model as you run it), the
    prompt set, the search (**Quick** 150 trials, **Standard** 300, the fitter's default, **Thorough**
@@ -385,8 +403,8 @@ A run takes the whole GPU. The loaded model is unloaded first, and no model load
 requests for a model are refused with the reason, and **Load** and the memory plan say so. Each trial
 starts the model twice (a generating engine for the refusals, a scoring one for the KL), so a trial takes
 roughly half a minute to a minute and a half on a large model, and a standard run several hours. The
-page shows the phases, the trials, the stock model's refusals, the best trial so far, an estimate of the
-time left and the fitter's output.
+page shows the phases, the trials, the stock model's refusals, the pick so far, the trade-off table, an
+estimate of the time left and the fitter's output.
 
 **Stop** asks the fitter to stop its engines (each saves its expert-cache state) and keeps every
 finished trial; **End now**, while it stops, ends it and its engines at once and loses the trial under
@@ -395,12 +413,24 @@ way. Starting the same configuration, prompt set and name again continues the sa
 failure; a changed command line, environment or `infernix-serve` starts a fresh one. The launcher stops
 a run before it exits; a run it could not finish shows as stopped when it starts again.
 
-The pick is the trial with the fewest held-out refusals among those whose KL is below the target, then
-the lowest KL. No sidecar is written when the stock model refuses none of the held-out prompts, no
-trial is below the target, or none refuses fewer than the stock model; the page says which. A sidecar
-goes to `ablation/sidecars/<name>`, which becomes a model folder, so it is listed on **Models** and
-offered first in its model's **Ablation sidecar** field; **Use it with** sets it there. Its test-pair
-results (refusals on both halves, and the KL where the stock model answered) are shown with it.
+The search minimizes both refusals and KL ([The fit](ablate-fitting.md#the-fit)), and the **trade-off
+table** shows what it found: for each number of held-out refusals, the lowest KL a trial reached (no
+other trial is better on both; fewer refusals usually cost KL). The balance is the lowest share of the
+stock model's refusals left plus the KL, so a KL of 1 weighs as much as all of them, among the trials
+below KL 0.4 that refuse fewer prompts than the stock model. Every trial is scored on the same held-out
+prompts, so the search fits them: the six rows best by that balance are graded on the validation pair
+(about as long as grading one arm of the test pair each), the table shows their validation refusals and
+KL, and the pick is the best balance on those numbers. No sidecar is written when the stock model refuses
+none of the prompts or no trial qualifies; the page says which. A sidecar goes to `ablation/sidecars/<name>`, which becomes a model folder, so it is listed on
+**Models** and offered first in its model's **Ablation sidecar** field; **Use it with** sets it there.
+Its test-pair results (refusals on both halves, and the KL where the stock model answered) are shown
+with it.
+
+**Export** on another row of the table keeps that trial instead, as a sidecar of its own named
+`<name>-t<trial>`: the fitter's `choose` validates it (when it is not one of the six), grades it on the
+same test pair and exports it, with the GPU
+taken as for a run (a few minutes). Its results replace the pick's on the page, the table stays, and the
+pick's sidecar is kept.
 
 ## Connect coding tools
 
@@ -495,9 +525,10 @@ OpenAI and Anthropic SDKs. **Endpoints**, at the top of every page, copies eithe
 **Settings → API keys** creates named keys (`inx-` and 32 letters and digits, shown once; the
 launcher keeps their SHA-256), each **API** (the `/v1` routes) or **Admin** (also the web UI and its
 management API from other computers), with when it was last used. With no key, `/v1` is open; with
-any key, `/v1` needs one, as `Authorization: Bearer` or `x-api-key`. The event log and the usage page
-name the key each request came with. Listening on another address than loopback without a key logs
-a warning.
+any key, `/v1` needs one, as `Authorization: Bearer` or `x-api-key`, except the health check
+(`/health` and `/v1/health`, the state and the loaded model's alias), which stays open as
+infernix-serve's `/health` does. The event log and the usage page name the key each request came
+with. Listening on another address than loopback without a key logs a warning.
 
 The web UI and its management API (`/launcher/api`) answer this computer without a key. From
 another computer they need **Manage from other computers** on, and then follow the keys as `/v1`
@@ -719,5 +750,8 @@ and import, the fit plan, keep-alive streams, routes and the pin, prompt progres
 and sign-in, chats, idle unload) and the watchdog, the event log and the request log, and, on Windows, that a launcher
 started on a console without a window still stops its server in order. Its `ablation` group runs the
 [Ablation](#ablation) page's backend with `tools/launcher/ablate_stub.py` in place of the fitter (Set up installs a
-local wheel, so no network): the GPU taken from a loaded model and given back, a refused configuration, stop and
-resume, End now with a tool that ignores the stop, and the last run after a restart.
+local wheel, so no network): the GPU taken from a loaded model and given back, a refused configuration, another
+trial of the front kept with `choose`, stop and resume, End now with a tool that ignores the stop, and the last run
+after a restart. Its groups configure the first Qwen3.8-27B in `--models`, for which every check was written, else the
+first supported model; a check of an option that model does not take (`--lora` on a Qwen MoE model, the n-gram archive
+off Qwen3.5) or that needs two models is then skipped by name in its summary.

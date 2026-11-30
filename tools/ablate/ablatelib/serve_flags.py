@@ -42,6 +42,8 @@ RULES: dict[str, Rule] = {
     # MODEL & CONTEXT
     "--max-context": Rule(OWNED, "the tool runs 16384 (raise it for eval/chat with --context)"),
     "--max-concurrency": Rule(OWNED, "the tool runs one sequence"),
+    "--decision-lanes": Rule(DROP, "lanes for /v1/decide questions: " + _TRAFFIC),
+    "--prefill-groups": Rule(DROP, "prompts admitted together: " + _TRAFFIC),
     "--prefill-chunk": Rule(CARRY, _MEMORY),
     "--use-original-int8-prefill-kernel": Rule(CARRY, _NUMERICS),
     "--use-original-nvfp4-prefill-kernel": Rule(CARRY, _NUMERICS),
@@ -60,6 +62,7 @@ RULES: dict[str, Rule] = {
     "--no-cuda-graph": Rule(CARRY, "decode route"),
     "--default-max-tokens": Rule(DROP, "every request names its own max_tokens"),
     "--default-thinking-budget": Rule(DROP, "every request sets thinking itself"),
+    "--max-thinking-budget": Rule(DROP, "every request sets thinking itself"),
     "--no-thinking-answer-room": Rule(DROP, "every request sets thinking itself"),
     "--thinking-budget-message": Rule(DROP, "every request sets thinking itself"),
     "--reasoning-loop": Rule(DROP, _TRAFFIC),
@@ -85,12 +88,14 @@ RULES: dict[str, Rule] = {
     "--expert-ram-layout": Rule(CARRY, _MEMORY),
     "--expert-pin-mib": Rule(CARRY, _MEMORY),
     "--expert-csf": Rule(CARRY, _MEMORY),
+    "--cpu-rates": Rule(CARRY, "where the CPU expert team's rates come from: placement only, never the output"),
     # KV CACHE
     "--kv-capacity": Rule(OWNED, "sized by the engine from the tool's context and concurrency"),
     "--vram-headroom-mib": Rule(CARRY, _MEMORY),
     "--vram-past-budget": Rule(CARRY, _MEMORY),
     "--expert-tail-skip": Rule(CARRY, _NUMERICS),
     "--kv-dtype": Rule(CARRY, _NUMERICS, capture="--kv"),
+    "--kv-window-dtype": Rule(CARRY, _NUMERICS),  # Inkling 2's sliding windows
     "--logits-dtype": Rule(CARRY, _NUMERICS),
     "--no-prefix-reuse": Rule(CARRY, "how requests reuse the cache"),
     # PREFIX CACHE

@@ -3,10 +3,12 @@
 // Inkling 2's Program (design docs/maintainer/inkling2_mini-design.md §7-§8): the lanes, their state and KV, the
 // calls of the Forward (execution/forward.h), sampling and the commit of each round, behind the common EngineCore.
 //
-// Every lane's KV is reserved to the context limit at startup, so a binding never waits for pages and no request is
-// paused; the n-gram archive and next-turn prefill are off for this architecture. Prompts prefill in chunks of one
-// lane; decode rounds are B lanes x 1 column as CUDA graphs per (B, T) captured at startup, and one decoding lane drafts
-// with DSpark. A constrained row (constrained-decoding.md §4.4) samples under its matcher's masks, filled while its
+// The lanes share one KV page pool (--kv-capacity), from which each takes the pages of its next execution unit
+// (reserve_units); a shortage the prefix cache cannot cover pauses a resident (start_pause), whose resume binds the
+// deepest cached state of its ledger and replays the rest exactly (advance_replay: the prompt route below the prompt's
+// end, the decode route past it, as they first ran). The n-gram archive and next-turn prefill are off for this
+// architecture. Prompts prefill in chunks of one lane; decode rounds are B lanes x 1 column as CUDA graphs per (B, T)
+// captured at startup, and decoding lanes draft with DSpark or a DFlash2 companion. A constrained row (constrained-decoding.md §4.4) samples under its matcher's masks, filled while its
 // call's forward runs (a forward-only graph, then the sample); a token-constrained row (TokenConstraint, /v1/decide)
 // decodes plainly, its logits masked to its step's tokens before the sample (ops::constrain_logits).
 
@@ -45,9 +47,17 @@ class ProgramImpl;
 struct BasePlanImpl;
 struct ContractAccess;
 struct QuoteImpl;
+struct ResumeStateImpl;
 } // namespace detail
 
 inline constexpr std::size_t kMaximumConcurrency = 8;
+// The CUDA graphs' allowance, the Qwen3.5 family's for its column-invariant decode (planning/startup.cpp
+// kGraphDriverAllowance, kGraphExecutableAllowanceColumnInvariant): 16 MiB for the driver and 3 MiB an executable.
+// Measured on Inkling 2 (RTX 5090, 2026-11-25, 240,000 tokens x 4 lanes, INT8 KV, DSpark, vision offloaded): each of 40
+// executables took no device memory the driver did not already hold, and the whole Program about 30 MiB more than its
+// plan without the allowance; with --vram-past-budget a pool sized without it ran out of memory at startup.
+inline constexpr std::uint64_t kGraphDriverBytes     = 16ULL << 20;
+inline constexpr std::uint64_t kGraphExecutableBytes = 3ULL << 20;
 // The widest prefill chunk: the forward's call capacity, bounded by the routed experts' dispatch.
 inline constexpr std::int32_t kMaxPrefillChunk = 8191;
 // The default chunk: the fastest measured (every chunk gives the same bits).
@@ -131,18 +141,23 @@ struct BindingReservation {
     explicit operator bool() const noexcept { return reserved; }
 };
 
-// No request is paused in this slice; the type exists for the EngineCore's signatures.
+// A paused request (Program::start_pause): its ledger and request state; its device state went to the prefix cache.
 class ResumeState {
 public:
-    ResumeState(ResumeState&&) noexcept            = default;
-    ResumeState& operator=(ResumeState&&) noexcept = default;
-    ResumeState(const ResumeState&)                = delete;
-    ResumeState& operator=(const ResumeState&)     = delete;
+    ResumeState(ResumeState&&) noexcept;
+    ResumeState& operator=(ResumeState&&) noexcept;
+    ResumeState(const ResumeState&)            = delete;
+    ResumeState& operator=(const ResumeState&) = delete;
+    ~ResumeState();
+    // The paused frontier: the positions whose state the lane held.
     [[nodiscard]] std::uint32_t frontier() const noexcept { return frontier_; }
 
 private:
-    ResumeState() = default;
+    ResumeState(std::unique_ptr<detail::ResumeStateImpl> impl, std::uint32_t frontier) noexcept;
+    std::unique_ptr<detail::ResumeStateImpl> impl_;
     std::uint32_t frontier_ = 0;
+
+    friend struct detail::ContractAccess;
 };
 
 enum class ExecutionUnitKind : std::uint8_t { Prefill, Replay, Decode, Control, Normalize };
@@ -213,6 +228,16 @@ struct PrefillProgress {
     runtime::ExecutionTiming timing;
     std::optional<PendingBatch> pending;
     std::optional<PromptReadout> readout;
+};
+
+// Several lanes' prefill units in one prompt call (Program::advance_prefill_group): each lane's progress in the call's
+// order, none with a pending batch of its own; the lanes that completed their prompt sample together, `pending`'s rows
+// those lanes in the call's order (`completed`: their indices in it).
+struct PrefillGroupProgress {
+    std::vector<PrefillProgress> lanes;
+    std::optional<PendingBatch> pending;
+    std::vector<std::uint32_t> completed;
+    runtime::ExecutionTiming timing;
 };
 
 struct CommitRowResult {
@@ -286,15 +311,24 @@ struct ProgramOptions {
     // (--reference: V stored as the bf16 profile's FP16).
     bool lossless  = false;
     bool reference = false;
+    // EngineOptions::logits_dtype BF16 (--logits-dtype bf16): the head's products rounded to BF16 before the FP32
+    // softcap, as Transformers' BF16 model computes them (lm_head(x).float(), then the softcap); on the lossless route
+    // each exact sum correctly rounded once to BF16. The logits (the softcap's output) stay FP32.
+    bool bf16_logits = false;
     // Columns a prefill call takes of one lane (1..kMaxPrefillChunk); the forward's call capacity follows it.
     std::uint32_t prefill_chunk = kDefaultPrefillChunk;
     bool use_cuda_graph         = true;
     // --spec dspark (the drafter bound in the Parameters): a decode round of one row drafts draft_tokens (1-7) and
     // verifies all of them, or (draft_tokens_auto) the count their calibrated probabilities make worth it.
     bool dspark                 = false;
+    // --spec dflash2 --draft-model (the companion's drafter bound in the Parameters; execution/dflash2.h): the same
+    // rounds, each drafting its whole block of 7 (DSpark's KV-page planes and tables are not built).
+    bool dflash2                = false;
     std::uint32_t draft_tokens  = 7;
     bool draft_tokens_auto      = true;
     // --a16-activations: the routed experts on 16-bit activations (w4a4_sparse_moe.h's ExpertActivation::A16).
+    // --lm-head-draft: the drafts read the shortlist head (DFlash2's workspace holds its logits, not the vocabulary's).
+    bool shortlist_head         = false;
     bool expert_a16             = false;
     // --a8-activations (with the 8-bit weights it implies): 8-bit activations in the attention projections, the head
     // and the NVFP4 layers' routed experts, in every call (Forward's a8; the experts' ExpertActivation::A8).
@@ -307,18 +341,25 @@ struct ProgramOptions {
     // --vision-offload on: the tower's pinned groups (the model's vision_host(), or the load plan's when planning),
     // whose device staging the plan counts; the Program's tower streams through it.
     const VisionHostWeights* vision_host = nullptr;
-    // --kv-dtype: the full visits' pools (sliding windows stay BF16 K / FP16 V).
-    ops::inkling2::KvCodec kv_codec = ops::inkling2::KvCodec::Bf16;
-    // The full visits' pool: at least every lane's whole context (pages_per_lane(max_context) a lane); more holds
-    // the prefix cache's blocks. 0: every lane's whole context.
+    // --kv-dtype: the full visits' pools; --kv-window-dtype (window_codec): the sliding windows' rings.
+    ops::inkling2::KvCodec kv_codec     = ops::inkling2::KvCodec::Bf16;
+    ops::inkling2::KvCodec window_codec = ops::inkling2::KvCodec::Bf16;
+    // The full visits' pool (--kv-capacity), shared by the lanes: at least one lane's whole context
+    // (pages_per_lane(max_context)); pages no lane holds are the prefix cache's blocks. 0: one lane's context.
     std::uint32_t kv_pages = 0;
     // The prefix cache (generation only; prefix_cache.h): its pinned Host tier, which holds every snapshot, and the
     // tap planner's limits. Off: no request reuses or publishes anything.
     bool prefix_cache                = false;
     std::uint64_t prefix_host_bytes  = 0;
+    // An automatic Host tier's growth room (--ram-resize auto): the most it may grow to once RAM frees (0: none; the
+    // start page-locks prefix_host_bytes of it).
+    std::uint64_t prefix_host_ceiling_bytes = 0;
     std::uint32_t prefix_max_new_taps   = 8;
     std::uint32_t prefix_ladder_tokens  = 4096;
     std::uint32_t prefix_min_gap_tokens = 1024;
+    // In-flight coalescing (hybrid-prefix-cache-spec §12.2): the longest predicted wait for a prefilling sibling's
+    // snapshot a fresh request takes instead of prefilling the shared prefix again (0: never waits).
+    double prefix_coalesce_wait_seconds = 0.0;
     // The product's control over the shutdown save (--prefix-cache-file; a second Ctrl+C abandons it).
     PrefixCacheSaveControl prefix_save;
     // The SSD tier below the Host tier (0: none): its size, directory, write budget (0: none) and kept file.
@@ -334,11 +375,16 @@ struct ProgramOptions {
 
 // --kv-dtype's forms of the full visits' pools: the KvCodec of a storage (none: not built for Inkling 2), and back.
 [[nodiscard]] std::optional<ops::inkling2::KvCodec> kv_codec(KvCacheStorage storage);
+// The sliding windows' storage (design §7.6): --kv-window-dtype's `window` (bf16, bf16p or int8; none for a storage that
+// is not a window codec), or by default (owner 2026-11-24) BF16 words under a bf16 pool, bf16p under bf16p and int8
+// under every other codec.
+[[nodiscard]] std::optional<ops::inkling2::KvCodec> window_codec(ops::inkling2::KvCodec pool,
+                                                                 std::optional<KvCacheStorage> window);
 [[nodiscard]] KvCacheStorage kv_storage(ops::inkling2::KvCodec codec);
 
 // Device memory the Program allocates, from the options and the configuration alone.
 struct ProgramDevicePlan {
-    std::uint32_t kv_pages      = 0; // the pool's pages (scratch page included): max(options.kv_pages, lanes x
+    std::uint32_t kv_pages      = 0; // the pool's pages (scratch page included): max(options.kv_pages,
                                      // pages_per_lane(max_context)) + 1
     std::uint64_t page_bytes    = 0; // one page of every full visit's K and V planes (side records included)
     std::uint64_t kv            = 0; // the full visits' K and V pools and the block table
@@ -346,7 +392,11 @@ struct ProgramDevicePlan {
     std::uint64_t workspace     = 0; // the Forward's call buffers and the sampling workspace
     std::uint64_t io            = 0; // per-call inputs, logits rows and sampling arrays
     std::uint32_t graph_bound   = 0;
-    [[nodiscard]] std::uint64_t fixed_bytes() const noexcept { return kv + state + workspace + io; }
+    // The CUDA graph executables the Program may instantiate (the decode graphs at startup; their forward-only forms,
+    // DSpark's verify and draft graphs as rounds first need them), at the Qwen3.5 family's allowance (kGraphDriverBytes
+    // and kGraphExecutableBytes each).
+    std::uint64_t graphs        = 0;
+    [[nodiscard]] std::uint64_t fixed_bytes() const noexcept { return kv + state + workspace + io + graphs; }
 };
 
 class Program {
@@ -371,12 +421,24 @@ public:
     [[nodiscard]] bool has_context_transaction() const noexcept;
     [[nodiscard]] bool context_blocks(SequenceHandle sequence) const noexcept;
 
-    // ---- execution units ----
+    // ---- execution units: each lane takes the pages its next unit writes; a shortage the prefix cache cannot cover
+    // is reported, and the Engine reclaims (hybrid_reclaim) or pauses a resident (Scheduler::preemption_victim) ----
     [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units);
     void release_units(std::span<const SequenceHandle>) noexcept {}
     [[nodiscard]] bool recovery_pending(SequenceHandle) const noexcept { return false; }
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed_timing = nullptr,
                                                   runtime::TokenMaskProvider* masks = nullptr);
+    // The Engine's prefill companions (engine-architecture "Prefill order"): whether `companion`'s next prefill unit may
+    // join the prompt call of `units` (the lanes already in it, the first the primary, each prefilling): the unit
+    // completes its prompt and the call stays within the prefill chunk, whatever the unit's width (joining finishes
+    // the call's prompts sooner than one call each: design 14.6). Never on --lossless (its calls are one lane's).
+    [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const;
+    // Each sequence's next prefill unit (as advance_prefill would run it alone) in one prompt call, `sequences[0]` the
+    // primary and the rest admitted by prefill_joins: every column is computed from its own inputs on the prompt
+    // route, so each lane's bits are its unit alone's. `masks` rows are `sequences` positions.
+    [[nodiscard]] PrefillGroupProgress advance_prefill_group(std::span<const SequenceHandle> sequences,
+                                                             runtime::ExecutionTiming* failed_timing = nullptr,
+                                                             runtime::TokenMaskProvider* masks       = nullptr);
     [[nodiscard]] PendingBatch decode(std::span<const SequenceHandle> sequences,
                                       std::span<const runtime::RoundBudget> budgets,
                                       runtime::ExecutionTiming* failed_timing = nullptr,
@@ -400,15 +462,26 @@ public:
     [[nodiscard]] ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first_target, const ScoreOptions& options);
 
     [[nodiscard]] MemoryUsage memory_usage() const noexcept;
+    // What the start planned for the Program and the Program did not allocate (MemoryUsage::Device::reserved).
+    void set_reserved_bytes(std::uint64_t bytes) noexcept;
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
     void reset_memory_peaks() noexcept {}
 
-    // The idle Engine's maintenance (hybrid_storage_due): the SSD tier's write-backs of what the last requests left in
-    // the Host tier.
+    // The idle Engine's maintenance (hybrid_storage_due, or the RAM monitor's waker): the SSD tier's write-backs of what
+    // the last requests left in the Host tier, and the Host tier's resize under RAM pressure (start_ram_resize).
     void maintain();
-    // ---- the common contract's hooks this slice has nothing behind (runtime/contract/program.h) ----
-    void maintain_busy() {}
-    void set_maintenance_waker(std::function<void()>) {}
+    // Between rounds while requests run, when the waker asked (runtime/contract/program.h): the Host tier's resize
+    // advances or starts.
+    void maintain_busy();
+    // The RAM monitor's waker (start_ram_resize): the Engine then calls maintain() or maintain_busy() on its worker.
+    void set_maintenance_waker(std::function<void()> waker);
+    // RAM pressure (EngineOptions::ram_resize, runtime::expert_offload::RamMonitor): starts the monitor under which
+    // maintain() and maintain_busy() shrink the prefix cache's Host tier while the OS runs short (less than
+    // max(reserve_bytes / 2, 2 GiB) available) and grow it back, an automatic tier up to its growth room
+    // (ProgramOptions::prefix_host_ceiling_bytes), once more than the reserve plus a step stays free. `trim_host_tier`
+    // (an automatic Host tier): the first maintenance after the start gives back what keeps less than the reserve
+    // available. Without a Host tier, nothing.
+    void start_ram_resize(std::uint64_t reserve_bytes, bool trim_host_tier);
     [[nodiscard]] std::uint64_t engine_thread_cpus() const noexcept { return 0; }
     // The SSD tier (ProgramOptions::prefix_ssd_bytes): landed transfers applied and write-backs started; a source a quote
     // is reading from the SSD; whether a write-back is due, or when one may be.
@@ -428,25 +501,31 @@ public:
     [[nodiscard]] std::optional<ExpertCacheTotals> expert_cache_totals() const noexcept { return std::nullopt; }
     [[nodiscard]] HybridPrefixCacheStats hybrid_stats() const noexcept;
     [[nodiscard]] PhysicalUsageSnapshot physical_usage() const noexcept;
-    // Every lane reserves its whole context, so the cache never has to give up room for a lane (a binding evicts what
-    // it needs itself), and no prefetch, queue hold or tool-call hold is built.
+    // No prefetch or tool-call hold is built.
     [[nodiscard]] std::optional<std::uint32_t> hybrid_prefetch(const RequestBasePlan&, bool = false) {
         return std::nullopt;
     }
     [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept { return 0; }
-    [[nodiscard]] bool hybrid_reclaim(runtime::ContextResourceUsage) { return false; }
+    // The Engine's reclaim for a shortage: the cache's unpinned Device blocks go (and those only in-flight Host writes
+    // hold, once they land) until it is covered; whether any page was freed.
+    [[nodiscard]] bool hybrid_reclaim(runtime::ContextResourceUsage shortage);
     [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept;
     [[nodiscard]] bool hybrid_holds_stale() const noexcept { return false; }
-    void hybrid_hold_queue(std::span<const RequestBasePlan* const>, std::span<const ResumeState* const>) {}
+    // The snapshot each queued request would resume from now is held in queue order (hybrid-prefix-cache-spec §9.6): a
+    // paused request's over its ledger (its pause's endpoint), a fresh one's as its admission would choose it.
+    void hybrid_hold_queue(std::span<const RequestBasePlan* const> queue, std::span<const ResumeState* const> resumes);
     void hybrid_hold_continuation(std::chrono::steady_clock::time_point) {}
-    // Every lane's KV is reserved at startup, so no shortage ever pauses a request.
-    [[nodiscard]] std::uint32_t pause_replay_tokens(SequenceHandle) const noexcept { return 0; }
-    [[nodiscard]] bool start_pause(SequenceHandle, runtime::ExecutionTiming* = nullptr) {
-        throw std::logic_error("Inkling 2: no request is paused (every lane's KV is reserved at startup)");
-    }
-    [[nodiscard]] ReplayProgress advance_replay(SequenceHandle, runtime::ExecutionTiming* = nullptr) {
-        throw std::logic_error("Inkling 2: no request is replayed (every lane's KV is reserved at startup)");
-    }
+    // ---- pause and replay ----
+    // The tokens a pause of `sequence` now would recompute on its resume: none where the pause captures the lane's
+    // state at its frontier, else the frontier past the deepest cached state of its ledger.
+    [[nodiscard]] std::uint32_t pause_replay_tokens(SequenceHandle sequence) const noexcept;
+    // Pauses a resident at its committed boundary: its blocks and its state at the frontier go to the prefix cache
+    // (decode-computed ones under a key only its resume names), the lane is released, and a Pause transaction hands the
+    // Engine the ResumeState. False while a binding or a pending batch is open.
+    [[nodiscard]] bool start_pause(SequenceHandle sequence, runtime::ExecutionTiming* = nullptr);
+    // One call of a resumed lane's ledger toward its paused frontier, without sampling: the prompt route below the
+    // prompt's end, decode-route calls of up to 16 columns past it (the bits the positions were first computed with).
+    [[nodiscard]] ReplayProgress advance_replay(SequenceHandle sequence, runtime::ExecutionTiming* = nullptr);
 
 private:
     std::unique_ptr<detail::ProgramImpl> impl_;

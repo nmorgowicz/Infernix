@@ -436,6 +436,7 @@ int main(int argc, char** argv) {
         engine_options.prefill_chunk_auto       = cli.prefill_chunk_auto;
         engine_options.kv_cache                 = cli.kv_cache;
         engine_options.gemma4_qk                = cli.gemma4_qk;
+        engine_options.kv_window_cache          = cli.kv_window_cache;
         engine_options.logits_dtype             = cli.logits_dtype;
         engine_options.original_int8_prefill_kernel = cli.original_int8_prefill_kernel;
         engine_options.prefill_split_workspace_mib  = cli.prefill_split_workspace_mib;
@@ -469,8 +470,8 @@ int main(int argc, char** argv) {
                                             "Inkling 2 keeps its experts in VRAM");
             }
             if (cli.kv_capacity_explicit) {
-                throw std::invalid_argument("Inkling 2: --kv-capacity sizes the prefix cache's KV pool, which the CLI "
-                                            "runs without: the lane reserves its whole context (--max-context)");
+                throw std::invalid_argument("Inkling 2: --kv-capacity sizes the KV pool infernix-serve's lanes share; "
+                                            "the CLI serves one request, whose pool is its context (--max-context)");
             }
         }
         startup_log.engine_ready(engine.load_summary());
@@ -479,6 +480,13 @@ int main(int argc, char** argv) {
         engine.reset_memory_peaks();
 
         infernix::PreparedPrompt prompt = engine.prepare(std::move(input));
+        // A budget caps thinking; with --no-thinking only a model whose output opens its reasoning (Inkling 2) still
+        // thinks (serve's settle_thinking takes the same rule).
+        if (cli.thinking_budget && cli.enable_thinking == false && !prompt.summary().opens_reasoning &&
+            !prompt.summary().starts_in_reasoning) {
+            throw std::invalid_argument("--thinking-budget cannot be combined with --no-thinking on this model: "
+                                        "thinking is off");
+        }
 
         StreamingSink sink;
         infernix::GenerationHandle generation = engine.submit(std::move(prompt), std::move(request),

@@ -7,8 +7,12 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n16384_k5120.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n34816_k5120.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n5120_k6144.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n5120_k4096.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n5120_k25600.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n5120_k17408.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n248320_k5120.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n13824_k2304.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/n2304_k6912.cu"
 )
 
 target_sources(infernix_nvfp4_non_rdc PRIVATE

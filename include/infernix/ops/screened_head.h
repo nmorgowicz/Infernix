@@ -29,7 +29,7 @@ struct ScreenedHeadPolicy {
     std::int32_t rescored  = 64; // a multiple of 32 in [32, 256]
 };
 
-// Columns a screened head serves in one call (1..16).
+// Columns the 2,560-wide screened heads (screened_head_top, screened_head_logits) serve in one call (1..16).
 inline constexpr std::int32_t kScreenedHeadMaxColumns = 16;
 // The ranks screened_head_top returns per column (1..4).
 inline constexpr std::int32_t kScreenedHeadMaxRanks = 4;
@@ -142,17 +142,19 @@ inline constexpr std::int32_t kScreenedTopkCandidates = 16;
  * Op: Screened head fit (5,120 wide)
  *
  * Math:
- *   For each row r and 64-weight group g of `head` (dequantized: FP8 codes times the row scale, or q8 codes times
- *   their group scale), w the group's values and m = max |w|: the binary16 scale s of least squared error
- *   sum (w - c s)^2, with codes c = clamp(rint(w * fl32(1 / s)), -2, 1), among the binary16 roundings of
- *   +-m (0.300 + 0.025 i), i in [0, 28], and of the least-squares scale of the codes at s = m (the first of equal
- *   errors wins; a zero group keeps s = 0); then the screen holds the codes c and the scale
+ *   For each row r and 64-weight group g of `head` (dequantized: FP8 codes times the row scale, q8 codes times
+ *   their group scale, or NVFP4 E2M1 codes times their block's E4M3 scale, times the matrix coefficient
+ *   nvfp4_a16_alpha in one rounded FP32 product), w the group's values and m = max |w|: the binary16 scale s of
+ *   least squared error sum (w - c s)^2, with codes c = clamp(rint(w * fl32(1 / s)), -2, 1), among the binary16
+ *   roundings of +-m (0.300 + 0.025 i), i in [0, 28], and of the least-squares scale of the codes at s = m (the first
+ *   of equal errors wins; a zero group keeps s = 0); then the screen holds the codes c and the scale
  *   binary16(s sqrt(|w|^2 / <w, c s>)) (s kept where the overlap is not positive or that scale is not finite):
  *   the converter's grouped_mse_norm with fewer candidates.
  *
  * Domain:
- *   head: FP8_E4M3FN_ROW_BF16 / FP8_E4M3FN_ROW_F32 [R, 5120], or row-split Q8_G32_FP16 [R, 5120]; screen:
- *   screened_head_wide_screen over storage of the head's R rows (a multiple of 16).
+ *   head: FP8_E4M3FN_ROW_BF16 / FP8_E4M3FN_ROW_F32 [R, 5120], row-split Q8_G32_FP16 [R, 5120], or NVFP4
+ *   block_scale_k16_m128x4 [R, 5120] (R a multiple of 128); screen: screened_head_wide_screen over storage of the
+ *   head's R rows (a multiple of 16).
  *
  * Effects:
  *   Writes every code and scale of `screen`; preserves the head. One launch; deterministic.
@@ -161,7 +163,7 @@ void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t st
 
 /**
  * Caller-owned transient capacity of screened_head_topk for every column count in [1, max_columns]
- * (max_columns <= kScreenedHeadMaxColumns) under `policy`.
+ * (max_columns >= 1) under `policy`.
  */
 [[nodiscard]] std::size_t screened_head_topk_workspace_bytes(std::int32_t max_columns,
                                                             const ScreenedHeadPolicy& policy = {});
@@ -178,12 +180,18 @@ void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t st
  *   candidate_scores[j,t] = e[candidate_ids[j,t], t].
  *
  * Logical shapes:
- *   x BF16 [5120, T] with T in [1, 16]; candidate_ids I32 and candidate_scores FP32, contiguous [16, T] (rank fastest,
- *   as ops::linear_topk); 16 <= valid_rows <= R.
+ *   x BF16 [5120, T] with T >= 1; candidate_ids I32 and candidate_scores FP32, contiguous [16, T] (rank fastest, as
+ *   ops::linear_topk); 16 <= valid_rows <= R.
  *
  * Supported domain:
- *   head: FP8_E4M3FN_ROW_BF16 / FP8_E4M3FN_ROW_F32, or row-split Q8_G32_FP16, [R, 5120]; screen: its
- *   screened_head_wide_screen. Tensors and planes 16-byte aligned.
+ *   head: FP8_E4M3FN_ROW_BF16 / FP8_E4M3FN_ROW_F32, row-split Q8_G32_FP16, or NVFP4 block_scale_k16_m128x4, [R, 5120];
+ *   screen: its screened_head_wide_screen. Tensors and planes 16-byte aligned. x finite.
+ *   The sixteen candidates are distinct rows only when P_t holds at least sixteen rows. Each screen CTA keeps at most
+ *   8 rows a column from the 16-row items it streams, so a small valid_rows can give fewer (valid_rows = 16 is one
+ *   item, one CTA, 8 rows): the column's last candidate then repeats with a score of minus infinity. A model's
+ *   vocabulary (hundreds of thousands of rows over every CTA) always fills P_t; ops::candidate_selector, the callers'
+ *   consumer, requires distinct ids. A column whose screen scores are all non-finite (x not finite) is outside the
+ *   domain: its candidates are unspecified.
  *
  * Numeric:
  *   The candidates equal the head's exact top sixteen (linear_topk's, up to its own FP32 summation order) whenever
@@ -197,7 +205,8 @@ void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t st
  *   screened_head_topk_workspace_bytes(T, policy).
  *
  * Execution:
- *   Two launches for each T: capturable in a CUDA Graph and replayable.
+ *   ceil(T / 32) + 1 launches for each T (the screen in passes of at most 32 columns, each reading the whole screen,
+ *   then the rescore): capturable in a CUDA Graph and replayable.
  */
 void screened_head_topk(const Tensor& x, const Weight& head, const Weight& screen, std::int32_t valid_rows,
                         const ScreenedHeadPolicy& policy, Tensor& candidate_ids, Tensor& candidate_scores,

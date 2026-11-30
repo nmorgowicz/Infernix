@@ -4,6 +4,7 @@
 #include "evaluation.h"
 #include "kl.h"
 
+#include "product/kv_window_options.h"
 #include "product/logits_options.h"
 #include "product/rope_yarn_options.h"
 #include "infernix/engine.h"
@@ -81,6 +82,7 @@ struct Options {
     bool gemma4_key_only_kv = false;
     infernix::KvCacheStorage gemma4_sliding_kv = infernix::KvCacheStorage::BFloat16;
     infernix::Gemma4Q5Prefill gemma4_q5_prefill = infernix::Gemma4Q5Prefill::A16;
+    std::optional<infernix::KvCacheStorage> kv_window; // EngineOptions::kv_window_cache (empty: auto)
     infernix::LogitsDtype logits_dtype    = infernix::LogitsDtype::FP32;
     bool quick                          = false;
     bool original_int8_prefill_kernel   = false;
@@ -116,6 +118,8 @@ std::string usage_text() {
            "        cache with one scale per row; needs --kv-dtype fp8)\n"
            "       [--gemma4-q5-prefill a16|fp8|int8-g32|int8-g64] (Gemma4 native Q5 trunk projections of 64+\n"
            "        columns; fp8 row-E4M3 bake, int8-g* exact codes with groupwise INT8 activations; lossy opt-ins)\n"
+           "       [--kv-window-dtype auto|bf16|bf16p|int8] (Inkling 2's sliding windows; default auto:\n"
+           "        bf16 under --kv-dtype bf16, bf16p under bf16p, int8 under every other)\n"
            "       [--logits-dtype fp32|bf16] (the head's logits scoring reads; default fp32, bf16\n"
            "        rounds each once, as Transformers returns them, for comparisons)\n"
            "       [--use-original-int8-prefill-kernel (int8 only; default fast kernel)]\n"
@@ -293,6 +297,10 @@ Options parse_options(int argc, char** argv) {
             } catch (const std::invalid_argument& error) {
                 usage_error(error.what());
             }
+        } else if (option == "--kv-window-dtype") {
+            try {
+                out.kv_window = infernix::product::parse_kv_window_dtype(value("--kv-window-dtype"));
+            } catch (const std::invalid_argument& error) { usage_error(error.what()); }
         } else if (option == "--logits-dtype") {
             try {
                 out.logits_dtype = infernix::product::parse_logits_dtype(value("--logits-dtype"));
@@ -756,6 +764,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.gemma4_key_only_kv = options.gemma4_key_only_kv;
     engine_options.gemma4_sliding_kv = options.gemma4_sliding_kv;
     engine_options.gemma4_q5_prefill = options.gemma4_q5_prefill;
+    engine_options.kv_window_cache  = options.kv_window;
     engine_options.logits_dtype     = options.logits_dtype;
     engine_options.original_int8_prefill_kernel = options.original_int8_prefill_kernel;
     engine_options.original_nvfp4_prefill_kernel = options.original_nvfp4_prefill_kernel;
@@ -1095,6 +1104,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"gemma4_key_only_kv", options.gemma4_key_only_kv},
           {"gemma4_sliding_kv", options.gemma4_sliding_kv == infernix::KvCacheStorage::Fp8E4M3Row256 ? "fp8" : "bf16"},
           {"gemma4_q5_prefill", infernix::gemma4_q5_prefill_name(options.gemma4_q5_prefill)},
+          {"kv_window_dtype", infernix::product::kv_window_dtype_name(options.kv_window)},
           {"logits_dtype", infernix::product::logits_dtype_name(options.logits_dtype)}}},
         {"timing",
          {{"load_seconds", load.load_seconds},

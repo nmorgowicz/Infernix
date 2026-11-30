@@ -337,9 +337,16 @@ enum class FastPath : std::uint8_t {
     // MTP argmax drafts). The output distribution stays the sampler's; a seeded sampled request's text
     // changes, greedy requests are unchanged. Without it sampled drafts are verified by rejection sampling.
     GumbelSampling,
+    // Qwen3.8-Flash-Next: prompts admitted together also prefill their last units in one call (a prefill group,
+    // engine-architecture "Prefill groups") where the call's routed-expert jobs take their kernels by their entry
+    // counts (W4A4 experts' FP4 tensor-core route past 8 entries, expert-a4-residual's terms, ggml-bf16-prefill's
+    // tiles): an expert's job then holds every grouped prompt's entries, so a prompt's bits depend on the prompts it
+    // prefills with. Where no expert kernel goes by width a group keeps every prompt's bits and runs on every route.
+    // Without it such prompts prefill one call each.
+    PrefillGroups,
 };
 
-inline constexpr std::array<FastPath, 39> kFastPaths{
+inline constexpr std::array<FastPath, 40> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -360,7 +367,8 @@ inline constexpr std::array<FastPath, 39> kFastPaths{
     FastPath::Bf16PromptSplit,     FastPath::RouterMma,
     FastPath::ScreenedLmHead,      FastPath::Fp16GdnState,
     FastPath::BlockVerification,   FastPath::UniverTrees,
-    FastPath::GdnTreeClosedForm,   FastPath::GumbelSampling};
+    FastPath::GdnTreeClosedForm,   FastPath::GumbelSampling,
+    FastPath::PrefillGroups};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -403,6 +411,7 @@ inline constexpr std::array<FastPath, 39> kFastPaths{
     case FastPath::UniverTrees: return "univer-trees";
     case FastPath::GdnTreeClosedForm: return "gdn-tree-closed-form";
     case FastPath::GumbelSampling: return "gumbel-sampling";
+    case FastPath::PrefillGroups: return "prefill-groups";
     }
     return "unknown";
 }
@@ -455,6 +464,9 @@ enum class SpeculativeBackend : std::uint8_t {
     DFlash,
     DFlash2,
     DSpark, // Inkling 2's DFlash-style block drafter with its Markov head (the artifact's dspark component)
+    // A DSpine drafter (Tencent DSpine): a standalone artifact (SpeculativeOptions::draft_model) beside a
+    // Qwen3.5-family model, verified as DFlash2's proposals are (docs/maintainer/dspine.md).
+    DSpine,
 };
 
 // Automatic tree verification considers, besides the chain, trees of these many columns
@@ -470,10 +482,11 @@ struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
     // --spec auto (backend None until the Engine resolves it; requires draft_tokens_auto and no
     // draft_min_p): startup chooses, among the drafters the artifact can run, the one measured fastest
-    // overall: Qwen3.8-Flash-Next DFlash2 with a draft_model, else MTP; a Qwen3.5-family artifact with
-    // offloaded experts MTP; any other Qwen3.5-family artifact DFlash2, then MTP, then DFlash, as
-    // bundled. Without one the Engine decodes plain. Engine::options() then reports false and the
-    // chosen backend.
+    // overall: Qwen3.8-Flash-Next DFlash2 with a draft_model, else MTP; Inkling 2 DFlash2 with a
+    // draft_model, else its bundled DSpark, else the one DFlash2 companion beside the artifact; a
+    // Qwen3.5-family artifact with offloaded experts MTP; any other Qwen3.5-family artifact DFlash2,
+    // then MTP, then DFlash, as bundled. Without one the Engine decodes plain. Engine::options() then
+    // reports false and the chosen backend.
     bool backend_auto = false;
     // Startup-fixed K: MTP 1..7 (Qwen3.5/3.6 1..5); DFlash and DFlash2 1..15 (query width K+1).
     // With draft_tokens_auto it is the most a round may draft; 0 there takes the model's most
@@ -489,9 +502,11 @@ struct SpeculativeOptions {
     // (fewer only near the output limit; draft_min_p defaults to 0).
     bool draft_tokens_auto = false;
     ProposalHead proposal_head = ProposalHead::Full;
-    // Qwen3.8-Flash-Next DFlash2 (--draft-model): the companion artifact holding the drafter
-    // (tools.convert --components dflash2), loaded beside the main artifact. Qwen3.5/3.6 artifacts
-    // bundle their DFlash and DFlash2 drafters and refuse it.
+    // Qwen3.8-Flash-Next and Inkling 2 DFlash2 (--draft-model): the companion artifact holding the
+    // drafter (tools.convert --components dflash2), loaded beside the main artifact (Inkling 2 then
+    // loads no DSpark). Qwen3.5/3.6 artifacts bundle their DFlash and DFlash2 drafters and refuse it
+    // for those. DSpine (Qwen3.5 family): the standalone drafter artifact (component dspine), which
+    // --spec dspine requires.
     std::filesystem::path draft_model;
     // Optional target-verified copy proposals with MTP, DFlash or DFlash2.
     // Zero disables the proposer; enabled draft width is 1..63 and minimum match 4..64.
@@ -853,6 +868,15 @@ struct EngineOptions {
     // does the same by default at rank 7 (STRATA_ROUTE_TAIL_SKIP=7).
     std::uint32_t expert_tail_skip = 0;
     std::uint32_t max_concurrency      = 1;
+    // Decision lanes: the last `decision_lanes` of the max_concurrency lanes admit only decision
+    // requests (ExecutionOptions::decision), so a decision never waits for a generating request to
+    // finish. Less than max_concurrency; 0 reserves none. Decisions are queued first and get the
+    // next prefill turn whether or not lanes are reserved (resource-scheduling §5.4).
+    std::uint32_t decision_lanes       = 0;
+    // Prefill groups (--prefill-groups on|off): prompts admitted together prefill their last units in one prompt call
+    // where the Program admits them (engine-architecture "Prefill groups": Inkling 2, Qwen3.8-Flash-Next). Off: one
+    // prompt per call, each request's first token as it would come alone after the requests before it.
+    bool prefill_groups                = true;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
     // Prompt tokens per prefill call, a multiple of 128; 0 takes the model's default:
@@ -898,7 +922,7 @@ struct EngineOptions {
     std::uint64_t lossless_noise_seed  = 0;
     // The attribution of the noise (ops::LosslessNoiseUnit): the bit mask of the operation groups the noise
     // applies to (default all) and its strength in (0, 1] (default full), both with a nonzero seed only.
-    std::uint32_t lossless_noise_units = 0xFFU;
+    std::uint32_t lossless_noise_units = 0x1FFU; // every group (ops::kAllLosslessNoiseUnits)
     float lossless_noise_scale         = 1.0F;
     // Qwen3.8-Flash-Next artifacts whose routed experts offer 4-bit activations as an option (only
     // nvidia/Qwen3.8-Flash-Next-FP4-Local, whose experts NVIDIA calibrated for them): run the routed
@@ -962,6 +986,10 @@ struct EngineOptions {
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
     // Gemma4 global-layer QK precision (--gemma4-qk); fp8 needs --kv-dtype fp8. Other families refuse fp8.
     ops::Gemma4QkMode gemma4_qk        = ops::Gemma4QkMode::BFloat16;
+    // Inkling 2's sliding-window rings (--kv-window-dtype): BFloat16, Bf16Packed or Int8Group64. Empty (auto): BFloat16
+    // under kv_cache BFloat16, Bf16Packed under Bf16Packed, Int8Group64 under every other format. Other artifacts
+    // refuse a value.
+    std::optional<KvCacheStorage> kv_window_cache;
     // The head's logits on every route (--logits-dtype): FP32, or BF16 for comparisons with engines and
     // references that round them; a startup choice (the round buffers and CUDA Graphs are planned for it).
     LogitsDtype logits_dtype           = LogitsDtype::FP32;
@@ -980,6 +1008,11 @@ struct EngineOptions {
     // more than that plus 1 GiB has stayed available for 10 s (runtime::expert_offload::RamMonitor). Off: every tier
     // keeps its startup size.
     bool ram_resize = true;
+    // Offloaded experts (--cpu-rates saved|measure): the CPU expert team's rates come from the saved quiet settle of
+    // this machine and configuration beside the expert state (<expert state>.cpu-rates) when it exists, with no
+    // readings at startup (true, the default); false takes the readings at every start, confirmed against the saved
+    // ones (each waits up to 20 s for a quiet CPU).
+    bool cpu_rates_saved = true;
     // Qwen3.8-Flash-Next (--expert-ram-mib): at most this much Host RAM for the routed experts.
     // Less than every expert needs selects the SSD tier: the experts not in RAM are read from the
     // artifact when used. Empty: what the RAM ledger leaves after the reserve and every other pin.
@@ -1042,6 +1075,10 @@ struct ModelSamplingDefaults {
     // request that sets a non-neutral value for a model without it is refused at resolution rather
     // than silently ignored.
     bool supports_repetition_penalty = false;
+    // The family samples the whole vocabulary for top_k 0 (with top_p 1 and min_p 0; candidates JM-40): its draws,
+    // speculative ones included, all go through a sampler that takes the whole domain. Otherwise top_k 0 means the
+    // sampler's 20-candidate cap.
+    bool full_vocabulary = false;
 
     [[nodiscard]] constexpr const SamplingPreset& for_mode(SamplingMode mode) const noexcept {
         return mode == SamplingMode::Thinking ? thinking : non_thinking;
@@ -1074,6 +1111,7 @@ struct SamplingOverrides {
 // Complete parameters after Engine resolution. Target runtimes consume only this type.
 struct ResolvedSamplingParameters {
     float temperature        = 0.0F;
+    // [0 if the model's defaults declare full_vocabulary, else 1, max_top_k]; 0 is no limit.
     std::int32_t top_k       = 20;
     float top_p              = 1.0F;
     float min_p              = 0.0F;
@@ -1181,6 +1219,11 @@ struct ExecutionOptions {
     std::vector<TokenId> readout_tokens;
     // Restricts each output token to its step's permitted set. Empty constrains nothing.
     TokenConstraint constraint;
+    // A short decision (one /v1/decide question): queued ahead of other waiting requests, may take
+    // a decision lane (EngineOptions::decision_lanes), takes the next prefill turn, is paused under
+    // resource pressure only when no other request can be and, on the Qwen3.5 family, publishes no
+    // endpoint snapshot into the prefix cache (its prompt blocks and taps are published as usual).
+    bool decision = false;
 };
 
 struct OutputOptions {
@@ -1275,6 +1318,9 @@ struct OwnedMedia {
     std::string media_type;
     std::string source_name;
     ImageResizePolicy image_resize_policy = ImageResizePolicy::Downsize;
+    // An image's longest side is scaled to at most this many pixels, aspect kept, before the model's
+    // own resize (OpenAI's detail 'low' = 512); 0 = the model's native geometry.
+    std::uint32_t image_max_long_side = 0;
 };
 
 struct ToolCall {
@@ -1335,6 +1381,12 @@ struct ToolCallParseDiagnostics {
     // Calls whose only parameter, `arguments`, which their tool does not declare, held the whole argument
     // object and was unwrapped.
     std::uint32_t arguments_unwrapped             = 0;
+    // Published calls whose arguments leave out a property their declared tool's schema requires (counted, never
+    // completed: Basic protection keeps a call's form, not its schema).
+    std::uint32_t required_arguments_missing      = 0;
+    // Calls read from an XML notation the model was not given (Inkling 2: `<invoke name="NAME">` calls that make up a
+    // whole text block).
+    std::uint32_t notation_calls                  = 0;
     ToolCallParseFallbackReason fallback_reason   = ToolCallParseFallbackReason::None;
     // Tolerant tool-call mode turned output the strict parser rejects into structured calls.
     bool tolerant_recovered = false;
@@ -1393,12 +1445,17 @@ struct ChatTemplateRoleSupport {
 enum class MessagePartKind : std::uint8_t {
     Text,
     Media,
+    // Tool declarations a message makes available mid-conversation (a tool search's result, an Anthropic tool
+    // addition): `tool_jsons`, in the OpenAI function form PromptOptions::tool_jsons uses. Each model renders them in
+    // its own wording; the names become callable through PromptOptions::deferred_tool_jsons.
+    LoadedTools,
 };
 
 struct MessagePart {
     MessagePartKind kind = MessagePartKind::Text;
     std::string text;
     OwnedMedia media;
+    std::vector<std::string> tool_jsons; // MessagePartKind::LoadedTools
 };
 
 struct ChatMessage {
@@ -1480,7 +1537,8 @@ struct PromptOptions {
     // there and generates a primitive from there). A Qwen template's generation prompt with thinking off already ends
     // there, so Qwen requires enable_thinking false and renders nothing more; Inkling 2, whose lowest effort still
     // thinks, ends the prompt with the answer's opener `<|message_model|><|content_text|>`. With a new assistant turn
-    // only, and no output constraint or tool policy beside it.
+    // only (both refuse another); Inkling 2 also refuses an output constraint or a tool policy beside it (its output
+    // session would have to start inside the answer), where Qwen's answer region takes them as a thinking-off turn does.
     bool open_answer = false;
 };
 
@@ -2268,6 +2326,10 @@ struct MemoryUsage {
         std::uint64_t prefix        = 0; // the prefix cache's device snapshots and the KV pages only it holds
         std::uint64_t workspace     = 0; // activation workspace, with frames the expert cache lends to prefill and vision
         std::uint64_t cuda_graphs   = 0; // CUDA Graph executables (measured when they were prepared)
+        // Device memory the start planned for the Program and the Program did not allocate (its plan's CUDA graph
+        // allowance and estimates beyond what it took): kept for its later allocations, free on the device meanwhile.
+        // Inkling 2 reports it; 0 elsewhere.
+        std::uint64_t reserved      = 0;
         std::uint64_t staging       = 0; // copy staging and tables (expert misses, the expert cache's tables)
     } device;
     struct Host {
@@ -2486,6 +2548,9 @@ struct RuntimeHostWorkStats {
 
     std::uint64_t stats_publication_ns          = 0;
     std::uint64_t stats_publication_invocations = 0;
+    // Prefill units (of prefill_units) that ran in another lane's prompt call: a prefill group's companions
+    // (engine-architecture "Prefill order"; Inkling 2).
+    std::uint64_t prefill_shared_units = 0;
 };
 
 // Monotonic execution counters, boundary-consistent current gauges, and explicitly named last
@@ -2686,6 +2751,8 @@ struct RequestMonitorEntry {
     std::optional<std::uint32_t> lane;
     // The Engine's own idle-time prefill of a finished turn (no client).
     bool background = false;
+    // A decision (ExecutionOptions::decision).
+    bool decision = false;
     // It owns the current service turn (resource pressure), and a resumed request still protects
     // its recovery capacity.
     bool progress_owner   = false;
@@ -2706,6 +2773,14 @@ struct RequestMonitorEntry {
     // Since its last committed progress (prompt prefilled, history replayed, output committed);
     // none before any.
     std::optional<double> since_progress_seconds;
+    // From its first admission to its first output token (to now while it has none); none before admission.
+    // Its pauses and the other lanes' units in between included: the request's own prefill rate is
+    // computed_prompt_tokens over it.
+    std::optional<double> prefill_seconds;
+    // From its first output token to its latest; none before a second, or for a request that observes no wall
+    // timings (GenerationObservationOptions::phase_timings or live_timings; every server request does). Its
+    // decode rate is (output_tokens - 1) over it, pauses included.
+    std::optional<double> decode_seconds;
 };
 
 // The requests the Engine holds: residents in lane order, the one binding, the paused ones, then

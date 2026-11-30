@@ -249,6 +249,7 @@ int main(int argc, char** argv) {
         engine_options.device          = options.device;
         engine_options.max_context     = max_context;
         engine_options.max_concurrency = options.concurrency;
+        engine_options.prefill_groups  = options.prefill_groups;
         const std::uint64_t kv_capacity =
             ((static_cast<std::uint64_t>(max_context) + 63U) / 64U) * 64U * options.concurrency;
         if (kv_capacity > std::numeric_limits<std::uint32_t>::max()) {
@@ -259,6 +260,7 @@ int main(int argc, char** argv) {
         engine_options.prefill_chunk                     = options.prefill_chunk;
         engine_options.original_int8_prefill_kernel      = options.original_int8_prefill_kernel;
         engine_options.kv_cache                          = options.kv_cache;
+        engine_options.kv_window_cache                   = options.kv_window_cache;
         engine_options.logits_dtype                      = options.logits_dtype;
         engine_options.rope_yarn_factor                  = options.rope_yarn_factor;
         engine_options.original_nvfp4_prefill_kernel     = options.original_nvfp4_prefill_kernel;
@@ -324,6 +326,7 @@ int main(int argc, char** argv) {
         env.expert_csf                   = options.expert_csf;
         env.expert_pin_bytes            = options.expert_pin_bytes;
         env.kv_cache                 = options.kv_cache;
+        env.kv_window_cache          = options.kv_window_cache;
         env.logits_dtype             = options.logits_dtype;
         env.speculative              = options.speculative;
         env.use_cuda_graph           = options.use_cuda_graph;
@@ -420,8 +423,10 @@ int main(int argc, char** argv) {
             // memory_summary waits for the worker's boundary, so the runtime stats are the runs'
             // last.
             const infernix::MemorySummary memory    = engine.memory_summary();
-            result.execution = infernix::bench::execution_delta(before.execution,
-                                                                engine.runtime_stats().execution);
+            const infernix::RuntimeStats after = engine.runtime_stats();
+            result.execution = infernix::bench::execution_delta(before.execution, after.execution);
+            result.prefill_shared_units =
+                after.host_work.prefill_shared_units - before.host_work.prefill_shared_units;
             result.workspace_peak_bytes           = memory.workspace_logical_peak_bytes;
             result.workspace_allocator_peak_bytes = memory.workspace.peak_used_bytes;
             results.push_back(std::move(result));

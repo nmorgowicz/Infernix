@@ -14,10 +14,16 @@
 //             with the sink, then a = bf16(bf16(acc / l) * sigmoid(gate))
 //
 // Pinned arithmetic (the reproducible route's bits; .local NUMERICS "Decode attention"): for a row and a key j of a
-// unit, dot = (c0 + c1) + (c2 + c3), c_i the fma fold of q.k over dims 32i .. 32i + 31 from +0.0;
-// s_j = dot * fl32(1/sqrt 128) + bias_j, bias_j = bf16(the fma fold of r[i] P[i][d] over i in order) for distance
-// d = p - j < 1024 (else 0); t_j = s_j * fl32(log2 e); per unit m_u = max over visible keys, p_j = ex2.approx(t_j - m_u),
-// l_u = the warp tree (bfly32) of p_lane + p_{lane+32}, acc_u[d] = the fma fold of p_j v_j[d] over keys in order.
+// unit, dot = q.k_j by m16n8k16 BF16 MMAs from +0.0 over the head dimension's 16-dim steps in order (FP32, the tensor
+// cores' accumulation; an output reads only its own row and key); s_j = dot * fl32(1/sqrt 128) + bias_j,
+// bias_j = bf16(the fma fold of r[i] P[i][d] over i in order) for distance d = p - j < 1024 (else 0);
+// t_j = s_j * fl32(log2 e); per unit m_u = max over visible keys, p_j = ex2.approx(t_j - m_u), l_u = the warp tree
+// (bfly32) of p_lane + p_{lane+32}; p_j as two FP16 terms h_j = fp16(p_j), g_j = fp16(p_j - h_j), and acc_u[d] = the
+// sum over the unit's 16-key steps in order, from +0.0, rounded to nearest in FP32, of each step's partial: m16n8k16
+// FP16 MMAs from +0.0, the g terms' and then the h terms' (FP32, the tensor cores' accumulation within the step).
+// (2026-11-29: these replaced FP32 fma folds of the dot and of p v, other bits within the same FP64 criterion; one FP16
+// term alone missed it, and chaining every step through the tensor cores' accumulator left 295 of the op test's
+// outputs off the FP64 path rounded at the pinned boundaries against these 290.)
 // A split folds its units in order (m = max, c = ex2(m_old - m), c_u = ex2(m_u - m), l = l_u c_u + l c,
 // acc = acc_u c_u + acc c by fma); the combine takes m over the row's splits, l and acc as fma folds of the splits'
 // l and acc times ex2(m_s - m) in split order, then l += ex2(sink * log2 e - m), a = bf16(acc / l).
@@ -41,6 +47,13 @@ inline constexpr std::int32_t kKvHeads                = 8;
 inline constexpr std::int32_t kGroupHeads             = kHeads / kKvHeads;
 inline constexpr std::int32_t kRelativeExtent         = 1024;
 inline constexpr std::int32_t kWindow                 = 1024;
+// The attention's scalars as Inkling 2 Mini's config states them, which the kernels are built for (Parameters refuses
+// a config with others): the q / k and relative L2 clips' thresholds, and the full layers' log scaling
+// 1 + alpha ln(max(1, (pos + 1) / floor)).
+inline constexpr float kQkClipThreshold       = static_cast<float>(22.627416997969522);
+inline constexpr float kRelativeClipThreshold = 8.0F;
+inline constexpr float kLogScalingAlpha       = 0.1F;
+inline constexpr float kLogScalingFloor       = 8192.0F;
 inline constexpr std::int32_t kKeyUnit                = 64;  // a unit of keys: one KV page
 inline constexpr std::int32_t kWindowRingPages        = 17;  // a sliding visit's ring: 17 pages, 1088 positions
 inline constexpr std::int32_t kSlidingSplits          = 18;  // the units a group's columns can touch
@@ -65,10 +78,12 @@ inline constexpr std::int32_t kMaxAttentionGroups =
 //   full: a page-major page pool [pool_pages][kKvHeads][64][128] (a page contiguous in each plane) and each lane's
 //            block table row table[lane * table_stride + p / 64].
 //
-// A full visit's pool may hold a quantized form instead (`codec`, the K and V planes each in one of the forms below;
-// sliding rings are always BF16 K / FP16 V). A row is one position's 128 values of one KV head, row r the one at
-// element offset 128 r of the BF16 layout; its codes at byte offset r * code bytes of k (v) and its side record at
-// byte offset r * side bytes of k_side (v_side). x is the value the BF16 storage holds (the BF16 key, the FP16 value);
+// A full visit's pool may hold a quantized form instead (`codec`, the K and V planes each in one of the forms below);
+// a sliding visit's ring may hold bf16p or int8 (`codec`; design §7.6). A row is one position's 128 values of one
+// KV head, row r the one at element offset 128 r of the BF16 layout; its codes at byte offset r * code bytes of k (v)
+// and its side record at byte offset r * side bytes of k_side (v_side). A quantized ring's lane_stride is in those
+// elements too, so its codes and side records are dense per plane: [lanes][...][the ring's rows][bytes], each plane's
+// k (v, k_side, v_side) the start of lane 0's rows. x is the value the BF16 storage holds (the BF16 key, the FP16 value);
 // every division is IEEE (a host encoder forms the same bytes).
 //
 //   form   code  side  encoding
@@ -98,7 +113,9 @@ inline constexpr std::int32_t kMaxAttentionGroups =
 // in the rotated domain: its represented values are the rotated ones (below: c S), each query row is q' = bf16_rn(2^-4
 // H128 q) in the same butterfly order (q' . y = q . k: H128 H128 = 128 I), and the output o = 2^-4 H128 o' (FP32, the
 // route's own butterfly order) of the rotated output o', before the division by the softmax sum. Neither form carries
-// the D256 forms' exact recent-key window: Inkling's 40 sliding visits keep the last 1,024 positions exact in BF16.
+// the D256 forms' exact recent-key window. Inkling's 40 sliding visits keep the last 1,024 positions in their own
+// window format (--kv-window-dtype): BF16 under --kv-dtype bf16, and by default int8 (or bf16p) under the quantized
+// formats since c0e69d556, so no exact recent window then.
 //
 // The represented values every route reads: K = bf16_rn(code value * scale), V = fp16_rn(code value * scale) (each
 // product exact in FP32; nvfp4's exact in BF16 and FP16 too); bf16p: the BF16 storage's words.
@@ -121,12 +138,19 @@ struct KvView {
     const std::int32_t* table    = nullptr;
     std::int32_t table_stride    = 0;
     std::int64_t pool_pages      = 0;
-    KvCodec codec                = KvCodec::Bf16; // full pools (table set) only
+    KvCodec codec                = KvCodec::Bf16; // the pool's or the window ring's storage
     std::uint8_t* k_side         = nullptr;       // a quantized pool's side records [pool_pages][heads][64][side bytes]
     std::uint8_t* v_side         = nullptr;
     // bf16p: [lanes] device words, each lowered (atomicMin) to the position of a row its lane appends with no packed
     // form; the caller sets them to 0xFFFFFFFF (none) and reads them.
     std::uint32_t* unpackable    = nullptr;
+    // A BF16 view standing in for a quantized window ring (a prompt call's staging ring, design §7.6): each new row is
+    // stored as the represented words of `encode` (a window codec; Bf16: none), the words a ring of that codec decodes
+    // to, and its codes and side records at encode_codes / encode_side ([K, V]; laid out as that codec's ring of this
+    // view's rows and lane_stride), encoded once from the row's own values.
+    KvCodec encode                  = KvCodec::Bf16;
+    std::uint8_t* encode_codes[2]   = {nullptr, nullptr};
+    std::uint8_t* encode_side[2]    = {nullptr, nullptr};
 };
 
 // A quantized row's code and side bytes in each plane (0, 0: BF16 words).
@@ -147,8 +171,14 @@ struct KvRowBytes {
     return {};
 }
 
+// The codecs a sliding visit's window ring may hold.
+[[nodiscard]] constexpr bool window_codec_supported(KvCodec c) noexcept {
+    return c == KvCodec::Bf16 || c == KvCodec::Bf16Packed || c == KvCodec::Int8G64;
+}
+
 // Copies positions [from, to) of a lane's sliding K and V from one ring view to another (by position: the views'
-// page counts may differ).
+// page counts may differ), byte for byte: BF16 / FP16 words, or a quantized ring's codes and side records (both views
+// of one codec); or a quantized ring into a BF16 view as its represented words (dst.codec Bf16).
 struct WindowCopyArgs {
     KvView src, dst;
     std::int32_t src_lane = 0, dst_lane = 0;
@@ -227,8 +257,9 @@ struct AttentionArgs {
 };
 void attention(const AttentionArgs& args, cudaStream_t stream);
 
-// The prompt route (a prefill or scoring call: one lane's consecutive columns, any width; its groups on the host): the
-// same prologue, then a row's scores, softmax and P x V on tensor cores over its fixed absolute 64-key units in
+// The prompt route (a prefill or scoring call: each lane's consecutive columns, any width, no padding; its groups on the
+// host; several lanes' columns, a prefill group's, are tiled lane by lane, at most 160 tiles of 64): the same prologue,
+// then a row's scores, softmax and P x V on tensor cores over its fixed absolute 64-key units in
 // ascending order (attention_prompt.cu): S = q k^T by BF16 MMA (FP32, from zero over the head dimension), the decode
 // route's bias, s and t; per unit m_u over visible keys (a unit with none leaves the row unchanged), m = max, c =
 // ex2(m_old - m), p = ex2(t - m) rounded to FP16 for P x V by FP16 MMA (FP32), l = l c + the row sum of p (the four
