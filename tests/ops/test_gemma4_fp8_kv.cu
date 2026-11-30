@@ -712,12 +712,12 @@ int attention_benchmark(int history, int Chunk, int Copies = 1) {
             static_cast<__nv_bfloat16*>(kb.back().p), static_cast<__nv_bfloat16*>(vb.back().p),
             elements);
         cuda_check_last_launch("benchmark_cache_kernel");
-        kts.emplace_back(k.back().p, DType::U8, {D, 64, KvHeads, pages});
-        vts.emplace_back(v.back().p, DType::U8, {D, 64, KvHeads, pages});
-        ksts.emplace_back(ks.back().p, DType::FP16, {2, 64, KvHeads, pages});
-        vsts.emplace_back(vs.back().p, DType::FP16, {2, 64, KvHeads, pages});
-        kbts.emplace_back(kb.back().p, DType::BF16, {D, 64, KvHeads, pages});
-        vbts.emplace_back(vb.back().p, DType::BF16, {D, 64, KvHeads, pages});
+        kts.push_back(Tensor(k.back().p, DType::U8, {D, 64, KvHeads, pages}));
+        vts.push_back(Tensor(v.back().p, DType::U8, {D, 64, KvHeads, pages}));
+        ksts.push_back(Tensor(ks.back().p, DType::FP16, {2, 64, KvHeads, pages}));
+        vsts.push_back(Tensor(vs.back().p, DType::FP16, {2, 64, KvHeads, pages}));
+        kbts.push_back(Tensor(kb.back().p, DType::BF16, {D, 64, KvHeads, pages}));
+        vbts.push_back(Tensor(vb.back().p, DType::BF16, {D, 64, KvHeads, pages}));
     }
     std::vector<float> query(D * QHeads * Chunk);
     fill_uniform(query, 20261104, -0.15f, 0.15f);
@@ -726,7 +726,7 @@ int attention_benchmark(int history, int Chunk, int Copies = 1) {
     for (int copy = 0; copy < Copies; ++copy) {
         dqs.emplace_back(query_bf16.size() * 2);
         dqs.back().copy_from_host(query_bf16.data(), query_bf16.size() * 2);
-        qts.emplace_back(dqs.back().p, DType::BF16, {D, QHeads, Chunk});
+        qts.push_back(Tensor(dqs.back().p, DType::BF16, {D, QHeads, Chunk}));
     }
     std::vector<int> positions(Chunk), table(pages);
     fill_iota_i32(positions, history);
