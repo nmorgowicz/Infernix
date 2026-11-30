@@ -19,6 +19,9 @@ namespace infernix::models::gemma4 {
 namespace {
 using Json = nlohmann::ordered_json;
 constexpr std::string_view kReasoningStart = "<|channel>thought\n";
+// The chat template's generation suffix: a reply generated from here opens its own thought channel
+// when it thinks (the embedded template has no pre-seeded opener for it to continue).
+constexpr std::string_view kGenerationOpener = "<|turn>model\n";
 constexpr std::string_view kCallPrefix = "call:";
 constexpr std::string_view kTurnEnd = "<turn|>\n";
 // A reply's thinking ends with a line break and the close token, as the chat template renders a reply's
@@ -500,6 +503,11 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     checkpoint(control);
     auto prompt = prepare_tokens(std::move(tokens));
     prompt.summary_.starts_in_reasoning = rendered.ends_with(kReasoningStart);
+    // A prompt that ends at the model-turn opener generates a reply the model itself may open inside
+    // its thought channel (PromptSummary::opens_reasoning): the thinking controls apply to it even
+    // though it does not start in reasoning. A prompt that continues a reply, or one whose template
+    // pre-seeds (or suppresses) the channel, ends elsewhere and keeps the controls off.
+    prompt.summary_.opens_reasoning = rendered.ends_with(kGenerationOpener);
     if (input.options.continuation == PromptContinuationMode::ContinueFinalAssistant) {
         for (const auto& part : input.messages.back().parts) { prompt.continuation_content_ += part.text; }
     }
@@ -586,6 +594,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     setup.stop_strings = caller.strings;
     setup.publish_stop = caller.publish_stop_token;
     setup.starts_in_reasoning = prompt.summary().starts_in_reasoning;
+    setup.model_opens_reasoning = prompt.summary().opens_reasoning;
     setup.thinking = thinking;
     setup.thinking_control = impl_->thinking_control;
     setup.output = output;

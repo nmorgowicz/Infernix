@@ -175,6 +175,86 @@ Loop feed(ThinkingTracker& tracker, const std::string& text, std::uint32_t remai
     return out;
 }
 
+// A reply the model opens in its own output (Gemma 4's generation opener): not in reasoning until the
+// session notes the opener, licensed for the opener plus the budget, then like a reply that starts in
+// thinking. A tracker that cannot open thinking is never capped before its first thinking token.
+void model_origin() {
+    ThinkingTracker tracker(ThinkingControlOptions{.budget = 5}, false, true);
+    expect(!tracker.in_reasoning() && !tracker.control_pending() &&
+               tracker.model_token_budget_remaining(100) == 6 && tracker.model_token_budget_remaining(4) == 4,
+           "a model-origin reply is licensed for the opener and the budget");
+    // Content before the opener is not thinking; the opener is not a thinking token either.
+    tracker.begin_preview();
+    tracker.model_token(false, "A");
+    tracker.model_token(false, "B"); // the opener token
+    tracker.model_opened_reasoning();
+    tracker.model_token(false, "a");
+    tracker.model_token(false, "b");
+    tracker.commit_preview();
+    expect(tracker.in_reasoning() && tracker.stats().model_thinking_tokens == 2 &&
+               tracker.model_token_budget_remaining(100) == 3,
+           "the opener opened the thinking and only thinking bytes count");
+    expect(round(tracker, 3) == Boundary::ApplyControl, "the cap asks for the control once open");
+    expect(tracker.control_pending() && tracker.model_token_budget_remaining(100) == 0,
+           "no license while the control is due");
+    apply_control(tracker);
+    expect(tracker.stats().applied && tracker.stats().model_thinking_tokens == 5 &&
+               tracker.model_token_budget_remaining(100) == 100,
+           "the applied control ends a model-origin thinking as any other");
+    // A later opener after the control is ignored: no recounting, no second control.
+    tracker.begin_preview();
+    tracker.model_opened_reasoning();
+    tracker.model_token(false, "z");
+    tracker.commit_preview();
+    expect(!tracker.in_reasoning() && tracker.stats().model_thinking_tokens == 5 &&
+               round(tracker, 9) == Boundary::Continue && !tracker.control_pending(),
+           "an opener after the control did not re-arm the thinking");
+
+    // A thinking block that closes on its own at the cap spends the budget: licensed freely after.
+    ThinkingTracker spent(ThinkingControlOptions{.budget = 3}, false, true);
+    spent.begin_preview();
+    spent.model_token(false, "op"); // the opener
+    spent.model_opened_reasoning();
+    spent.model_token(false, "a");
+    spent.model_token(false, "b");
+    spent.model_token(true, "</>");
+    spent.commit_preview();
+    expect(!spent.in_reasoning() && !spent.stats().applied && spent.stats().model_thinking_tokens == 3 &&
+               spent.model_token_budget_remaining(50) == 50,
+           "a natural close at the cap spent the budget");
+
+    // The thinking may still open: the opener plus the budget is the widest early round, and the cap
+    // holds from the first round on.
+    ThinkingTracker waiting(ThinkingControlOptions{.budget = 2}, false, true);
+    waiting.begin_preview();
+    waiting.model_token(false, "op"); // the opener
+    waiting.model_opened_reasoning();
+    waiting.model_token(false, "a");
+    waiting.model_token(false, "b");
+    waiting.commit_preview();
+    expect(waiting.in_reasoning() && waiting.stats().model_thinking_tokens == 2 &&
+               waiting.model_token_budget_remaining(100) == 0,
+           "the opener-plus-budget round filled the cap");
+    expect(round(waiting, 0) == Boundary::ApplyControl, "the cap asks for the control after the opener round");
+    // A reply that cannot open thinking is never capped before its first thinking token (the Qwen
+    // families' contract, unchanged).
+    ThinkingTracker direct(ThinkingControlOptions{.budget = 2}, false);
+    expect(direct.model_token_budget_remaining(50) == 50 && round(direct, 30) == Boundary::Continue,
+           "a tracker that cannot open thinking was capped");
+
+    // The control and one model token must fit what the output leaves: a model-origin reply that
+    // cannot be pre-validated ends at its limit instead.
+    ThinkingTracker tight(ThinkingControlOptions{.budget = 4}, false, true);
+    tight.begin_preview();
+    tight.model_token(false, "op"); // the opener
+    tight.model_opened_reasoning();
+    for (int i = 0; i < 4; ++i) { tight.model_token(false, "x"); }
+    expect(tight.end_of_round(1, kControl) == Boundary::Stop && !tight.control_pending(),
+           "a cap without room for the control and one token did not stop");
+    expect(tight.end_of_round(kControl + 1, kControl) == Boundary::ApplyControl,
+           "the cap with room did not ask for the control");
+}
+
 void loop_guard() {
     std::string looping = varied(260);
     for (int i = 0; i < 60; ++i) {
@@ -232,6 +312,7 @@ int main() {
     overflow_and_natural_close();
     finished_replies_take_no_control();
     capacity();
+    model_origin();
     loop_guard();
     if (failures != 0) {
         std::cerr << failures << " thinking tracker check(s) failed\n";

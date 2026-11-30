@@ -1490,6 +1490,21 @@ int main() {
         settled = settle(turn, server_off, qwen_plain);
         failures += check(!settled.enabled && !settled.controls.budget,
                           "--no-thinking gave a Qwen prompt that cannot think a budget");
+        // A Gemma 4 generation prompt ends at the model-turn opener (`<|turn>model\n`, the embedded
+        // template's suffix): the model opens its own thought channel, so the request settles thinking
+        // with the answer room and a server default budget, exactly like an Inkling 2 request.
+        const infernix::PromptSummary gemma_opener{.opens_reasoning = true, .prompt_tokens = 1000};
+        settled = settle(turn, defaults, gemma_opener);
+        failures += check(settled.enabled && settled.controls.budget == 6144U && !settled.effort,
+                          "a Gemma generation-opener prompt did not settle the answer room");
+        settled = settle(turn, large_default, gemma_opener);
+        failures += check(settled.enabled && settled.controls.budget == 6144U,
+                          "--default-thinking-budget did not reach a Gemma generation-opener prompt");
+        GenerationRequest gemma_own = turn;
+        gemma_own.thinking_budget = 1500;
+        settled = settle(gemma_own, defaults, gemma_opener);
+        failures += check(settled.enabled && settled.controls.budget == 1500U,
+                          "a Gemma generation-opener request's own budget did not stand");
         // An Inkling 2 prompt that opened the answer (POST /v1/decide: its token constraints own every output step)
         // opens no reasoning: no budget, whatever the server's default.
         const infernix::PromptSummary inkling_answer{.prompt_tokens = 100};

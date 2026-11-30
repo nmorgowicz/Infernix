@@ -6,7 +6,8 @@
 
 namespace infernix::text {
 
-ThinkingTracker::ThinkingTracker(const ThinkingControlOptions& options, bool starts_in_reasoning) {
+ThinkingTracker::ThinkingTracker(const ThinkingControlOptions& options, bool starts_in_reasoning,
+                                 bool model_opens_reasoning) {
     if (options.budget && *options.budget == 0) {
         throw std::invalid_argument("thinking budget must be positive");
     }
@@ -16,15 +17,19 @@ ThinkingTracker::ThinkingTracker(const ThinkingControlOptions& options, bool sta
     committed_.budget       = options.budget;
     committed_.loop         = options.loop;
     committed_.in_reasoning = starts_in_reasoning;
+    committed_.model_opens  = model_opens_reasoning;
     staged_                 = committed_;
 }
 
 std::uint32_t ThinkingTracker::model_token_budget_remaining(std::uint32_t total_budget_remaining) const noexcept {
     const State& state = committed_;
     if (state.control_pending) { return 0; } // a budget's or the loop guard's
-    if (!state.budget || !state.in_reasoning || state.applied) { return total_budget_remaining; }
-    if (state.model_thinking_tokens >= *state.budget) { return 0; }
-    return std::min(total_budget_remaining, *state.budget - state.model_thinking_tokens);
+    if (!state.budget || state.applied || state.spent) { return total_budget_remaining; }
+    if (state.in_reasoning) { return std::min(total_budget_remaining, *state.budget - state.model_thinking_tokens); }
+    if (!state.model_opens) { return total_budget_remaining; }
+    // The thinking may still open: the opener is not a thinking token, so the round may hold it and
+    // then fill what is left of the budget. The cap never exceeds the output that is left.
+    return std::min(total_budget_remaining, *state.budget - state.model_thinking_tokens + 1U);
 }
 
 void ThinkingTracker::validate_generation_capacity(std::uint32_t effective_output_tokens,
@@ -55,6 +60,13 @@ ThinkingBudgetStats ThinkingTracker::stats() const noexcept {
 
 void ThinkingTracker::begin_preview() { staged_ = committed_; }
 
+void ThinkingTracker::model_opened_reasoning() {
+    // After the control (or a spent budget) the model must answer: a later opener never re-arms the
+    // counting, the cap or the control.
+    if (!staged_.model_opens || staged_.applied || staged_.spent) { return; }
+    staged_.in_reasoning = true;
+}
+
 bool ThinkingTracker::preview_reads_bytes() const noexcept {
     return staged_.in_reasoning && staged_.loop != ReasoningLoopAction::Off && !staged_.loop_detected;
 }
@@ -74,6 +86,9 @@ void ThinkingTracker::model_token(bool closes, std::string_view bytes) {
     if (closes) {
         state.in_reasoning    = false;
         state.control_pending = false;
+        // A thinking block that closed on its own with the budget used up spends it: the reply is
+        // licensed freely afterwards, as after an applied control (and a later opener is ignored).
+        if (state.budget && state.model_thinking_tokens >= *state.budget) { state.spent = true; }
     }
 }
 
@@ -89,6 +104,10 @@ ThinkingTracker::Boundary ThinkingTracker::end_of_round(std::uint32_t remaining_
                                                         std::size_t control_tokens) {
     State& state = staged_;
     if (state.in_reasoning && state.budget && state.model_thinking_tokens == *state.budget) {
+        // A reply that opens its thinking mid-output cannot be pre-validated: without room for the
+        // control and one answer token the turn ends at its limit. A pre-validated prompt always has
+        // the room, so this changes nothing for a tracker that starts in reasoning.
+        if (state.model_opens && remaining_after < control_tokens + 1U) { return Boundary::Stop; }
         state.control_pending = true;
         return Boundary::ApplyControl;
     }

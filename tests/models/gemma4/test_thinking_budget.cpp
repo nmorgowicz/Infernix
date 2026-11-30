@@ -346,6 +346,155 @@ void capacity(const Rig& rig) {
     std::cout << "capacity: cap + control span + one token is the least a capped thinking request needs\n";
 }
 
+// A default Gemma request generates from `<|turn>model\n`: the model opens its own thought channel in
+// the output, and the thinking controls apply to it exactly as to a prompt that starts in reasoning.
+// Driven with a minimal template whose generation suffix is the bare opener (the embedded canonical
+// template's suffix); the summary flags, the budget at the cap, the model's own close at the cap, a
+// reply that never opens the channel and a cap the output cannot close cleanly.
+void model_origin(const std::string& tokenizer_json) {
+    const auto template_path =
+        std::filesystem::temp_directory_path() / "gemma4_thinking_generation_opener.jinja";
+    {
+        std::ofstream out(template_path, std::ios::binary);
+        out << R"({{- bos_token -}}
+{%- for message in messages -%}
+{%- set role = 'model' if message['role'] == 'assistant' else message['role'] -%}
+{{- '<|turn>' + role + '\n' + message['content'] + '<turn|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{- '<|turn>model\n' -}}
+{%- endif -%}
+)";
+    }
+    g4::TextResources resources;
+    resources.tokenizer_json = tokenizer_json;
+    resources.generation_config_json = R"({"eos_token_id":[1,106,50]})";
+    g4::FrontendOptions options;
+    options.max_context = 262144;
+    options.chat_template_path = template_path;
+    const Rig rig{g4::Frontend(resources, options)};
+    const auto& frontend = rig.frontend;
+    const auto opener = frontend.prepare(input(true));
+
+    {   // The summary: a generation prompt arms the model-origin thinking, a continued reply does not,
+        // and a raw token prompt carries neither flag.
+        require(!opener.summary().starts_in_reasoning && opener.summary().opens_reasoning,
+                "the generation opener did not arm the model-origin thinking");
+        PromptInput continued = input(true);
+        ChatMessage half;
+        half.role  = ChatRole::Assistant;
+        MessagePart part;
+        part.kind = MessagePartKind::Text;
+        part.text = "Half an answer,";
+        half.parts.push_back(std::move(part));
+        continued.messages.push_back(std::move(half));
+        continued.options.continuation = PromptContinuationMode::ContinueFinalAssistant;
+        const auto continuing = frontend.prepare(std::move(continued));
+        require(!continuing.summary().opens_reasoning && !continuing.summary().starts_in_reasoning,
+                "a continued reply grew a generation-opener summary");
+        const auto raw = frontend.prepare_tokens(
+            concat(rig.text("<|turn>user\nhi<turn|>\n"), rig.text("<|turn>model\n")), false);
+        require(!raw.summary().opens_reasoning && !raw.summary().starts_in_reasoning,
+                "a raw token prompt grew a generation-opener summary");
+    }
+
+    const Tokens opener_token = rig.text("<|channel>");
+    const Tokens header       = rig.text("thought\n");
+    const Tokens prose        = rig.text(varied(30));
+    const std::size_t header_tokens = header.size();
+    const std::string message(kDefaultControl.substr(0, kDefaultControl.size() - std::string_view("<channel|>").size()));
+    const Tokens answer = concat(rig.text("The answer is here."), {kEos});
+    constexpr std::uint32_t budget = 24;
+
+    for (const std::size_t width : {1U, 2U, 3U, 5U, 8U, 64U}) {
+        // The model opens the channel itself, thinks past the cap and is closed by the control.
+        auto session = frontend.make_output_session(opener, {}, {}, ThinkingControlOptions{.budget = budget});
+        const Tokens thought = concat(concat(concat(opener_token, header), prose), rig.close());
+        const auto run = drive(session, thought, answer, width, 4096);
+        const auto stats = session.thinking_stats();
+        require(run.controls == 1 && run.finish == FinishReason::StopToken,
+                "width " + std::to_string(width) + ": the model-origin budget did not close the thinking once");
+        require(stats.configured_budget == budget && stats.model_thinking_tokens == budget && stats.applied &&
+                    stats.injected_tokens == run.control.size(),
+                "width " + std::to_string(width) + ": model-origin thinking accounting is wrong");
+        require(run.licenses.front() == budget + 1U,
+                "width " + std::to_string(width) + ": the round license did not hold the opener and the budget");
+        require(run.committed == opener_token.size() + budget + run.control.size() + answer.size(),
+                "width " + std::to_string(width) + ": committed tokens are not the opener, the thinking, the control and the answer");
+        require(run.stream.content == "The answer is here.",
+                "width " + std::to_string(width) + ": the answer did not follow the control in the content channel: '" +
+                    run.stream.content + "'");
+        // The reasoning is the capped thought (the opener is framing, the header feeds the split) and the message.
+        const std::string expected_thought =
+            frontend.detokenize_bytes(std::span<const TokenId>(prose).first(budget - header_tokens));
+        require(run.stream.reasoning == expected_thought + message,
+                "width " + std::to_string(width) + ": the model-origin reasoning is not the capped thought and the message: '" +
+                    run.stream.reasoning + "'");
+        require(frontend.detokenize_bytes(run.control) == kDefaultControl,
+                "width " + std::to_string(width) + ": the control span is not the documented message and close");
+        require(session.model_token_budget_remaining(500) == 500 && session.pending_control_tokens().empty(),
+                "after the control the model is licensed freely again");
+    }
+
+    {   // The model closes its own thinking at the cap: the budget is spent, nothing is injected and
+        // the answer is licensed freely. The cap lands exactly on the close token.
+        const Tokens close_prose = rig.text(varied(4, 9));
+        const std::uint32_t tight =
+            static_cast<std::uint32_t>(header_tokens + close_prose.size() + rig.close().size());
+        auto session = frontend.make_output_session(frontend.prepare(input(true)), {}, {},
+                                                    ThinkingControlOptions{.budget = tight});
+        const Tokens stream =
+            concat(concat(concat(opener_token, header), close_prose), concat(rig.close(), answer));
+        const auto run = drive(session, stream, Tokens{}, 3U, 4096);
+        const auto stats = session.thinking_stats();
+        require(run.controls == 0 && run.finish == FinishReason::StopToken && !stats.applied &&
+                    stats.model_thinking_tokens == tight,
+                "the model's own close at the cap did not spend the budget");
+        require(run.stream.reasoning == frontend.detokenize_bytes(close_prose) &&
+                    run.stream.content == "The answer is here.",
+                "the natural close did not split the channels: '" + run.stream.reasoning + "'");
+        require(session.model_token_budget_remaining(500) == 500, "a spent budget still capped the answer");
+    }
+
+    {   // A reply that never opens the channel: each round keeps room for the opener, no control ever fires.
+        auto session = frontend.make_output_session(frontend.prepare(input(true)), {}, {},
+                                                    ThinkingControlOptions{.budget = 8});
+        const Tokens reply = concat(rig.text(varied(20)), {kEos});
+        std::uint32_t committed = 0, widest = 0;
+        FinishReason finish = FinishReason::None;
+        for (std::size_t at = 0; finish == FinishReason::None;) {
+            const std::uint32_t remaining = 4096 - committed;
+            const std::uint32_t license   = session.model_token_budget_remaining(remaining);
+            require(license > 0 && license <= remaining, "the never-opens reply was licensed wrongly");
+            widest = std::max(widest, license);
+            const auto n = std::min<std::size_t>({64U, license, reply.size() - at});
+            const auto decision = session.preview_model(std::span<const TokenId>(reply).subspan(at, n), remaining,
+                                                        FinishReason::OutputLimit);
+            (void)session.commit_preview();
+            at += decision.accepted_tokens;
+            committed += decision.accepted_tokens;
+            finish = decision.finish_reason;
+        }
+        require(finish == FinishReason::StopToken && session.thinking_stats().model_thinking_tokens == 0 &&
+                    widest == 9U && session.pending_control_tokens().empty(),
+                "a reply that never opened the channel took thinking control");
+    }
+
+    {   // A cap the output cannot close cleanly (a model-origin reply cannot be pre-validated): the
+        // turn ends at its limit instead of injecting a control it has no room for.
+        auto session = frontend.make_output_session(frontend.prepare(input(true)), {}, {},
+                                                    ThinkingControlOptions{.budget = budget});
+        const Tokens stream = concat(concat(concat(opener_token, header), prose), rig.close());
+        const auto run = drive(session, stream, Tokens{}, 64U, static_cast<std::uint32_t>(opener_token.size()) + budget + 2U);
+        require(run.finish == FinishReason::OutputLimit && run.controls == 0 &&
+                    session.pending_control_tokens().empty() &&
+                    session.thinking_stats().model_thinking_tokens == budget,
+                "a cap without control room did not end the reply at its limit");
+    }
+    std::cout << "model origin: the generation opener arms the controls; the cap, the close, "
+                 "the silent reply and the tight limit behave\n";
+}
+
 // The budget message replaces the built-in text before the close; the close is appended when missing.
 void message(const std::string& tokenizer_json, const std::string& chat, const Rig& rig) {
     const auto build = [&](const std::string& text) {
@@ -582,6 +731,7 @@ int main() {
         priorities(rig);
         capacity(rig);
         message(tokenizer_json, chat, rig);
+        model_origin(tokenizer_json);
         loop_guard(rig);
         unreached_budget_is_unchanged(rig);
         raw_output(rig);

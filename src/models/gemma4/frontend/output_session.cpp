@@ -68,7 +68,7 @@ OutputSession::OutputSession(std::shared_ptr<const Tokenizer> tokenizer, Setup s
     for (const auto& stop : setup_.stop_strings) {
         if (stop.text.empty()) { throw std::invalid_argument("gemma4 stop strings must be non-empty"); }
     }
-    thinking_ = text::ThinkingTracker(setup_.thinking, setup_.starts_in_reasoning);
+    thinking_ = text::ThinkingTracker(setup_.thinking, setup_.starts_in_reasoning, setup_.model_opens_reasoning);
     state_.mode = !setup_.output.raw && setup_.starts_in_reasoning ? Mode::Reasoning : Mode::Content;
     if (setup_.forced_call && !setup_.output.raw) {
         // The prompt already holds `<|tool_call>` and the call's opening; the output continues it.
@@ -103,10 +103,14 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         if (staged_tokens_ == remaining) { break; }
         ++staged_tokens_;
         if (setup_.grammar) { setup_.grammar->accept(token); }
+        // The model's own opener moves the session from content into its reasoning header; the tracker
+        // is told after consume() has taken the token, so the opener itself is not a thinking token.
+        const bool may_open = staged_.mode == Mode::Content;
         // The loop guard reads the thinking's words: only then are the token's bytes needed.
         thinking_.model_token(ends_thinking(token),
             thinking_.preview_reads_bytes() ? tokenizer_->token_bytes(token) : std::string{});
         consume(staged_, token);
+        if (may_open && staged_.mode == Mode::ReasoningHeader) { thinking_.model_opened_reasoning(); }
         if (is_stop(token)) { result.finish_reason = FinishReason::StopToken; break; }
         if (match_stop_string(staged_)) { result.finish_reason = FinishReason::StopString; break; }
     }

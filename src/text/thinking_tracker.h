@@ -31,24 +31,34 @@ public:
     };
 
     ThinkingTracker() = default;
-    // `starts_in_reasoning`: the reply begins inside its thinking. A budget must be positive.
-    ThinkingTracker(const ThinkingControlOptions& options, bool starts_in_reasoning);
+    // `starts_in_reasoning`: the reply begins inside its thinking. `model_opens_reasoning`: the model may open its
+    // thinking in the output (Gemma 4's generation opener, Inkling 2's mid-turn blocks), so the round license leaves
+    // room for the opener and the session's model_opened_reasoning() notes the opening. A budget must be positive.
+    ThinkingTracker(const ThinkingControlOptions& options, bool starts_in_reasoning,
+                    bool model_opens_reasoning = false);
 
     // ---- the committed state -------------------------------------------------------------------
     // Whether the committed output's thinking is open.
     [[nodiscard]] bool in_reasoning() const noexcept { return committed_.in_reasoning; }
     [[nodiscard]] bool control_pending() const noexcept { return committed_.control_pending; }
     // The tokens the model may sample in the next round: the total remaining, cut to the thinking
-    // budget while it applies, and none while the control span is due.
+    // budget while it applies (plus the opener that may still start it, for a model that opens its
+    // thinking in the output), and none while the control span is due.
     [[nodiscard]] std::uint32_t model_token_budget_remaining(std::uint32_t total_budget_remaining) const noexcept;
     // A budget the output limit never reaches takes no effect and needs no room; otherwise what the
-    // limit leaves past the budget must hold the whole control span and one more token. Throws
-    // std::invalid_argument when it does not.
+    // limit leaves past the budget must hold the whole control span and one more token (checked up
+    // front for a prompt that starts in reasoning; for a model-origin reply the budget boundary
+    // degrades to Boundary::Stop where the room is missing). Throws std::invalid_argument when the
+    // room a pre-validated prompt needs is not there.
     void validate_generation_capacity(std::uint32_t effective_output_tokens, std::size_t control_tokens) const;
     [[nodiscard]] ThinkingBudgetStats stats() const noexcept;
 
     // ---- a preview ------------------------------------------------------------------------------
     void begin_preview();
+    // The model opened its thinking in the output (the session saw the opener token): the counting,
+    // the budget and the loop guard apply from here. Ignored once the control has closed the
+    // thinking, or after the budget was spent by a thinking block that closed on its own.
+    void model_opened_reasoning();
     // Whether the previewed thinking is open.
     [[nodiscard]] bool preview_in_reasoning() const noexcept { return staged_.in_reasoning; }
     // Whether model_token() reads the token's bytes (the loop guard is watching open thinking), so a
@@ -80,6 +90,11 @@ private:
         bool in_reasoning                   = false;
         bool control_pending                = false;
         bool applied                        = false;
+        // The model may open its thinking in the output (model_opened_reasoning notes it).
+        bool model_opens                    = false;
+        // A thinking block closed on its own with the budget used up: the budget is spent, as an
+        // applied control spends it (the reply is licensed freely after either).
+        bool spent                          = false;
         // Reasoning-loop guard: the words of the round being previewed (the committed history lives
         // in the tracker, outside the per-round copy), a word cut by the last token, the recent
         // reasoning the periodic-tail check reads, the next check and what fired.

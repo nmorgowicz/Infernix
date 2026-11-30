@@ -56,7 +56,8 @@ private:
     std::vector<ToolCallDelta> tool_calls_;
 };
 
-// Thinking control: a reply that starts inside its thought channel counts the model's own thinking
+// Thinking control: a reply that starts inside its thought channel — or that the model opens in its
+// own output from a generation opener (Setup::model_opens_reasoning) — counts the model's thinking
 // tokens (ThinkingControlOptions::budget caps them, ::loop watches them for repetition). At the cap
 // the session asks for its control span (a message, then the thought-close token), which the Engine
 // commits to the model's sequence without sampling; the thinking ends there and the model answers.
@@ -133,6 +134,9 @@ private:
         std::vector<StopString> stop_strings;
         bool publish_stop = false;
         bool starts_in_reasoning = false;
+        // The model may open its own thought channel in the output (a prompt that ends at the
+        // generation opener): the thinking tracker is armed for the opening.
+        bool model_opens_reasoning = false;
         ThinkingControlOptions thinking;
         // The span committed when the budget (or the loop guard's conclude) ends the thinking: the
         // message and the thought-close token (Frontend builds it once at startup).
