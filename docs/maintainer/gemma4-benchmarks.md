@@ -1024,6 +1024,29 @@ camp `convert/iq3xs-20261115/cm2-profile-20261130/` (llama-local-tooling `docs/p
   and the plan rows overstate class-B starts.
 
 
+- **Follow-up run (2026-11-30, second session; ≈ 39 min GPU; preregistered before any lease in the record's section 9):**
+  *Untouched confirmation — the preregistered contrast is confirmed.* A new 36-stream forum draw (the frozen heldout machinery, per-post
+  filters and title/length minimums, the 2026-11-29 operator D-line removes keyword minors screens, 583 prior thread URLs excluded,
+  round-1 clean 60-character shingle scan against 634 earlier corpus/calibration files; corpus `ac29b588…`, own-Q8 reference produced by
+  the retained producer on the C: staging, 23,013,101,568 B `e33b63e9…`; protocol stub for the new corpus via the retained `stubsynth.py`,
+  71 windows / 21,947 positions vs fresh72's 72 / 22,877). Scorer `871e4ca5…`, chunk 128, BF16 ring, FP8 QK, C-M2 INT8-g64 /
+  mixed-A INT8-g64 / best-medium stored-W4A8 routes (INT8-g64 is refused on best-medium: no native Q5 trunk projections — the failed
+  first attempt is retained). Paired whole-thread bootstrap (4,000 resamples, seed 20261129), 36 clusters:
+  **C-M2/mixed-A 0.7850 [0.7598, 0.8109]**, delta −0.00897 [−0.01013, −0.00771], 35/36 threads lower; C-M2/best-medium 0.5849
+  [0.5613, 0.6083], 36/36; mixed-A/best-medium 0.7451 [0.7231, 0.7666] — the anchors reproduce their retained ratios.
+  *Clean multi-start timing* (3 arms × 3 cold starts, Latin square, one binary, the generated `cm2-32gb` flags with
+  `--max-context`/`--kv-capacity` 66,560, `--no-prefix-reuse`; server-native rates; medians [ranges ≤ ±3 %], arms compared inside the
+  run): prefill C-M2 5520 / 4090 / 3120 tok/s at 4.5k / 32k / 64.5k vs mixed-A 5780 / 4260 / 3210 and best-medium 6350 / 4560 / 3380
+  (C-M2/best-medium 0.87-0.92); decode C-M2 94.9 / 91.0 / 76.4 tok/s at 1k / 16k / 64.5k (256-token ignore-EOS) vs mixed-A 107.3 /
+  97.4 / 81.1 (−6 to −12 %) and best-medium 114.9 / 115.2 / 89.9 (−15 to −26 %). Completed-only MTP acceptance on 24 natural requests
+  per arm (two seed sets, fixed seeds → deterministic per arm): C-M2 **0.7709 [0.7637, 0.7779]** vs mixed-A 0.7673 and best-medium
+  0.7436 — no measured acceptance penalty; on the four stage-C seed prompts the shipped INT8-g64 route reads 0.7565 (identical over all
+  3 starts) against the earlier A16-route 0.783 (n = 1; unresolved, operator-declared likely noise; the A16 arm was not run).
+  *Key-only global KV on C-M2* (RP-dev + fresh, flags identical to the retained BF16-ring cells plus `--gemma4-key-only-kv`, paired vs
+  those cells, 4,000 resamples, seed 20261129): RP-dev 0.03017 vs 0.03039 — ratio 0.9927 [0.9667, 1.0178], unresolved; fresh 0.03148 vs
+  0.03226 — ratio 0.9758 [0.9517, 0.9993]. No measured short-context quality cost for the 24 GB 65k lever; short cells cannot wrap the
+  sliding ring, so the long-context key-only effect on this recipe stays unmeasured. Nothing promoted; profile defaults unchanged.
+
 ## Route-specific measurements
 
 ### MTP selecting-logit evidence

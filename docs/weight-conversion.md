@@ -883,10 +883,17 @@ KL ratio to mixed-A EN47 0.8006 [0.7601, 0.8433], RP-dev 0.7949 [0.7687, 0.8232]
 thread against mixed-A (11 of 12) and two RP threads (40 of 42). The R12 table of the campaign record carried a wrong fresh
 delta and a wrong EN comparison arm; these values are the corrected ones (llama-local-tooling
 `docs/plans/20261130-gemma4-cm2-launcher-profile.md`).
-**Costs and limits:** decode below best-medium (one start per arm: ≈ −15 to −21 % on the earlier A16-route runs; on the
-shipped INT8-g64 route one start gave 80-89 tok/s per request and completed-only MTP acceptance 0.734 against 0.783 on
-the A16 route — unresolved, n = 1); no untouched confirmation (the R3-C corpus and r5 packs are spent), one GPTQ pass per
-width, QK and key-only cost on this recipe unmeasured, physical 24 GB cards unmeasured. Nothing here is measured on your build.
+**Costs and limits:** decode below the anchors (clean timing, 3 cold starts per arm in a Latin square, one binary, the generated `cm2-32gb`
+flags at 66,560 context, 2026-11-30 follow-up): decode medians 94.9 / 91.0 / 76.4 tok/s at 1k / 16k / 64.5k prompts vs mixed-A 107.3 /
+97.4 / 81.1 (≈ −6 to −12 %) and best-medium 114.9 / 115.2 / 89.9 (≈ −15 to −26 %); prefill 5520 / 4090 / 3120 tok/s at 4.5k / 32k /
+64.5k vs best-medium 6350 / 4560 / 3380; start-level ranges within ±3 %, arms compared inside that run only. Completed-only MTP acceptance
+on 24 natural requests per arm (two seed sets, deterministic per seeds): **0.7709 [0.7637, 0.7779]** vs mixed-A 0.7673 and best-medium
+0.7436 — no measured acceptance penalty; on the four stage-C seed prompts the shipped INT8-g64 route reads 0.7565 (identical over all 3
+starts) against 0.783 on the earlier A16 route (n = 1 there; unresolved, operator-declared likely noise). Untouched confirmation measured
+and **confirmed** (new 36-stream draw under the R5 corpus contract, C-M2/mixed-A ratio 0.7850 [0.7598, 0.8109], C-M2/best-medium 0.5849).
+Key-only global KV has no measured short-context quality cost on this recipe (fresh 0.9758 [0.9517, 0.9993], RP-dev unresolved; the
+ring-wrapping long-context effect is unmeasured). One GPTQ pass per width, QK cost on this recipe unmeasured, physical 24 GB cards
+unmeasured. Nothing here is measured on your build.
 
 **Profiles (opt-in; `launcher --profile cm2-32gb|cm2-24gb`, or `--preset q4q5-cm2` whose omitted profile is `cm2-32gb`).**
 Both require a mixed Q4/Q5 artifact (`launcher` refuses otherwise), use INT8-g64 Q5 prefill (the scored route), FP8 global
