@@ -1596,6 +1596,7 @@ def test_memory_profile_reuses_iq3_xxs_builder_and_does_not_change_default(env):
     (["--context", "8192"], "at least 9216"),
     (["--kv-dtype", "bf16"], "--kv-dtype fp8"),
     (["--draft-tokens", "3"], "--draft-tokens 1"),
+    (["--no-gemma4-key-only-kv"], "requires --gemma4-key-only-kv"),
 ])
 def test_memory_profile_refuses_outside_qualified_settings(env, extra, message):
     args = cli.build_parser().parse_args(env.argv("iq3-xxs", "--profile", "memory-16gb", *extra))
@@ -2266,6 +2267,8 @@ def test_cm2_32gb_profile_pins_the_bf16_ring_and_keeps_roleplay_compute_defaults
     assert (profile.gemma4_sliding_kv, profile.gemma4_qk, profile.gemma4_q5_prefill, profile.draft_tokens) == (
         "bf16", "fp8", "int8-g64", "1")
     assert not profile.gemma4_key_only_kv and not profile.allow_shared_memory
+    # Unlike cm2-24gb, this tier keeps ordinary global K/V: the BF16 ring pin already holds 131,072 here, so it
+    # takes no change measured only through 65k.
     flags = serve_flags(profile)
     assert flags[flags.index("--max-context") + 1] == "auto" and "--gemma4-key-only-kv" not in flags
     assert flags[flags.index("--gemma4-sliding-kv") + 1] == "bf16" and "--gemma4-qk" in flags
@@ -2280,18 +2283,27 @@ def test_cm2_32gb_profile_pins_the_bf16_ring_and_keeps_roleplay_compute_defaults
     assert flags[flags.index("--default-max-tokens") + 1] == "16384"
 
 
-def test_cm2_24gb_profile_follows_global_kv_with_the_class_b_chunk_and_headroom():
+def test_cm2_24gb_profile_enables_key_only_global_kv_with_the_class_b_settings():
     profile = launcher.ServeProfile(profile="cm2-24gb")
     assert (profile.context, profile.prefill_chunk, profile.vram_headroom_mib, profile.top_k) == ("auto", "512", 64, 64)
     assert (profile.gemma4_sliding_kv, profile.gemma4_q5_prefill, profile.gemma4_qk) == ("fp8", "int8-g64", "fp8")
-    assert not profile.gemma4_key_only_kv
-    assert launcher.ServeProfile(profile="cm2-24gb", kv_dtype="bf16", gemma4_qk="bf16").gemma4_sliding_kv == "bf16"
+    # Key-only global KV is the measured 65k lever on this tier: 1,290 MiB less global KV at 65,536, with no
+    # measured 65k quality cost (C14: KONLY - ORD -0.00114, resolved).
+    assert profile.gemma4_key_only_kv
+    assert launcher.ServeProfile(profile="cm2-24gb", kv_dtype="bf16", gemma4_qk="bf16",
+                                 gemma4_key_only_kv=False).gemma4_sliding_kv == "bf16"
     flags = serve_flags(profile)
+    assert "--gemma4-key-only-kv" in flags
     assert flags[flags.index("--vram-headroom-mib") + 1] == "64" and flags[flags.index("--prefill-chunk") + 1] == "512"
-    assert "--gemma4-key-only-kv" not in flags and flags[flags.index("--gemma4-sliding-kv") + 1] == "fp8"
+    assert flags[flags.index("--gemma4-sliding-kv") + 1] == "fp8"
     assert profile.default_thinking_budget == 8192 and profile.default_max_tokens == 16384
     assert flags[flags.index("--default-thinking-budget") + 1] == "8192"
     assert flags[flags.index("--default-max-tokens") + 1] == "16384"
+    # The opt-out restores ordinary global K/V (the engine flag has no negation; the launcher drops it).
+    opted_out = launcher.ServeProfile(profile="cm2-24gb", gemma4_key_only_kv=False)
+    assert not opted_out.gemma4_key_only_kv and "--gemma4-key-only-kv" not in serve_flags(opted_out)
+    with pytest.raises(ValueError, match="--kv-dtype fp8"):
+        launcher.check_serve_settings(launcher.ServeProfile(profile="cm2-24gb", kv_dtype="bf16", gemma4_qk="bf16"))
 
 
 @pytest.mark.parametrize("name", launcher.CM2_PROFILES)
@@ -2355,6 +2367,7 @@ def test_cm2_profiles_are_opt_in_on_a_mixed_artifact(tmp_path):
     launcher.write_launcher(out24, artifact, server, launcher.artifact_profile(info, profile="cm2-24gb"), info=info)
     parsed24 = build.parse_launcher(out24)
     assert parsed24.gemma4_sliding_kv == "fp8" and parsed24.prefill_chunk == "512"
+    assert parsed24.gemma4_key_only_kv and "--gemma4-key-only-kv" in parsed24.flags
     assert parsed24.flags[parsed24.flags.index("--vram-headroom-mib") + 1] == "64"
     assert "ballast-emulated 24 GB card" in out24.read_text(encoding="utf-8") and "never 65,536" in out24.read_text(encoding="utf-8")
 
@@ -2376,10 +2389,16 @@ def test_cm2_cli_launcher_command_writes_the_profile(tmp_path):
     server.write_bytes(b"x")
     out = tmp_path / "cm2.cmd"
     assert cli.main(["launcher", "--artifact", str(mixed), "--serve", str(server), "--out", str(out),
-                     "--profile", "cm2-24gb", "--no-mtp", "--gemma4-key-only-kv"]) == 0
+                     "--profile", "cm2-24gb", "--no-mtp"]) == 0
     plan = build.parse_launcher(out)
     assert plan.prefill_chunk == "512" and plan.gemma4_key_only_kv and plan.gemma4_sliding_kv == "fp8"
     assert "--spec" not in plan.flags
+    opt_out = tmp_path / "cm2-ordinary.cmd"
+    assert cli.main(["launcher", "--artifact", str(mixed), "--serve", str(server), "--out", str(opt_out),
+                     "--profile", "cm2-24gb", "--no-gemma4-key-only-kv", "--no-mtp"]) == 0
+    ordinary = build.parse_launcher(opt_out)
+    assert not ordinary.gemma4_key_only_kv and "--gemma4-key-only-kv" not in ordinary.flags
+    assert ordinary.gemma4_sliding_kv == "fp8" and ordinary.prefill_chunk == "512"
 
 
 def test_cm2_build_defaults_to_the_class_c_profile_and_refuses_other_pairings(env):
@@ -2390,8 +2409,12 @@ def test_cm2_build_defaults_to_the_class_c_profile_and_refuses_other_pairings(en
     cfg, serve, _ = resolved()
     assert cfg.preset.id == "q4q5-cm2" and serve.profile == "cm2-32gb"
     assert (serve.gemma4_sliding_kv, serve.context, serve.prefill_chunk, serve.vram_headroom_mib) == ("bf16", "auto", "2048", 1024)
+    assert not serve.gemma4_key_only_kv
     cfg24, serve24, _ = resolved("--profile", "cm2-24gb")
     assert cfg24.preset.id == "q4q5-cm2" and serve24.profile == "cm2-24gb" and serve24.prefill_chunk == "512"
+    assert serve24.gemma4_key_only_kv
+    # The launcher-level opt-out parses and wins over the cm2-24gb default.
+    assert not resolved("--profile", "cm2-24gb", "--no-gemma4-key-only-kv")[1].gemma4_key_only_kv
     assert resolved("--gemma4-sliding-kv", "fp8")[1].gemma4_sliding_kv == "fp8"
     assert resolved("--context", "65536")[1].context == 65536
     for profile in launcher.CM2_PROFILES:

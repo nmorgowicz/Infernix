@@ -949,13 +949,29 @@ unmeasured. Nothing here is measured on your build.
 
 **Profiles (opt-in; `launcher --profile cm2-32gb|cm2-24gb`, or `--preset q4q5-cm2` whose omitted profile is `cm2-32gb`).**
 Both require a mixed Q4/Q5 artifact (`launcher` refuses otherwise), use INT8-g64 Q5 prefill (the scored route), FP8 global
-KV, FP8 QK, MTP d1, `--max-context auto`, top-k 64, alias `gemma4-cm2`, **no key-only KV**, and — the roleplay thinking
-defaults — `--default-thinking-budget 8192` and `--default-max-tokens 16384`; explicit flags win:
+KV, FP8 QK, MTP d1, `--max-context auto`, top-k 64, alias `gemma4-cm2`, and — the roleplay thinking
+defaults — `--default-thinking-budget 8192` and `--default-max-tokens 16384`; explicit flags win. **`cm2-24gb` also emits
+key-only global KV** (`--gemma4-key-only-kv`), the measured 65k lever on that tier; `cm2-32gb` keeps ordinary global K/V:
 
-| Profile | Ring | Chunk | Headroom | Command flags (after the artifact path) |
-|---|---|---:|---:|---|
-| `cm2-32gb` (class C) | **BF16, pinned** | 2048 | 1,024 MiB | `--max-context auto --kv-capacity auto --vram-headroom-mib 1024 --kv-dtype fp8 --default-max-tokens 16384 --gemma4-sliding-kv bf16 --gemma4-q5-prefill int8-g64 --gemma4-qk fp8 --max-concurrency 1 --prefill-chunk 2048 --logits-dtype bf16 --top-k 64 --default-thinking-budget 8192 --spec mtp --draft-tokens 1 --device-snapshot-slots 0 --host-context-mib 8192` |
-| `cm2-24gb` (class B) | follows global KV (FP8) | 512 | 64 MiB | the same with `--vram-headroom-mib 64 --gemma4-sliding-kv fp8 --prefill-chunk 512` |
+| Profile | Ring | Key-only global KV | Chunk | Headroom | Command flags (after the artifact path) |
+|---|---|---|---:|---:|---|
+| `cm2-32gb` (class C) | **BF16, pinned** | off | 2048 | 1,024 MiB | `--max-context auto --kv-capacity auto --vram-headroom-mib 1024 --kv-dtype fp8 --default-max-tokens 16384 --gemma4-sliding-kv bf16 --gemma4-q5-prefill int8-g64 --gemma4-qk fp8 --max-concurrency 1 --prefill-chunk 2048 --logits-dtype bf16 --top-k 64 --default-thinking-budget 8192 --spec mtp --draft-tokens 1 --device-snapshot-slots 0 --host-context-mib 8192` |
+| `cm2-24gb` (class B) | follows global KV (FP8) | **on** (`--gemma4-key-only-kv`) | 512 | 64 MiB | as `cm2-32gb` with `--vram-headroom-mib 64 --gemma4-key-only-kv --gemma4-sliding-kv fp8 --prefill-chunk 512` |
+
+Why `cm2-24gb` takes key-only and `cm2-32gb` does not: key-only stores the global FP8 K plane alone and rebuilds V from K,
+halving the global KV payload — 41,280 → 20,640 B/token over the ten global layers, i.e. **1,290 MiB at 65,536** and
+2,580 MiB at 131,072. At the 24 GB class (ballast-emulated) that is what holds **65,536 with MTP d1 at ≤ 1.9 GiB desktop
+overhead** (78,016 / 67,136 / 56,320 tokens at 1.5 / 1.9 / 2.1 GiB); ordinary FP8 global KV still cannot: its plan reaches
+66,496 only with MTP off at 1.7 GiB, and real emulated starts resolve ≈14.5k fewer (50,304 at 1.7 GiB). Its quality cost at that context is **measured as none** on C-M2: the
+paired 65k roleplay study scored KONLY − ORD **−0.00114 KL [−0.00248, −0.00028]** (window; block
+[−0.00263, −0.00002]), ratio 0.9816, 12/16 windows lower — a resolved small improvement, not a penalty
+(llama-local-tooling `docs/plans/20261130-gemma4-keyonly-longcontext-quality.md`, ledger C14). At 32 GB the BF16 ring
+already measures 131,072, so that profile takes no change measured only through 65k.
+The residue: context beyond 65,536 on 24 GB is unreachable with this profile anyway (key-only at 2.1 GiB resolves 56,320;
+the 131k lever only matters on larger cards), human-rated roleplay is not measured (KL on one artifact and one domain), and
+the 24 GB rows are ballast-emulated, not a physical card. **To disable:** `launcher --profile cm2-24gb ... --no-gemma4-key-only-kv`
+drops the flag and restores ordinary global FP8 K/V; an imported command can delete the flag instead. The engine has no
+negation flag — `--gemma4-key-only-kv` is a switch and omission is off — so a launcher generated without it is the revert.
 
 The two roleplay defaults (operator, 2026-11-30): model-origin thinking is capped at 8,192 tokens for requests that set
 none — the measured default-request band on these artifacts is 600-1,400 thinking tokens and 8,192 leaves headroom for
@@ -983,15 +999,16 @@ physical 24 GB card**), auto start, resolved tokens by overhead 1.5 / 1.7 / 1.9 
 
 | Setting | 1.5 | 1.7 | 1.9 | 2.1 |
 |---|---:|---:|---:|---:|
-| FP8 KV, FP8 ring, MTP d1 (`cm2-24gb` as generated) | 42,496 | 39,552 | 36,608 | 30,656 |
+| FP8 KV, FP8 ring, MTP d1 (ordinary; `--no-gemma4-key-only-kv`) | 42,496 | 39,552 | 36,608 | 30,656 |
 | FP8 KV, FP8 ring, MTP off | 53,248 | 50,304 | not run | not run |
 | FP8 KV, BF16 ring, MTP d1 | not run | not run | 23,552 | not run |
-| key-only, FP8 ring, MTP d1 (`--gemma4-key-only-kv`) | 78,016 | not run | 67,136 | 56,320 |
+| key-only, FP8 ring, MTP d1 (**`cm2-24gb` as generated**) | 78,016 | not run | 67,136 | 56,320 |
 | key-only, FP8 ring, MTP off | not run | not run | 86,784 | not run |
 
-So **65,536 is not reachable with ordinary FP8 KV at any overhead (not even MTP off)**; it is reachable with the explicit
-key-only option at overhead ≤ 1.9 GiB (quality of key-only on this recipe is unmeasured; on Q5 it is unresolved at 65k and 118.8k).
-**32,768 is reached through 1.9 GiB and not at 2.1 GiB** (30,656; MTP off or key-only reach it by the plan). Each emulated start answered a
+So **65,536 is not reachable with ordinary FP8 KV at any overhead (not even MTP off)**; the generated `cm2-24gb` profile
+reaches it **with MTP d1** through 1.9 GiB via its key-only default (67,136 tokens at 1.9 GiB; 1,290 MiB less global KV at
+65,536 than ordinary FP8), and the 65k quality cost is measured as none (−0.00114 resolved, above).
+**32,768 is reached through 1.9 GiB and not at 2.1 GiB** by the ordinary-FP8 row (30,656; key-only reaches it at every overhead, 56,320 at 2.1). Each emulated start answered a
 thinking-on completion. The `--plan` sizing (exact against the retained plan rows, 128 of 128 plans, with C-M2 = the mixed-A
 plan + its 601,767,936 B weight delta − 2,387,968 B) lists 60,544 / 55,808 / 51,072 / 46,336 for the first row: **real
 emulated starts resolved ≈ 14.5-18k tokens (≈ 0.63-0.78 GiB) fewer than the plan, for C-M2 and for the mixed-A control (49,792 against 64,256 at
@@ -1327,7 +1344,8 @@ artifact (mixed-A) with `--profile` omitted keeps the ring following global KV (
 (64,256 versus 51,264 tokens). Explicit
 `--gemma4-sliding-kv` always wins; global `--kv-dtype bf16`
 resolves an omitted ring to BF16 for the other profiles. `--gemma4-qk bf16` changes compute only, not ring storage.
-Native Engine/CLI ring default stays BF16. FP8 storage requires global FP8 KV; no new key-only policy is implicit.
+Native Engine/CLI ring default stays BF16. FP8 storage requires global FP8 KV; no new key-only policy is implicit
+beyond the documented `cm2-24gb` default (above), and the engine flag itself stays opt-in.
 Current staged-ring BF16→FP8 savings at fixed capacity: ~587 MiB reservation /620 MiB process at chunk2048,
 ~563 /596 MiB at chunk512. Current paired BF16/FP8 speed is near parity, not the historical old-kernel penalty;
 short RP, 32k, shipped-Q5 and mixed-A/Q5 65k fidelity costs remain ([measurements and limits](maintainer/gemma4-benchmarks.md#fp8-sliding-ring)).
@@ -1369,7 +1387,7 @@ buys context: the explicit ladder fits 24,576 tokens without it against 20,480 (
 The profile emits `--max-context auto --kv-capacity auto --gemma4-key-only-kv --kv-dtype fp8 --gemma4-qk fp8 --gemma4-sliding-kv fp8 --prefill-chunk 128`,
 BF16 logits, one lane, a host-only 8192 MiB prefix cache, 64 MiB VRAM headroom (`--vram-headroom-mib`, any value from 0) and one
 MTP draft when enabled. The default alias is `gemma4-16gb`; host/port retain `0.0.0.0:8001` (use `--host 127.0.0.1` for local-only).
-No environment variable enables key-only KV.
+No environment variable enables key-only KV, and this profile refuses `--no-gemma4-key-only-kv`: its qualified 16 GB layout stores global FP8 K alone.
 
 The Engine, not the launcher generator, fits context at each launch from the actual free resident VRAM (NVML free less the WDDM
 budget gap latched at the first reading) and its complete weights/KV/workspace/graphs plan, checks again after upload and after

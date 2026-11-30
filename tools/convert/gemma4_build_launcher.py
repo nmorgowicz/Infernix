@@ -44,7 +44,12 @@ SERVE_PROFILES = ("default", "memory-16gb", "q5-quality", "q5-long-context", "cm
 # never selected by detection. cm2-32gb (class C) pins the BF16 sliding ring like q5-quality: on this tier it costs no
 # capacity at 32 GB (131,072 by plan through 2.1 GiB desktop overhead) and the FP8 ring's KL cost grows with context
 # (Q5, R5: ~4x at 118.8k). cm2-24gb (class B) keeps the ring following global KV (FP8: +13k tokens at 24 GB), chunk 512
-# and the class-B 64 MiB headroom of the card-class studies. Neither adds key-only KV.
+# and the class-B 64 MiB headroom of the card-class studies, and it enables key-only global KV: that halves the global
+# KV plane (1,290 MiB at 65,536) and is what lets the emulated 24 GB class hold 65,536 with MTP d1 at <= 1.9 GiB desktop
+# overhead; the 65k paired study measured no quality cost on C-M2 (KONLY - ORD -0.00114 [-0.00248, -0.00028], resolved,
+# ratio 0.9816; docs/plans/20261130-gemma4-keyonly-longcontext-quality.md, ledger C14). cm2-32gb does not: the BF16 ring
+# pin already holds 131,072 there, so it takes no change measured only through 65k. Explicit flags win;
+# --no-gemma4-key-only-kv on the launcher CLI turns the 24 GB default off (the engine has no negation flag: omission is off).
 CM2_PROFILES = ("cm2-32gb", "cm2-24gb")
 # The operator roleplay tiers (cm2-*; "Roleplay is the target", cm2 plan) cap model-origin thinking at
 # ROLEPLAY_DEFAULT_THINKING_BUDGET tokens by default. The measured default-request band on these artifacts is
@@ -124,7 +129,8 @@ class ServeProfile:
     default_thinking_budget: int | None = None
     thinking_budget_message: str | None = None
     reasoning_loop: str | None = None
-    gemma4_key_only_kv: bool = False
+    # None: the profile decides (cm2-24gb and memory-16gb on, the rest off); True/False is explicit and wins.
+    gemma4_key_only_kv: bool | None = None
     gemma4_sliding_kv: str | None = None
     gemma4_q5_prefill: str | None = None
     mtp_fallback: bool | None = None  # memory-16gb: start without MTP when only that fits
@@ -137,6 +143,7 @@ class ServeProfile:
         small = self.profile == "memory-16gb"
         class_b = self.profile == "cm2-24gb"
         q5 = self.profile in ("q5-quality", "q5-long-context") or self.profile in CM2_PROFILES
+        requested_key_only = self.gemma4_key_only_kv
         defaults = {
             "context": "auto" if small or q5 else DEFAULT_CONTEXT,
             "prefill_chunk": "128" if small else "512" if class_b else "2048" if q5 else DEFAULT_PREFILL_CHUNK,
@@ -145,6 +152,8 @@ class ServeProfile:
             "gemma4_sliding_kv": "bf16" if self.profile in FIDELITY_PROFILES else self.kv_dtype,
             "gemma4_q5_prefill": "int8-g64" if q5 else "a16",
             "mtp_fallback": small,
+            # cm2-24gb: the measured 65k lever (see the profile comment); every other profile stays off unless named.
+            "gemma4_key_only_kv": True if small or class_b else False,
             # The roleplay tiers cap model-origin thinking unless the request (or an explicit --default-
             # thinking-budget) says otherwise; every other profile keeps "no flag, the answer room decides".
             "default_thinking_budget": ROLEPLAY_DEFAULT_THINKING_BUDGET if self.profile in CM2_PROFILES else None,
@@ -156,6 +165,9 @@ class ServeProfile:
             if getattr(self, name) is None:
                 object.__setattr__(self, name, value)
         if small:
+            if requested_key_only is False:
+                raise ValueError("--profile memory-16gb requires --gemma4-key-only-kv: its qualified 16 GB layout "
+                                 "stores global FP8 K alone")
             object.__setattr__(self, "gemma4_key_only_kv", True)
             if self.kv_dtype != "fp8" or self.logits_dtype != "bf16":
                 raise ValueError("--profile memory-16gb requires --kv-dtype fp8 and --logits-dtype bf16")
@@ -206,7 +218,8 @@ def check_serve_settings(profile: ServeProfile) -> None:
     if profile.model_match not in MODEL_MATCHES:
         raise ValueError(f"--model-match must be one of {MODEL_MATCHES}")
     if profile.gemma4_key_only_kv and profile.kv_dtype != "fp8":
-        raise ValueError("--gemma4-key-only-kv needs --kv-dtype fp8")
+        raise ValueError("--gemma4-key-only-kv needs --kv-dtype fp8 (the cm2-24gb profile enables it; "
+                         "--no-gemma4-key-only-kv turns it off)")
     if profile.gemma4_sliding_kv not in ("bf16", "fp8"):
         raise ValueError("--gemma4-sliding-kv must be bf16 or fp8")
     if profile.gemma4_q5_prefill not in ("a16", "fp8", "int8-g32", "int8-g64"):
@@ -335,7 +348,10 @@ def launcher_lines(
         f"{profile.host_context_mib} MiB of pinned host context.",
     ]
     if profile.gemma4_key_only_kv:
-        lines.append("rem Experimental key-only global FP8 KV. Default launches do not enable it.")
+        lines.append("rem Key-only global FP8 KV: halves the global KV plane; a 65k paired study measured no quality cost "
+                     "on C-M2 (KONLY - ORD -0.00114, resolved, ratio 0.9816), and it is what lets cm2-24gb hold 65,536 "
+                     "with MTP d1. The engine has no negation flag: drop --gemma4-key-only-kv to store K/V normally "
+                     "(the launcher CLI: --no-gemma4-key-only-kv).")
     if profile.gemma4_sliding_kv == "fp8":
         lines.append("rem FP8 sliding K/V ring: lower memory, lossy K/V storage; --gemma4-sliding-kv bf16 preserves BF16 storage independently of QK precision.")
     elif profile.profile == "cm2-32gb":
@@ -351,10 +367,12 @@ def launcher_lines(
                      "the smaller ring.")
     if profile.profile == "cm2-24gb":
         lines.append("rem cm2-24gb (class B; measured only on a ballast-emulated 24 GB card, never a physical one): chunk 512, "
-                     "headroom 64 MiB, FP8 ring. Emulated auto starts with FP8 KV and MTP d1 resolved 42,496 / 39,552 / 36,608 / "
-                     "30,656 tokens at 1.5 / 1.7 / 1.9 / 2.1 GiB desktop overhead, never 65,536. --gemma4-key-only-kv (explicit, "
-                     "quality on this recipe unmeasured) reached 78,016 / 67,136 / 56,320 (1.5 / 1.9 / 2.1); --no-mtp alone did not "
-                     "reach 65k (53,248 at 1.5).")
+                     "headroom 64 MiB, FP8 ring, key-only global KV on by default. Emulated starts with ordinary FP8 KV and "
+                     "MTP d1 resolved 42,496 / 39,552 / 36,608 / 30,656 tokens at 1.5 / 1.7 / 1.9 / 2.1 GiB desktop overhead, "
+                     "never 65,536; key-only (1,290 MiB less global KV at 65,536) reaches 78,016 / 67,136 / 56,320 and holds "
+                     "65,536 with MTP d1 at <= 1.9 GiB. At 65k it measured no quality cost (KONLY - ORD -0.00114, resolved, "
+                     "ratio 0.9816); beyond 65k and human-rated roleplay are unmeasured. --no-gemma4-key-only-kv restores "
+                     "ordinary global FP8 K/V; --no-mtp alone did not reach 65k (53,248 at 1.5).")
     if profile.gemma4_q5_prefill != "a16":
         lines.append(f"rem Q5 prefill {profile.gemma4_q5_prefill} (lossy; int8-g64 is the Q5 profile default): calls of 64+ columns; narrow decode/MTP verification stays A16. Artifact unchanged.")
     if profile.context == "auto":

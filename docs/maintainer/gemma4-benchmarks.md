@@ -1026,7 +1026,8 @@ camp `convert/iq3xs-20261115/cm2-profile-20261130/` (llama-local-tooling `docs/p
   tokens at 1.5 / 1.7 / 1.9 / 2.1 GiB overhead; FP8 ring MTP off 53,248 / 50,304 (1.5 / 1.7); BF16 ring MTP d1 23,552 (1.9); key-only FP8 ring
   MTP d1 78,016 / 67,136 / 56,320 (1.5 / 1.9 / 2.1), MTP off 86,784 (1.9); mixed-A control at 1.9 GiB 49,792. Every emulated start resolved
   fewer tokens than the plan (≈ 0.63-0.78 GiB): C-M2 and the mixed-A control by the same 14,464 tokens at 1.9 GiB; the cause is unresolved
-  and the plan rows overstate class-B starts.
+  and the plan rows overstate class-B starts. The `cm2-24gb` profile now emits key-only global KV by default (C14 measured no 65k quality cost;
+  `--no-gemma4-key-only-kv` restores the ordinary-FP8-KV rows above).
 
 
 - **Follow-up run (2026-11-30, second session; ≈ 39 min GPU; preregistered before any lease in the record's section 9):**

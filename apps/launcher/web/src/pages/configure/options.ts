@@ -96,7 +96,7 @@ const CONTEXT: FormSection = {
       kind: "switch",
       flag: "--gemma4-key-only-kv",
       label: "Gemma 4 key-only global KV",
-      help: "Experimental: store global FP8 keys alone and reconstruct values. Needs FP8 KV; changes arithmetic and remains explicit, never implied by a Q5 profile.",
+      help: "Experimental: store global FP8 keys alone and reconstruct values. Needs FP8 KV; changes arithmetic. Never implied by a Q5 profile; the cm2-24gb profile turns it on by default, and this control turns it off there.",
       more: true,
     },
     {

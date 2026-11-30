@@ -87,8 +87,9 @@ q4q5-cm2 is an opt-in recipe (operator decision 2026-11-30), not the default: be
 layer plus qkv and gate_up in layers 20-39 (+1.54 GB, two GPTQ passes, preset label shows its limits). On the diode
 finetune (own-Q8, context-512 block KL, BF16 ring) its KL is 0.57-0.59x best-medium and 0.79-0.83x mixed-A on EN47,
 RP-dev, fresh and 65k, every thread lower. Its launcher profile is cm2-32gb (BF16 ring, chunk 2048, 131,072 measured at
-32 GB); cm2-24gb is measured only on a ballast-emulated 24 GB card (30.7k-42.5k tokens with FP8 KV, FP8 ring, MTP d1 at
-2.1-1.5 GiB overhead, never 65,536; key-only reached 67k at 1.9 GiB); 16 GB cannot hold its weights. Not
+32 GB); cm2-24gb is measured only on a ballast-emulated 24 GB card (30.7k-42.5k tokens with ordinary FP8 KV, FP8 ring,
+MTP d1 at 2.1-1.5 GiB overhead). It emits key-only global KV, the measured 65k lever (67,136 tokens at 1.9 GiB; no 65k
+quality cost, resolved -0.00114 KL); --no-gemma4-key-only-kv opts out. 16 GB cannot hold its weights. Not
 measured: untouched confirmation, multi-start timing, physical 24 GB cards.
 
 Research-only presets (labels, never defaults; every number is measured on the diode finetune campaign, not on
@@ -202,8 +203,9 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
         "sliding ring (an omitted-profile launcher for a mixed Q4/Q5 artifact keeps the FP8 ring), "
         "q5-long-context follows global KV (FP8 with global FP8). "
         "cm2-32gb / cm2-24gb: opt-in profiles of the mixed q4q5-cm2 artifact (never selected by detection): INT8-g64 "
-        "prefill, auto context, top-k 64, no key-only KV; cm2-32gb pins the BF16 ring, chunk 2048, headroom 1024; "
-        "cm2-24gb follows global KV (FP8 ring), chunk 512, headroom 64 and does not promise 65,536 tokens. "
+        "prefill, auto context, top-k 64; cm2-32gb pins the BF16 ring, chunk 2048, headroom 1024, no key-only KV; "
+        "cm2-24gb follows global KV (FP8 ring), chunk 512, headroom 64, key-only global KV on (the measured 65k lever; "
+        "--no-gemma4-key-only-kv turns it off) and does not promise 65,536 tokens. "
         "memory-16gb: IQ3_XXS, key-only FP8 globals/ring, chunk 128")
     add("--context", type=context_value,
         help=f"{prefix} --max-context: positive tokens or auto (general default 131072; implicit mixed-A/Q5/memory-16gb: auto)")
@@ -222,8 +224,10 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
     add("--gemma4-qk", choices=launcher_tools.GEMMA4_QKS, default=launcher_tools.DEFAULT_GEMMA4_QK,
         help="Gemma attention QK precision: fp8 (default: faster long-prompt prefill, measurably lower fidelity; "
         "needs --kv-dtype fp8) or bf16 (no flag, the engine default)")
-    add("--gemma4-key-only-kv", action="store_true",
-        help="experimental global key-only FP8 KV (default off; memory-16gb enables it)")
+    add("--gemma4-key-only-kv", action=argparse.BooleanOptionalAction, default=None,
+        help="experimental global key-only FP8 KV: default off, except cm2-24gb (and memory-16gb), which enable it. "
+        "--no-gemma4-key-only-kv on cm2-24gb stores ordinary global K/V instead (the engine flag has no negation; "
+        "omission is off). Requires --kv-dtype fp8")
     add("--gemma4-sliding-kv", choices=("bf16", "fp8"), default=None,
         help="sliding K/V ring storage: omitted follows --kv-dtype (fp8 by default, bf16 with global BF16 KV), "
         "except the q5-quality fidelity profile, which defaults to bf16 regardless of global KV (a launcher "
