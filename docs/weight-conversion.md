@@ -1279,6 +1279,9 @@ Native Engine/CLI ring default stays BF16. FP8 storage requires global FP8 KV; n
 Current staged-ring BF16→FP8 savings at fixed capacity: ~587 MiB reservation /620 MiB process at chunk2048,
 ~563 /596 MiB at chunk512. Current paired BF16/FP8 speed is near parity, not the historical old-kernel penalty;
 short RP, 32k, shipped-Q5 and mixed-A/Q5 65k fidelity costs remain ([measurements and limits](maintainer/gemma4-benchmarks.md#fp8-sliding-ring)).
+Mixed-A's own ring gap on the retained R4 chunk-128 instruments is resolved at +7.8% EN47 / +5.0% RP-dev / +4.2% fresh72
+(FP8 QK + INT8-g64; BF16 QK +6.5/+5.5/+6.3%; record in the tooling plan `20261130-gemma4-mixed-a-ring-gap`); its 65k rows
+reproduce the paired study, and the shipped A16/auto-chunk/MTP route is unmeasured.
 Use actual available VRAM; card-range planning uses 1.5–2.1 GiB desktop overhead, usually 1.5–1.7 GiB,
 not a mandatory fixed deduction. Plans/derived budgets are not actual starts or physical smaller-card guarantees.
 The [adoption record](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261128-gemma4-fp8-ring-adoption.md)

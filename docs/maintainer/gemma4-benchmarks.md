@@ -705,7 +705,12 @@ must not be quoted as today's penalty. Numerical costs remain, measured as paire
 (resolved), IQ3_XXS/IQ3_XS unresolved; EN47 resolved +2.7% to +7.7% except IQ3_XS; 32k resolved +2.0% to +5.9% for IQ3_XXS/best-medium/mixed-A/Q5;
 65k eight-window costs resolved for mixed-A and Q5 on shard0 and for Q5 only on shard1, others include zero. The shipped Q5 profile
 (INT8-g64 with FP8 QK) costs +10.2% on RP-dev, +6.6% on EN47, +6.8% at 32k and +3.9% at 65k (shard0, all resolved), larger than the BF16-QK
-Q5 cells at 32k and RP-dev. Pooled MTP acceptance intervals include zero for all six tiers; Q5 sampled MTP decode is about 1.3% lower.
+Q5 cells at 32k and RP-dev. Mixed-A's own ring gap on the retained R4 chunk-128 instruments (FP8 QK + INT8-g64, own-Q8 refs,
+scorer `871e4ca5…`, 2026-11-30 record) is resolved at **+7.8% EN47, +5.0% RP-dev, +4.2% fresh72** (BF16 QK +6.5/+5.5/+6.3%; top-1
+disagreement within 0.003); its 65k rows reproduce the paired study bit-identically (shard0 +2.9% resolved, shard1 unresolved),
+so they are not new evidence, and the shipped mixed-A command's A16/auto-chunk/MTP route is unmeasured. Those short numbers are
+not numerically comparable to the chunk-2048 or shipped-Q5 rows above (different references, chunk, QK producer and route).
+Pooled MTP acceptance intervals include zero for all six tiers; Q5 sampled MTP decode is about 1.3% lower.
 No human-rated roleplay, population loop-rate or fidelity-equivalence claim follows.
 
 Card planning spans **1.5–2.1 GiB desktop overhead**, usually **1.5–1.7 GiB**; actual free memory is accepted,
