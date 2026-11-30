@@ -62,7 +62,8 @@ std::string format_sampling(const infernix::ResolvedSamplingParameters& sampling
     output << std::fixed << std::setprecision(2) << "temp=" << sampling.temperature
            << " top_p=" << sampling.top_p << " top_k=" << sampling.top_k
            << " min_p=" << sampling.min_p << " presence=" << sampling.presence_penalty
-           << " freq=" << sampling.frequency_penalty << " seed=" << sampling.seed;
+           << " freq=" << sampling.frequency_penalty << " rep=" << sampling.repetition_penalty
+           << " seed=" << sampling.seed;
     return output.str();
 }
 

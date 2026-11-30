@@ -135,11 +135,19 @@ infernix_add_test(infernix_gemma4_mtp_options_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mtp_options.cpp"
   LIBRARIES infernix_engine infernix_model_runtime)
 
+# --repetition-only: bounded d1/r=1.15 target-logit oracle, root replay/interleaving,
+# forced-token history rebuilding and accepted/rejected pending exits (same schedules only).
 infernix_add_test(infernix_gemma4_mtp_transactions_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mtp_transactions_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime)
 set_tests_properties(infernix_gemma4_mtp_transactions_real_test
   PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+
+add_test(NAME infernix_gemma4_repetition_transactions_real_test
+  COMMAND infernix_gemma4_mtp_transactions_real_test --repetition-only)
+set_tests_properties(infernix_gemma4_repetition_transactions_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 300)
+
 
 # Original HF-template fixture byte identity, plus fixed-template override behavior, tool calls
 # through the output session, required tool choice, EOS arrays and thinking precedence. CPU only. Skips (77)

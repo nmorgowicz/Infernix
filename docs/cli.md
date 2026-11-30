@@ -336,8 +336,9 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 | `--top-p F` | nucleus-threshold override | registered model/mode default |
 | `--top-k N` | top-k-threshold override (any non-negative integer; above the loaded model's ceiling, `64` for Gemma4 and `20` for Qwen, it is clamped to the ceiling; zero uses Gemma4's preset candidate width, normally `64`, or Qwen's `20`) | registered model/mode default |
 | `--min-p F` | min-p-threshold override | registered model/mode default |
-| `--presence-penalty F` | presence-penalty override (`-5..5`) | registered model/mode default; `0` with an output constraint |
-| `--frequency-penalty F` | frequency-penalty override (`-5..5`) | registered model/mode default (`0`) |
+| `--repetition-penalty F` | Gemma4 multiplicative repetition penalty, finite `[0.01,100]`; other families accept only `1` | registered model/mode default (`1`, disabled); `1` with an output constraint |
+| `--presence-penalty F` | generated-only presence-penalty override (`-5..5`) | registered model/mode default; `0` with an output constraint |
+| `--frequency-penalty F` | generated-only frequency-penalty override (`-5..5`) | registered model/mode default (`0`); `0` with an output constraint |
 | `--seed N` | sampling seed | `0` |
 | `--log-colours on\|off` | colour the statistics output on stderr | on when stderr is a terminal |
 
@@ -356,8 +357,19 @@ and rendered prompt mode. The current official models use:
 | Qwen3.8-Flash-Next | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
 | Gemma4 | thinking / non-thinking | `1.0` | `0.95` | `64` | `0` | `0` |
 
-Frequency penalty is `0` in every registered preset. Task-specific profiles such as Qwen's
-precise-coding profile use explicit sampling overrides.
+Frequency penalty is `0` and repetition penalty is `1` (disabled) in every registered preset.
+Task-specific profiles such as Qwen's precise-coding profile use explicit sampling overrides.
+An artifact's `sampling.json` can replace the registered presets. Output constraints suppress preset
+repetition, presence and frequency penalties (neutral values `1`, `0`, `0`); explicit flags still apply.
+
+Gemma4's Engine repetition penalty covers the full rendered request prompt plus committed generated
+history, with no sliding-window eviction. Once per **distinct** seen token, it divides a positive raw
+logit by `r` and multiplies a nonpositive raw logit by `r`, before additive presence/frequency
+penalties, candidate filters and temperature. Duplicate occurrences do not compound this multiplier.
+Presence and frequency penalties remain generated-only. The multiplicative range `[0.01,100]` is
+independent of the additive `[-5,5]` bound and limits scaling in either direction to 100x; `r < 1`
+encourages repetition. MTP remains supported: its target verified distribution uses the same penalty.
+See [Chat fields and alias](serving.md#sampler-ranges) for per-request serving overrides.
 
 Repeat `--stop-token-id`, `--stop`, or `--reasoning-stop` to add stop conditions. Use
 `--raw-output` to expose the frontend's raw output stream and `--print-token-ids` to include

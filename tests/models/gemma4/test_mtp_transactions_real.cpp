@@ -3,6 +3,7 @@
 #include "prefix_real_support.h"
 
 #include <algorithm>
+#include <bit>
 #include <numeric>
 
 namespace {
@@ -77,7 +78,8 @@ g4::PendingBatch decode(g4::Program& p, g4::SequenceHandle sequence, std::uint32
 }
 
 g4::SequenceHandle pause_replay(g4::Program& p, const g4::RequestBasePlan& plan,
-                                g4::SequenceHandle sequence, std::uint32_t frontier, std::uint32_t expected_replay) {
+                                g4::SequenceHandle sequence, std::uint32_t frontier, std::uint32_t expected_replay,
+                                const std::function<void()>& while_paused = {}) {
     const auto predicted = p.pause_replay_tokens(sequence);
     require(predicted == expected_replay, "pause replay quote disagrees with the checkpoint schedule");
     require(p.start_pause(sequence), "pause refused");
@@ -86,6 +88,7 @@ g4::SequenceHandle pause_replay(g4::Program& p, const g4::RequestBasePlan& plan,
     CUDA_CHECK(cudaDeviceSynchronize());
     p.maintain();
     released(p);
+    if (while_paused) { while_paused(); }
     for (const auto& source : p.hybrid_sources(plan, &*paused.paused)) {
         if (!p.start_binding(plan, rt::LaneId{0}, source, &*paused.paused)) { continue; }
         auto bound = p.poll_context({});
@@ -205,6 +208,282 @@ void exits(g4::Program& p, const g4::Frontend& frontend, const Tokens& prompt, s
                 "exit contaminated next valid cold request");
     }
 }
+
+// Observe the original selecting head, not a scoring replay with a different forward width.
+// The independent greedy oracle applies repetition to the full committed ledger, including forced
+// tokens, so equal output schedules alone cannot conceal a consistently missing history upload.
+struct RepetitionHead {
+    std::uint32_t first = 0, width = 0;
+    std::vector<std::uint16_t> logits;
+
+    std::uint32_t check(const g4::PendingBatch& batch, Tokens& ledger,
+                        std::vector<std::uint8_t>& seen, std::vector<std::uint16_t>& retained) const {
+        const auto n = extent(batch);
+        const auto vocab = seen.size();
+        require(first + 1 == ledger.size() && width >= n && logits.size() == width * vocab,
+                "repetition observer lost the original selecting columns");
+        std::uint32_t changed = 0;
+        for (std::uint32_t c = 0; c < n; ++c) {
+            const auto row = std::span<const std::uint16_t>(logits).subspan(c * vocab, vocab);
+            const auto raw = [&](std::size_t token) {
+                return std::bit_cast<float>(static_cast<std::uint32_t>(row[token]) << 16);
+            };
+            const auto penalized = [&](std::size_t token) {
+                const auto value = raw(token);
+                return seen[token] ? (value > 0 ? value / 1.15F : value * 1.15F) : value;
+            };
+            std::size_t winner = 0, unpenalized = 0;
+            float best_penalized = penalized(0), best_raw = raw(0);
+            for (std::size_t token = 1; token < vocab; ++token) {
+                const auto raw_value = raw(token);
+                const auto value = seen[token] ?
+                    (raw_value > 0 ? raw_value / 1.15F : raw_value * 1.15F) : raw_value;
+                if (value > best_penalized) { winner = token; best_penalized = value; }
+                if (raw_value > best_raw) { unpenalized = token; best_raw = raw_value; }
+            }
+            require(batch.tokens()[c] == static_cast<infernix::TokenId>(winner),
+                    "target token disagrees with prompt+committed-history repetition oracle");
+            changed += winner != unpenalized;
+            ledger.push_back(batch.tokens()[c]);
+            seen[winner] = 1;
+            retained.insert(retained.end(), row.begin(), row.end());
+        }
+        return changed;
+    }
+};
+
+g4::SequenceHandle bind_repetition(g4::Program& p, const g4::RequestBasePlan& plan,
+                                  std::uint32_t* quoted = nullptr) {
+    for (const auto& source : p.hybrid_sources(plan, nullptr)) {
+        if (!p.start_binding(plan, rt::LaneId{0}, source)) { continue; }
+        auto progress = p.poll_context({});
+        require(progress.published && progress.sequence, "repetition request did not publish");
+        if (quoted) { *quoted = source.reused_tokens; }
+        return *progress.sequence;
+    }
+    throw std::runtime_error("repetition request did not bind");
+}
+
+rt::ResolvedExecutionOptions repetition_execution(std::uint32_t outputs) {
+    auto execution = greedy_execution(outputs, false);
+    execution.sampling.repetition_penalty = 1.15F;
+    return execution;
+}
+
+struct RepetitionOutcome {
+    Tokens tokens;
+    std::vector<std::uint16_t> logits;
+    SpeculativeStats stats;
+    std::uint32_t changed = 0;
+    std::uint64_t reused_prompt_tokens = 0;
+    std::uint32_t quoted = 0;
+};
+
+RepetitionOutcome repetition_continuation(g4::Program& p, const g4::Frontend& frontend,
+    const Tokens& prompt, RepetitionHead& head, std::size_t vocab, bool pause, bool interleave, bool force,
+    bool reuse = false) {
+    constexpr std::uint32_t outputs = 16;
+    auto execution = repetition_execution(outputs);
+    execution.allow_prefix_reuse = reuse;
+    auto plan = p.plan_request(frontend.prepare_tokens(prompt), execution);
+    RepetitionOutcome out;
+    const auto before = p.hybrid_stats().reused_tokens;
+    auto sequence = bind_repetition(p, plan, &out.quoted);
+    out.reused_prompt_tokens = p.hybrid_stats().reused_tokens - before;
+    Tokens ledger = prompt;
+    std::vector<std::uint8_t> seen(vocab, 0);
+    for (const auto token : prompt) { seen.at(static_cast<std::size_t>(token)) = 1; }
+    out.logits.reserve(vocab * outputs);
+    auto first = first_token(p, sequence);
+    out.changed += head.check(first, ledger, seen, out.logits);
+    out.tokens.push_back(first.tokens()[0]);
+    (void)commit(p, std::move(first), 1);
+    if (force) {
+        // Force previously unseen, high-scoring candidates, not arbitrary low-probability IDs:
+        // losing their history must be observable by the target-logit oracle after rebuilding.
+        std::array<std::size_t, 2> candidates{vocab, vocab};
+        const auto raw = [&](std::size_t token) {
+            return std::bit_cast<float>(static_cast<std::uint32_t>(head.logits[token]) << 16);
+        };
+        for (std::size_t token = 0; token < vocab; ++token) {
+            if (seen[token]) { continue; }
+            if (candidates[0] == vocab || raw(token) > raw(candidates[0])) {
+                candidates[1] = candidates[0]; candidates[0] = token;
+            } else if (candidates[1] == vocab || raw(token) > raw(candidates[1])) {
+                candidates[1] = token;
+            }
+        }
+        require(candidates[1] < vocab, "repetition fixture has no unseen forced candidates");
+        const auto a = static_cast<infernix::TokenId>(candidates[0]);
+        const auto b = static_cast<infernix::TokenId>(candidates[1]);
+        const std::array forced{out.tokens.front(), out.tokens.front(), a, a, b, b};
+        const std::array members{sequence};
+        (void)p.append_forced_tokens(members, forced, static_cast<std::uint32_t>(forced.size()), {});
+        ledger.insert(ledger.end(), forced.begin(), forced.end());
+        out.tokens.insert(out.tokens.end(), forced.begin(), forced.end());
+        for (const auto token : forced) { seen.at(static_cast<std::size_t>(token)) = 1; }
+    }
+    const auto displace = [&] {
+        if (interleave) {
+            (void)repetition_continuation(p, frontend, tokens(17, 711), head, vocab, false, false, false);
+        }
+    };
+    if (pause) {
+        const auto frontier = static_cast<std::uint32_t>(ledger.size() - 1);
+        sequence = pause_replay(p, plan, sequence, frontier, frontier, displace);
+    }
+    bool paused_round = false;
+    std::uint64_t rounds = 0;
+    while (out.tokens.size() < outputs) {
+        auto batch = decode(p, sequence, outputs - static_cast<std::uint32_t>(out.tokens.size()));
+        const auto n = extent(batch);
+        out.changed += head.check(batch, ledger, seen, out.logits);
+        out.tokens.insert(out.tokens.end(), batch.tokens().begin(), batch.tokens().begin() + n);
+        const auto row = commit(p, std::move(batch), n, out.tokens.size() == outputs);
+        rounds = row.speculative_counters.rounds;
+        if (pause && !paused_round && out.tokens.size() < outputs && rounds >= 2) {
+            const auto frontier = static_cast<std::uint32_t>(ledger.size() - 1);
+            sequence = pause_replay(p, plan, sequence, frontier, frontier, displace);
+            paused_round = true;
+        }
+    }
+    auto finished = p.finish(sequence);
+    require(finished.status == rt::ConsumeStatus::Consumed, "repetition continuation did not finish");
+    out.stats = std::move(finished.speculative);
+    metrics(out.stats, 1);
+    require(rounds > 0 && (!pause || paused_round), "repetition continuation missed its decode pause");
+    released(p);
+    return out;
+}
+
+void repetition_exits(g4::Program& p, const g4::Frontend& frontend, const Tokens& prompt,
+                      RepetitionHead& head, std::size_t vocab) {
+    const auto reference = repetition_continuation(p, frontend, prompt, head, vocab, false, false, false);
+    // At d1, two licensed tokens mean an accepted draft plus bonus; one means rejection/correction.
+    // Each exit is exercised on both, with a finite search rather than an unbounded generation.
+    for (const auto pending_extent : {1U, 2U}) {
+        for (int mode = 0; mode < 6; ++mode) {
+            auto plan = p.plan_request(frontend.prepare_tokens(prompt), repetition_execution(64));
+            auto sequence = bind_repetition(p, plan);
+            Tokens ledger = prompt;
+            std::vector<std::uint8_t> seen(vocab, 0);
+            for (const auto token : prompt) { seen.at(static_cast<std::size_t>(token)) = 1; }
+            std::vector<std::uint16_t> retained;
+            retained.reserve(vocab * 33);
+            auto first = first_token(p, sequence);
+            (void)head.check(first, ledger, seen, retained);
+            (void)commit(p, std::move(first), 1);
+            bool exercised = false;
+            for (std::uint32_t round = 0; round < 16; ++round) {
+                auto batch = decode(p, sequence, 2);
+                const auto n = extent(batch);
+                (void)head.check(batch, ledger, seen, retained);
+                if (n != pending_extent) {
+                    (void)commit(p, std::move(batch), n);
+                    continue;
+                }
+                // Invalid partial live decisions must not consume or change the pending row.
+                const Tokens pending(batch.tokens().begin(), batch.tokens().begin() + n);
+                bool refused = false;
+                try {
+                    const std::array decisions{rt::CommitDecision{.accepted_tokens = n - 1}};
+                    (void)p.commit(std::move(batch), decisions);
+                } catch (const std::logic_error&) { refused = true; }
+                require(refused && batch.row_count() == 1 &&
+                            std::equal(pending.begin(), pending.end(), batch.tokens().begin()),
+                        "refused repetition commit changed its retained pending tokens");
+                if (mode == 4) {
+                    require(p.abort_pending(std::move(batch)).status == rt::ConsumeStatus::Consumed,
+                            "repetition abort_pending refused");
+                } else if (mode == 5) {
+                    (void)commit(p, std::move(batch), n);
+                    require(p.abort(sequence).status == rt::ConsumeStatus::Consumed,
+                            "repetition active abort refused");
+                } else {
+                    const auto kept = mode == 1 ? n - 1 : 0U;
+                    const auto row = commit(p, std::move(batch), kept, true, mode == 2, mode == 3);
+                    const auto expected = mode < 2 ? rt::CommitDisposition::Finishable :
+                        mode == 2 ? rt::CommitDisposition::CancelledReleased : rt::CommitDisposition::FailedReleased;
+                    require(row.disposition == expected, "repetition exit disposition changed");
+                    if (mode < 2) {
+                        require(p.finish(sequence).status == rt::ConsumeStatus::Consumed,
+                                "repetition partial finish refused");
+                    }
+                }
+                exercised = true;
+                break;
+            }
+            require(exercised, "bounded repetition exit fixture missed acceptance or rejection");
+            released(p);
+            const auto after = repetition_continuation(p, frontend, prompt, head, vocab, false, false, false);
+            require(after.tokens == reference.tokens && after.logits == reference.logits &&
+                        same_metrics(after.stats, reference.stats),
+                    "repetition pending exit/abort contaminated the next request's tokens or logits");
+        }
+    }
+}
+
+void repetition_only(const g4::execution::Parameters& parameters, infernix::DeviceContext& device,
+                     const g4::Frontend& frontend, std::size_t vocab, std::uint32_t chunk) {
+    RepetitionHead head;
+    g4::ProgramOptions options;
+    options.max_context = std::max(256U, chunk + 128);
+    options.prefill_chunk = chunk;
+    options.draft_tokens = 1;
+    options.use_cuda_graph = false;
+    const char* kv = std::getenv("INFERNIX_GEMMA4_KV");
+    if (kv && std::string(kv) == "fp8") { options.kv_cache = infernix::KvCacheStorage::Fp8E4M3Row256; }
+    const char* qk = std::getenv("INFERNIX_GEMMA4_QK");
+    if (qk && std::string(qk) == "fp8") { options.qk_mode = infernix::ops::Gemma4QkMode::Fp8; }
+    options.logits_observer = [&](std::uint32_t first, std::uint32_t width,
+                                  std::span<const std::uint16_t> logits) {
+        head.first = first; head.width = width;
+        head.logits.assign(logits.begin(), logits.end());
+    };
+    const auto cache_prompt = tokens(chunk + 1, 93);
+    RepetitionOutcome cache_reference;
+    {
+        g4::Program program(parameters, device, options);
+        auto prompt = tokens(65, 82);
+        // Prompt duplicates must mark a distinct token once, not repeatedly scale it.
+        std::fill(prompt.begin() + 32, prompt.end(), prompt.front());
+        std::uint32_t changed = 0;
+        for (const bool force : {false, true}) {
+            for (const bool pause : {false, true}) {
+                const auto a = repetition_continuation(program, frontend, prompt, head, vocab, pause, false, force);
+                const auto b = repetition_continuation(program, frontend, prompt, head, vocab, pause, pause, force);
+                require(a.tokens == b.tokens && a.logits == b.logits && same_metrics(a.stats, b.stats),
+                        "identical repetition pause schedule changed tokens/logits after interleaving");
+                changed += a.changed + b.changed;
+            }
+        }
+        require(changed > 0, "repetition fixture never changed a raw-logit winner");
+        repetition_exits(program, frontend, prompt, head, vocab);
+        cache_reference = repetition_continuation(
+            program, frontend, cache_prompt, head, vocab, false, false, false);
+    }
+    // The reproducible Host route restores the full first prefill call and computes the same
+    // one-token prompt tail as the cache-off reference; neither route changes MTP width/schedule.
+    auto cached_options = options;
+    cached_options.prefix_cache = true;
+    cached_options.host_bytes = host_bytes_from_env();
+    cached_options.free_cache_resume = false;
+    g4::Program cached(parameters, device, cached_options);
+    (void)repetition_continuation(cached, frontend, cache_prompt, head, vocab, false, false, false, true);
+    // Displace the live prefix before returning, so a matching resident lane is not sufficient.
+    (void)repetition_continuation(cached, frontend, tokens(17, 711), head, vocab, false, false, false);
+    const auto before_restore = cached.hybrid_stats();
+    const auto restored = repetition_continuation(
+        cached, frontend, cache_prompt, head, vocab, false, false, false, true);
+    const auto after_restore = cached.hybrid_stats();
+    require(restored.reused_prompt_tokens > 0 && restored.quoted > 0 &&
+                after_restore.host_image_restores > before_restore.host_image_restores,
+            "repetition cached-prefix fixture did not restore an actual Host snapshot");
+    require(restored.tokens == cache_reference.tokens && restored.logits == cache_reference.logits &&
+                same_metrics(restored.stats, cache_reference.stats),
+            "Host restored repetition history changed target tokens or retained logits");
+    std::puts("bounded repetition transaction checks passed (MTP d1, r=1.15, Host restore)");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -219,12 +498,20 @@ int main(int argc, char** argv) {
         // --chunk N (default 64): a chunk of 1,024 or more runs the prompt calls wider than 513 tokens on the staged ring's
         // staging ring (ProgramOptions::staged_sliding_ring); the prompts below wrap the full-size ring either way.
         std::uint32_t chunk = 64;
+        bool repetition = false;
+        for (int i = 1; i < argc; ++i) {
+            if (std::string(argv[i]) == "--repetition-only") { repetition = true; }
+        }
         for (int i = 1; i + 1 < argc; ++i) {
             if (std::string(argv[i]) == "--chunk") { chunk = static_cast<std::uint32_t>(std::stoul(argv[i + 1])); }
         }
         const auto wrap = ((chunk + model->config().text.sliding_window - 1 + 63) / 64) * 64;
         const auto capacity = std::max(wrap + 256, 3 * chunk + 64);
         g4::Frontend frontend(model->resources(), {.max_context = capacity});
+        if (repetition) {
+            repetition_only(parameters, device, frontend, model->config().text.vocab_size, chunk);
+            return 0;
+        }
         for (const auto drafts : {1U, 7U}) {
             g4::ProgramOptions options;
             options.max_context = capacity;

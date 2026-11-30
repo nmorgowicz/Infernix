@@ -101,6 +101,10 @@ Json Launcher::model_entry(const std::string& config_id, const ScannedModel& mod
     if (vision) { description += ", vision"; }
     description += ", " + state_words;
     const Json input = vision ? Json::array({"text", "image"}) : Json::array({"text"});
+    Json supported = {"max_tokens", "temperature", "top_p", "top_k", "min_p", "presence_penalty",
+                      "frequency_penalty", "seed", "stop", "tools", "tool_choice", "parallel_tool_calls",
+                      "reasoning", "include_reasoning", "response_format", "structured_outputs"};
+    if (model.model_type == "gemma4_text") { supported.push_back("repetition_penalty"); }
     return {{"id", id},
             {"object", "model"},
             {"type", "model"},
@@ -126,10 +130,7 @@ Json Launcher::model_entry(const std::string& config_id, const ScannedModel& mod
             {"quantization", model.quantization ? Json(*model.quantization) : Json(nullptr)},
             {"capabilities", {{"vision", vision}, {"tools", true}, {"reasoning", true}}},
             // The request fields infernix-serve honours (docs/serving.md), in OpenRouter's names.
-            {"supported_parameters",
-             {"max_tokens", "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "seed",
-              "stop", "tools", "tool_choice", "parallel_tool_calls", "reasoning", "include_reasoning",
-              "response_format", "structured_outputs"}},
+            {"supported_parameters", std::move(supported)},
             {"meta",
              {{"architecture", model.architecture},
               {"n_ctx", context},

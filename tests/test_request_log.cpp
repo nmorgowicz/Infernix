@@ -267,6 +267,28 @@ int main() {
                 0.6F &&
             server.at("sampling_defaults").at("server_overrides").at("top_p").is_null(),
         "server sampling overrides lost omission state");
+    failures += check(server.at("sampling_defaults").at("thinking").at("repetition_penalty") == 1.0 &&
+                          server.at("sampling_defaults").at("non_thinking").at("repetition_penalty") == 1.0 &&
+                          server.at("sampling_defaults").at("server_overrides").at("repetition_penalty").is_null(),
+                      "neutral preset repetition penalties or omitted server override missing");
+    {
+        infernix::ModelSamplingDefaults repetition_defaults = sampling_defaults;
+        repetition_defaults.supports_repetition_penalty = true;
+        repetition_defaults.thinking.repetition_penalty = 0.5F;
+        repetition_defaults.non_thinking.repetition_penalty = 100.0F;
+        ServeOptions repetition_options = options;
+        for (const float penalty : {0.01F, 0.5F, 1.0F, 1.15F, 100.0F}) {
+            repetition_options.sampling_overrides.repetition_penalty = penalty;
+            const Json record = Json::parse(format_server_start_json(
+                "serve-test", 1000, repetition_options, engine_options, repetition_defaults,
+                "deployment-alias", load, memory, environment, std::uint64_t{123456}));
+            failures += check(
+                record.at("sampling_defaults").at("thinking").at("repetition_penalty").get<float>() == 0.5F &&
+                    record.at("sampling_defaults").at("non_thinking").at("repetition_penalty").get<float>() == 100.0F &&
+                    record.at("sampling_defaults").at("server_overrides").at("repetition_penalty").get<float>() == penalty,
+                "server log conflated preset and explicit repetition penalties");
+        }
+    }
     failures += check(server.at("environment").at("gpu_name") == "NVIDIA GeForce RTX 5090",
                       "GPU name missing");
     failures +=
@@ -408,6 +430,8 @@ int main() {
                       "resolved preserve-thinking metadata missing");
     failures += check(started.at("request").at("sampling").at("seed") == 7632647173703958409ULL,
                       "resolved seed missing");
+    failures += check(started.at("request").at("sampling").at("repetition_penalty") == 1.0,
+                      "request start omitted the neutral resolved repetition penalty");
     failures += check(started.at("request").at("media_item_count") == 1 &&
                           started.at("preparation_seconds").at("acquisition") == 0.004 &&
                           started.at("preparation_seconds").at("media_preprocess_work") == 0.31 &&
@@ -553,6 +577,26 @@ int main() {
                           done.at("request").at("http_request_id") == "req_wire_923" &&
                           done.at("request").at("response_id") == "chatcmpl_wire_471",
                       "terminal log cannot be joined to the same public request and response");
+    failures += check(done.at("request").at("sampling").at("repetition_penalty") == 1.0,
+                      "request done omitted the neutral resolved repetition penalty");
+    const float original_repetition = prepared.sampling.repetition_penalty;
+    for (const float penalty : {0.01F, 0.5F, 1.0F, 1.15F, 100.0F}) {
+        prepared.sampling.repetition_penalty = penalty;
+        const RequestLogContext repetition_context =
+            make_request_log_context(7, "openai_chat_completions", request, metadata, prepared);
+        const Json repetition_start =
+            Json::parse(format_request_start_json("serve-test", 2000, repetition_context));
+        const Json repetition_done =
+            Json::parse(format_request_done_json("serve-test", 3000, repetition_context, outcome));
+        const Json repetition_error =
+            Json::parse(format_request_error_json("serve-test", 3000, repetition_context, "failure"));
+        failures += check(
+            repetition_start.at("request").at("sampling").at("repetition_penalty").get<float>() == penalty &&
+                repetition_done.at("request").at("sampling").at("repetition_penalty").get<float>() == penalty &&
+                repetition_error.at("request").at("sampling").at("repetition_penalty").get<float>() == penalty,
+            "request logs lost the prepared resolved repetition penalty");
+    }
+    prepared.sampling.repetition_penalty = original_repetition;
     failures += check(done.at("prefix_miss").is_null(), "a request without a miss record logged one");
     GenerationOutcome missed = outcome;
     missed.prefix_miss       = PrefixMiss{.kind                      = PrefixMiss::Kind::Diverged,

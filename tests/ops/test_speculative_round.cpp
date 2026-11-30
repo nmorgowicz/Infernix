@@ -1739,6 +1739,204 @@ int greedy_penalty_case(int token_domain) {
         bits, token_domain, drafts, 100, token_domain, config, counts, expected);
 }
 
+// The first draft is unseen: it must not penalize itself. After acceptance it becomes seen
+// in column 1. Depending on prompt membership of the competitor, the next draft accepts or
+// rejects; an unaccepted suffix must never enter counts.
+int repetition_overlay_case(int domain, int capacity) {
+    const std::vector<int> drafts{1, 1, 6}, targets{1, 1, 6, 7};
+    std::vector<std::uint16_t> bits(static_cast<std::size_t>(domain) * 4, f32_to_bf16(-100));
+    bits[1] = f32_to_bf16(8); bits[2] = f32_to_bf16(6);
+    bits[domain + 1] = f32_to_bf16(8); bits[domain + 2] = f32_to_bf16(6);
+    bits[2 * domain + 6] = f32_to_bf16(8); bits[3 * domain + 7] = f32_to_bf16(8);
+    std::vector<int> prompt(domain, 0), generated(domain, 0);
+    prompt[2] = 7;
+    auto d_prompt = to_device(prompt);
+    ops::SamplingConfig config;
+    config.repetition_penalty = 2;
+    config.prompt_counts = static_cast<int*>(d_prompt.p);
+    // At column 0: id1=8, id2=3. At column 1: id1=4, id2=3, so repeated
+    // drafts still accept (no exponentiation), then draft6 and bonus7 follow.
+    auto expected = accept_state_oracle(drafts, 3, 7, 100);
+    int failures = 0;
+    for (const float temperature : {0.0f, 0.8f}) {
+        config.temperature = temperature; config.top_k = 1;
+        failures += execute_accept_case("repetition distinct repeated draft", targets, bits, domain,
+            drafts, 100, domain, config, generated, expected, capacity);
+        // Remove id2 from prompt: col1 now rejects id1 (4) in favor of id2 (6).
+        prompt[2] = 0;
+        d_prompt.copy_from_host(prompt.data(), prompt.size() * sizeof(int));
+        failures += execute_accept_case("repetition tentative overlay and rejected suffix", targets, bits,
+            domain, drafts, 100, domain, config, generated,
+            accept_state_oracle(drafts, 1, 2, 100), capacity);
+        prompt[2] = 7;
+        d_prompt.copy_from_host(prompt.data(), prompt.size() * sizeof(int));
+    }
+    failures += verify_exact("MTP repetition prompt history immutable",
+        from_device<int>(d_prompt, prompt.size()), prompt);
+    return failures;
+}
+
+// Independent FP64 target laws before/after accepting unseen draft 0. q is a genuine one-hot
+// proposal; it need not equal p. Check first-token marginals, the conditional bonus law, every
+// seed's rejection correction and commit-only counts. This catches applying repetition only to
+// the final picked token, to q instead of p, to draft 0 too early, or to unaccepted suffixes.
+int repetition_distribution_case(int domain, int capacity, bool graph) {
+    constexpr int batch = 8, trials = 1024, width = 2;
+    const float repetition = 1.2f, temperature = 0.8f;
+    const std::array<float, 4> raw{2, 1, -1, -2};
+    const auto law = [&](bool accepted) {
+        std::array<double, 4> probabilities{};
+        double total = 0;
+        for (int id = 0; id < 4; ++id) {
+            double value = raw[id];
+            if (id == 1 || id == 2 || (accepted && id == 0)) {
+                value = value > 0 ? value / repetition : value * repetition;
+            }
+            probabilities[id] = std::exp(value / temperature);
+            total += probabilities[id];
+        }
+        for (double& p : probabilities) { p /= total; }
+        return probabilities;
+    };
+    const auto first_law = law(false), bonus_law = law(true);
+    std::vector<int> prompt(domain, 0), history(static_cast<std::size_t>(domain) * batch, 0);
+    prompt[1] = 7;
+    for (int row = 0; row < batch; ++row) { history[row * domain + 2] = 3; }
+    std::vector<std::uint16_t> bits(static_cast<std::size_t>(domain) * width * batch,
+                                   f32_to_bf16(-std::numeric_limits<float>::infinity()));
+    for (int col = 0; col < width * batch; ++col) {
+        for (int id = 0; id < 4; ++id) { bits[col * domain + id] = f32_to_bf16(raw[id]); }
+    }
+    auto d_logits = upload_logits(bits), d_prompt = to_device(prompt), d_history = to_device(history);
+    auto d_drafts = to_device(std::vector<int>(batch, 0));
+    auto d_targets = to_device(std::vector<int>(width * batch, 0));
+    auto d_extents = to_device(std::vector<int>(batch, 1));
+    auto d_lengths = to_device(std::vector<int>(batch, 100));
+    auto d_anchors = to_device(std::vector<int>(batch, 0));
+    GuardedDeviceBuffer licensed(width * batch * sizeof(int)), counts(batch * sizeof(int)),
+        accepted(batch * sizeof(int));
+    std::vector<ops::SamplingConfig> configs(batch);
+    for (int row = 0; row < batch; ++row) {
+        configs[row].temperature = temperature; configs[row].top_k = 4;
+        configs[row].repetition_penalty = repetition;
+        configs[row].prompt_counts = static_cast<int*>(d_prompt.p);
+        configs[row].token_counts = static_cast<int*>(d_history.p) + row * domain;
+    }
+    auto d_configs = to_device(configs);
+    Tensor targets(d_targets.p, DType::I32, {width, batch});
+    Tensor logits(d_logits.p, g_logits_dtype, {domain, width, batch});
+    Tensor drafts(d_drafts.p, DType::I32, {1, batch}), extents(d_extents.p, DType::I32, {batch});
+    Tensor lengths(d_lengths.p, DType::I32, {batch}), anchors(d_anchors.p, DType::I32, {batch});
+    Tensor output(licensed.data(), DType::I32, {width, batch});
+    Tensor output_counts(counts.data(), DType::I32, {batch});
+    Tensor output_accepted(accepted.data(), DType::I32, {batch});
+    WorkspaceArena workspace(std::max<std::size_t>(256,
+        ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(domain, 1, 1, batch, batch, capacity)));
+    DeviceContext context;
+    const auto launch = [&] {
+        ops::speculative_accept_greedy_drafts(targets, logits, drafts, extents, lengths, anchors,
+            output, output_counts, output_accepted, domain,
+            static_cast<const ops::SamplingConfig*>(d_configs.p), workspace, context.stream, capacity);
+    };
+    DecodeGraphDefinition definition;
+    DecodeGraphExecutable executable;
+    if (graph) { definition.capture(context.stream, launch); executable.instantiate(definition); }
+    SparseAcceptSuite oracle(1, batch);
+    std::array<std::uint64_t, 4> first{}, bonus{};
+    std::uint64_t bonus_trials = 0;
+    // Plain decode uses identical represented logits, prompt, generated history and seed set.
+    // Keep independent mutable histories: a first plain token updates only its own second draw.
+    auto d_plain_history = to_device(history);
+    auto plain_configs = configs;
+    for (int row = 0; row < batch; ++row) {
+        plain_configs[row].token_counts = static_cast<int*>(d_plain_history.p) + row * domain;
+    }
+    auto d_plain_configs = to_device(plain_configs);
+    auto d_plain_first = to_device(std::vector<int>(batch, 0));
+    auto d_plain_second = to_device(std::vector<int>(batch, 0));
+    auto d_position_first = to_device(std::vector<int>(batch, 101));
+    auto d_position_second = to_device(std::vector<int>(batch, 102));
+    // Every column is identical, so the first batch columns are the plain [domain,batch] input.
+    Tensor plain_logits(d_logits.p, g_logits_dtype, {domain, batch});
+    Tensor plain_first_output(d_plain_first.p, DType::I32, {batch});
+    Tensor plain_second_output(d_plain_second.p, DType::I32, {batch});
+    Tensor first_positions(d_position_first.p, DType::I32, {batch});
+    Tensor second_positions(d_position_second.p, DType::I32, {batch});
+    WorkspaceArena plain_workspace(std::max<std::size_t>(256,
+        ops::sampling_workspace_capacity_bytes(domain, batch, batch, capacity)));
+    std::array<std::uint64_t, 4> plain_first{}, plain_bonus{};
+    std::uint64_t plain_bonus_trials = 0;
+    int failures = 0;
+    const auto pick = [](const auto& probabilities, double uniform, bool exclude_zero) {
+        double cumulative = 0;
+        const double mass = exclude_zero ? 1 - probabilities[0] : 1;
+        for (int id = exclude_zero ? 1 : 0; id < 4; ++id) {
+            cumulative += probabilities[id] / mass;
+            if (uniform < cumulative) { return id; }
+        }
+        return 3;
+    };
+    for (int trial = 0; trial < trials; ++trial) {
+        for (int row = 0; row < batch; ++row) { configs[row].seed = 717001ULL + trial * batch + row; }
+        d_configs.copy_from_host(configs.data(), configs.size() * sizeof(configs[0]));
+        d_history.copy_from_host(history.data(), history.size() * sizeof(int));
+        const std::vector<int> initial_lengths(batch, 100);
+        d_lengths.copy_from_host(initial_lengths.data(), initial_lengths.size() * sizeof(int));
+        if (graph) { executable.launch(context.stream); } else { launch(); }
+        context.synchronize();
+        const auto tokens = read<int>(licensed, width * batch);
+        const auto sizes = read<int>(counts, batch), accepts = read<int>(accepted, batch);
+        auto expected_history = history;
+        for (int row = 0; row < batch; ++row) {
+            const auto seed = configs[row].seed;
+            const bool keep = oracle.oracle_uniform(seed, 101, ops::kSamplePurposeSpeculativeAccept) < first_law[0];
+            const int terminal = pick(keep ? bonus_law : first_law,
+                oracle.oracle_uniform(seed, keep ? 102 : 101,
+                    keep ? ops::kSamplePurposeSpeculativeBonus : ops::kSamplePurposeSpeculativeCorrection), !keep);
+            const int first_token = keep ? 0 : terminal;
+            failures += sizes[row] == (keep ? 2 : 1) && accepts[row] == (keep ? 1 : 0) &&
+                tokens[row * width] == first_token && tokens[row * width + (keep ? 1 : 0)] == terminal ? 0 : 1;
+            ++first[first_token]; ++expected_history[row * domain + first_token];
+            if (keep) { ++bonus[terminal]; ++bonus_trials; ++expected_history[row * domain + terminal]; }
+        }
+        failures += verify_exact("MTP repetition per-trial commit-only history",
+            from_device<int>(d_history, history.size()), expected_history);
+        for (int row = 0; row < batch; ++row) { plain_configs[row].seed = configs[row].seed; }
+        d_plain_configs.copy_from_host(plain_configs.data(), plain_configs.size() * sizeof(plain_configs[0]));
+        d_plain_history.copy_from_host(history.data(), history.size() * sizeof(int));
+        const auto* plain_config_ptr = static_cast<const ops::SamplingConfig*>(d_plain_configs.p);
+        ops::sample(plain_logits, plain_first_output, domain, plain_config_ptr, first_positions,
+            ops::kSamplePurposeDecode, plain_workspace, context.stream, capacity);
+        ops::sample(plain_logits, plain_second_output, domain, plain_config_ptr, second_positions,
+            ops::kSamplePurposeDecode, plain_workspace, context.stream, capacity);
+        context.synchronize();
+        const auto first_tokens = from_device<int>(d_plain_first, batch);
+        const auto second_tokens = from_device<int>(d_plain_second, batch);
+        for (int row = 0; row < batch; ++row) {
+            const int a = first_tokens[row], b = second_tokens[row];
+            if (a < 0 || a >= 4 || b < 0 || b >= 4) { ++failures; continue; }
+            ++plain_first[a];
+            if (a == 0) { ++plain_bonus[b]; ++plain_bonus_trials; }
+        }
+    }
+    const auto check = [&](const auto& observed, std::uint64_t n, const auto& probabilities) {
+        for (int id = 0; id < 4; ++id) {
+            const double p = probabilities[id];
+            if (std::abs(static_cast<double>(observed[id]) - n * p) >
+                7 * std::sqrt(n * p * (1 - p)) + 2) { ++failures; }
+        }
+    };
+    check(first, trials * batch, first_law); check(bonus, bonus_trials, bonus_law);
+    check(plain_first, trials * batch, first_law); check(plain_bonus, plain_bonus_trials, bonus_law);
+    failures += verify_exact("MTP repetition immutable prompt", from_device<int>(d_prompt, prompt.size()), prompt);
+    failures += licensed.verify_guards("MTP repetition licensed");
+    std::cout << "repetition MTP/plain FP64 law domain=" << domain << " capacity=" << capacity
+              << " graph=" << graph << " trials=" << trials * batch << " bonus=" << bonus_trials
+              << " plain_conditional=" << plain_bonus_trials
+              << " failures=" << failures << '\n';
+    return failures;
+}
+
 // A row in open reasoning (SamplingConfig::reasoning_close 11, ends 7 and 9): an end-of-turn token is refused at a
 // verify column unless a draft before the column is the close token. Drafts {11, 7}: column 1 follows the close, so
 // its best token 7 verifies the second draft, and column 2 adds 3. Drafts {5, 7}: column 1's 7 is refused, so its
@@ -2963,6 +3161,20 @@ INFERNIX_OP_TEST(speculative_round) {
         --argc;
     }
 
+    if (argc == 2 && std::string_view(argv[1]) == "--repetition-only") {
+        int failures = 0;
+        for (const int capacity : {ops::kSamplingFastTopK, ops::kSamplingMaxTopK}) {
+            for (const int domain : {64, 257, 262144}) {
+                failures += repetition_overlay_case(domain, capacity);
+            }
+            for (const int domain : {64, 257}) {
+                for (const bool graph : {false, true}) {
+                    failures += repetition_distribution_case(domain, capacity, graph);
+                }
+            }
+        }
+        return failures == 0 ? 0 : 1;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--wide-accept") {
         int failures     = 0;
         std::size_t peak = 0;

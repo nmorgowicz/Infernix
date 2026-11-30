@@ -49,8 +49,18 @@ struct SamplingConfig {
     float min_p                = 0.0f; // <= 0 => disabled
     float presence_penalty     = 0.0f;
     float frequency_penalty    = 0.0f;
+    // llama.cpp-compatible multiplicative repetition penalty (1 = off): a candidate whose
+    // prompt-inclusive count is positive takes the sign-aware factor once
+    // (x > 0 ? x / repetition_penalty : x * repetition_penalty, llama.cpp llama-sampler.cpp
+    // apply), before the presence/frequency subtractions, on the raw logit before top-k and
+    // temperature.
+    float repetition_penalty   = 1.0f;
     unsigned long long seed    = 0;
     std::int32_t* token_counts = nullptr; // device [token_domain] i32, or null
+    // Optional device [token_domain] i32 occurrence counts of the request's prompt tokens (the
+    // prompt-inclusive history basis of repetition_penalty), or null. Never mutated by the Op:
+    // generated tokens enter token_counts, whose contents the penalty adds to prompt_counts.
+    std::int32_t* prompt_counts = nullptr;
     SamplingMask mask;
     // Optional device-addressable I32 (pinned host memory serves under UVA), or null: the Op sets
     // it to 1 when the row's selection has no finite value, and never clears it. See sample().
@@ -92,11 +102,19 @@ struct SamplingConfig {
  * For row b with configs[b].temperature<=0:
  *
  * With either greedy or positive-temperature sampling, let
- * c_v=configs[b].token_counts[v] (or zero when the pointer is null):
+ * c_v=configs[b].token_counts[v] and p_v=c_v+configs[b].prompt_counts[v] (each term zero when its
+ * pointer is null):
  *
  *   adjusted_v = float(logits[v,b])
- *                - configs[b].presence_penalty * (c_v > 0)
- *                - configs[b].frequency_penalty * c_v.
+ *   if p_v > 0:
+ *       adjusted_v = adjusted_v > 0 ? adjusted_v / configs[b].repetition_penalty
+ *                                   : adjusted_v * configs[b].repetition_penalty
+ *   adjusted_v -= configs[b].presence_penalty * (c_v > 0)
+ *   adjusted_v -= configs[b].frequency_penalty * c_v
+ *
+ * (llama.cpp's penalties order: the sign-aware multiplicative factor once per candidate whose
+ * prompt-inclusive count is positive, then the additive penalties; both before top-k/top-p/min-p
+ * and temperature, and in greedy mode.)
  *
  * A greedy row selects min argmax_v adjusted_v and skips filters and RNG. Candidates for a
  * positive-temperature row are sorted by adjusted_v descending with lower token id breaking

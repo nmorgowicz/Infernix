@@ -46,7 +46,7 @@ int parse_device(const char* text) {
     return static_cast<int>(value);
 }
 
-float parse_float(const char* text, std::string_view label, float minimum, float maximum) {
+float parse_float(const char* text, std::string_view label, double minimum, double maximum) {
     errno              = 0;
     char* end          = nullptr;
     const double value = std::strtod(text, &end);
@@ -158,6 +158,7 @@ constexpr std::array kCliOptions{
     CliOption{"--min-p"},
     CliOption{"--presence-penalty"},
     CliOption{"--frequency-penalty"},
+    CliOption{"--repetition-penalty"},
     CliOption{"--seed"},
     CliOption{"--greedy", false},
     CliOption{"--log-level"},
@@ -449,6 +450,7 @@ std::string usage_text(const char* argv0) {
            "  --min-p F                minimum token probability (0-1)\n"
            "  --presence-penalty F     -5 to 5\n"
            "  --frequency-penalty F    -5 to 5\n"
+           "  --repetition-penalty F   Gemma multiplicative penalty (0.01-100; 1 is off)\n"
            "  --seed N                 fixed random seed\n"
            "  --greedy                 force temperature 0 (exact argmax)\n"
            "  --stop-token-id N...     stop token ids\n"
@@ -761,6 +763,9 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--frequency-penalty") {
             options.sampling.frequency_penalty =
                 parse_float(value(arg), "frequency-penalty", -kMaxSamplingPenalty, kMaxSamplingPenalty);
+        } else if (arg == "--repetition-penalty") {
+            options.sampling.repetition_penalty =
+                parse_float(value(arg), "repetition-penalty", kMinRepetitionPenalty, kMaxRepetitionPenalty);
         } else if (arg == "--seed") {
             options.sampling.seed = parse_u64(value(arg), "seed");
         } else if (arg == "--greedy") {

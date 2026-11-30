@@ -14,7 +14,7 @@ constexpr std::int32_t kFastTopK = 20;
 void validate(const ResolvedSamplingParameters& sampling, std::int32_t max_top_k) {
     if (!std::isfinite(sampling.temperature) || !std::isfinite(sampling.top_p) ||
         !std::isfinite(sampling.min_p) || !std::isfinite(sampling.presence_penalty) ||
-        !std::isfinite(sampling.frequency_penalty)) {
+        !std::isfinite(sampling.frequency_penalty) || !std::isfinite(sampling.repetition_penalty)) {
         throw std::invalid_argument("sampling parameters must be finite");
     }
     if (sampling.temperature < 0.0F || sampling.temperature > kMaxSamplingTemperature) {
@@ -35,6 +35,10 @@ void validate(const ResolvedSamplingParameters& sampling, std::int32_t max_top_k
     if (std::fabs(sampling.frequency_penalty) > kMaxSamplingPenalty) {
         throw std::invalid_argument("frequency_penalty must be in [-5,5]");
     }
+    if (sampling.repetition_penalty < static_cast<float>(kMinRepetitionPenalty) ||
+        sampling.repetition_penalty > static_cast<float>(kMaxRepetitionPenalty)) {
+        throw std::invalid_argument("repetition_penalty must be in [0.01,100]");
+    }
 }
 
 } // namespace
@@ -44,18 +48,26 @@ ResolvedSamplingParameters resolve_sampling(const ModelSamplingDefaults& default
                                             bool constrained_output) {
     SamplingPreset preset = defaults.for_mode(mode);
     if (constrained_output) {
-        preset.presence_penalty  = 0.0F;
-        preset.frequency_penalty = 0.0F;
+        preset.presence_penalty   = 0.0F;
+        preset.frequency_penalty  = 0.0F;
+        preset.repetition_penalty = 1.0F;
     }
     ResolvedSamplingParameters resolved{
-        .temperature       = overrides.temperature.value_or(preset.temperature),
-        .top_k             = overrides.top_k.value_or(preset.top_k),
-        .top_p             = overrides.top_p.value_or(preset.top_p),
-        .min_p             = overrides.min_p.value_or(preset.min_p),
-        .presence_penalty  = overrides.presence_penalty.value_or(preset.presence_penalty),
-        .frequency_penalty = overrides.frequency_penalty.value_or(preset.frequency_penalty),
-        .seed              = overrides.seed.value_or(0),
+        .temperature        = overrides.temperature.value_or(preset.temperature),
+        .top_k              = overrides.top_k.value_or(preset.top_k),
+        .top_p              = overrides.top_p.value_or(preset.top_p),
+        .min_p              = overrides.min_p.value_or(preset.min_p),
+        .presence_penalty   = overrides.presence_penalty.value_or(preset.presence_penalty),
+        .frequency_penalty  = overrides.frequency_penalty.value_or(preset.frequency_penalty),
+        .repetition_penalty = overrides.repetition_penalty.value_or(preset.repetition_penalty),
+        .seed               = overrides.seed.value_or(0),
     };
+    // The multiplicative repetition penalty is a per-model capability (today Gemma 4 only): a
+    // request that sets it for a model without it is refused instead of silently ignored.
+    if (resolved.repetition_penalty != 1.0F && !defaults.supports_repetition_penalty) {
+        throw std::invalid_argument(
+            "repetition_penalty is not supported by this model's sampling pipeline");
+    }
     // Zero keeps its public meaning (use the model's default candidate width), as does -1, the
     // "disabled" value of vLLM and SillyTavern's text-completion slider. Then runtimes see
     // only concrete values: the 20-wide pipeline's cap, or for a model with a wider ceiling the

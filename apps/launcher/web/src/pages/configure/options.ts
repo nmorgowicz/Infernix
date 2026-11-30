@@ -772,6 +772,7 @@ const SAMPLING: FormSection = {
     { kind: "number", flag: "--min-p", label: "Min-p", help: "Process-level override.", placeholder: "model preset", min: 0, max: 1, step: 0.01 },
     { kind: "number", flag: "--presence-penalty", label: "Presence penalty", help: "Process-level override.", placeholder: "model preset", step: 0.1 },
     { kind: "number", flag: "--frequency-penalty", label: "Frequency penalty", help: "Process-level override.", placeholder: "0", step: 0.1 },
+    { kind: "number", flag: "--repetition-penalty", label: "Repetition penalty", help: "Gemma: one sign-aware factor per distinct token in the full prompt and committed output. 1 disables it; request fields still win.", placeholder: "1 (off)", min: 0.01, max: 100, step: 0.01 },
     { kind: "number", flag: "--seed", label: "Seed", help: "Fixed seed when a request omits one.", placeholder: "random" },
     { kind: "switch", flag: "--greedy", label: "Greedy", help: "Force exact argmax for every request." },
   ],

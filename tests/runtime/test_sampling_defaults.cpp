@@ -19,7 +19,8 @@ bool same_preset(const infernix::SamplingPreset& actual, const infernix::Samplin
     return actual.temperature == expected.temperature && actual.top_k == expected.top_k &&
            actual.top_p == expected.top_p && actual.min_p == expected.min_p &&
            actual.presence_penalty == expected.presence_penalty &&
-           actual.frequency_penalty == expected.frequency_penalty;
+           actual.frequency_penalty == expected.frequency_penalty &&
+           actual.repetition_penalty == expected.repetition_penalty;
 }
 
 bool throws_invalid(const auto& operation) {
@@ -166,6 +167,58 @@ int main() {
         failures += check(throws_invalid([&] { (void)resolved_with(presence); }) &&
                               throws_invalid([&] { (void)resolved_with(frequency); }),
                           "a penalty outside +-kMaxSamplingPenalty was accepted");
+    }
+
+    // Repetition has an independent reciprocal-symmetric domain, a per-model capability, and
+    // neutral default. A constraint drops the preset value, but not an explicit override.
+    {
+        infernix::ModelSamplingDefaults gemma_like = wide;
+        gemma_like.supports_repetition_penalty    = true;
+        infernix::SamplingOverrides on;
+        on.repetition_penalty = 1.1F;
+        failures += check(infernix::runtime::resolve_sampling(gemma_like, infernix::SamplingMode::Thinking,
+                                                              on, false)
+                              .repetition_penalty == 1.1F,
+                          "a repetition penalty override was not resolved on a capable model");
+        failures += check(throws_invalid([&] { (void)resolved_with(on); }),
+                          "a non-neutral repetition penalty was accepted for a model without the capability");
+        failures += check(infernix::runtime::resolve_sampling(gemma_like, infernix::SamplingMode::Thinking,
+                                                              infernix::SamplingOverrides{}, false)
+                              .repetition_penalty == 1.0F,
+                          "an omitted repetition penalty did not resolve neutral");
+        for (const float penalty : {0.0F, -1.0F, 0.009F, 100.01F,
+                                    std::numeric_limits<float>::infinity(),
+                                    -std::numeric_limits<float>::infinity(),
+                                    std::numeric_limits<float>::quiet_NaN()}) {
+            infernix::SamplingOverrides request;
+            request.repetition_penalty = penalty;
+            failures += check(throws_invalid([&] { (void)resolved_with(request); }) &&
+                                  throws_invalid([&] {
+                                      (void)infernix::runtime::resolve_sampling(
+                                          gemma_like, infernix::SamplingMode::Thinking, request, false);
+                                  }),
+                              "a repetition penalty outside finite [0.01,100] was accepted");
+        }
+        for (const float penalty : {0.01F, 0.5F, 1.0F, 2.0F, 5.01F, 100.0F}) {
+            infernix::SamplingOverrides request;
+            request.repetition_penalty = penalty;
+            failures += check(infernix::runtime::resolve_sampling(gemma_like, infernix::SamplingMode::Thinking,
+                                                                  request, false)
+                                  .repetition_penalty == penalty,
+                              "a repetition penalty inside [0.01,100] was not preserved");
+        }
+        gemma_like.thinking.repetition_penalty = 1.2F;
+        const infernix::ResolvedSamplingParameters constrained_repetition =
+            infernix::runtime::resolve_sampling(gemma_like, infernix::SamplingMode::Thinking,
+                                                infernix::SamplingOverrides{}, true);
+        failures += check(constrained_repetition.repetition_penalty == 1.0F,
+                          "a content constraint kept the preset repetition penalty");
+        infernix::SamplingOverrides explicit_repetition;
+        explicit_repetition.repetition_penalty = 1.15F;
+        failures += check(infernix::runtime::resolve_sampling(gemma_like, infernix::SamplingMode::Thinking,
+                                                              explicit_repetition, true)
+                              .repetition_penalty == 1.15F,
+                          "a content constraint dropped an explicit repetition penalty");
     }
 
     overrides.temperature = std::numeric_limits<float>::quiet_NaN();

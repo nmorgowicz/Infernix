@@ -535,6 +535,25 @@ int run_tests() {
                           (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--top-k", "-1"});
                       }),
                       "CLI accepted a negative top_k");
+    failures += check(!parse({"infernix-cli", "model.ninfer", "--prompt", "hello"})
+                           .sampling.repetition_penalty,
+                      "CLI default unexpectedly overrides the model's neutral repetition penalty");
+    failures += check(help.find("--repetition-penalty") != std::string::npos,
+                      "CLI help omits the repetition penalty control");
+    for (const char* penalty : {"0.01", "0.5", "1", "1.15", "100"}) {
+        failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
+                                 "--repetition-penalty", penalty}).sampling.repetition_penalty ==
+                              std::stof(penalty),
+                          "CLI repetition penalty inside [0.01,100] was not preserved");
+    }
+    for (const char* penalty : {"0", "-1", "0.009", "100.01", "0.0099999999", "100.000001",
+                                "nan", "inf", "-inf", "1e309", "not-a-number", "true", ""}) {
+        failures += check(rejects([&] {
+                              (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
+                                           "--repetition-penalty", penalty});
+                          }),
+                          "CLI accepted an invalid repetition penalty");
+    }
     const auto extreme = parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--temperature", "10",
                                 "--presence-penalty", "-5", "--frequency-penalty", "5"});
     failures += check(extreme.sampling.temperature == 10.0F && extreme.sampling.presence_penalty == -5.0F &&

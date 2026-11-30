@@ -590,6 +590,9 @@ void test_option_support() {
     row("--fast-path", true, true, true, true, false);
     row("--max-context", true, true, true, true, true);
     row("--temperature", true, true, true, true, true);
+    row("--repetition-penalty", false, false, false, false, false);
+    check(supports_option(kind("gemma4_text"), "--repetition-penalty"),
+          "Gemma exposes the implemented repetition override in Configure");
     row("--vision", false, false, false, false, false); // none of these holds a vision component
     check(!supports_option(inkling, "--lm-head-draft"), "--lm-head-draft needs Inkling's proposal/token_rank");
     ScannedModel ranked = inkling;

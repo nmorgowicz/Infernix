@@ -61,6 +61,7 @@ constexpr std::array kRules = {
     Rule{"--no-cuda-graph", kQwen35 | kInkling | kGemma}, // Flash-Next does not read it.
     Rule{"--reproducible", kQwen | kInkling},
     Rule{"--lossless", kQwen | kInkling},
+    Rule{"--repetition-penalty", kGemma},   // only Gemma's target sampler implements the transform
     // The prefix cache.
     Rule{"--cache-host-state", kQwen35},    // Flash-Next and Inkling refuse everything but fp32
     Rule{"--device-snapshot-slots", kQwen35}, // refused by Flash-Next and Inkling

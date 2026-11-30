@@ -27,6 +27,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -104,11 +105,13 @@ infernix::PromptInput prompt_of(const Json& item) {
 }
 
 g4::Frontend make_frontend(const std::string& tokenizer_json, const std::string& embedded_template,
-    const std::string& generation_config, std::uint32_t max_context, const fs::path& template_path) {
+    const std::string& generation_config, std::uint32_t max_context, const fs::path& template_path,
+    const std::string& sampling_json = {}) {
     g4::TextResources resources;
     resources.tokenizer_json = tokenizer_json;
     resources.chat_template_jinja = embedded_template;
     resources.generation_config_json = generation_config;
+    resources.sampling_json = sampling_json;
     g4::FrontendOptions options;
     options.max_context = max_context;
     options.chat_template_path = template_path;
@@ -412,6 +415,89 @@ void tool_call_checks(const g4::Frontend& frontend) {
                   session.matched_stop_string() == std::optional<std::string>("lo wor"),
               "a stop string split across tokens cuts the content (step " + std::to_string(step) + ", got \"" +
                   run.content + "\")");
+    }
+}
+
+void sampling_checks(const std::string& tokenizer_json, const std::string& embedded_template,
+    const fs::path& template_path) {
+    const auto build = [&](const std::string& generation, const std::string& sampling)
+        -> infernix::ModelSamplingDefaults {
+        return make_frontend(tokenizer_json, embedded_template, generation, 4096, template_path,
+                             sampling).sampling_defaults();
+    };
+    const std::string generation = R"({"eos_token_id":106})";
+    const auto neutral = build(generation, {});
+    check(neutral.supports_repetition_penalty && neutral.max_top_k == 64 &&
+              neutral.thinking.repetition_penalty == 1.0F &&
+              neutral.non_thinking.repetition_penalty == 1.0F,
+          "Gemma supports repetition penalties but leaves both presets neutral by default");
+    const auto empty_modes = build(generation, R"({"thinking":{},"non_thinking":{}})");
+    check(empty_modes.thinking.repetition_penalty == 1.0F &&
+              empty_modes.non_thinking.repetition_penalty == 1.0F,
+          "sampling.json modes without repetition penalties retain neutral defaults");
+
+    for (const double penalty : {0.01, 0.5, 1.0, 1.15, 100.0}) {
+        const Json generation_values{{"eos_token_id", 106},
+                                     {"repetition_penalty", penalty},
+                                     {"presence_penalty", 1.25},
+                                     {"frequency_penalty", -0.5}};
+        const auto configured = build(generation_values.dump(), {});
+        check(configured.supports_repetition_penalty &&
+                  configured.thinking.repetition_penalty == static_cast<float>(penalty) &&
+                  configured.non_thinking.repetition_penalty == static_cast<float>(penalty) &&
+                  configured.thinking.presence_penalty == 1.25F &&
+                  configured.non_thinking.frequency_penalty == -0.5F,
+              "generation_config.json repetition penalty in [0.01,100] reaches both presets");
+
+        const Json modes{{"thinking", Json{{"repetition_penalty", penalty}}},
+                         {"non_thinking", Json{{"repetition_penalty", penalty}}}};
+        const auto overridden = build(R"({"eos_token_id":106,"repetition_penalty":1.2})", modes.dump());
+        check(overridden.thinking.repetition_penalty == static_cast<float>(penalty) &&
+                  overridden.non_thinking.repetition_penalty == static_cast<float>(penalty),
+              "sampling.json repetition penalties override generation_config.json, including neutral 1");
+    }
+
+    const auto per_mode = build(
+        R"({"eos_token_id":106,"repetition_penalty":1.15})",
+        R"({"thinking":{"repetition_penalty":0.5},"non_thinking":{"repetition_penalty":100}})");
+    check(per_mode.thinking.repetition_penalty == 0.5F && per_mode.non_thinking.repetition_penalty == 100.0F,
+          "sampling.json keeps independent thinking and non-thinking repetition penalties");
+    for (const char* mode : {"thinking", "non_thinking"}) {
+        Json modes{{"thinking", Json::object()}, {"non_thinking", Json::object()}};
+        modes[mode]["repetition_penalty"] = 0.01;
+        const auto inherited = build(R"({"eos_token_id":106,"repetition_penalty":1.15})", modes.dump());
+        check(inherited.thinking.repetition_penalty ==
+                  (std::string_view(mode) == "thinking" ? 0.01F : 1.15F) &&
+                  inherited.non_thinking.repetition_penalty ==
+                  (std::string_view(mode) == "non_thinking" ? 0.01F : 1.15F),
+              std::string("sampling.json ") + mode + " override does not replace the other mode's inherited value");
+    }
+
+    const auto rejected = [&](const std::string& generation_values, const std::string& modes) {
+        try { (void)build(generation_values, modes); }
+        catch (const std::invalid_argument&) { return true; }
+        catch (const Json::exception&) { return true; }
+        return false;
+    };
+    // Raw JSON preserves out-of-range doubles that would round to legal float endpoints.
+    // Non-finite JSON spellings/overflow are refused by the resource reader rather than serialized as null.
+    for (const char* value : {"0", "-1", "0.009", "100.01", "0.0099999999", "100.000001",
+                              "1e308", "1e309", "-1e309", "NaN", "Infinity", "-Infinity",
+                              "null", "true", "\"1.15\"", "[]", "{}"}) {
+        check(rejected(std::string(R"({"eos_token_id":106,"repetition_penalty":)") + value + "}", {}),
+              std::string("generation_config.json rejects invalid repetition penalty ") + value);
+        for (const char* mode : {"thinking", "non_thinking"}) {
+            const std::string modes = std::string("{\"thinking\":") +
+                (std::string_view(mode) == "thinking"
+                     ? std::string("{\"repetition_penalty\":") + value + "}"
+                     : "{}") +
+                ",\"non_thinking\":" +
+                (std::string_view(mode) == "non_thinking"
+                     ? std::string("{\"repetition_penalty\":") + value + "}"
+                     : "{}") + "}";
+            check(rejected(generation, modes),
+                  std::string("sampling.json ") + mode + " rejects invalid repetition penalty " + value);
+        }
     }
 }
 
@@ -786,6 +872,7 @@ int main() {
 
         tool_call_checks(frontend);
         multi_eos_checks(tokenizer_json, embedded_template, fixed_template);
+        sampling_checks(tokenizer_json, embedded_template, fixed_template);
         history_checks(frontend);
         precedence_checks(frontend);
         tap_hint_checks(frontend);
@@ -810,8 +897,9 @@ int main() {
             return preset.temperature == 1.0F && preset.top_k == 64 && preset.top_p == 0.95F && preset.min_p == 0.0F &&
                    preset.presence_penalty == 0.0F && preset.frequency_penalty == 0.0F;
         };
-        check(same_preset(defaults.thinking) && same_preset(defaults.non_thinking) && defaults.max_top_k == 64,
-              "sampling defaults are top_k 64 for thinking and non-thinking");
+        check(same_preset(defaults.thinking) && same_preset(defaults.non_thinking) &&
+                  defaults.max_top_k == 64 && defaults.supports_repetition_penalty,
+              "sampling defaults are top_k 64 for both modes and support repetition penalties");
 
         std::cout << (failures == 0 ? "OK" : "FAIL") << " gemma4 frontend fixtures\n";
         return failures == 0 ? 0 : 1;

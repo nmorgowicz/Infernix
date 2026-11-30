@@ -40,6 +40,7 @@ GenerationRequest question_request(const DecideRequest& request, const DecideQue
     generation.sampling.temperature       = 0.0;
     generation.sampling.presence_penalty  = 0.0;
     generation.sampling.frequency_penalty = 0.0;
+    generation.sampling.repetition_penalty = 1.0;
     // Only the declared tokens may end the run; the checkpoint's EOS is never among them.
     generation.ignore_eos = true;
     if (schedule) {

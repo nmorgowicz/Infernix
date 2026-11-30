@@ -1465,13 +1465,26 @@ Text includes `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja` a
 `--resource sampling.json=PATH` adds the optional text resource `sampling.json`: a checkpoint's
 recommended sampling presets, which the runtime uses as its defaults in place of the
 architecture's (process flags and request fields still override them). It holds a `thinking` and a
-`non_thinking` preset, each with `temperature` [0,2], `top_k` [1,20], `top_p` [0,1], `min_p` [0,1],
-`presence_penalty` and `frequency_penalty` [-2,2], and optionally `repetition_penalty` (only 1: the
-sampler has none), plus an optional `source` string. The converter and the runtime refuse a missing,
-unknown or out-of-range value. [ornith-1.5-122b.json](../tools/convert/sampling/ornith-1.5-122b.json)
+`non_thinking` preset, each with `temperature` [0,2], `top_k` [1,64] for Gemma4 or [1,20] for Qwen,
+`top_p` [0,1], `min_p` [0,1], `presence_penalty` and `frequency_penalty` [-2,2], and optionally
+`repetition_penalty` (omitted means `1`, disabled). Gemma4 accepts finite repetition values
+in [0.01,100], independently of additive penalty bounds; other architectures accept only `1`.
+An optional `source` string records provenance. The converter and runtime refuse missing required,
+unknown, mistyped, nonfinite or out-of-range values. These preset ranges for temperature and
+additive penalties are narrower than the runtime's explicit overrides.
+[ornith-1.5-122b.json](../tools/convert/sampling/ornith-1.5-122b.json)
 is Ornith-1.5-122B's model-card set and
 [ornith-1.5-122b-uncensored.json](../tools/convert/sampling/ornith-1.5-122b-uncensored.json)
 dealignai's Ornith-1.5-122B-UNCENSORED-NVFP4's.
+
+Gemma4 Engine applies repetition once per distinct token from the entire rendered request prompt
+plus committed generated history, with no sliding eviction: positive raw logits are divided by
+`r`, nonpositive ones multiplied by `r`, before additive penalties, candidate filters and temperature.
+Presence/frequency penalties remain generated-only. The registered repetition default is `1`,
+and constrained outputs suppress preset repetition/presence/frequency penalties to `1/0/0`;
+explicit `--repetition-penalty` CLI/serve flags or Chat `repetition_penalty` (`repeat_penalty` alias)
+still apply. Conflicting Chat alias values are refused. MTP applies the penalty to the target
+verified distribution. See [sampler ranges](serving.md#sampler-ranges).
 
 The official conversion examples select these maintained templates:
 
@@ -1482,8 +1495,8 @@ The official conversion examples select these maintained templates:
 
 Use your own Jinja file to change the artifact's default template. A startup
 [`--chat-template FILE`](cli.md#text-input) overrides the stored template.
-`generation_config.json` is preserved; sampling presets remain determined by the architecture
-and explicit application/request settings.
+`generation_config.json` is preserved; sampling presets come from `sampling.json` when supplied,
+otherwise the architecture, with explicit application/request settings taking precedence.
 
 The default maximum file size is 32,000,000,000 bytes, including framing. Smaller artifacts remain
 one file. Larger artifacts use an entry such as `models/my_qwen.ninfer` plus

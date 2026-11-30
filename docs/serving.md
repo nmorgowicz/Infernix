@@ -367,6 +367,7 @@ The endpoint supports:
   the field is treated as omitted, so the other spelling or `--default-max-tokens` applies;
 - `temperature` (`0..10`), `top_p`, presence/frequency penalties (`-5..5`), and signed integer `seed` ([Sampler ranges](#sampler-ranges));
 - the compatible `top_k` (any integer `>= -1`: above the loaded model's ceiling, `64` for Gemma4 and `20` for Qwen, it is clamped to the ceiling and not refused; zero and `-1` ("disabled" in vLLM and SillyTavern's text-completion slider) use Gemma4's preset candidate width, normally `64`, or Qwen's `20`) and `min_p` (`0..1`) sampler extensions;
+- Gemma4 `repetition_penalty`, or the compatible alias `repeat_penalty`, finite `[0.01,100]` with `1` disabled; conflicting values for the two spellings are refused, and other families accept only `1`;
 - up to four non-empty stop strings, applied to the answer only: not to reasoning, and not inside a
   tool call the model opened with its `<tool_call>` token (between it and `</tool_call>`), whose
   arguments are the tool's data (as on the Responses and Messages endpoints);
@@ -484,9 +485,9 @@ place for a participant name. It does not participate in tool identity, prompt r
 so two participants that share a role are not told apart. Non-string values are malformed. The
 legacy `function` role keeps `name` as the function name.
 
-For commonly generated OpenAI-compatible payloads, `repetition_penalty` is accepted only at its
-neutral value `1`, and `mm_processor_kwargs` when empty or containing only null values. String-form
-image/video URLs are also accepted.
+For commonly generated OpenAI-compatible payloads, `mm_processor_kwargs` is accepted when empty or
+containing only null values. String-form image/video URLs are also accepted. Gemma4 executes
+`repetition_penalty` (alias `repeat_penalty`); other families accept only the neutral value `1`.
 
 Malformed protocol values return field-specific HTTP 400 errors. Invalid media sources, bytes, or
 decoded content use `invalid_media`; remote fetch and timeout failures retain their dedicated
@@ -2236,8 +2237,9 @@ are refused; source vision objects may be retained by conversion but are not tex
 | `--top-p F` | process-level top-p override | unset |
 | `--top-k N` | process-level top-k override (any non-negative integer, clamped to the loaded model's ceiling like a request's: `64` for Gemma4, `20` for Qwen; zero uses Gemma4's preset candidate width, normally `64`, or Qwen's `20`) | unset |
 | `--min-p F` | process-level min-p override | unset |
-| `--presence-penalty F` | process-level presence-penalty override (`-5..5`) | unset |
-| `--frequency-penalty F` | process-level frequency-penalty override (`-5..5`) | unset |
+| `--repetition-penalty F` | Gemma4 process-level multiplicative repetition-penalty override, finite `[0.01,100]`; other families accept only `1` | unset (registered default `1`, disabled) |
+| `--presence-penalty F` | generated-only process-level presence-penalty override (`-5..5`) | unset |
+| `--frequency-penalty F` | generated-only process-level frequency-penalty override (`-5..5`) | unset |
 | `--seed N` | fixed seed when a request omits one | fresh random seed per request |
 | `--greedy` | force exact argmax for all requests | off |
 
@@ -2252,8 +2254,8 @@ Engine selects sampling defaults from the loaded architecture and the request's 
 Qwen3.6-27B and Qwen3.8-27B use `1.0/0.95/20/0/0` for
 temperature/top-p/top-k/min-p/presence penalty in thinking mode and `0.7/0.80/20/0/1.5` in
 non-thinking mode; Qwen3.8-Flash-Next uses the same values. Qwen3.6-35B-A3B differs only in its
-thinking presence penalty, which is `1.5`. Frequency penalty is `0` for all registered presets.
-Gemma4 uses `1.0/0.95/64/0/0` in both thinking and non-thinking modes.
+thinking presence penalty, which is `1.5`. Frequency penalty is `0` and repetition penalty is `1`
+(disabled) for all registered presets. Gemma4 uses `1.0/0.95/64/0/0` in both thinking and non-thinking modes.
 Gemma's standalone measurement commands are in
 [HTTP tail and MTP campaigns](maintainer/gemma4-benchmarks.md#http-tail-and-mtp-campaigns).
 An artifact that carries its checkpoint's recommended presets (the text resource `sampling.json`,
@@ -2262,10 +2264,20 @@ Ornith-1.5-122B-NVFP4 uses its model card's general set, `1.0/0.95/20/0/1.5`, in
 Ornith-1.5-122B-UNCENSORED-NVFP4 its card's `0.6/0.95/20/0/0`.
 Process flags override registered values, request fields override process flags, and `--greedy`
 finally forces temperature `0`. A request with an output constraint (JSON mode, JSON Schema, GBNF,
-regex or choice) does not take the registered presence and frequency penalties: the constrained
-format repeats its quotes, separators and keys by construction, and a penalty on them made sampled
-answers pick legal neighbouring tokens that change the content (a JSON string opened by `",`, so
-the value starts with a comma). A penalty from a process flag or the request still applies.
+regex or choice) does not take the registered repetition, presence or frequency penalties: it uses
+neutral values `1`, `0`, `0`. The constrained format repeats its quotes, separators and keys by
+construction, and a penalty on them made sampled answers pick legal neighbouring tokens that
+change the content (a JSON string opened by `",`, so the value starts with a comma).
+A penalty from a process flag or the request still applies, including a Gemma4 `sampling.json`
+repetition preset explicitly overridden this way.
+
+For Gemma4, Engine tracks distinct token IDs from the full rendered request prompt and committed
+generated history, without eviction when attention's sliding window moves. For each seen token,
+once regardless of its occurrence count, repetition penalty `r` divides a positive raw logit by
+`r` and multiplies a nonpositive raw logit by `r`. This runs before additive presence/frequency
+penalties, candidate filters and temperature. Presence and frequency penalties count generated
+tokens only; prompt occurrences do not contribute to those additive penalties. MTP remains
+supported, with repetition penalty applied to the target verified distribution.
 
 ### Sampler ranges
 
@@ -2277,7 +2289,11 @@ Every endpoint, process flag and direct Engine call shares one set of sampler ra
 | `top_k` | integer `>= -1`; the loaded model's ceiling is `64` (Gemma4) or `20` (Qwen); a larger value is **clamped to the ceiling** and the request succeeds; `0` and `-1` both mean the model's default candidate width (the process flags `--top-k` take `0` or more) | below `-1`: HTTP 400, `param: "top_k"` |
 | `top_p`, `min_p` | finite, `0..1` | HTTP 400 |
 | `presence_penalty`, `frequency_penalty` | finite, `-5..5` | HTTP 400 |
-| `repetition_penalty` (Chat) | only `1` | HTTP 400, `repetition_penalty_not_supported` |
+| `repetition_penalty` (Chat; alias `repeat_penalty`) | Gemma4: finite `[0.01,100]`, `1` disabled; other families: only `1`; conflicting alias values refused | HTTP 400; unsupported nonneutral family: `repetition_penalty_not_supported` |
+
+The multiplicative bound is independent of additive `[-5,5]`: reciprocal endpoints `0.01` and
+`100` cap scaling at 100x in either direction. Values below `1` encourage repetition. Omitted Chat
+fields inherit the process override or selected preset (subject to the output-constraint rule above).
 
 A clamped `top_k` is not reported in the response; the request log's resolved sampler (`request_start`) carries the value actually used. No other sampler (DRY, Adaptive-P, n-sigma, dynamic temperature, XTC, mirostat) is implemented, and such fields are not read.
 

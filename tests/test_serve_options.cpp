@@ -524,7 +524,8 @@ int main() {
     failures += check(
         !defaults.sampling_overrides.temperature && !defaults.sampling_overrides.top_p &&
             !defaults.sampling_overrides.top_k && !defaults.sampling_overrides.presence_penalty &&
-            !defaults.sampling_overrides.frequency_penalty,
+            !defaults.sampling_overrides.frequency_penalty &&
+            !defaults.sampling_overrides.repetition_penalty,
         "server defaults unexpectedly override registered model sampling");
     failures += check(resolve_public_model_id(defaults, "artifact-model") == "artifact-model",
                       "artifact model id was not selected by default");
@@ -1301,13 +1302,14 @@ int main() {
     const ServeOptions sampling =
         parse({"infernix-serve", "model.ninfer", "--temperature", "0", "--top-p", "0.9", "--top-k",
                "20", "--min-p", "0.1", "--presence-penalty", "1.25", "--frequency-penalty", "-0.5",
-               "--seed", "0"});
+               "--repetition-penalty", "1.15", "--seed", "0"});
     failures += check(sampling.sampling_overrides.temperature == 0.0F &&
                           sampling.sampling_overrides.top_p == 0.9F &&
                           sampling.sampling_overrides.top_k == 20 &&
                           sampling.sampling_overrides.min_p == 0.1F &&
                           sampling.sampling_overrides.presence_penalty == 1.25F &&
                           sampling.sampling_overrides.frequency_penalty == -0.5F &&
+                          sampling.sampling_overrides.repetition_penalty == 1.15F &&
                           sampling.sampling_overrides.seed == 0,
                       "server sampling flags did not preserve explicit values and zeros");
     failures += check(!parse_error({"infernix-serve", "model.ninfer", "--top-k", "-1"}).empty(),
@@ -1329,6 +1331,18 @@ int main() {
         failures += check(!parse_error(arguments).empty(),
                           "server sampling flag accepted a value beyond its bound");
     }
+    for (const char* penalty : {"0.01", "0.5", "1", "1.15", "100"}) {
+        const ServeOptions repetition =
+            parse({"infernix-serve", "model.ninfer", "--repetition-penalty", penalty});
+        failures += check(repetition.sampling_overrides.repetition_penalty == std::stof(penalty),
+                          "server repetition penalty inside [0.01,100] was not preserved");
+    }
+    for (const char* penalty : {"0", "-1", "0.009", "100.01", "0.0099999999", "100.000001",
+                                "nan", "inf", "-inf", "1e309", "not-a-number", "true", ""}) {
+        failures += check(!parse_error({"infernix-serve", "model.ninfer", "--repetition-penalty",
+                                       penalty}).empty(),
+                          "server accepted an invalid repetition penalty");
+    }
 
     GenerationRequest request;
     request.max_tokens   = 1;
@@ -1347,6 +1361,18 @@ int main() {
                           inherited_sampling.execution.sampling.top_p == 0.9F &&
                           inherited_sampling.execution.sampling.seed == 0,
                       "server sampling overrides did not reach Engine options");
+    failures += check(inherited_sampling.execution.sampling.repetition_penalty == 1.15F,
+                      "server repetition penalty did not reach Engine options");
+    failures += check(!to_request_options(request, defaults, semantics, defaults.allow_prefix_reuse)
+                           .execution.sampling.repetition_penalty,
+                      "default server unexpectedly overrides the model's neutral repetition penalty");
+    for (const double penalty : {0.01, 0.5, 1.0, 1.15, 100.0}) {
+        request.sampling.repetition_penalty = penalty;
+        failures += check(to_request_options(request, sampling, semantics, sampling.allow_prefix_reuse)
+                                  .execution.sampling.repetition_penalty == static_cast<float>(penalty),
+                          "request repetition penalty did not override the server, including neutral 1");
+    }
+    request.sampling.repetition_penalty.reset();
     request.sampling.temperature = 1.1;
     failures += check(to_request_options(request, sampling, semantics, sampling.allow_prefix_reuse)
                               .execution.sampling.temperature == 1.1F,

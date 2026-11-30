@@ -754,6 +754,17 @@ with a host-only prefix cache and up to 131,072 tokens subject to actual free me
 tokenizer/template, rings and attention are not a Qwen model cast. The head preserves BF16 rounding:
 select `--logits-dtype bf16`; unrounded FP32 head sums are not implemented.
 
+Gemma4 supports an Engine-level multiplicative repetition penalty, disabled by default (`1`):
+CLI/serve `--repetition-penalty`, or Chat `repetition_penalty` (alias `repeat_penalty`; conflicting
+values are refused). Its finite `[0.01,100]` bound is independent of additive `[-5,5]` penalties;
+other model families reject nonneutral values. It covers the full rendered prompt plus committed
+generated history, with no sliding eviction. Once per distinct seen token, positive raw logits are
+divided by `r`, nonpositive ones multiplied by `r`, before additive penalties, candidate filters and
+temperature. Presence/frequency penalties remain generated-only. Output constraints neutralize
+preset penalties (`1/0/0` for repetition/presence/frequency); explicit overrides still apply.
+MTP uses the penalized target verified distribution. See [sampling options](docs/cli.md#common-options)
+and [Chat sampler ranges](docs/serving.md#sampler-ranges).
+
 **Build a file and a launcher** (conversion, GPTQ and the launcher all live in this checkout; GPTQ runs in its own
 pinned environment, see [`tools/gptq/README.md`](tools/gptq/README.md)):
 

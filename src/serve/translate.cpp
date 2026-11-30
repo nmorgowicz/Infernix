@@ -50,6 +50,14 @@ infernix::SamplingOverrides resolve_sampling_overrides(const SamplingParams& req
     if (request.frequency_penalty) {
         sampling.frequency_penalty = static_cast<float>(*request.frequency_penalty);
     }
+    if (request.repetition_penalty) {
+        const double value = *request.repetition_penalty;
+        if (!std::isfinite(value) || value < infernix::kMinRepetitionPenalty ||
+            value > infernix::kMaxRepetitionPenalty) {
+            invalid_sampling("repetition_penalty must be finite and in [0.01,100]", "repetition_penalty");
+        }
+        sampling.repetition_penalty = static_cast<float>(value);
+    }
     if (request.seed) {
         sampling.seed = *request.seed;
     } else if (server.sampling_overrides.seed) {
@@ -62,7 +70,8 @@ infernix::SamplingOverrides resolve_sampling_overrides(const SamplingParams& req
         return !value || std::isfinite(*value);
     };
     if (!finite(sampling.temperature) || !finite(sampling.top_p) || !finite(sampling.min_p) ||
-        !finite(sampling.presence_penalty) || !finite(sampling.frequency_penalty)) {
+        !finite(sampling.presence_penalty) || !finite(sampling.frequency_penalty) ||
+        !finite(sampling.repetition_penalty)) {
         invalid_sampling("sampling parameters must be finite", "sampling");
     }
     if (sampling.temperature &&
@@ -87,6 +96,11 @@ infernix::SamplingOverrides resolve_sampling_overrides(const SamplingParams& req
     if (sampling.frequency_penalty &&
         std::fabs(*sampling.frequency_penalty) > infernix::kMaxSamplingPenalty) {
         invalid_sampling("frequency_penalty must be in [-5,5]", "frequency_penalty");
+    }
+    if (sampling.repetition_penalty &&
+        (*sampling.repetition_penalty < static_cast<float>(infernix::kMinRepetitionPenalty) ||
+         *sampling.repetition_penalty > static_cast<float>(infernix::kMaxRepetitionPenalty))) {
+        invalid_sampling("repetition_penalty must be in [0.01,100]", "repetition_penalty");
     }
     if (server.greedy) { sampling.temperature = 0.0F; }
     return sampling;

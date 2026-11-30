@@ -224,14 +224,23 @@ std::string template_source(const TextResources& resources, const FrontendOption
 }
 
 SamplingPreset sampling_preset(const Json& values, SamplingPreset preset) {
-    for (const char* key : {"temperature", "top_p", "min_p", "presence_penalty", "frequency_penalty"}) {
+    for (const char* key : {"temperature", "top_p", "min_p", "presence_penalty", "frequency_penalty",
+                            "repetition_penalty"}) {
         if (!values.contains(key)) { continue; }
+        if (std::string_view(key) == "repetition_penalty") {
+            const double value = values.at(key).get<double>();
+            if (!values.at(key).is_number() || !std::isfinite(value) ||
+                value < kMinRepetitionPenalty || value > kMaxRepetitionPenalty) {
+                throw std::invalid_argument("gemma4 repetition_penalty must be in [0.01,100]");
+            }
+        }
         const auto value = values.at(key).get<float>();
         if (!std::isfinite(value)) { throw std::invalid_argument("gemma4 sampling value is not finite"); }
         if (std::string_view(key) == "temperature") { preset.temperature = value; }
         else if (std::string_view(key) == "top_p") { preset.top_p = value; }
         else if (std::string_view(key) == "min_p") { preset.min_p = value; }
         else if (std::string_view(key) == "presence_penalty") { preset.presence_penalty = value; }
+        else if (std::string_view(key) == "repetition_penalty") { preset.repetition_penalty = value; }
         else { preset.frequency_penalty = value; }
     }
     if (values.contains("top_k")) {
@@ -243,7 +252,9 @@ SamplingPreset sampling_preset(const Json& values, SamplingPreset preset) {
     if (preset.temperature < 0 || preset.temperature > kMaxSamplingTemperature || preset.top_p <= 0 ||
         preset.top_p > 1 || preset.min_p < 0 || preset.min_p > 1 ||
         std::abs(preset.presence_penalty) > kMaxSamplingPenalty ||
-        std::abs(preset.frequency_penalty) > kMaxSamplingPenalty) {
+        std::abs(preset.frequency_penalty) > kMaxSamplingPenalty ||
+        preset.repetition_penalty < static_cast<float>(kMinRepetitionPenalty) ||
+        preset.repetition_penalty > static_cast<float>(kMaxRepetitionPenalty)) {
         throw std::invalid_argument("gemma4 sampling preset is outside supported bounds");
     }
     return preset;
@@ -360,6 +371,7 @@ struct Frontend::Impl {
         preset = sampling_preset(generation, preset);
         sampling.thinking = sampling.non_thinking = preset;
         sampling.max_top_k = kMaxTopK;
+        sampling.supports_repetition_penalty = true;
         if (!resources.sampling_json.empty()) {
             const Json presets = parse_object(resources.sampling_json, "sampling.json");
             sampling.thinking = sampling_preset(presets.at("thinking"), preset);

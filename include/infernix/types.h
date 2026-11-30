@@ -1022,12 +1022,13 @@ enum class SamplingMode : std::uint8_t {
 // Immutable model-owned values used when a request does not override a sampling field. Seed is
 // deliberately excluded: it is an execution choice rather than a model recommendation.
 struct SamplingPreset {
-    float temperature       = 0.0F;
-    std::int32_t top_k      = 0;
-    float top_p             = 1.0F;
-    float min_p             = 0.0F;
-    float presence_penalty  = 0.0F;
-    float frequency_penalty = 0.0F;
+    float temperature        = 0.0F;
+    std::int32_t top_k       = 0;
+    float top_p              = 1.0F;
+    float min_p              = 0.0F;
+    float presence_penalty   = 0.0F;
+    float frequency_penalty  = 0.0F;
+    float repetition_penalty = 1.0F; // 1 (the default) disables it; counts are prompt-inclusive
 };
 
 struct ModelSamplingDefaults {
@@ -1037,17 +1038,25 @@ struct ModelSamplingDefaults {
     // the wide one (Gemma 4). An explicit top_k above it is clamped to it; a request's top_k of 0
     // resolves to the model's default candidate width (20, or the preset's top_k of a wide model).
     std::int32_t max_top_k = 20;
+    // Whether this model's sampling pipeline implements the multiplicative repetition penalty. A
+    // request that sets a non-neutral value for a model without it is refused at resolution rather
+    // than silently ignored.
+    bool supports_repetition_penalty = false;
 
     [[nodiscard]] constexpr const SamplingPreset& for_mode(SamplingMode mode) const noexcept {
         return mode == SamplingMode::Thinking ? thinking : non_thinking;
     }
 };
 
-// Largest request temperature and largest presence/frequency penalty magnitude the sampler accepts
-// (every endpoint, process flag and Engine call): twice the highest front-end temperature slider
-// (5) and 2.5 times the front-end penalty sliders (+-2).
+// Largest request temperature and additive presence/frequency penalty magnitude: twice the
+// front-end temperature ceiling (5) and 2.5 times its additive penalty sliders (+-2).
 inline constexpr float kMaxSamplingTemperature = 10.0F;
 inline constexpr float kMaxSamplingPenalty     = 5.0F;
+// Multiplicative repetition has its own positive, reciprocal-symmetric domain: at most 100x
+// scaling in either direction, including repeat rewards below 1. Double constants preserve the
+// decimal input bounds before conversion; native FP32 inputs use their nearest FP32 endpoints.
+inline constexpr double kMinRepetitionPenalty = 0.01;
+inline constexpr double kMaxRepetitionPenalty = 100.0;
 
 // Public request-side overrides. std::nullopt means "use the registered model/mode default";
 // explicit zero remains a real override (including temperature=0 for exact argmax).
@@ -1058,18 +1067,20 @@ struct SamplingOverrides {
     std::optional<float> min_p;
     std::optional<float> presence_penalty;
     std::optional<float> frequency_penalty;
+    std::optional<float> repetition_penalty;
     std::optional<std::uint64_t> seed;
 };
 
 // Complete parameters after Engine resolution. Target runtimes consume only this type.
 struct ResolvedSamplingParameters {
-    float temperature       = 0.0F;
-    std::int32_t top_k      = 20;
-    float top_p             = 1.0F;
-    float min_p             = 0.0F;
-    float presence_penalty  = 0.0F;
-    float frequency_penalty = 0.0F;
-    std::uint64_t seed      = 0;
+    float temperature        = 0.0F;
+    std::int32_t top_k       = 20;
+    float top_p              = 1.0F;
+    float min_p              = 0.0F;
+    float presence_penalty   = 0.0F;
+    float frequency_penalty  = 0.0F;
+    float repetition_penalty = 1.0F; // 1 (the default) disables it
+    std::uint64_t seed       = 0;
 };
 
 enum class OutputChannel : std::uint8_t {

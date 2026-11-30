@@ -987,15 +987,84 @@ int test_reasoning_and_extensions() {
     body["mm_processor_kwargs"] = Json{{"max_pixels", nullptr}};
     failures +=
         check(parse(body).generation.messages.size() == 1, "neutral ecosystem defaults accepted");
-    body["repetition_penalty"] = 1.1;
-    failures +=
-        check(api_error([&] { (void)parse(body); }).code == "repetition_penalty_not_supported",
-              "non-neutral repetition penalty rejected");
     body                        = base_request();
     body["mm_processor_kwargs"] = Json{{"max_pixels", 100}};
     failures +=
         check(api_error([&] { (void)parse(body); }).code == "mm_processor_kwargs_not_supported",
               "non-empty media processor kwargs rejected");
+    return failures;
+}
+
+int test_repetition_penalty() {
+    int failures = 0;
+    const GenerationRequest defaults = parse(base_request()).generation;
+    failures += check(!defaults.sampling.repetition_penalty &&
+                          !options(defaults).execution.sampling.repetition_penalty,
+                      "omitted repetition penalty leaves the model's neutral default intact");
+
+    for (const char* field : {"repetition_penalty", "repeat_penalty"}) {
+        for (const double penalty : {0.01, 0.5, 1.0, 1.15, 100.0}) {
+            Json body   = base_request();
+            body[field] = penalty;
+            const GenerationRequest request = parse(body).generation;
+            failures += check(request.sampling.repetition_penalty == penalty &&
+                                  options(request).execution.sampling.repetition_penalty ==
+                                      static_cast<float>(penalty),
+                              std::string(field) + " inside [0.01,100] reaches Engine unchanged");
+        }
+        // These near-boundary doubles round to legal float endpoints; reject before narrowing.
+        for (const double penalty : {0.0, -1.0, 0.009, 100.01, 0.0099999999, 100.000001}) {
+            Json body   = base_request();
+            body[field] = penalty;
+            const ApiError error = api_error([&] { (void)options(parse(body).generation); });
+            failures += check(error.status == 400 && error.param == "repetition_penalty",
+                              std::string(field) + " outside [0.01,100] is rejected");
+        }
+        for (const double penalty : {std::numeric_limits<double>::quiet_NaN(),
+                                     std::numeric_limits<double>::infinity(),
+                                     -std::numeric_limits<double>::infinity(),
+                                     std::numeric_limits<double>::max()}) {
+            Json body   = base_request();
+            body[field] = penalty;
+            failures += check(api_error([&] { (void)options(parse(body).generation); }).status == 400,
+                              std::string(field) + " non-finite or float-overflow value is rejected");
+        }
+        for (const Json& value :
+             {Json("1.15"), Json(true), Json::array({1.15}), Json::object()}) {
+            Json body   = base_request();
+            body[field] = value;
+            const ApiError error = api_error([&] { (void)parse(body); });
+            failures += check(error.status == 400 && error.param == field,
+                              std::string(field) + " nonnumeric value is rejected");
+        }
+        Json body   = base_request();
+        body[field] = nullptr;
+        failures += check(!parse(body).generation.sampling.repetition_penalty &&
+                              !options(parse(body).generation).execution.sampling.repetition_penalty,
+                          std::string(field) + " null behaves as omitted");
+    }
+
+    Json body                  = base_request();
+    body["repetition_penalty"] = 1.15;
+    body["repeat_penalty"]     = 1.15;
+    failures += check(options(parse(body).generation).execution.sampling.repetition_penalty == 1.15F,
+                      "equal repetition penalty aliases are accepted");
+    for (const double alias : {0.5, 1.1500000001}) {
+        body["repeat_penalty"] = alias;
+        const ApiError error = api_error([&] { (void)parse(body); });
+        failures += check(error.status == 400 && error.param == "repeat_penalty",
+                          "conflicting repetition aliases are rejected before float conversion");
+    }
+    body["repeat_penalty"] = nullptr;
+    failures += check(parse(body).generation.sampling.repetition_penalty == 1.15,
+                      "null alias does not clear a canonical repetition penalty");
+    body["repetition_penalty"] = nullptr;
+    body["repeat_penalty"]     = 0.5;
+    failures += check(parse(body).generation.sampling.repetition_penalty == 0.5,
+                      "alias supplies the repetition penalty when canonical is null");
+    body["repeat_penalty"] = nullptr;
+    failures += check(!parse(body).generation.sampling.repetition_penalty,
+                      "two null repetition aliases leave the default intact");
     return failures;
 }
 
@@ -1661,6 +1730,7 @@ int main() {
     failures += test_tool_name_diagnostics();
     failures += test_messages_and_media();
     failures += test_reasoning_and_extensions();
+    failures += test_repetition_penalty();
     failures += test_stops_and_ranges();
     failures += test_aggregate_response();
     failures += test_stream_response();

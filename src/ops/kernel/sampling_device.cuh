@@ -247,10 +247,12 @@ __device__ __forceinline__ int sampling_dist_offset(int col, int j) {
 // Whether a row's logits take sampling_adjusted_logit's penalties or its open-reasoning exclusion (the
 // grammar mask is tested separately by each caller).
 __device__ __forceinline__ bool sampling_adjusts(const SamplingConfig& c) {
-    return c.presence_penalty != 0.0f || c.frequency_penalty != 0.0f || c.reasoning_close >= 0;
+    return c.presence_penalty != 0.0f || c.frequency_penalty != 0.0f ||
+           c.repetition_penalty != 1.0f || c.reasoning_close >= 0;
 }
 
-// Applies presence/frequency penalties to a raw logit. `overlay`/`overlay_len`
+// Applies the multiplicative repetition penalty and the presence/frequency penalties to a raw
+// logit. `overlay`/`overlay_len`
 // carry a round-local count overlay: tokens already committed earlier in the
 // current speculative round but not yet flushed to the global `token_counts`. For speculative
 // verify column `col` the overlay is exactly drafts[0..col-1] (statically known,
@@ -273,10 +275,21 @@ __device__ __forceinline__ float sampling_adjusted_logit(float raw, int v, const
         if (!closed) { return -CUDART_INF_F; }
     }
     float x = raw;
-    if (c.presence_penalty == 0.0f && c.frequency_penalty == 0.0f) { return x; }
+    if (c.presence_penalty == 0.0f && c.frequency_penalty == 0.0f && c.repetition_penalty == 1.0f) {
+        return x;
+    }
     int cnt = c.token_counts != nullptr ? c.token_counts[v] : 0;
     for (int j = 0; j < overlay_len; ++j) {
         if (overlay[j] == v) { ++cnt; }
+    }
+    // llama.cpp's penalties order: the sign-aware multiplicative factor once per candidate whose
+    // prompt-inclusive count is positive (dividing the positive logits, multiplying the
+    // non-positive ones), then the additive penalties. The repetition penalty's count basis is
+    // prompt-inclusive (token_counts + prompt_counts); presence/frequency keep their
+    // generated-only counts.
+    if (c.repetition_penalty != 1.0f &&
+        (cnt > 0 || (c.prompt_counts != nullptr && c.prompt_counts[v] > 0))) {
+        x = x > 0.0f ? x / c.repetition_penalty : x * c.repetition_penalty;
     }
     if (cnt > 0) { x -= c.presence_penalty; }
     if (c.frequency_penalty != 0.0f) { x -= c.frequency_penalty * static_cast<float>(cnt); }

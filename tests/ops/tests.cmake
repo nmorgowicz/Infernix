@@ -312,6 +312,16 @@ infernix_add_family_op_test(infernix_speculative_round_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_round.cpp"
   LIBRARIES infernix_ops)
 
+add_test(NAME infernix_sampling_repetition_test
+  COMMAND ${infernix_sampling_test_COMMAND} --repetition-only)
+add_test(NAME infernix_speculative_repetition_test
+  COMMAND ${infernix_speculative_round_test_COMMAND} --repetition-only)
+add_test(NAME infernix_speculative_repetition_fp32_test
+  COMMAND ${infernix_speculative_round_test_COMMAND} --fp32-logits --repetition-only)
+set_tests_properties(infernix_sampling_repetition_test infernix_speculative_repetition_test
+  infernix_speculative_repetition_fp32_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu")
+
+
 infernix_add_family_op_test(infernix_speculative_tree_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_tree.cpp"
   LIBRARIES infernix_ops)

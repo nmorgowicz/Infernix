@@ -96,7 +96,7 @@ std::uint64_t io_bytes(const TextConfig& c, std::uint32_t chunk, std::uint32_t c
     // by prefill readout, decode, MTP verification and scoring; no hot-path device allocation is required.
     return aligned(4ULL * chunk) * 2 + aligned(2ULL * c.hidden_size * chunk) +
         aligned(2ULL * c.vocab_size * columns) + aligned(sizeof(ops::SamplingConfig)) +
-        aligned(4ULL * c.vocab_size) + aligned(4ULL * ((c.vocab_size + 31) / 32)) +
+        aligned(4ULL * c.vocab_size) * 2 + aligned(4ULL * ((c.vocab_size + 31) / 32)) +
         aligned(4 * sizeof(std::int32_t)) +
         2 * aligned(4ULL * kMaximumScoreTopTokens * columns) +
         (mtp ? aligned(4ULL * kRoundSlots) + aligned(2ULL * c.hidden_size) : 0);
@@ -320,12 +320,14 @@ struct ProgramImpl {
     std::vector<Tensor> key_views, value_views, key_scale_views, value_scale_views;
     std::uint64_t global_payload_bytes = 0, sliding_payload_bytes = 0, staging_payload_bytes = 0;
     std::vector<Gemma4CacheLayer> caches;
-    Tensor ids, positions, hidden, head, counts, mask, step, distribution_ids, distribution_values;
+    Tensor ids, positions, hidden, head, counts, prompt_counts, mask, step, distribution_ids,
+        distribution_values;
     ops::SamplingConfig* sampling_device = nullptr;
     ops::SamplingConfig sampling_host;
     PinnedHostBuffer host_step{4 * sizeof(std::int32_t)};
     std::vector<std::int32_t> host_positions;
     std::vector<std::int32_t> host_counts;
+    std::vector<std::int32_t> host_prompt_counts;
     std::vector<std::uint32_t> host_mask;
     std::vector<std::uint16_t> host_logits;
     std::vector<std::uint16_t> observed_logits;
@@ -449,6 +451,7 @@ struct ProgramImpl {
         head = io.alloc(DType::BF16, {static_cast<int>(c.vocab_size), columns});
         sampling_device = static_cast<ops::SamplingConfig*>(io.alloc_bytes(sizeof(ops::SamplingConfig)).data);
         counts = io.alloc(DType::I32, {static_cast<int>(c.vocab_size)});
+        prompt_counts = io.alloc(DType::I32, {static_cast<int>(c.vocab_size)});
         mask = io.alloc(DType::I32, {static_cast<int>((c.vocab_size + 31) / 32)});
         step = io.alloc(DType::I32, {4});
         distribution_ids = io.alloc(DType::I32, {static_cast<int>(kMaximumScoreTopTokens), columns});
@@ -459,6 +462,7 @@ struct ProgramImpl {
         }
         host_positions.resize(options.prefill_chunk);
         host_counts.resize(c.vocab_size);
+        host_prompt_counts.resize(c.vocab_size);
         host_mask.resize((c.vocab_size + 31) / 32);
         if (options.causal_scoring) { host_logits.resize(static_cast<std::size_t>(c.vocab_size)); }
         ledger.reserve(capacity() + 1ULL);
@@ -824,13 +828,25 @@ struct ProgramImpl {
         sampling_host.temperature = s.temperature; sampling_host.top_k = s.top_k;
         sampling_host.top_p = s.top_p; sampling_host.min_p = s.min_p;
         sampling_host.presence_penalty = s.presence_penalty;
-        sampling_host.frequency_penalty = s.frequency_penalty; sampling_host.seed = s.seed;
+        sampling_host.frequency_penalty = s.frequency_penalty;
+        sampling_host.repetition_penalty = s.repetition_penalty; sampling_host.seed = s.seed;
         sampling_host.nonfinite = static_cast<std::int32_t*>(step.data) + 2;
+        // Generated counts (presence/frequency, OpenAI semantics) vs prompt counts (the
+        // repetition penalty's prompt-inclusive history basis): ledger[0, prompt) is the prompt,
+        // the tail the committed output.
         std::fill(host_counts.begin(), host_counts.end(), 0);
-        for (std::size_t i = request->tokens.size(); i < ledger.size(); ++i) { ++host_counts[ledger[i]]; }
+        const std::size_t prompt_tokens = std::min(request->tokens.size(), ledger.size());
+        for (std::size_t i = prompt_tokens; i < ledger.size(); ++i) { ++host_counts[ledger[i]]; }
         upload_pinned(counts.data, host_counts.data(), counts.bytes(), stream);
-        if (s.presence_penalty != 0 || s.frequency_penalty != 0) {
+        if (s.presence_penalty != 0 || s.frequency_penalty != 0 || s.repetition_penalty != 1) {
             sampling_host.token_counts = static_cast<std::int32_t*>(counts.data);
+        }
+        if (s.repetition_penalty != 1) {
+            std::fill(host_prompt_counts.begin(), host_prompt_counts.end(), 0);
+            for (std::size_t i = 0; i < prompt_tokens; ++i) { ++host_prompt_counts[ledger[i]]; }
+            upload_pinned(prompt_counts.data, host_prompt_counts.data(), prompt_counts.bytes(),
+                          stream);
+            sampling_host.prompt_counts = static_cast<std::int32_t*>(prompt_counts.data);
         }
         upload_pinned(sampling_device, &sampling_host, sizeof(sampling_host), stream);
     }
@@ -1500,7 +1516,10 @@ RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::Re
     if (!std::isfinite(s.temperature) || s.temperature < 0 || s.top_k < 1 || s.top_k > ops::kSamplingMaxTopK ||
         !std::isfinite(s.top_p) || s.top_p <= 0 || s.top_p > 1 ||
         !std::isfinite(s.min_p) || s.min_p < 0 || s.min_p > 1 ||
-        !std::isfinite(s.presence_penalty) || !std::isfinite(s.frequency_penalty)) {
+        !std::isfinite(s.presence_penalty) || !std::isfinite(s.frequency_penalty) ||
+        !std::isfinite(s.repetition_penalty) ||
+        s.repetition_penalty < static_cast<float>(kMinRepetitionPenalty) ||
+        s.repetition_penalty > static_cast<float>(kMaxRepetitionPenalty)) {
         throw std::invalid_argument("Gemma4 sampling requires finite parameters and top_k in [1,64]");
     }
     auto plan = std::make_shared<detail::RequestPlan>();

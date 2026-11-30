@@ -199,20 +199,8 @@ void validate_standard_output_controls(const Json& body) {
 }
 
 void validate_compatibility_hints(const Json& body) {
-    // vLLM exposes repetition_penalty, but Infernix's Engine intentionally has no such sampler.
-    // The neutral value is accepted so common client defaults remain harmless.
-    if (body.contains("repetition_penalty") && !body.at("repetition_penalty").is_null()) {
-        if (!body.at("repetition_penalty").is_number()) {
-            bad_request("repetition_penalty must be a number", "repetition_penalty");
-        }
-        const double value = body.at("repetition_penalty").get<double>();
-        if (!std::isfinite(value) || value != 1.0) {
-            bad_request(
-                "a non-neutral repetition_penalty requires a sampler transform that Infernix does "
-                "not provide; only repetition_penalty=1 is accepted",
-                "repetition_penalty", "repetition_penalty_not_supported");
-        }
-    }
+    // vLLM's repetition_penalty and llama.cpp's repeat_penalty are parsed with the other sampling
+    // fields (parse_sampling below); the Engine bounds and capability rules apply to both.
 
     // vLLM/SGLang expose processor-specific kwargs. They cannot be honored by Infernix's fixed
     // Vision frontend, so only omitted/null-valued overrides are semantically neutral.
@@ -852,6 +840,18 @@ void parse_sampling(const Json& body, GenerationRequest& output) {
     sampling.presence_penalty  = get_number(body, "presence_penalty");
     sampling.frequency_penalty = get_number(body, "frequency_penalty");
     sampling.seed              = get_seed(body);
+
+    // The multiplicative repetition penalty under its two names: vLLM's repetition_penalty and
+    // llama.cpp's repeat_penalty. Both names set one field; conflicting values are refused so a
+    // client cannot be unclear about which penalty it asked for.
+    sampling.repetition_penalty = get_number(body, "repetition_penalty");
+    if (const std::optional<double> alias = get_number(body, "repeat_penalty")) {
+        if (sampling.repetition_penalty && *sampling.repetition_penalty != *alias) {
+            bad_request("repetition_penalty and repeat_penalty must agree when both are set",
+                        "repeat_penalty");
+        }
+        sampling.repetition_penalty = alias;
+    }
 
     // vLLM and SGLang expose top_k/min_p on their OpenAI-compatible endpoints; both map directly
     // to Infernix's native sampler and are useful for Qwen's published sampling presets.

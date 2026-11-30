@@ -253,3 +253,94 @@ def test_sampling_resource_uses_architecture_ceiling(tmp_path, architecture, cap
         with pytest.raises(ValueError, match=rf"top_k must be an integer in \[1,{cap}\]"):
             load_resources(tmp_path, vocab_size=1, architecture=architecture,
                            overrides={"sampling.json": sampling})
+
+
+@pytest.fixture
+def sampling_resource(tmp_path):
+    tokenizer = {
+        "model": {"type": "BPE", "vocab": {"hello": 0, "world": 1}},
+        "added_tokens": [{"id": 2, "content": "<bos>", "special": True}],
+    }
+    config = {
+        "add_bos_token": True,
+        "bos_token": "<bos>",
+        "pad_token": "<pad>",
+        "added_tokens_decoder": {"2": {"content": "<bos>", "special": True}},
+    }
+    _write_text_resources(tmp_path, tokenizer, config)
+    presets = {
+        "source": "Fine-tuned checkpoint model card",
+        "thinking": dict(temperature=1.0, top_k=20, top_p=0.95, min_p=0.0,
+                         presence_penalty=0.0, frequency_penalty=0.0),
+        "non_thinking": dict(temperature=0.7, top_k=20, top_p=0.8, min_p=0.05,
+                             presence_penalty=1.5, frequency_penalty=0.1),
+    }
+    return tmp_path / "sampling.json", presets
+
+
+@pytest.mark.parametrize("repetition", [0.01, 0.5, 1, 1.05, 5.0, 100.0])
+def test_gemma_sampling_resource_preserves_repetition_presets(
+    tmp_path, sampling_resource, repetition
+):
+    sampling, presets = sampling_resource
+    for mode in ("thinking", "non_thinking"):
+        presets[mode]["top_k"] = 64
+        presets[mode]["repetition_penalty"] = repetition
+    data = json.dumps(presets).encode("utf-8")
+    sampling.write_bytes(data)
+    refs, payloads, count, special = load_resources(
+        tmp_path, vocab_size=3, architecture="Gemma4ForCausalLM",
+        overrides={"sampling.json": sampling})
+    assert payloads[refs["text"]["sampling.json"]] == data
+    assert (count, special) == (3, (2,))
+
+
+@pytest.mark.parametrize("mode", ["thinking", "non_thinking"])
+@pytest.mark.parametrize("repetition", [
+    True, False, None, "1.1", [], {},
+    0, -1, 0.009, 100.01, float("inf"), float("-inf"), float("nan"),
+])
+def test_gemma_sampling_resource_rejects_invalid_repetition(
+    tmp_path, sampling_resource, mode, repetition
+):
+    sampling, presets = sampling_resource
+    presets[mode]["repetition_penalty"] = repetition
+    sampling.write_text(json.dumps(presets))
+    with pytest.raises(ValueError, match=rf"{mode}\.repetition_penalty must be"):
+        load_resources(
+            tmp_path, vocab_size=3, architecture="Gemma4ForCausalLM",
+            overrides={"sampling.json": sampling})
+
+
+@pytest.mark.parametrize("architecture", [
+    "Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM", "Qwen4ExpForCausalLM",
+])
+@pytest.mark.parametrize("repetition", [1, 1.0])
+def test_qwen_sampling_resource_accepts_neutral_repetition(
+    tmp_path, sampling_resource, architecture, repetition
+):
+    sampling, presets = sampling_resource
+    for mode in ("thinking", "non_thinking"):
+        presets[mode]["repetition_penalty"] = repetition
+    sampling.write_text(json.dumps(presets))
+    refs, payloads, _, _ = load_resources(
+        tmp_path, vocab_size=3, architecture=architecture,
+        overrides={"sampling.json": sampling})
+    assert json.loads(payloads[refs["text"]["sampling.json"]]) == presets
+
+
+@pytest.mark.parametrize("architecture", [
+    "Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM", "Qwen4ExpForCausalLM",
+])
+@pytest.mark.parametrize("mode", ["thinking", "non_thinking"])
+@pytest.mark.parametrize("repetition", [0.01, 0.9, 1.1, 100.0])
+def test_qwen_sampling_resource_rejects_nonneutral_repetition(
+    tmp_path, sampling_resource, architecture, mode, repetition
+):
+    sampling, presets = sampling_resource
+    presets[mode]["repetition_penalty"] = repetition
+    sampling.write_text(json.dumps(presets))
+    with pytest.raises(ValueError, match=rf"{mode}\.repetition_penalty must be 1"):
+        load_resources(
+            tmp_path, vocab_size=3, architecture=architecture,
+            overrides={"sampling.json": sampling})

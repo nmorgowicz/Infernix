@@ -51,7 +51,15 @@ def validate_sampling(value: dict, path: Path, *, architecture: str) -> None:
         top_k = preset.get("top_k")
         if type(top_k) is not int or not 1 <= top_k <= max_top_k:
             raise ValueError(f"{path}: {mode}.top_k must be an integer in [1,{max_top_k}]")
-        if preset.get("repetition_penalty", 1) != 1:
+        repetition = preset.get("repetition_penalty", 1)
+        if isinstance(repetition, bool) or not isinstance(repetition, (int, float)):
+            raise ValueError(f"{path}: {mode}.repetition_penalty must be a number")
+        if architecture == "Gemma4ForCausalLM":
+            if not 0.01 <= repetition <= 100.0:
+                raise ValueError(
+                    f"{path}: {mode}.repetition_penalty must be finite and in [0.01,100]"
+                )
+        elif repetition != 1:
             raise ValueError(f"{path}: {mode}.repetition_penalty must be 1 (the sampler has none)")
 
 # Must stay byte-identical to kQwenSplitPattern in

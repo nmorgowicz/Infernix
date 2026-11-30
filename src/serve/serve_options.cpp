@@ -147,6 +147,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--min-p"},
     ServeOptionArity{"--presence-penalty"},
     ServeOptionArity{"--frequency-penalty"},
+    ServeOptionArity{"--repetition-penalty"},
     ServeOptionArity{"--seed"},
     ServeOptionArity{"--greedy", false},
     ServeOptionArity{"--log-level"},
@@ -188,7 +189,7 @@ int parse_nonnegative_int(const char* text, const char* label) {
     return static_cast<int>(value);
 }
 
-float parse_float_in(const char* text, const char* label, float lo, float hi) {
+float parse_float_in(const char* text, const char* label, double lo, double hi) {
     char* end          = nullptr;
     const double value = std::strtod(text, &end);
     if (end == text || *end != '\0' || !(value >= lo) || !(value <= hi)) {
@@ -728,6 +729,7 @@ std::string serve_usage_text(const char* argv0) {
            "  --min-p F                  minimum token probability (0-1)\n"
            "  --presence-penalty F       -5 to 5\n"
            "  --frequency-penalty F      -5 to 5\n"
+           "  --repetition-penalty F     Gemma multiplicative penalty (0.01-100; 1 is off)\n"
            "  --seed N                   fixed random seed\n"
            "  --greedy                   force temperature 0 (exact argmax)\n"
            "  --no-thinking              disable the thinking mode (enabled by default)\n"
@@ -1433,6 +1435,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.sampling_overrides.frequency_penalty =
                 parse_float_in(require_value("--frequency-penalty"), "frequency-penalty",
                                -infernix::kMaxSamplingPenalty, infernix::kMaxSamplingPenalty);
+        } else if (arg == "--repetition-penalty") {
+            options.sampling_overrides.repetition_penalty =
+                parse_float_in(require_value("--repetition-penalty"), "repetition-penalty",
+                               infernix::kMinRepetitionPenalty, infernix::kMaxRepetitionPenalty);
         } else if (arg == "--seed") {
             options.sampling_overrides.seed = parse_u64(require_value("--seed"), "seed");
         } else if (arg == "--greedy") {
