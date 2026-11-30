@@ -897,12 +897,22 @@ unmeasured. Nothing here is measured on your build.
 
 **Profiles (opt-in; `launcher --profile cm2-32gb|cm2-24gb`, or `--preset q4q5-cm2` whose omitted profile is `cm2-32gb`).**
 Both require a mixed Q4/Q5 artifact (`launcher` refuses otherwise), use INT8-g64 Q5 prefill (the scored route), FP8 global
-KV, FP8 QK, MTP d1, `--max-context auto`, top-k 64, alias `gemma4-cm2` and **no key-only KV**; explicit flags win:
+KV, FP8 QK, MTP d1, `--max-context auto`, top-k 64, alias `gemma4-cm2`, **no key-only KV**, and — the roleplay thinking
+defaults — `--default-thinking-budget 8192` and `--default-max-tokens 16384`; explicit flags win:
 
 | Profile | Ring | Chunk | Headroom | Command flags (after the artifact path) |
 |---|---|---:|---:|---|
-| `cm2-32gb` (class C) | **BF16, pinned** | 2048 | 1,024 MiB | `--max-context auto --kv-capacity auto --vram-headroom-mib 1024 --kv-dtype fp8 --gemma4-sliding-kv bf16 --gemma4-q5-prefill int8-g64 --gemma4-qk fp8 --max-concurrency 1 --prefill-chunk 2048 --logits-dtype bf16 --top-k 64 --spec mtp --draft-tokens 1 --device-snapshot-slots 0 --host-context-mib 8192` |
+| `cm2-32gb` (class C) | **BF16, pinned** | 2048 | 1,024 MiB | `--max-context auto --kv-capacity auto --vram-headroom-mib 1024 --kv-dtype fp8 --default-max-tokens 16384 --gemma4-sliding-kv bf16 --gemma4-q5-prefill int8-g64 --gemma4-qk fp8 --max-concurrency 1 --prefill-chunk 2048 --logits-dtype bf16 --top-k 64 --default-thinking-budget 8192 --spec mtp --draft-tokens 1 --device-snapshot-slots 0 --host-context-mib 8192` |
 | `cm2-24gb` (class B) | follows global KV (FP8) | 512 | 64 MiB | the same with `--vram-headroom-mib 64 --gemma4-sliding-kv fp8 --prefill-chunk 512` |
+
+The two roleplay defaults (operator, 2026-11-30): model-origin thinking is capped at 8,192 tokens for requests that set
+none — the measured default-request band on these artifacts is 600-1,400 thinking tokens and 8,192 leaves headroom for
+heavy world-building reasoning (SillyTavern-style templates run 4,096-8,192) — and the output limit for requests without
+`max_tokens` is 16,384 (server default 8,192). Both are per-request overridable (`thinking_budget` / `max_tokens` in the
+chat API; every app sets its own), and `--default-thinking-budget`/`--default-max-tokens` on the command win over the
+profiles. The answer room accounts within the output limit and is context-internal (no VRAM-plan change): at a 16,384
+limit the 8,192 budget stands (reserve 4,096); tighter limits or a near-full context lower it (measured live: a 1,536-token
+limit lowered a 4,096 default to 1,152, the control closed the thought, and the model answered).
 
 Why the rings differ: the BF16 ring costs C-M2 **no context at 32 GB** (131,072 measured with the generated `cm2-32gb`
 command: ready in 4 s, 28,948 MiB in use at ready on a desktop that held 1,690 MiB before the start, six `serve-check`

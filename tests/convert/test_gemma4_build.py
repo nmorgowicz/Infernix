@@ -1157,7 +1157,8 @@ def test_other_settings_are_refused_with_the_flag_name(bad, message):
 
 def test_thinking_control_flags_are_optional_and_flow_into_the_launcher(tmp_path):
     default = "\n".join(launcher.launcher_lines("S", "A", launcher.ServeProfile(), mtp=True, vision=False))
-    for flag in ("--default-thinking-budget", "--thinking-budget-message", "--reasoning-loop"):
+    for flag in ("--default-thinking-budget", "--thinking-budget-message", "--reasoning-loop",
+                 "--default-max-tokens"):
         assert flag not in default  # the operator profile is unchanged unless asked
     profile = launcher.ServeProfile(default_thinking_budget=6000, thinking_budget_message="Time to act now: <channel|>",
                                     reasoning_loop="conclude")
@@ -1178,6 +1179,7 @@ def test_thinking_control_flags_are_optional_and_flow_into_the_launcher(tmp_path
     "bad, message",
     [
         (dict(default_thinking_budget=0), "--default-thinking-budget"),
+        (dict(default_max_tokens=0), "--default-max-tokens"),
         (dict(thinking_budget_message=""), "--thinking-budget-message"),
         (dict(thinking_budget_message='say "go"'), "--thinking-budget-message"),
         (dict(thinking_budget_message="100% done"), "--thinking-budget-message"),
@@ -2270,6 +2272,12 @@ def test_cm2_32gb_profile_pins_the_bf16_ring_and_keeps_roleplay_compute_defaults
     assert flags[flags.index("--gemma4-q5-prefill") + 1] == "int8-g64" and flags[flags.index("--prefill-chunk") + 1] == "2048"
     assert flags[flags.index("--vram-headroom-mib") + 1] == "1024" and flags[flags.index("--top-k") + 1] == "64"
     assert flags[flags.index("--spec") + 1] == "mtp" and flags[flags.index("--draft-tokens") + 1] == "1"
+    # The roleplay defaults: model-origin thinking capped at 8192 (the measured band is 600-1,400; headroom
+    # for heavy world-building reasoning), output limit 16384 for requests without max_tokens.
+    assert profile.default_thinking_budget == launcher.ROLEPLAY_DEFAULT_THINKING_BUDGET == 8192
+    assert profile.default_max_tokens == launcher.ROLEPLAY_DEFAULT_MAX_TOKENS == 16384
+    assert flags[flags.index("--default-thinking-budget") + 1] == "8192"
+    assert flags[flags.index("--default-max-tokens") + 1] == "16384"
 
 
 def test_cm2_24gb_profile_follows_global_kv_with_the_class_b_chunk_and_headroom():
@@ -2281,30 +2289,40 @@ def test_cm2_24gb_profile_follows_global_kv_with_the_class_b_chunk_and_headroom(
     flags = serve_flags(profile)
     assert flags[flags.index("--vram-headroom-mib") + 1] == "64" and flags[flags.index("--prefill-chunk") + 1] == "512"
     assert "--gemma4-key-only-kv" not in flags and flags[flags.index("--gemma4-sliding-kv") + 1] == "fp8"
+    assert profile.default_thinking_budget == 8192 and profile.default_max_tokens == 16384
+    assert flags[flags.index("--default-thinking-budget") + 1] == "8192"
+    assert flags[flags.index("--default-max-tokens") + 1] == "16384"
 
 
 @pytest.mark.parametrize("name", launcher.CM2_PROFILES)
 def test_cm2_profiles_let_every_explicit_setting_win(name):
     explicit = launcher.ServeProfile(
         profile=name, gemma4_sliding_kv="fp8", gemma4_qk="bf16", gemma4_q5_prefill="a16", context=65536,
-        prefill_chunk="1024", vram_headroom_mib=512, draft_tokens="2", gemma4_key_only_kv=True, top_k=40, alias="mine")
+        prefill_chunk="1024", vram_headroom_mib=512, draft_tokens="2", gemma4_key_only_kv=True, top_k=40, alias="mine",
+        default_thinking_budget=64, default_max_tokens=4096)
     assert (explicit.gemma4_sliding_kv, explicit.gemma4_qk, explicit.gemma4_q5_prefill) == ("fp8", "bf16", "a16")
     assert (explicit.context, explicit.prefill_chunk, explicit.vram_headroom_mib) == (65536, "1024", 512)
     assert (explicit.draft_tokens, explicit.gemma4_key_only_kv, explicit.top_k, explicit.alias) == ("2", True, 40, "mine")
+    assert (explicit.default_thinking_budget, explicit.default_max_tokens) == (64, 4096)
     bf16 = launcher.ServeProfile(profile=name, gemma4_sliding_kv="bf16")
     assert bf16.gemma4_sliding_kv == "bf16"
     flags = serve_flags(explicit, mtp=False)
     assert "--spec" not in flags and "--gemma4-q5-prefill" not in flags and "--gemma4-qk" not in flags
     assert "--gemma4-key-only-kv" in flags
+    assert flags[flags.index("--default-thinking-budget") + 1] == "64"
+    assert flags[flags.index("--default-max-tokens") + 1] == "4096"
 
 
 def test_cm2_profiles_never_change_the_existing_tiers():
     for name, expected in (("q5-quality", ("bf16", "2048", 1024, "gemma4-q5")), ("q5-long-context", ("fp8", "2048", 1024, "gemma4-q5"))):
         profile = launcher.ServeProfile(profile=name)
         assert (profile.gemma4_sliding_kv, profile.prefill_chunk, profile.vram_headroom_mib, profile.alias) == expected
+        # Fidelity-first and generic tiers set no thinking budget and no output cap: the answer room decides.
+        assert profile.default_thinking_budget is None and profile.default_max_tokens is None
     default = launcher.ServeProfile()
     assert (default.context, default.prefill_chunk, default.gemma4_sliding_kv, default.gemma4_q5_prefill) == (
         131072, "auto", "fp8", "a16")
+    assert default.default_thinking_budget is None and default.default_max_tokens is None
     assert launcher.FIDELITY_PROFILES == ("q5-quality", "cm2-32gb")
 
 

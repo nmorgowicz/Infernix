@@ -127,7 +127,9 @@ launchers can explicitly select `--gemma4-qk bf16 --gemma4-q5-prefill a16` (the 
 `q5-quality`'s pinned default), and `--gemma4-sliding-kv fp8` restores the smaller FP8 ring.
 `--profile cm2-32gb|cm2-24gb` are the **opt-in** profiles of the mixed `q4q5-cm2` artifact (never selected by detection; `launcher`
 refuses a non-mixed artifact; `--preset q4q5-cm2` builds default to `cm2-32gb`). Both use INT8-g64 Q5 prefill, FP8 QK, FP8 global
-KV, MTP d1, auto context, top-k 64 and no key-only KV. `cm2-32gb` **pins the BF16 ring** (it costs C-M2 no context at 32 GB: 131,072
+KV, MTP d1, auto context, top-k 64 and no key-only KV, and carry the roleplay thinking defaults `--default-thinking-budget 8192`
+and `--default-max-tokens 16384` (per-request overridable; the answer room lowers the budget where the output limit leaves less).
+`cm2-32gb` **pins the BF16 ring** (it costs C-M2 no context at 32 GB: 131,072
 measured with the generated command; the FP8 ring costs +2.1 % to +6.7 % KL on this recipe), chunk 2048, headroom 1,024 MiB;
 `cm2-24gb` follows global KV (FP8 ring), chunk 512, headroom 64 MiB (ballast-emulated 24 GB starts: 30,656-42,496 tokens, never
 65,536; key-only 56,320-78,016 and the only route to 65k). 16 GB cannot hold the weights. Details:

@@ -256,6 +256,8 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
     add("--default-thinking-budget", type=int, help="process-level thinking cap for requests that set none, in tokens "
         "(default: no flag; the server's answer room still ends a long thought). A thought that reaches it is closed "
         "with a short notice and the model answers")
+    add("--default-max-tokens", type=int, help="output limit for requests that set no max_tokens "
+        "(default: no flag, the server default 8192; the cm2 roleplay profiles emit 16384)")
     add("--thinking-budget-message", help="text that replaces the built-in notice a reached thinking budget (or "
         "--reasoning-loop conclude) commits before the thought close (default: no flag, the built-in notice)")
     add("--reasoning-loop", choices=launcher_tools.REASONING_LOOPS, help="end (stop) or close (conclude) a thought "
@@ -273,6 +275,7 @@ def serve_kwargs(args: argparse.Namespace, *, default_profile: str | None = "def
         "host_context_mib": args.host_context_mib, "vram_headroom_mib": args.vram_headroom_mib,
         "top_k": args.top_k, "chat_template": args.chat_template.resolve() if args.chat_template else None,
         "default_thinking_budget": args.default_thinking_budget,
+        "default_max_tokens": args.default_max_tokens,
         "thinking_budget_message": args.thinking_budget_message, "reasoning_loop": args.reasoning_loop,
         "gemma4_key_only_kv": args.gemma4_key_only_kv, "allow_shared_memory": args.allow_shared_memory,
         "gemma4_sliding_kv": args.gemma4_sliding_kv,

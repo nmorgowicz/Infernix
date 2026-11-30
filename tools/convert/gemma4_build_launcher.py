@@ -46,6 +46,20 @@ SERVE_PROFILES = ("default", "memory-16gb", "q5-quality", "q5-long-context", "cm
 # (Q5, R5: ~4x at 118.8k). cm2-24gb (class B) keeps the ring following global KV (FP8: +13k tokens at 24 GB), chunk 512
 # and the class-B 64 MiB headroom of the card-class studies. Neither adds key-only KV.
 CM2_PROFILES = ("cm2-32gb", "cm2-24gb")
+# The operator roleplay tiers (cm2-*; "Roleplay is the target", cm2 plan) cap model-origin thinking at
+# ROLEPLAY_DEFAULT_THINKING_BUDGET tokens by default. The measured default-request band on these artifacts is
+# 600-1,400 thinking tokens (repetition-penalty plan §4.6: the model opens its own `<|channel>thought`), and
+# 8192 leaves headroom for heavy world-building reasoning (operator usage: SillyTavern templates run 4096-8192).
+# A request's own thinking_budget overrides it per request, and the answer room lowers it where the output
+# limit leaves less than the reserve (measured live: a 1,536-token limit lowered 4,096 -> 1,152 and the model
+# answered after the control; context-internal, so no VRAM-plan change).
+ROLEPLAY_DEFAULT_THINKING_BUDGET = 8192
+# The same tiers also pin the output limit a request without max_tokens runs to: 16,384 tokens (operator
+# usage; the server default is 8,192, serve_options kDefaultMaxTokens). A request's own max_tokens overrides
+# it, and SillyTavern-style apps set their own per request. The answer room accounts within this limit (at
+# 16,384 the 8,192-token budget stands: the reserve is 4,096; tighter limits or a near-full context lower
+# the budget - context-internal, no VRAM-plan change).
+ROLEPLAY_DEFAULT_MAX_TOKENS = 16384
 CLASS_B_VRAM_HEADROOM_MIB = 64
 # Fidelity-first tiers pin the BF16 sliding ring regardless of global KV (operator, 2026-11-28): the FP8 ring
 # measurably costs KL, and the pin costs plain Q5 capacity (no measured 32 GB MTP d1 start reached 131k with either
@@ -102,6 +116,9 @@ class ServeProfile:
     vram_headroom_mib: int | None = None
     top_k: int | None = None  # None: no flag, the artifact's sampling preset applies
     chat_template: Path | None = None  # runtime override of the artifact's template (--chat-template)
+    # Output limit for requests without max_tokens (--default-max-tokens; server default 8,192). None: no
+    # flag; the roleplay tiers pin 16,384.
+    default_max_tokens: int | None = None
     # Thinking control (none by default: the server's answer room already ends a long thought, and the loop guard is
     # off): --default-thinking-budget N, --thinking-budget-message TEXT, --reasoning-loop stop|conclude.
     default_thinking_budget: int | None = None
@@ -128,6 +145,10 @@ class ServeProfile:
             "gemma4_sliding_kv": "bf16" if self.profile in FIDELITY_PROFILES else self.kv_dtype,
             "gemma4_q5_prefill": "int8-g64" if q5 else "a16",
             "mtp_fallback": small,
+            # The roleplay tiers cap model-origin thinking unless the request (or an explicit --default-
+            # thinking-budget) says otherwise; every other profile keeps "no flag, the answer room decides".
+            "default_thinking_budget": ROLEPLAY_DEFAULT_THINKING_BUDGET if self.profile in CM2_PROFILES else None,
+            "default_max_tokens": ROLEPLAY_DEFAULT_MAX_TOKENS if self.profile in CM2_PROFILES else None,
         }
         if q5:
             defaults.update(alias="gemma4-cm2" if self.profile in CM2_PROFILES else "gemma4-q5", top_k=64)
@@ -212,6 +233,8 @@ def check_serve_settings(profile: ServeProfile) -> None:
         raise ValueError(f"--top-k must be 0..{MAX_TOP_K} for Gemma, got {profile.top_k}")
     if profile.default_thinking_budget is not None and profile.default_thinking_budget < 1:
         raise ValueError("--default-thinking-budget must be positive")
+    if profile.default_max_tokens is not None and profile.default_max_tokens < 1:
+        raise ValueError("--default-max-tokens must be a positive output-token cap")
     message = profile.thinking_budget_message
     if message is not None and (not message.strip() or any(char in message for char in ('"', "%", "\r", "\n"))):
         raise ValueError("--thinking-budget-message must be non-empty text without quotes, '%' or line breaks")
@@ -234,6 +257,7 @@ def serve_groups(
         + (["--any-model-name"] if profile.model_match == "any" else []),
         ["--max-context", str(profile.context), "--kv-capacity", "auto", "--vram-headroom-mib",
          str(profile.vram_headroom_mib), "--kv-dtype", profile.kv_dtype]
+        + (["--default-max-tokens", str(profile.default_max_tokens)] if profile.default_max_tokens is not None else [])
         + (["--gemma4-key-only-kv"] if profile.gemma4_key_only_kv else [])
         + ["--gemma4-sliding-kv", profile.gemma4_sliding_kv]
         + (["--gemma4-q5-prefill", profile.gemma4_q5_prefill] if profile.gemma4_q5_prefill != "a16" else [])
