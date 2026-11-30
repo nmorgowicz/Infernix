@@ -789,6 +789,12 @@ incremental-decode KL are not measured for it. It keeps the `default` profile at
 `--gemma4-q5-prefill int8-g64` for the measured Q5 prefill route. See
 [Builder preset `q4q5-mixed-a`](docs/weight-conversion.md#builder-preset-q4q5-mixed-a-supported-option-not-the-default).
 
+`q4q5-cm2` is an **opt-in** recipe (operator decision 2026-11-30), never a default: mixed-A plus Q5 `qkv` and `gate_up` in layers
+20-39 (19.95 GB, two GPTQ passes). On the diode finetune its KL is 0.79-0.83x mixed-A and 0.57-0.59x best-medium. Its launcher
+profiles are `cm2-32gb` (BF16 sliding ring pinned, 131,072 tokens measured at 32 GB) and `cm2-24gb` (FP8 ring, chunk 512, headroom
+64 MiB; ballast-emulated starts resolved 30.7k-42.5k tokens, never 65,536). 16 GB cannot hold its weights. See
+[Builder preset `q4q5-cm2`](docs/weight-conversion.md#builder-preset-q4q5-cm2-opt-in-not-the-default-and-its-launcher-profiles).
+
 Three **research-only** presets reproduce the measured campaign recipes from any BF16 fine-tune, labeled as such and
 never defaults: `q4q5-mixed-b` (Q5 `gate_up` all layers + `down` 20-59, fresh roleplay KL 0.62x best-medium), and the
 16 GB IQ3 recipes `forum-iq3-16gb` (F2; FP8 assistant default, `--assistant-encoding q4-g32`/`q4-g256` options) and

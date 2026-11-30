@@ -2187,6 +2187,205 @@ def test_mixed_build_launcher_and_receipt_preserve_context_precedence(env, monke
     assert receipt["serve_command"] == build.format_command(expected_argv)
 
 
+
+# ---------------------------------------------------------------- C-M2 (q4q5-cm2) opt-in preset and profiles
+
+CM2_UNITS = ("o", "down", "qkv@20-39", "gate_up@20-39")
+CM2_RECIPE = ("--q5-gptq-source", "gptq-q5", "--q5-unit", "o", "--q5-unit", "down", "--q5-unit", "qkv@20-39",
+              "--q5-unit", "gate_up@20-39")
+
+
+def test_cm2_preset_plans_the_retained_artifact_bytes_and_states_its_limits():
+    cm2, medium, mixed = build.PRESETS["q4q5-cm2"], build.PRESETS["best-medium"], build.PRESETS["q4q5-mixed-a"]
+    assert cm2.q5_units == CM2_UNITS and cm2.formats == ("q4_g32_fp16", "q5_g64_fp16")
+    # The retained r4s3-C-M2 artifact is 19,946,556,420 B; the plan differs by the same 4,096 B alignment as mixed-A.
+    assert build.preset_file_bytes(cm2) - 19_946_556_420 == 4_096
+    assert build.preset_file_bytes(mixed) - 19_344_788_484 == 4_096
+    assert medium.file_gb < mixed.file_gb < cm2.file_gb < build.PRESETS["q5-g64"].file_gb and cm2.file_gb == 19.95
+    # qkv has no global attn_v tensor: 20 layers of q/k/v minus the global layers' v.
+    assert build._q5_unit_params("qkv@20-39") == sum(
+        shape[0] * shape[1] for layer in range(20, 40) for role in ("attn_q", "attn_k", "attn_v")
+        if (shape := build.TEXT_GEOMETRY.shape(layer, role)))
+    with pytest.raises(ValueError, match="qkv, o, gate_up or down"):
+        build._q5_unit_params("nope")
+    assert cm2.kl is None and "opt-in" in cm2.label and "not a default" in cm2.label
+    for fact in ("19,946,556,420", "0.8014 [0.7759, 0.8282]", "0.8305", "not measured", "not 65,536", "18.5 GiB"):
+        assert fact.lower() in cm2.evidence.lower(), fact
+    assert "0.01634" not in cm2.evidence  # the mis-normalised stored delta must never be quoted
+
+
+def test_cm2_convert_recipe_and_two_gptq_passes(env):
+    cfg = env.config("q4q5-cm2")
+    steps = plan_by_id(cfg)
+    assert list(steps)[:9] == ["calibration-render", "calibration-tokens", "text-tree", "gptq", "gptq-check",
+                               "gptq-q5", "gptq-q5-check", "convert", "receipt-check"]
+    q5 = [w(cfg, part) if part == "gptq-q5" else part for part in CM2_RECIPE]
+    assert steps["convert"].argv == convert_expected(cfg, "--gptq-source", w(cfg, "gptq"), *q5)
+    assert steps["gptq-q5-check"].prune_if_short == (cfg.work("text60"),)
+
+
+def test_cm2_preset_is_listed_as_opt_in_everywhere_and_needs_both_tensor_formats(env):
+    table = cli.preset_table().splitlines()
+    row = next(line for line in table if line.lstrip().startswith("q4q5-cm2"))
+    assert "n/a" in row and "19.95 GB" in row and "opt-in" in row and "not a default" in row
+    assert "supported option" not in row and "q4q5-cm2 is an opt-in recipe" in cli.EPILOG
+    cfg = env.config("q4q5-cm2")
+    plan = "\n".join(build.describe_plan(cfg, build.build_plan(cfg)))
+    assert "no historical KL hint" in plan and "gptq-q5" in plan and "opt-in" in plan
+
+    class Probes(FakeProbes):
+        def scan_binary(self, path, needles):
+            return {needle: needle == "q4_g32_fp16" for needle in needles}
+
+    item = finding(preflight(env, cfg, Probes()), launcher.SERVER_NAME)
+    assert item.level == "fail" and "q5_g64_fp16" in item.detail
+
+
+def test_cm2_build_summary_states_the_evidence_without_a_historical_hint(env):
+    cfg = env.config("q4q5-cm2")
+    builder, runner, _ = make_builder(env, cfg)
+    builder.run()
+    assert runner.calls == ["calibration-render", "calibration-tokens", "text-tree", "gptq", "gptq-check", "gptq-q5",
+                            "gptq-q5-check", "convert"]
+    summary = (env.out / "BUILD-SUMMARY.md").read_text()
+    assert "Historical hint: none for this recipe" in summary and "mean KL" not in summary
+    assert "opt-in" in summary and "0.8014 [0.7759, 0.8282]" in summary and "Supported option" not in summary
+    assert "o, down, qkv@20-39, gate_up@20-39" in summary and "in the named layers" in summary
+
+
+def serve_flags(profile: launcher.ServeProfile, *, mtp: bool = True) -> list[str]:
+    return launcher.serve_argv(Path("serve.exe"), Path("a.ninfer"), profile, mtp=mtp, vision=False)[2:]
+
+
+def test_cm2_32gb_profile_pins_the_bf16_ring_and_keeps_roleplay_compute_defaults():
+    profile = launcher.ServeProfile(profile="cm2-32gb")
+    assert (profile.context, profile.prefill_chunk, profile.vram_headroom_mib, profile.top_k, profile.alias) == (
+        "auto", "2048", 1024, 64, "gemma4-cm2")
+    assert (profile.gemma4_sliding_kv, profile.gemma4_qk, profile.gemma4_q5_prefill, profile.draft_tokens) == (
+        "bf16", "fp8", "int8-g64", "1")
+    assert not profile.gemma4_key_only_kv and not profile.allow_shared_memory
+    flags = serve_flags(profile)
+    assert flags[flags.index("--max-context") + 1] == "auto" and "--gemma4-key-only-kv" not in flags
+    assert flags[flags.index("--gemma4-sliding-kv") + 1] == "bf16" and "--gemma4-qk" in flags
+    assert flags[flags.index("--gemma4-q5-prefill") + 1] == "int8-g64" and flags[flags.index("--prefill-chunk") + 1] == "2048"
+    assert flags[flags.index("--vram-headroom-mib") + 1] == "1024" and flags[flags.index("--top-k") + 1] == "64"
+    assert flags[flags.index("--spec") + 1] == "mtp" and flags[flags.index("--draft-tokens") + 1] == "1"
+
+
+def test_cm2_24gb_profile_follows_global_kv_with_the_class_b_chunk_and_headroom():
+    profile = launcher.ServeProfile(profile="cm2-24gb")
+    assert (profile.context, profile.prefill_chunk, profile.vram_headroom_mib, profile.top_k) == ("auto", "512", 64, 64)
+    assert (profile.gemma4_sliding_kv, profile.gemma4_q5_prefill, profile.gemma4_qk) == ("fp8", "int8-g64", "fp8")
+    assert not profile.gemma4_key_only_kv
+    assert launcher.ServeProfile(profile="cm2-24gb", kv_dtype="bf16", gemma4_qk="bf16").gemma4_sliding_kv == "bf16"
+    flags = serve_flags(profile)
+    assert flags[flags.index("--vram-headroom-mib") + 1] == "64" and flags[flags.index("--prefill-chunk") + 1] == "512"
+    assert "--gemma4-key-only-kv" not in flags and flags[flags.index("--gemma4-sliding-kv") + 1] == "fp8"
+
+
+@pytest.mark.parametrize("name", launcher.CM2_PROFILES)
+def test_cm2_profiles_let_every_explicit_setting_win(name):
+    explicit = launcher.ServeProfile(
+        profile=name, gemma4_sliding_kv="fp8", gemma4_qk="bf16", gemma4_q5_prefill="a16", context=65536,
+        prefill_chunk="1024", vram_headroom_mib=512, draft_tokens="2", gemma4_key_only_kv=True, top_k=40, alias="mine")
+    assert (explicit.gemma4_sliding_kv, explicit.gemma4_qk, explicit.gemma4_q5_prefill) == ("fp8", "bf16", "a16")
+    assert (explicit.context, explicit.prefill_chunk, explicit.vram_headroom_mib) == (65536, "1024", 512)
+    assert (explicit.draft_tokens, explicit.gemma4_key_only_kv, explicit.top_k, explicit.alias) == ("2", True, 40, "mine")
+    bf16 = launcher.ServeProfile(profile=name, gemma4_sliding_kv="bf16")
+    assert bf16.gemma4_sliding_kv == "bf16"
+    flags = serve_flags(explicit, mtp=False)
+    assert "--spec" not in flags and "--gemma4-q5-prefill" not in flags and "--gemma4-qk" not in flags
+    assert "--gemma4-key-only-kv" in flags
+
+
+def test_cm2_profiles_never_change_the_existing_tiers():
+    for name, expected in (("q5-quality", ("bf16", "2048", 1024, "gemma4-q5")), ("q5-long-context", ("fp8", "2048", 1024, "gemma4-q5"))):
+        profile = launcher.ServeProfile(profile=name)
+        assert (profile.gemma4_sliding_kv, profile.prefill_chunk, profile.vram_headroom_mib, profile.alias) == expected
+    default = launcher.ServeProfile()
+    assert (default.context, default.prefill_chunk, default.gemma4_sliding_kv, default.gemma4_q5_prefill) == (
+        131072, "auto", "fp8", "a16")
+    assert launcher.FIDELITY_PROFILES == ("q5-quality", "cm2-32gb")
+
+
+@pytest.mark.parametrize("q5, q4", [(True, False), (False, True), (False, False)])
+@pytest.mark.parametrize("name", launcher.CM2_PROFILES)
+def test_cm2_profiles_are_refused_on_an_artifact_that_is_not_mixed_q4_q5(name, q5, q4):
+    info = launcher.ArtifactInfo(True, False, 262144, q5=q5, q4=q4)
+    with pytest.raises(ValueError, match=f"--profile {name} needs a mixed Q4/Q5 artifact"):
+        launcher.artifact_profile(info, profile=name)
+
+
+def test_cm2_profiles_are_opt_in_on_a_mixed_artifact(tmp_path):
+    info = launcher.ArtifactInfo(True, False, 262144, q5=True, q4=True)
+    assert launcher.artifact_profile(info).profile == "q5-quality"  # detection never selects C-M2
+    assert launcher.artifact_profile(info).gemma4_sliding_kv == "fp8"
+    chosen = launcher.artifact_profile(info, profile="cm2-32gb")
+    assert chosen.profile == "cm2-32gb" and chosen.gemma4_sliding_kv == "bf16"
+    assert launcher.artifact_profile(info, profile="cm2-32gb", gemma4_sliding_kv="fp8").gemma4_sliding_kv == "fp8"
+    assert launcher.artifact_profile(info, profile="cm2-24gb").gemma4_sliding_kv == "fp8"
+    artifact, server, out = tmp_path / "m.ninfer", tmp_path / "s.exe", tmp_path / "m.cmd"
+    artifact.write_bytes(b"x")
+    server.write_bytes(b"x")
+    launcher.write_launcher(out, artifact, server, launcher.artifact_profile(info, profile="cm2-32gb"), info=info)
+    text = out.read_text(encoding="utf-8")
+    parsed = build.parse_launcher(out)
+    assert parsed.gemma4_sliding_kv == "bf16" and parsed.gemma4_q5_prefill == "int8-g64" and parsed.context == "auto"
+    assert parsed.prefill_chunk == "2048" and parsed.draft_tokens == "1" and not parsed.gemma4_key_only_kv
+    assert "cm2-32gb fidelity default" in text and "131,072 tokens were measured with this ring and MTP d1" in text
+    out24 = tmp_path / "m24.cmd"
+    launcher.write_launcher(out24, artifact, server, launcher.artifact_profile(info, profile="cm2-24gb"), info=info)
+    parsed24 = build.parse_launcher(out24)
+    assert parsed24.gemma4_sliding_kv == "fp8" and parsed24.prefill_chunk == "512"
+    assert parsed24.flags[parsed24.flags.index("--vram-headroom-mib") + 1] == "64"
+    assert "ballast-emulated 24 GB card" in out24.read_text(encoding="utf-8") and "never 65,536" in out24.read_text(encoding="utf-8")
+
+
+def test_cm2_cli_launcher_command_writes_the_profile(tmp_path):
+    from tools.artifact.schema import TensorSpec, plan_objects
+    from tools.artifact.writer import ArtifactWriter
+
+    specs = [TensorSpec("q4-cell", (1, 128), "q4_g32_fp16", "row_split_k128_v1"),
+             TensorSpec("q5-cell", (1, 128), "q5_g64_fp16", "row_split_k128_v1")]
+    bindings = {"text/layers/0/self_attn/qkv": {"object": "q4-cell"}, "text/layers/0/mlp/down": {"object": "q5-cell"}}
+    components = {"text": {"config": {"architectures": ["Gemma4ForCausalLM"], "max_position_embeddings": 262144}},
+                  "mtp": {"config": {}}}
+    mixed = tmp_path / "mixed.ninfer"
+    with ArtifactWriter(mixed, specs, components=components, bindings=bindings, uses=[]) as writer:
+        for obj in plan_objects(specs):
+            writer.write_object(obj.id, bytes(obj.bytes))
+    server = tmp_path / "infernix-serve.exe"
+    server.write_bytes(b"x")
+    out = tmp_path / "cm2.cmd"
+    assert cli.main(["launcher", "--artifact", str(mixed), "--serve", str(server), "--out", str(out),
+                     "--profile", "cm2-24gb", "--no-mtp", "--gemma4-key-only-kv"]) == 0
+    plan = build.parse_launcher(out)
+    assert plan.prefill_chunk == "512" and plan.gemma4_key_only_kv and plan.gemma4_sliding_kv == "fp8"
+    assert "--spec" not in plan.flags
+
+
+def test_cm2_build_defaults_to_the_class_c_profile_and_refuses_other_pairings(env):
+    def resolved(*options, preset="q4q5-cm2"):
+        args = cli.build_parser().parse_args(env.argv(preset, *options))
+        return cli.resolve_config(args)
+
+    cfg, serve, _ = resolved()
+    assert cfg.preset.id == "q4q5-cm2" and serve.profile == "cm2-32gb"
+    assert (serve.gemma4_sliding_kv, serve.context, serve.prefill_chunk, serve.vram_headroom_mib) == ("bf16", "auto", "2048", 1024)
+    cfg24, serve24, _ = resolved("--profile", "cm2-24gb")
+    assert cfg24.preset.id == "q4q5-cm2" and serve24.profile == "cm2-24gb" and serve24.prefill_chunk == "512"
+    assert resolved("--gemma4-sliding-kv", "fp8")[1].gemma4_sliding_kv == "fp8"
+    assert resolved("--context", "65536")[1].context == 65536
+    for profile in launcher.CM2_PROFILES:
+        for preset in ("q4q5-mixed-a", "best-medium", "q5-g64"):
+            with pytest.raises(ValueError, match=f"--profile {profile} builds --preset q4q5-cm2 only"):
+                resolved("--profile", profile, preset=preset)
+    for profile, preset in (("q5-quality", "q5-g64"), ("memory-16gb", "iq3-xxs")):
+        with pytest.raises(ValueError, match=f"builds --preset {preset} only"):
+            resolved("--profile", profile)
+    # the existing mixed presets keep the general profile
+    assert resolved(preset="q4q5-mixed-a")[1].profile == "default"
+
 # ---------------------------------------------------------------- research recipes (forum F2/F1, mixed-B)
 
 

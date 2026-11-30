@@ -120,6 +120,24 @@ MIXED_B_EVIDENCE = (
     "GPTQ passes, decode about -20 %. Not measured: long-context incremental-decode KL, more than one GPTQ pass "
     "per width, other GPUs."
 )
+CM2_EVIDENCE = (
+    "opt-in (operator decision 2026-11-30; campaign R4 stage 3-4, measured on the diode finetune with generic "
+    "calibration; never a default). Exact artifact bytes 19,946,556,420 (about 19.95 GB, +1.54 GB over best-medium, "
+    "+0.60 GB over mixed-A). Paired thread-cluster KL against each model's own Q8_0 (default route, int8-g64 Q5 "
+    "prefill, BF16 sliding ring; short cells FP8 QK, 65k cells BF16 QK): C-M2/mixed-A EN47 0.8006 [0.7601, 0.8433], "
+    "RP-dev 0.7949 [0.7687, 0.8232], fresh 0.8014 [0.7759, 0.8282] (36/36 threads lower), 65k-16 0.8305 [0.7865, "
+    "0.8801] (16/16); C-M2/best-medium 0.574 / 0.587 / 0.592 on EN47 / RP-dev / fresh (all threads lower). Capacity "
+    "131,072 tokens at 32 GB measured under both sliding rings (MTP off), with the FP8 ring + MTP d1 and with the "
+    "cm2-32gb launcher itself (BF16 ring, MTP d1, FP8 QK, int8-g64: ready, 6/6 serve-check probes, four natural-stop "
+    "completions); key-only also ready. Costs: decode about 15-21 % below best-medium on the earlier A16-route "
+    "single-start runs; on the shipped int8-g64 route one start gave completed-only MTP acceptance 0.734 and 80-89 "
+    "tok/s per request; two GPTQ passes. Not measured: untouched confirmation, FP8-ring/QK/key-only KL on this "
+    "recipe, multi-start timing, physical 24 GB cards, your finetune. 16 GB: the weights alone (18.5 GiB) exceed "
+    "the card. Ballast-emulated 24 GB starts (a 32 GB card, not a physical 24 GB one): 42,496 / 39,552 / 36,608 / "
+    "30,656 tokens with FP8 KV, FP8 ring, MTP d1 at 1.5 / 1.7 / 1.9 / 2.1 GiB desktop overhead, not 65,536; "
+    "key-only global KV reached 78,016 / 67,136 / 56,320 (1.5 / 1.9 / 2.1). Details: llama-local-tooling "
+    "docs/plans/20261130-gemma4-cm2-launcher-profile.md."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,7 +150,7 @@ class Preset:
     meaning: str
     size_class: str
     file_gb: float  # text + MTP
-    kl: float  # historical English hints: diode / FP8-row reference for q4; plain / own-Q8_0 for IQ3
+    kl: float | None  # historical English hints: diode / FP8-row reference for q4; plain / own-Q8_0 for IQ3; None: none exists
     wait: str
     group_size: int
     native_groups: bool
@@ -324,6 +342,19 @@ PRESETS: dict[str, Preset] = {
          "gptq-q5": 25, "gptq-check": 1, "convert": 6, "receipt-check": 0.5, "finalize": 0.5},
         q5_units=("gate_up", "down@20-59"), evidence=MIXED_B_EVIDENCE,
         label="research-only; measured on the diode finetune; not a default",
+    ),
+    "q4q5-cm2": Preset(
+        "q4q5-cm2", "gptq", "GPTQ g32 Q4 with GPTQ5 g64 Q5 `o`, `down`, `qkv@20-39`, `gate_up@20-39` (opt-in, C-M2)",
+        "Best-medium with the attention output and MLP down projections of every layer at Q5 plus the attention qkv "
+        "and MLP gate/up projections of layers 20-39 (about 1.54 GB larger); both GPTQ checkpoints use your own "
+        "model's Hessians from the same calibration. An opt-in recipe, not the default: on the diode finetune its "
+        "KL is about 0.59x that of best-medium and 0.80x that of mixed-A on short roleplay text (own-Q8, context-512 "
+        "block KL, BF16 ring).",
+        "medium++", 19.95, None, "about 70 min", 32, False, "q4_g32_fp16", 102, 132, 39,
+        {"calibration-source": 1, "calibration-render": 1, "calibration-tokens": 1, "text-tree": 2, "gptq": 18,
+         "gptq-q5": 25, "gptq-check": 1, "convert": 6, "receipt-check": 0.5, "finalize": 0.5},
+        q5_units=("o", "down", "qkv@20-39", "gate_up@20-39"), evidence=CM2_EVIDENCE,
+        label="opt-in; measured on the diode finetune; generic calibration; no untouched confirmation; not a default",
     ),
 }
 UNAVAILABLE_PRESETS = {
@@ -647,14 +678,15 @@ ASSISTANT_ENCODING_FLAGS = {
 }
 FIXED_PAYLOAD_BYTES = 2_663_152 + 32_192_698 + 225_280 + 15_946  # norms, tokenizer, header
 
-_Q5_UNIT_SHAPES = {"o": ("attn_output",), "gate_up": ("ffn_gate", "ffn_up"), "down": ("ffn_down",)}
+_Q5_UNIT_SHAPES = {"qkv": ("attn_q", "attn_k", "attn_v"), "o": ("attn_output",), "gate_up": ("ffn_gate", "ffn_up"),
+                   "down": ("ffn_down",)}
 
 
 def _q5_unit_params(unit: str) -> int:
     """Weight count of one `--q5-unit` selector such as `gate_up` or `down@20-59` (what moves from Q4 to Q5)."""
     role, _, selection = unit.partition("@")
     if role not in _Q5_UNIT_SHAPES:
-        raise ValueError(f"q5 unit {unit!r}: use o, gate_up or down[@LAYERS]")
+        raise ValueError(f"q5 unit {unit!r}: use qkv, o, gate_up or down[@LAYERS]")
     layers = _parse_allocation_layers(selection) if selection else list(range(TEXT_GEOMETRY.n_layers))
     total = 0
     for i in layers:
@@ -1183,7 +1215,7 @@ def describe_plan(cfg: BuildConfig, steps: list[Step], gpu=None) -> list[str]:
     total = minute_span(sum(low for low, _ in spans.values()), sum(high for _, high in spans.values()))
     lines = [
         f"Preset      {preset.id}: {preset.summary} ({preset.size_class}; {gb(preset.file_gb)} with MTP; "
-        f"KL {preset.kl:.4f}, lower is better)"
+        + ("no historical KL hint)" if preset.kl is None else f"KL {preset.kl:.4f}, lower is better)")
         + ("; supported option, not the default: roleplay KL 0.74x best-medium on fresh held-out text" if preset.id == "q4q5-mixed-a" else ""),
         f"            {preset.meaning}",
         *((f"            {preset.label}",) if preset.label else ()),
@@ -1405,11 +1437,13 @@ def render_summary(info: dict) -> str:
         (f"- Tied vocabulary: {p['vocab_weights']} with absmax scale search (the converter's --vocab-weights "
          "--vocab-scale-search recipe)." if p.get("vocab_weights", "fp8") != "fp8" else ""),
         (f"- {p['label']}" if p.get("label") else ""),
-        f"- Historical hint (English, text only, RTX 5090): mean KL {p['kl']:.4f} from "
-        + ("the plain model's own Q8_0 reference, A16 compute" if p["bits"] == 5 else
-           "the plain model's own Q8_0 reference, default route with int8-g64 Q5 prefill" if p.get("q5_units") else
-           "the model's own Q8_0 reference" if p["method"] == "gguf" else "the near-lossless FP8-row reference")
-        + ". This is not a quality measurement of your build.",
+        ("- Historical hint: none for this recipe (measured only on the diode own-Q8 instruments; see the evidence). "
+         "This is not a quality measurement of your build." if p["kl"] is None else
+         f"- Historical hint (English, text only, RTX 5090): mean KL {p['kl']:.4f} from "
+         + ("the plain model's own Q8_0 reference, A16 compute" if p["bits"] == 5 else
+            "the plain model's own Q8_0 reference, default route with int8-g64 Q5 prefill" if p.get("q5_units") else
+            "the model's own Q8_0 reference" if p["method"] == "gguf" else "the near-lossless FP8-row reference")
+         + ". This is not a quality measurement of your build."),
     ] + ([
         f"- Supported option, not the default (best-medium stays the general default): {p['evidence']}",
     ] if p.get("evidence") and not p.get("label") else []) + ([

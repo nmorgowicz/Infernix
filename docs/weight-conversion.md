@@ -558,6 +558,7 @@ is needed. Source weights are read-only, outputs are never overwritten, and a fa
 | `best-medium` | calibrated GPTQ, group 32 | `q4_g32_fp16` |
 | `q5-g64` (higher-quality Q5) | own-model calibrated GPTQ, 5 bits, group 64 | `q5_g64_fp16`, A16Only |
 | `q4q5-mixed-a` (supported option, not the default) | own-model calibrated GPTQ g32 plus GPTQ 5-bit g64 for the Q5 groups | `q4_g32_fp16` with `q5_g64_fp16` (A16Only) attention output and `down` in all 60 layers |
+| `q4q5-cm2` (opt-in, not the default; measured on the diode finetune) | own-model calibrated GPTQ g32 plus GPTQ 5-bit g64 for the Q5 groups | `q4_g32_fp16` with `q5_g64_fp16` (A16Only) `o` and `down` in all 60 layers plus `qkv` and `gate_up` in layers 20-39; about 19.95 GB |
 | `q4q5-mixed-b` (research-only, measured on the diode finetune) | own-model calibrated GPTQ g32 plus GPTQ 5-bit g64 for the Q5 groups | `q4_g32_fp16` with `q5_g64_fp16` (A16Only) `gate_up` in all 60 layers and `down` in layers 20-59; about 20.14 GB |
 | `iq3-xs` | own-model importance matrix, IQ3_XS allocation | GGUF IQ3_S / IQ3_XXS / Q6_K blocks |
 | `iq3-xxs` | own-model importance matrix, IQ3_XXS allocation | GGUF IQ3_XXS / IQ2_S / IQ3_S blocks |
@@ -867,6 +868,78 @@ The implicit mixed-A auto-context policy is implemented and covered by CPU fake-
 regressions, including explicit 131072 and shorter/auto overrides. An actual GPU `serve-check` of the newly generated
 auto launcher remains pending; neither these CPU tests nor the historical capacity measurement proves that startup.
 
+##### Builder preset `q4q5-cm2` (opt-in, not the default) and its launcher profiles
+
+`--preset q4q5-cm2` reproduces the measured campaign candidate **C-M2** (R4): best-medium with Q5 `o` and `down` in every
+layer plus Q5 `qkv` and `gate_up` in layers 20-39 (`--q5-unit o --q5-unit down --q5-unit qkv@20-39 --q5-unit gate_up@20-39`),
+two GPTQ passes on your own model, the same build steps and scratch as mixed-A (102 GB minimum, 132 GB comfortable). The
+retained diode artifact is 19,946,556,420 B (+1.54 GB over best-medium, +0.60 GB over mixed-A; the plan arithmetic is 4,096 B
+high, as for mixed-A). It is an opt-in recipe by operator decision (2026-11-30), never a default, and no detection selects it.
+
+**Evidence (diode finetune, generic calibration, own-Q8 reference, default route with INT8-g64 Q5 prefill, BF16 sliding ring;
+short cells FP8 QK, context 512; 65k cells BF16 QK, chunk 2048; paired whole-thread bootstrap, 4,000 resamples):**
+KL ratio to mixed-A EN47 0.8006 [0.7601, 0.8433], RP-dev 0.7949 [0.7687, 0.8232], fresh 0.8014 [0.7759, 0.8282], 65k-16
+0.8305 [0.7865, 0.8801]; to best-medium 0.574 / 0.587 / 0.592 (EN47 / RP-dev / fresh), every thread lower except one EN
+thread against mixed-A (11 of 12) and two RP threads (40 of 42). The R12 table of the campaign record carried a wrong fresh
+delta and a wrong EN comparison arm; these values are the corrected ones (llama-local-tooling
+`docs/plans/20261130-gemma4-cm2-launcher-profile.md`).
+**Costs and limits:** decode below best-medium (one start per arm: ≈ −15 to −21 % on the earlier A16-route runs; on the
+shipped INT8-g64 route one start gave 80-89 tok/s per request and completed-only MTP acceptance 0.734 against 0.783 on
+the A16 route — unresolved, n = 1); no untouched confirmation (the R3-C corpus and r5 packs are spent), one GPTQ pass per
+width, QK and key-only cost on this recipe unmeasured, physical 24 GB cards unmeasured. Nothing here is measured on your build.
+
+**Profiles (opt-in; `launcher --profile cm2-32gb|cm2-24gb`, or `--preset q4q5-cm2` whose omitted profile is `cm2-32gb`).**
+Both require a mixed Q4/Q5 artifact (`launcher` refuses otherwise), use INT8-g64 Q5 prefill (the scored route), FP8 global
+KV, FP8 QK, MTP d1, `--max-context auto`, top-k 64, alias `gemma4-cm2` and **no key-only KV**; explicit flags win:
+
+| Profile | Ring | Chunk | Headroom | Command flags (after the artifact path) |
+|---|---|---:|---:|---|
+| `cm2-32gb` (class C) | **BF16, pinned** | 2048 | 1,024 MiB | `--max-context auto --kv-capacity auto --vram-headroom-mib 1024 --kv-dtype fp8 --gemma4-sliding-kv bf16 --gemma4-q5-prefill int8-g64 --gemma4-qk fp8 --max-concurrency 1 --prefill-chunk 2048 --logits-dtype bf16 --top-k 64 --spec mtp --draft-tokens 1 --device-snapshot-slots 0 --host-context-mib 8192` |
+| `cm2-24gb` (class B) | follows global KV (FP8) | 512 | 64 MiB | the same with `--vram-headroom-mib 64 --gemma4-sliding-kv fp8 --prefill-chunk 512` |
+
+Why the rings differ: the BF16 ring costs C-M2 **no context at 32 GB** (131,072 measured with the generated `cm2-32gb`
+command: ready in 4 s, 28,948 MiB in use at ready on a desktop that held 1,690 MiB before the start, six `serve-check`
+probes pass, four thinking-on completions end naturally) while the FP8 ring costs fidelity that grows with context
+(Q5: +0.00097 at 65k, +0.00387 ≈ 4x at 118.8k; **C-M2 itself, FP8 minus BF16 ring: EN47 +0.00362 (+6.7 %), RP-dev +0.00134
+(+4.4 %), fresh +0.00114 (+3.5 %), 65k-16 +0.00128 (+2.1 %), all intervals above zero**). At 24 GB the FP8 ring is the capacity
+lever (BF16 ring, MTP d1, 1.9 GiB overhead: 23,552 tokens against 36,608). `--gemma4-sliding-kv fp8` on `cm2-32gb` or
+`bf16` on `cm2-24gb` wins and is the documented switch; `--gemma4-qk bf16` (and `--gemma4-q5-prefill a16`) are the
+coding/maximum-fidelity switches.
+
+**Card classes.** 16 GB: **not possible** — the weights alone are 18.5 GiB with MTP (18.1 GiB without) against a 16 GiB
+card (`--plan` on the real artifact: 9,216 tokens need 2,499 MiB beside the weights at chunk 2048 and 1,040 MiB at chunk 128, with 0 MiB
+remaining; short by that much even key-only/FP8 ring/MTP off); use the IQ3 tiers. 24 GB (class B, usable 24,455 MiB minus
+1.5-2.1 GiB desktop overhead, headroom 64 MiB, chunk 512, **emulated by an active VRAM ballast on a 32 GB card, never a
+physical 24 GB card**), auto start, resolved tokens by overhead 1.5 / 1.7 / 1.9 / 2.1 GiB:
+
+| Setting | 1.5 | 1.7 | 1.9 | 2.1 |
+|---|---:|---:|---:|---:|
+| FP8 KV, FP8 ring, MTP d1 (`cm2-24gb` as generated) | 42,496 | 39,552 | 36,608 | 30,656 |
+| FP8 KV, FP8 ring, MTP off | 53,248 | 50,304 | not run | not run |
+| FP8 KV, BF16 ring, MTP d1 | not run | not run | 23,552 | not run |
+| key-only, FP8 ring, MTP d1 (`--gemma4-key-only-kv`) | 78,016 | not run | 67,136 | 56,320 |
+| key-only, FP8 ring, MTP off | not run | not run | 86,784 | not run |
+
+So **65,536 is not reachable with ordinary FP8 KV at any overhead (not even MTP off)**; it is reachable with the explicit
+key-only option at overhead ≤ 1.9 GiB (quality of key-only on this recipe is unmeasured; on Q5 it is unresolved at 65k and 118.8k).
+**32,768 is reached through 1.9 GiB and not at 2.1 GiB** (30,656; MTP off or key-only reach it by the plan). Each emulated start answered a
+thinking-on completion. The `--plan` sizing (exact against the retained plan rows, 128 of 128 plans, with C-M2 = the mixed-A
+plan + its 601,767,936 B weight delta − 2,387,968 B) lists 60,544 / 55,808 / 51,072 / 46,336 for the first row: **real
+emulated starts resolved ≈ 14.5-18k tokens (≈ 0.63-0.78 GiB) fewer than the plan, for C-M2 and for the mixed-A control (49,792 against 64,256 at
+1.9 GiB), cause unresolved**; quote the starts, not the plan. QK precision does not change capacity (16 of 16 plan pairs identical bytes).
+32 GB (class C): 131,072 is measured with both rings (MTP off), the FP8 ring with MTP d1, and the full `cm2-32gb` command; the plan
+keeps every ring/KV/MTP row at 131,072 through 2.1 GiB (BF16 ring + MTP d1 has the least slack, 549 MiB of plan slack at 2.1 GiB,
+which the emulated-start offset above would consume: context is `auto`, so a heavier desktop resolves less instead of refusing).
+Not measured: physical 24 GB cards, laptops, Linux, multi-start decode/prefill timing.
+
+```text
+python -m tools.convert.gemma4_build --preset q4q5-cm2 --model "<BF16-dir>" --assistant "<assistant-dir>" --gptq-python "<gptq-python>" --out-dir "<camp>/q4q5-cm2" --serve "<absolute-infernix-serve-path>" --yes
+python -m tools.convert.gemma4_build launcher --artifact "<q4q5-cm2.ninfer>" --serve "<absolute-infernix-serve-path>" --out "<camp>/serve-cm2-24gb.cmd" --profile cm2-24gb
+```
+
+The desktop launcher takes a generated command through **Import script** (every flag the profiles emit has a Configure control
+and is accepted for Gemma 4; an explicit BF16 ring is kept); it has no profile concept and no native recipe was added.
+
 #### Research-only presets: `q4q5-mixed-b`, `forum-iq3-16gb`, `forum-iq3-16gb-quality`
 
 These reproduce the measured campaign recipes from any BF16 fine-tune. They are **labels, never defaults**, and
@@ -993,7 +1066,7 @@ fine-tune, never defaults, and `iq3-xxs-feedback` additionally needs the researc
 | `iq3-xs`, `iq3-xxs` (supported) | yes, pruned after the imatrix pass | yes, on the generic templated English corpus | none |
 | `forum-iq3-16gb`, `forum-iq3-16gb-quality` (research-only) | yes, pruned after the pass | yes, on the pinned forum roleplay corpus of **your** model (`--rp-raw`, `--rp-against`) | none |
 | `iq3-xxs-feedback` (research-only) | yes, **kept** as the metadata template until packing | yes, generic templated text by default (`--imatrix-corpus roleplay` is an unmeasured stack) | FP64 Hessians of the forum corpus, collected by the research tool (GPU) |
-| `best-small`, `best-medium`, `q5-g64`, `q4q5-mixed-a`, `q4q5-mixed-b` | **no** | **no** | GPTQ Hessians of your model (below) |
+| `best-small`, `best-medium`, `q5-g64`, `q4q5-mixed-a`, `q4q5-mixed-b`, `q4q5-cm2` | **no** | **no** | GPTQ Hessians of your model (below) |
 | `draft` | no | no | none (uncalibrated absmax) |
 
 The Q4/Q5 GPTQ tiers do not touch llama.cpp. `tools/gptq/run_gptq.py` runs LLM Compressor's GPTQ over a text-only

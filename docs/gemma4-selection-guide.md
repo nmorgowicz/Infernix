@@ -14,6 +14,8 @@ Plan over **1.5–2.1 GiB desktop overhead**, usually **1.5–1.7 GiB**, and acc
 
 Only the **AM4/DDR4/PCIe4 x16 RTX 5090 Windows desktop** was measured. Historical smaller-card starts used active ballast; current card-range rows are plans/derived sizing, not physical smaller-card fits or speed. Neither laptop speed nor Linux is measured. The old fixed usable budgets 22,509 /14,357 /29,473 MiB for 24 /16 /32 GB correspond to 1.9 GiB overhead and are historical anchors, not required current budgets. Actual WDDM availability and other applications govern.
 
+**C-M2 (`q4q5-cm2`, opt-in; launcher profiles `cm2-32gb` / `cm2-24gb`; [details](weight-conversion.md#builder-preset-q4q5-cm2-opt-in-not-the-default-and-its-launcher-profiles)).** 32 GB: the generated `cm2-32gb` command (BF16 sliding ring pinned, FP8 QK, INT8-g64 Q5 prefill, MTP d1, chunk 2048, auto context) started at 131,072 tokens on the measured desktop with six `serve-check` probes passing; the BF16 ring costs this tier no context there, while the FP8 ring costs C-M2 +2.1 % (65k) to +6.7 % (EN47) KL. 24 GB (**ballast-emulated on a 32 GB card, not a physical card**): `cm2-24gb` resolved 42,496 / 39,552 / 36,608 / 30,656 tokens at 1.5 / 1.7 / 1.9 / 2.1 GiB overhead with FP8 KV, FP8 ring and MTP d1 — **never 65,536** (MTP off 53,248 at 1.5 GiB); only the explicit key-only option reached it (67,136 at 1.9 GiB, 56,320 at 2.1 GiB; quality unmeasured on this recipe). When 24 GB must hold 65k prefer `best-medium` (wave-1 ballast start 71.2k; plans 80-94k, which overstate real emulated starts by ≈ 14.5k tokens for C-M2 and mixed-A). 16 GB: not possible.
+
 **Research presets, now reproducible from any BF16 fine-tune** (still research-only labels, measured on the diode
 finetune, never defaults): `forum-iq3-16gb` is the measured F2 recipe — the balanced32k bundle uses
 `--assistant-encoding q4-g32`, the smallest/context bundle `q4-g256`; both passed explicit 32k+MTP under ballast.
@@ -35,6 +37,7 @@ of the preset.
 | `best-small` | 16,852,045,060 | Context/size-first Q4 |
 | `best-medium` | 18,405,559,556 | General medium baseline |
 | `q4q5-mixed-a` | 19,344,788,484 | Q5 attention output/down, Q4 elsewhere; better measured roleplay KL at extra bytes/decode cost |
+| `q4q5-cm2` (opt-in, measured on the diode finetune) | 19,946,556,420 | Mixed-A plus Q5 `qkv`/`gate_up` in layers 20-39: measured roleplay KL 0.79-0.83x mixed-A and 0.57-0.59x best-medium, at +0.60 GB over mixed-A; needs 32 GB (16 GB cannot hold its weights) |
 | `q5-g64` | 21,151,124,484 | Higher-fidelity weight tier; INT8-g64 prefill is the Q5 profile balance |
 | `q4q5-mixed-b` (research-only) | 20,139,576,324 | Q5 `gate_up` all layers + `down` 20-59; measured fresh roleplay KL 0.6196 [0.6061, 0.6324] of best-medium; two GPTQ passes |
 | `forum-iq3-16gb` (research-only) | 12,630,891,524 (FP8 assistant); 12,431,956,996 (q4-g32); 12,407,184,388 (q4-g256) | The measured F2 16 GB recipe: forum roleplay imatrix of your own model, pinned allocation, tied q4_g32 vocabulary |

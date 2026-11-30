@@ -52,6 +52,7 @@ METHODS = {
     "q5-g64": "GPTQ5 g64, A16Only",
     "q4q5-mixed-a": "GPTQ g32 + Q5 o,down",
     "q4q5-mixed-b": "GPTQ g32 + Q5 gate_up,down@20-59",
+    "q4q5-cm2": "GPTQ g32 + Q5 o,down,qkv/gate_up@20-39",
     "draft": "absmax g32, no calibration",
     "iq3-xs": "IQ3_XS, own imatrix",
     "iq3-xxs": "IQ3_XXS, own imatrix",
@@ -81,6 +82,14 @@ KL against each model's own Q8_0, diode build, default route) its KL is 0.74x th
 lower in 36 of 36 threads). Not measured: long-context or incremental-decode KL, more than one GPTQ pass, other GPUs.
 iq3-xs and iq3-xxs trade quality for smaller files and collect their own importance matrix; draft is a quick
 test build only. The calibrated-RTN presets and the two-level 6-bit scale format (q4_g32_s6_fp16) are not built here.
+
+q4q5-cm2 is an opt-in recipe (operator decision 2026-11-30), not the default: best-medium with Q5 o and down in every
+layer plus qkv and gate_up in layers 20-39 (+1.54 GB, two GPTQ passes, preset label shows its limits). On the diode
+finetune (own-Q8, context-512 block KL, BF16 ring) its KL is 0.57-0.59x best-medium and 0.79-0.83x mixed-A on EN47,
+RP-dev, fresh and 65k, every thread lower. Its launcher profile is cm2-32gb (BF16 ring, chunk 2048, 131,072 measured at
+32 GB); cm2-24gb is measured only on a ballast-emulated 24 GB card (30.7k-42.5k tokens with FP8 KV, FP8 ring, MTP d1 at
+2.1-1.5 GiB overhead, never 65,536; key-only reached 67k at 1.9 GiB); 16 GB cannot hold its weights. Not
+measured: untouched confirmation, multi-start timing, physical 24 GB cards.
 
 Research-only presets (labels, never defaults; every number is measured on the diode finetune campaign, not on
 your build): q4q5-mixed-b (Q5 gate_up all layers + down@20-59, two GPTQ passes, fresh KL 0.62x best-medium) and
@@ -147,7 +156,7 @@ def preset_table() -> str:
     for preset in PRESETS.values():
         rows.append(
             f"  {preset.id:<12} {METHODS[preset.id]:<28} {preset.size_class:<7} {f'{preset.file_gb:g} GB':<9} "
-            f"{preset.kl:<7.4f} {preset.wait:<13} {NEEDS[preset.method]}"
+            f"{'n/a' if preset.kl is None else format(preset.kl, '.4f'):<7} {preset.wait:<13} {NEEDS[preset.method]}"
             + ("; supported option, not the default; roleplay KL 0.74x best-medium (held-out, diode)"
                if preset.id == "q4q5-mixed-a" else "")
             + (f"; {preset.label}" if preset.label else "")
@@ -192,6 +201,9 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
         "prefill, auto context, chunk 2048, top-k 64 and no key-only KV; q5-quality pins the BF16 "
         "sliding ring (an omitted-profile launcher for a mixed Q4/Q5 artifact keeps the FP8 ring), "
         "q5-long-context follows global KV (FP8 with global FP8). "
+        "cm2-32gb / cm2-24gb: opt-in profiles of the mixed q4q5-cm2 artifact (never selected by detection): INT8-g64 "
+        "prefill, auto context, top-k 64, no key-only KV; cm2-32gb pins the BF16 ring, chunk 2048, headroom 1024; "
+        "cm2-24gb follows global KV (FP8 ring), chunk 512, headroom 64 and does not promise 65,536 tokens. "
         "memory-16gb: IQ3_XXS, key-only FP8 globals/ring, chunk 128")
     add("--context", type=context_value,
         help=f"{prefix} --max-context: positive tokens or auto (general default 131072; implicit mixed-A/Q5/memory-16gb: auto)")
@@ -401,6 +413,11 @@ def resolve_config(args: argparse.Namespace) -> tuple[BuildConfig, ServeSettings
             args.preset = "q5-g64"
         elif args.preset != "q5-g64":
             raise ValueError(f"--profile {args.profile} builds --preset q5-g64 only")
+    if args.profile in launcher_tools.CM2_PROFILES:
+        if args.preset is None:
+            args.preset = "q4q5-cm2"
+        elif args.preset != "q4q5-cm2":
+            raise ValueError(f"--profile {args.profile} builds --preset q4q5-cm2 only")
     if args.profile == "memory-16gb" and args.preset != "iq3-xxs":
         raise ValueError("--profile memory-16gb builds --preset iq3-xxs only")
     if args.profile == "memory-16gb" and args.with_vision:
@@ -457,7 +474,8 @@ def resolve_config(args: argparse.Namespace) -> tuple[BuildConfig, ServeSettings
     work_dir = (args.work_dir or out_dir / f"work-{name}").resolve()
     if work_dir == out_dir:
         raise ValueError("--work-dir must not be the output directory itself")
-    kwargs = serve_kwargs(args, default_profile="q5-quality" if preset.bits == 5 else "default")
+    kwargs = serve_kwargs(args, default_profile="q5-quality" if preset.bits == 5 else
+                          "cm2-32gb" if preset.id == "q4q5-cm2" else "default")
     if preset.id in ("q4q5-mixed-a", "q4q5-mixed-b", "iq3-xxs-feedback") and args.profile is None and args.context is None:
         kwargs["context"] = "auto"
     launcher_tools.check_serve_settings(launcher_tools.ServeProfile(**kwargs))

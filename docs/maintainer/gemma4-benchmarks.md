@@ -999,6 +999,31 @@ A8 minus A16 (normal KV) +0.0030 [-0.0059, +0.0107]. At this bound key-only is i
 shows a small but interval-excluding-zero KL increase with A8 weights; weight precision and KV precision are separate factors and neither offsets the other here.
 
 
+## C-M2 (`q4q5-cm2`): ring cost, class capacity and the profile starts (2026-11-30)
+
+Diode finetune, artifact 19,946,556,420 B, own-Q8 references, scorer `871e4ca5…`, serve `c06625b5…` (ring-adoption build, loopback). Evidence
+camp `convert/iq3xs-20261115/cm2-profile-20261130/` (llama-local-tooling `docs/plans/20261130-gemma4-cm2-launcher-profile.md`).
+
+- **Ring swap on C-M2 itself** (new FP8-ring cells against the retained BF16-ring cells, identical flags, paired whole-thread bootstrap, seed
+  20261129): EN47 0.05391 → 0.05753 (+0.00362 [+0.00163, +0.00594], 1.0672), RP-dev 0.03039 → 0.03173 (+0.00134 [+0.00046, +0.00211], 1.0441),
+  fresh 0.03226 → 0.03340 (+0.00114 [+0.00030, +0.00189], 1.0352), 65k-16 pooled 0.06047 → 0.06175 (+0.00128 [+0.00033, +0.00224], 1.0212; L0
+  +0.00121 [+0.00072, +0.00166], L1 +0.00136 [−0.00046, +0.00325]). Short contexts cannot wrap the ring, so those rows measure FP8 storage
+  of the in-window K/V; they are not long-ring behavior.
+- **Plan model** (the retained plan rows are linear per configuration): 128 of 128 real C-M2 `--plan` rows reproduced exactly (class B,
+  chunks 512/2048) with C-M2 = mixed-A plan + 601,767,936 B − 2,387,968 B; QK bf16 and fp8 plan the same bytes (16 of 16 fixed-context
+  pairs); the A16 class (16 GB) plan is refused (9,216 tokens need 2,499 MiB beside the weights at chunk 2048, 1,040 MiB at chunk 128, 0 MiB remain).
+- **Generated `cm2-32gb` command, real card:** ready after 4 s, capacity 131,072 tokens, BF16 ring 1.22 GiB, 28,948 MiB in use at ready (1,690 MiB
+  before the start), serve-check 6/6, four thinking-on completions natural stop, completed-only MTP acceptance 0.734 (1,377/1,876), decode
+  80.7-89.3 tok/s per request; a 62,908-token prompt prefilled at 2.74k tok/s and decoded 256 tokens at 70.3 tok/s (acceptance 115/139); a
+  118,348-token prompt (62,900 cached) at 1.62k tok/s and 65.0 tok/s (109/146).
+- **Ballast-emulated class B** (an active VRAM ballast on the 32 GB card leaving usable + 1,161 MiB free; emulated, not a physical card;
+  `cm2-24gb`, chunk 512, headroom 64 MiB, auto context, first token answered in every cell): FP8 ring MTP d1 42,496 / 39,552 / 36,608 / 30,656
+  tokens at 1.5 / 1.7 / 1.9 / 2.1 GiB overhead; FP8 ring MTP off 53,248 / 50,304 (1.5 / 1.7); BF16 ring MTP d1 23,552 (1.9); key-only FP8 ring
+  MTP d1 78,016 / 67,136 / 56,320 (1.5 / 1.9 / 2.1), MTP off 86,784 (1.9); mixed-A control at 1.9 GiB 49,792. Every emulated start resolved
+  fewer tokens than the plan (≈ 0.63-0.78 GiB): C-M2 and the mixed-A control by the same 14,464 tokens at 1.9 GiB; the cause is unresolved
+  and the plan rows overstate class-B starts.
+
+
 ## Route-specific measurements
 
 ### MTP selecting-logit evidence

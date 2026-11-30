@@ -39,11 +39,18 @@ DEFAULT_DRAFT_TOKENS = "1"
 DEFAULT_HOST_CONTEXT_MIB = 8192
 DEFAULT_VRAM_HEADROOM_MIB = 1024
 SMALL_VRAM_HEADROOM_MIB = 64  # memory-16gb default; any value >= 0 (docs/weight-conversion.md, 16 GB profile)
-SERVE_PROFILES = ("default", "memory-16gb", "q5-quality", "q5-long-context")
+SERVE_PROFILES = ("default", "memory-16gb", "q5-quality", "q5-long-context", "cm2-32gb", "cm2-24gb")
+# C-M2 (preset q4q5-cm2; docs/plans/20261130-gemma4-cm2-launcher-profile.md): opt-in profiles of the mixed Q4/Q5 artifact,
+# never selected by detection. cm2-32gb (class C) pins the BF16 sliding ring like q5-quality: on this tier it costs no
+# capacity at 32 GB (131,072 by plan through 2.1 GiB desktop overhead) and the FP8 ring's KL cost grows with context
+# (Q5, R5: ~4x at 118.8k). cm2-24gb (class B) keeps the ring following global KV (FP8: +13k tokens at 24 GB), chunk 512
+# and the class-B 64 MiB headroom of the card-class studies. Neither adds key-only KV.
+CM2_PROFILES = ("cm2-32gb", "cm2-24gb")
+CLASS_B_VRAM_HEADROOM_MIB = 64
 # Fidelity-first tiers pin the BF16 sliding ring regardless of global KV (operator, 2026-11-28): the FP8 ring
 # measurably costs KL, and the pin costs plain Q5 capacity (no measured 32 GB MTP d1 start reached 131k with either
 # ring). An explicit --gemma4-sliding-kv always wins.
-FIDELITY_PROFILES = ("q5-quality",)
+FIDELITY_PROFILES = ("q5-quality", "cm2-32gb")
 MAX_TOP_K = 64  # Gemma4's sampler ceiling (Qwen stays at 20)
 REASONING_LOOPS = ("stop", "conclude")  # --reasoning-loop; "off" is the server default and emits no flag
 # Libraries infernix binaries load from their own directory: FFmpeg (vcpkg) and the staged cuBLAS.
@@ -111,17 +118,19 @@ class ServeProfile:
         if self.profile not in SERVE_PROFILES:
             raise ValueError(f"--profile must be one of {SERVE_PROFILES}")
         small = self.profile == "memory-16gb"
-        q5 = self.profile in ("q5-quality", "q5-long-context")
+        class_b = self.profile == "cm2-24gb"
+        q5 = self.profile in ("q5-quality", "q5-long-context") or self.profile in CM2_PROFILES
         defaults = {
             "context": "auto" if small or q5 else DEFAULT_CONTEXT,
-            "prefill_chunk": "128" if small else "2048" if q5 else DEFAULT_PREFILL_CHUNK,
-            "vram_headroom_mib": SMALL_VRAM_HEADROOM_MIB if small else DEFAULT_VRAM_HEADROOM_MIB,
+            "prefill_chunk": "128" if small else "512" if class_b else "2048" if q5 else DEFAULT_PREFILL_CHUNK,
+            "vram_headroom_mib": SMALL_VRAM_HEADROOM_MIB if small else CLASS_B_VRAM_HEADROOM_MIB if class_b
+            else DEFAULT_VRAM_HEADROOM_MIB,
             "gemma4_sliding_kv": "bf16" if self.profile in FIDELITY_PROFILES else self.kv_dtype,
             "gemma4_q5_prefill": "int8-g64" if q5 else "a16",
             "mtp_fallback": small,
         }
         if q5:
-            defaults.update(alias="gemma4-q5", top_k=64)
+            defaults.update(alias="gemma4-cm2" if self.profile in CM2_PROFILES else "gemma4-q5", top_k=64)
         for name, value in defaults.items():
             if getattr(self, name) is None:
                 object.__setattr__(self, name, value)
@@ -305,11 +314,23 @@ def launcher_lines(
         lines.append("rem Experimental key-only global FP8 KV. Default launches do not enable it.")
     if profile.gemma4_sliding_kv == "fp8":
         lines.append("rem FP8 sliding K/V ring: lower memory, lossy K/V storage; --gemma4-sliding-kv bf16 preserves BF16 storage independently of QK precision.")
+    elif profile.profile == "cm2-32gb":
+        lines.append("rem BF16 sliding K/V ring (cm2-32gb fidelity default): exact K/V storage; costs about 587 MiB more "
+                     "startup reservation than FP8 at chunk 2048 but no context on this tier at 32 GB: 131,072 tokens were "
+                     "measured with this ring and MTP d1 at about 1.7 GiB desktop overhead (the margin narrows toward 2.1 GiB; "
+                     "context is auto). The FP8 ring's KL cost grows with context (Q5: about 4x at 118.8k). "
+                     "--gemma4-sliding-kv fp8 restores the smaller ring.")
     elif profile.profile in FIDELITY_PROFILES:
         lines.append("rem BF16 sliding K/V ring (q5-quality fidelity default): exact K/V storage; costs about "
                      "587 MiB more startup reservation than FP8 at chunk 2048 (Q5 auto context in measured 32 GB "
                      "starts: 98,688 tokens BF16 ring, 101,632-104,128 FP8 ring). --gemma4-sliding-kv fp8 restores "
                      "the smaller ring.")
+    if profile.profile == "cm2-24gb":
+        lines.append("rem cm2-24gb (class B; measured only on a ballast-emulated 24 GB card, never a physical one): chunk 512, "
+                     "headroom 64 MiB, FP8 ring. Emulated auto starts with FP8 KV and MTP d1 resolved 42,496 / 39,552 / 36,608 / "
+                     "30,656 tokens at 1.5 / 1.7 / 1.9 / 2.1 GiB desktop overhead, never 65,536. --gemma4-key-only-kv (explicit, "
+                     "quality on this recipe unmeasured) reached 78,016 / 67,136 / 56,320 (1.5 / 1.9 / 2.1); --no-mtp alone did not "
+                     "reach 65k (53,248 at 1.5).")
     if profile.gemma4_q5_prefill != "a16":
         lines.append(f"rem Q5 prefill {profile.gemma4_q5_prefill} (lossy; int8-g64 is the Q5 profile default): calls of 64+ columns; narrow decode/MTP verification stays A16. Artifact unchanged.")
     if profile.context == "auto":
@@ -393,6 +414,9 @@ def artifact_profile(info: ArtifactInfo, **fields) -> ServeProfile:
     """
     omitted = fields.get("profile") is None
     fields["profile"] = ("q5-quality" if info.q5 else "default") if omitted else fields["profile"]
+    if fields["profile"] in CM2_PROFILES and not info.mixed_q4q5:
+        raise ValueError(f"--profile {fields['profile']} needs a mixed Q4/Q5 artifact (the q4q5-cm2 build); this "
+                         "artifact does not carry both Q4 and Q5 trunk cells")
     if omitted and info.mixed_q4q5 and fields.get("gemma4_sliding_kv") is None:
         fields["gemma4_sliding_kv"] = fields.get("kv_dtype", "fp8")
     return ServeProfile(**fields)
