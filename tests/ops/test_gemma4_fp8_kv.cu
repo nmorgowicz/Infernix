@@ -11,6 +11,7 @@
 #include "ops/wrapper/gemma4_cache_validation.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -681,39 +682,72 @@ std::vector<double> benchmark_sample_reference(
     return result;
 }
 
-int attention_benchmark(int history, int Chunk) {
+int attention_benchmark(int history, int Chunk, int Copies = 1) {
     constexpr int QHeads = 32;
     constexpr int KvHeads = 4;
     constexpr int Warmups = 3;
     constexpr int Samples = 7;
     constexpr int Repetitions = 3;
+    constexpr int ModeCount = 3;
     const int pages = (history + Chunk + 63) / 64;
     const std::int64_t elements = static_cast<std::int64_t>(pages) * 64 * KvHeads * D;
     const std::size_t code_bytes = static_cast<std::size_t>(elements);
-    DeviceBuffer k(code_bytes), v(code_bytes), ks(code_bytes / 128), vs(code_bytes / 128);
-    DeviceBuffer kb(code_bytes * 2), vb(code_bytes * 2);
-    benchmark_cache_kernel<<<4096, 256>>>(static_cast<std::uint8_t*>(k.p), static_cast<std::uint8_t*>(v.p),
-        static_cast<__half*>(ks.p), static_cast<__half*>(vs.p),
-        static_cast<__nv_bfloat16*>(kb.p), static_cast<__nv_bfloat16*>(vb.p), elements);
-    cuda_check_last_launch("benchmark_cache_kernel");
+    // `--copies N` rotates N independent byte-identical pools across timed launches, so no
+    // cross-launch L2 residue is shared between repetitions (measurement only; 1 keeps the
+    // historical single-pool behavior). Every copy carries identical bytes, so outputs must
+    // not depend on which copy served a launch.
+    std::vector<DeviceBuffer> k, v, ks, vs, kb, vb, dqs;
+    std::vector<Tensor> qts, kts, vts, ksts, vsts, kbts, vbts;
+    k.reserve(Copies); v.reserve(Copies); ks.reserve(Copies); vs.reserve(Copies);
+    kb.reserve(Copies); vb.reserve(Copies); dqs.reserve(Copies);
+    qts.reserve(Copies); kts.reserve(Copies); vts.reserve(Copies); ksts.reserve(Copies);
+    vsts.reserve(Copies); kbts.reserve(Copies); vbts.reserve(Copies);
+    for (int copy = 0; copy < Copies; ++copy) {
+        k.emplace_back(code_bytes); v.emplace_back(code_bytes);
+        ks.emplace_back(code_bytes / 128); vs.emplace_back(code_bytes / 128);
+        kb.emplace_back(code_bytes * 2); vb.emplace_back(code_bytes * 2);
+        benchmark_cache_kernel<<<4096, 256>>>(
+            static_cast<std::uint8_t*>(k.back().p), static_cast<std::uint8_t*>(v.back().p),
+            static_cast<__half*>(ks.back().p), static_cast<__half*>(vs.back().p),
+            static_cast<__nv_bfloat16*>(kb.back().p), static_cast<__nv_bfloat16*>(vb.back().p),
+            elements);
+        cuda_check_last_launch("benchmark_cache_kernel");
+        kts.emplace_back(k.back().p, DType::U8, {D, 64, KvHeads, pages});
+        vts.emplace_back(v.back().p, DType::U8, {D, 64, KvHeads, pages});
+        ksts.emplace_back(ks.back().p, DType::FP16, {2, 64, KvHeads, pages});
+        vsts.emplace_back(vs.back().p, DType::FP16, {2, 64, KvHeads, pages});
+        kbts.emplace_back(kb.back().p, DType::BF16, {D, 64, KvHeads, pages});
+        vbts.emplace_back(vb.back().p, DType::BF16, {D, 64, KvHeads, pages});
+    }
     std::vector<float> query(D * QHeads * Chunk);
     fill_uniform(query, 20261104, -0.15f, 0.15f);
+    std::vector<std::uint16_t> query_bf16(query.size());
+    for (std::size_t i = 0; i < query.size(); ++i) { query_bf16[i] = f32_to_bf16(query[i]); }
+    for (int copy = 0; copy < Copies; ++copy) {
+        dqs.emplace_back(query_bf16.size() * 2);
+        dqs.back().copy_from_host(query_bf16.data(), query_bf16.size() * 2);
+        qts.emplace_back(dqs.back().p, DType::BF16, {D, QHeads, Chunk});
+    }
     std::vector<int> positions(Chunk), table(pages);
     fill_iota_i32(positions, history);
     fill_iota_i32(table);
-    auto dq = to_device_bf16(query), dp = to_device_i32(positions), dt = to_device_i32(table);
+    auto dp = to_device_i32(positions), dt = to_device_i32(table);
     DeviceBuffer output(query.size() * 2);
-    Tensor qt(dq.p, DType::BF16, {D, QHeads, Chunk}), pt(dp.p, DType::I32, {Chunk});
+    Tensor pt(dp.p, DType::I32, {Chunk});
     Tensor tt(dt.p, DType::I32, {pages}), ot(output.p, DType::BF16, {D, QHeads, Chunk});
-    Tensor kt(k.p, DType::U8, {D, 64, KvHeads, pages}), vt(v.p, DType::U8, {D, 64, KvHeads, pages});
-    Tensor kst(ks.p, DType::FP16, {2, 64, KvHeads, pages}), vst(vs.p, DType::FP16, {2, 64, KvHeads, pages});
-    Tensor kbt(kb.p, DType::BF16, {D, 64, KvHeads, pages}), vbt(vb.p, DType::BF16, {D, 64, KvHeads, pages});
-    ops::Gemma4CacheView modes[]{
-        {ops::Gemma4KvFormat::BFloat16, &kbt, &vbt, nullptr, nullptr, &tt},
-        {ops::Gemma4KvFormat::Fp8E4m3Row256, &kt, &vt, &kst, &vst, &tt},
-        {ops::Gemma4KvFormat::Fp8E4m3Row256, &kt, &vt, &kst, &vst, &tt}};
-    modes[2].qk_mode = ops::Gemma4QkMode::Fp8;
-    constexpr int ModeCount = 3;
+    std::vector<std::array<ops::Gemma4CacheView, ModeCount>> modes;
+    modes.reserve(Copies);
+    for (int copy = 0; copy < Copies; ++copy) {
+        std::array<ops::Gemma4CacheView, ModeCount> per_copy{
+            ops::Gemma4CacheView{ops::Gemma4KvFormat::BFloat16, &kbts[copy], &vbts[copy],
+                                 nullptr, nullptr, &tt},
+            ops::Gemma4CacheView{ops::Gemma4KvFormat::Fp8E4m3Row256, &kts[copy], &vts[copy],
+                                 &ksts[copy], &vsts[copy], &tt},
+            ops::Gemma4CacheView{ops::Gemma4KvFormat::Fp8E4m3Row256, &kts[copy], &vts[copy],
+                                 &ksts[copy], &vsts[copy], &tt}};
+        per_copy[2].qk_mode = ops::Gemma4QkMode::Fp8;
+        modes.push_back(per_copy);
+    }
     const char* labels[]{"bf16", "fp8_phase1", "fp8_phase2"};
     WorkspaceArena workspace(std::max<std::size_t>(256,
         ops::gemma4_attention_workspace_capacity_bytes(D, QHeads, KvHeads, Chunk)));
@@ -722,8 +756,10 @@ int attention_benchmark(int history, int Chunk) {
     cuda_check(cudaStreamCreate(&stream), "cudaStreamCreate");
     cuda_check(cudaEventCreate(&begin), "cudaEventCreate");
     cuda_check(cudaEventCreate(&end), "cudaEventCreate");
+    std::size_t rotation = 0;
     const auto launch = [&](int mode) {
-        ops::gemma4_attention(qt, modes[mode], pt, 0, 1.0f, ot, workspace, stream);
+        const std::size_t copy = rotation++ % static_cast<std::size_t>(Copies);
+        ops::gemma4_attention(qts[copy], modes[copy][mode], pt, 0, 1.0f, ot, workspace, stream);
     };
     cuda_synchronize();
     for (int warmup = 0; warmup < Warmups; ++warmup) {
@@ -731,7 +767,7 @@ int attention_benchmark(int history, int Chunk) {
     }
     cuda_synchronize(stream);
     for (int mode = 0; mode < ModeCount && Chunk >= 64; ++mode) {
-        const auto resources = ops::detail::gemma4_attention_mma_d512_resources(modes[mode]);
+        const auto resources = ops::detail::gemma4_attention_mma_d512_resources(modes[0][mode]);
         int device = 0, max_threads = 0;
         cuda_check(cudaGetDevice(&device), "cudaGetDevice");
         cuda_check(cudaDeviceGetAttribute(&max_threads, cudaDevAttrMaxThreadsPerMultiProcessor, device),
@@ -772,6 +808,21 @@ int attention_benchmark(int history, int Chunk) {
                   << " median_ms=" << timings[mode][Samples / 2]
                   << " min_ms=" << timings[mode].front() << " max_ms=" << timings[mode].back()
                   << " execution=eager data=synthetic_represented_equal\n";
+    }
+    // Measurement-only identity fingerprint: identical bytes on every copy must give identical
+    // output bytes regardless of rotation, and cross-arm comparisons require equal hashes.
+    for (int mode = 0; mode < ModeCount && Chunk >= 64; ++mode) {
+        launch(mode);
+        cuda_synchronize(stream);
+        const auto got = from_device<std::uint16_t>(output.p, query.size());
+        std::uint64_t hash = 1469598103934665603ull;
+        const auto* bytes = reinterpret_cast<const unsigned char*>(got.data());
+        for (std::size_t i = 0; i < got.size() * sizeof(std::uint16_t); ++i) {
+            hash = (hash ^ bytes[i]) * 1099511628211ull;
+        }
+        std::cout << "GEMMA4_BENCH_OUTPUT_HASH history=" << history << " chunk=" << Chunk
+                  << " mode=" << labels[mode] << " copies=" << Copies << " fnv1a64=0x" << std::hex
+                  << hash << std::dec << '\n';
     }
     int failures = 0;
     if (Chunk == 128) {
@@ -830,6 +881,7 @@ std::vector<int> parse_list(std::string_view text) {
 INFERNIX_OP_TEST(gemma4_fp8_kv) {
     std::vector<int> chunks{128, 512, 640, 1024};
     std::vector<int> histories{8192, 32768, 131072};
+    int copies = 1;
     bool benchmark = false, valid = true;
     int segments = -1;
     for (int i = 1; valid && i < argc; ++i) {
@@ -849,12 +901,18 @@ INFERNIX_OP_TEST(gemma4_fp8_kv) {
             if (values.empty()) { valid = false; }
             else if (key == "--chunks") { chunks = std::move(values); }
             else { histories = std::move(values); }
+        } else if (key == "--copies") {
+            char* end = nullptr;
+            const long value = std::strtol(text.data(), &end, 10);
+            valid = !text.empty() && end == text.data() + text.size() && value >= 1 && value <= 8;
+            if (valid) { copies = static_cast<int>(value); }
         } else { valid = false; }
     }
     valid = valid && std::all_of(chunks.begin(), chunks.end(), [](int n) { return n >= 64; });
     if (!valid) {
         std::cerr << "usage: gemma4_fp8_kv [--split 0|1 | --segments 1..13] "
-                     "[--benchmark [--chunks N,... (>=64)] [--histories N,...]]\n";
+                     "[--benchmark [--chunks N,... (>=64)] [--histories N,...] "
+                     "[--copies N (1..8, default 1)]]\n";
         return 2;
     }
     // All command-line overrides precede the process-wide immutable switch snapshot.
@@ -878,9 +936,24 @@ INFERNIX_OP_TEST(gemma4_fp8_kv) {
         std::cout << "GEMMA4_QK_BENCHMARK gpu=" << properties.name
                   << " sm=" << properties.major << properties.minor
                   << " timing=cuda_events order=rotating_paired\n";
+        int smem_per_sm = 0, l2_bytes = 0, persisting_max = 0, window_max = 0;
+        cuda_check(cudaDeviceGetAttribute(&smem_per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor,
+                                          device),
+                   "cudaDevAttrMaxSharedMemoryPerMultiprocessor");
+        cuda_check(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, device),
+                   "cudaDevAttrL2CacheSize");
+        cuda_check(cudaDeviceGetAttribute(&persisting_max, cudaDevAttrMaxPersistingL2CacheSize,
+                                          device),
+                   "cudaDevAttrMaxPersistingL2CacheSize");
+        cuda_check(cudaDeviceGetAttribute(&window_max, cudaDevAttrMaxAccessPolicyWindowSize, device),
+                   "cudaDevAttrMaxAccessPolicyWindowSize");
+        std::cout << "GEMMA4_QK_DEVICE smem_per_sm=" << smem_per_sm << " l2_bytes=" << l2_bytes
+                  << " persisting_l2_max=" << persisting_max
+                  << " access_policy_window_max=" << window_max
+                  << " multiprocessors=" << properties.multiProcessorCount << '\n';
         int failures = 0;
         for (int chunk : chunks) {
-            for (int history : histories) { failures += attention_benchmark(history, chunk); }
+            for (int history : histories) { failures += attention_benchmark(history, chunk, copies); }
         }
         return failures ? 1 : 0; // Numerical assertions only, never performance thresholds.
     }

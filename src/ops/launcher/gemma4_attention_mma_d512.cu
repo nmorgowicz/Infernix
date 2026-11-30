@@ -604,6 +604,62 @@ int d512_segment_count(std::int32_t tokens, std::int32_t q_heads, std::int32_t p
     return static_cast<int>(std::max<std::int64_t>(segments, 1));
 }
 
+// One L2 access-policy window per launch (registered switch INFERNIX_TMP_GEMMA4_L2P; applied by
+// launch_d512 below). A stream carries exactly one window, so the arms are exclusive: 1 =
+// persisting window over the layer's K page slab; 2 = evict-first (cudaAccessPropertyStreaming)
+// window over the FP32 split-K partials, whose ~1 GiB-per-launch streaming write+read churns L2
+// against the K/V staging lines. Cache policy only: the kernel's arithmetic, tile consumption
+// order and the combine merge order are untouched, so every output element's sequence is
+// unchanged. A device without the feature fails the arm with a named error rather than running a
+// silent no-op.
+cudaStreamAttrValue l2p_window(int l2p, const Tensor& k_pages, float* partial, int tokens,
+                               int q_heads, int segments) {
+    int device  = 0;
+    int maximum = 0;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&maximum, cudaDevAttrMaxAccessPolicyWindowSize, device) !=
+                cudaSuccess ||
+        maximum <= 0) {
+        throw std::runtime_error("gemma4_attention l2p: no L2 access-policy window support");
+    }
+    cudaStreamAttrValue value{};
+    value.accessPolicyWindow.hitProp  = cudaAccessPropertyNormal;
+    value.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+    if (l2p == 1) {
+        int persisting = 0;
+        if (cudaDeviceGetAttribute(&persisting, cudaDevAttrMaxPersistingL2CacheSize, device) !=
+                    cudaSuccess ||
+            persisting <= 0) {
+            throw std::runtime_error("gemma4_attention l2p=1: no persisting-L2 support");
+        }
+        if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize,
+                               static_cast<std::size_t>(persisting)) != cudaSuccess) {
+            throw std::runtime_error("gemma4_attention l2p=1: cudaDeviceSetLimit(persisting) failed");
+        }
+        window.base_ptr  = k_pages.data;
+        window.num_bytes = std::min<std::size_t>(k_pages.bytes(), static_cast<std::size_t>(maximum));
+        const double ratio =
+            static_cast<double>(persisting) / static_cast<double>(window.num_bytes);
+        window.hitRatio = static_cast<float>(std::min(1.0, std::max(0.0625, ratio)));
+        window.hitProp  = cudaAccessPropertyPersisting;
+        window.missProp = cudaAccessPropertyStreaming;
+    } else if (l2p == 2) {
+        if (segments <= 1 || partial == nullptr) {
+            throw std::runtime_error(
+                "gemma4_attention l2p=2: the split-K partial window needs segments > 1");
+        }
+        window.base_ptr  = partial;
+        window.num_bytes = std::min<std::size_t>(
+            sizeof(float) * static_cast<std::size_t>(tokens) * static_cast<std::size_t>(q_heads) *
+                static_cast<std::size_t>(segments) * static_cast<std::size_t>(kD),
+            static_cast<std::size_t>(maximum));
+        window.hitRatio = 1.0f;
+        window.hitProp  = cudaAccessPropertyStreaming;
+        window.missProp = cudaAccessPropertyStreaming;
+    }
+    return value;
+}
+
 template <Gemma4KvFormat Fmt, bool Fp8Qk = false, bool KeyValues = false>
 void launch_d512(const Tensor& q, const Gemma4CacheView& cache, const Tensor& positions,
                   int window, float scale, Tensor& out, float* partial, float* partial_stats,
@@ -623,6 +679,19 @@ void launch_d512(const Tensor& q, const Gemma4CacheView& cache, const Tensor& po
     if (segments > 1 && (partial == nullptr || partial_stats == nullptr)) {
         throw std::invalid_argument("gemma4_attention: split context needs workspace");
     }
+    // Registered L2P experiment window (see l2p_window above): set for this launch only, reset
+    // right after the launch(es), and skipped under stream capture so captured serve graphs
+    // never see it.
+    const int l2p =
+        static_cast<int>(temporary_switches::integer("INFERNIX_TMP_GEMMA4_L2P", 0, 0, 2));
+    bool l2p_set = false;
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (l2p != 0 && cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
+        capture == cudaStreamCaptureStatusNone) {
+        const cudaStreamAttrValue value = l2p_window(l2p, k_pages, partial, tokens, q.ne[1], segments);
+        CUDA_CHECK(cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &value));
+        l2p_set = true;
+    }
     const dim3 grid(static_cast<unsigned>((tokens + kRows - 1) / kRows),
                     static_cast<unsigned>(q.ne[1]), static_cast<unsigned>(segments));
     gemma4_attention_d512_kernel<Fmt, Fp8Qk, KeyValues>
@@ -639,6 +708,12 @@ void launch_d512(const Tensor& q, const Gemma4CacheView& cache, const Tensor& po
         gemma4_attention_d512_combine_kernel
             <<<static_cast<unsigned>(tokens * q.ne[1]), kD512CombineThreads, 0, stream>>>(
                 partial, partial_stats, static_cast<__nv_bfloat16*>(out.data), segments);
+    }
+    if (l2p_set) {
+        cudaStreamAttrValue reset{};
+        reset.accessPolicyWindow.hitProp  = cudaAccessPropertyNormal;
+        reset.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+        CUDA_CHECK(cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &reset));
     }
     CUDA_CHECK(cudaGetLastError());
 }

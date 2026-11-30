@@ -78,6 +78,12 @@ constexpr Registration kSwitches[] = {
     // Gemma D512 prefill split-K diagnostic: 0 keeps wave-aware selection; 1..13
     // forces the segment count (ops/launcher/gemma4_attention_mma_d512.cu).
     {"INFERNIX_TMP_GEMMA4_ATTN_SPLIT_K", Scope::Gemma4, Kind::Value},
+    // Gemma D512 prefill L2 residency policy experiment (U1 structural, speed-only): 0 off;
+    // 1 persisting window over the layer's K page slab; 2 evict-first (streaming) window over
+    // the FP32 split-K partials. A stream carries one window, so the arms are exclusive. Cache
+    // policy only, no arithmetic change; skipped under stream capture
+    // (ops/launcher/gemma4_attention_mma_d512.cu).
+    {"INFERNIX_TMP_GEMMA4_L2P", Scope::Gemma4, Kind::Value},
 };
 constexpr std::size_t kCount = std::size(kSwitches);
 
@@ -261,6 +267,7 @@ std::string describe(Scope scope) {
     std::string out;
     if ((static_cast<unsigned>(scope) & static_cast<unsigned>(Scope::Gemma4)) != 0) {
         (void)integer("INFERNIX_TMP_GEMMA4_ATTN_SPLIT_K", 0, 0, 13);
+        (void)integer("INFERNIX_TMP_GEMMA4_L2P", 0, 0, 2);
     }
     for (std::size_t i = 0; i < kCount; ++i) {
         if ((static_cast<unsigned>(kSwitches[i].scope) & static_cast<unsigned>(scope)) == 0) { continue; }
