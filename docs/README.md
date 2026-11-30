@@ -7,7 +7,7 @@ run the CLI or HTTP server.
 
 | Document | Purpose |
 |---|---|
-| [Gemma 4 selection and BF16 build guide](gemma4-selection-guide.md) | card-class decision matrix, supported presets versus research candidates, conversion prerequisites, runtime tradeoffs and evidence limits |
+| [Gemma 4 selection, profiles and general-use start](gemma4-selection-guide.md) | per-family capabilities, all six launcher profiles/override precedence, conversion versus qualification, card-class evidence and limits |
 | [Launcher](launcher.md) | the web interface and model-switching endpoint: downloads, model folders, model configurations, dashboard, chat, usage, updates, connecting coding tools |
 | [CLI](cli.md) | text, chat-history, image/video input, output streams, sampling, MTP, and common runtime options |
 | [HTTP serving](serving.md) | OpenAI Responses/Chat Completions, Anthropic Messages, state, streaming, token counting, authentication, and tool calls |
@@ -23,7 +23,7 @@ run the CLI or HTTP server.
 | [Weight conversion](weight-conversion.md) | official recipes, custom formats and sources, conversion methods, optional components and artifact output |
 | [Gemma 4 HF BF16 → IQ3 creation](weight-conversion.md#create-the-smaller-iq3-files-from-hf-bf16) | the complete BF16 fine-tune → IQ3 `.ninfer` path: which presets need the own-model Q8_0 and `llama-imatrix` (GPTQ tiers use Hessians instead), required tools and interpreter, exact commands, the hash-verified shared-input manifest (`tools/convert/gemma4_build_inputs.json`, `gemma4_build_inputs verify|fetch`), measured time/VRAM/RAM/disk per step and what 16/24 GB cards cost the imatrix pass; supported (`iq3-xs`, `iq3-xxs`) versus research-only presets |
 | [Gemma 4 higher-quality Q5 builder](weight-conversion.md#native-gptq5-group64-explicit-a16a8-permissions) | one-call own-model GPTQ5 g64; Q5-specific recommended INT8 g64 defaults, BF16/FP8 ring choices, explicit overrides and lower-VRAM ladder |
-| [Gemma 4 four-tier comparison](maintainer/gemma4-benchmarks.md#four-tier-comparison) | best-medium/best-small/IQ3_XS/IQ3_XXS measured sizes, matched quality, thinking-enabled serving and limits |
+| [Gemma 4 benchmark evidence and qualification handoff](maintainer/gemma4-benchmarks.md) | four-tier measured sizes/quality/serving; read-only Dark Craving31B source receipt; narrow-MMA prerequisites, official-Google general comparison,26B and vision gates |
 | [Perplexity](perplexity.md) | fixed-corpus and custom-text causal perplexity, comparison rules, progress, and reports |
 | [Held-out roleplay corpus](roleplay-heldout.md) | rebuild a fresh roleplay-forum evaluation corpus from a pinned public dataset revision (fetch, build, shingle check, published SHA-256) for full-vocabulary KL; the thread-disjoint [calibration text](roleplay-heldout.md#calibration-text) selected from the same files for importance matrices |
 | [CLI examples](../examples/cli/) | committed text, multimodal, thinking, long-decode, and long-context inputs |
@@ -60,6 +60,7 @@ other references own narrower contracts:
 | [Numeric formats](maintainer/tensor-formats.md) | represented values, codes/scales, conversion arithmetic and numerical interpretation |
 | [Storage layouts](maintainer/storage-layouts.md) | packing, plane offsets, padding, encoded sizes and view addressing |
 | [Qwen3.5 model](maintainer/qwen3_5-model.md) | Dense/MoE mathematics, instance config, logical parameters, MTP, Vision and state semantics |
+| [Gemma 4 model and implementation comparison](maintainer/gemma4-model.md) | dense31B attention/RoPE layouts, per-Use weight/compute contracts, KV/rings/key-only precision, MTP/prefix lifecycle; pinned Basalt source comparison, not matched benchmark results |
 | [DFlash and DFlash2](maintainer/dflash.md) | conditioning, masked draft computation, proposal distributions and backend state |
 | [DSpine](maintainer/dspine.md) | the standalone DSpine drafter beside a Qwen3.5-family model: its artifact, causal block, code bridge, refinement and state |
 | [Constrained decoding](maintainer/constrained-decoding.md) | GBNF/JSON/choice/regex, tool policies, masks, speculative transactions and observations |

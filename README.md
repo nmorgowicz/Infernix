@@ -24,6 +24,12 @@ It began as a fork of [NInfer](https://github.com/Neroued/ninfer) by
 The headline results and general agent features below describe the Qwen routes;
 Gemma's scope and profile are listed in its model section.
 
+For Gemma, start with the [capability/profile and general-use guide](docs/gemma4-selection-guide.md)
+and the [native model/numerics reference](docs/maintainer/gemma4-model.md), including a pinned Basalt
+implementation comparison. Gemma 31B text is supported; 26B-A4B is planning-only and retained vision
+tensors do not imply runtime vision. There is no matched Gemma cross-engine benchmark here; the
+Qwen/Inkling results below are not evidence of universal or Gemma-specific superiority.
+
 ## Headline results
 
 One RTX 5090 on PCIe Gen5 x8, 2026-10-30/31. Every engine ran its latest version at the time,
@@ -570,8 +576,8 @@ Serves grouped-Q4 weights (`q4_g32`/`q4_g128`/`q4_g256`, FP16 scales; W4A8 prefi
 Compatible global-FP8 roleplay builder/profile/generated-launcher routes select FP8 sliding rings;
 native Engine/CLI ring default stays BF16. Explicit `--gemma4-sliding-kv bf16` wins; global BF16
 resolves an omitted builder ring to BF16. BF16 QK is compute, not storage. Key-only globals remain
-specific to explicit `memory-16gb` or the explicit key-only flag. MTP uses Google's separate assistant,
-with a host-only prefix cache and up to 131,072 tokens subject to actual free memory. Native Gemma
+specific to explicit `memory-16gb`, opt-in `cm2-24gb`, or the explicit key-only flag. MTP uses Google's separate assistant,
+with a host-only, non-persistent prefix cache and up to 131,072 tokens measured on retained artifacts, subject to actual free memory. Native Gemma
 tokenizer/template, rings and attention are not a Qwen model cast. The head preserves BF16 rounding:
 select `--logits-dtype bf16`; unrounded FP32 head sums are not implemented.
 
@@ -790,7 +796,9 @@ Thinking Machines' looped model, resident in VRAM ([guide](docs/inkling2-mini.md
 
 [Launcher](docs/launcher.md), [CLI](docs/cli.md), [serving](docs/serving.md),
 [Qwen3.8-Flash-Next](docs/qwen3_8-flash-next.md), [Qwen3.5-122B-A10B](docs/qwen3_5-122b.md),
-[Inkling 2 Mini](docs/inkling2-mini.md), [LoRA adapters](docs/lora.md), [ablation sidecars](docs/ablate.md),
+[Inkling 2 Mini](docs/inkling2-mini.md), [Gemma 4 selection/general use](docs/gemma4-selection-guide.md),
+[Gemma architecture and Basalt comparison](docs/maintainer/gemma4-model.md),
+[LoRA adapters](docs/lora.md), [ablation sidecars](docs/ablate.md),
 [performance](docs/performance.md), [quality](docs/quality.md) and the [documentation map](docs/README.md).
 
 ## Support

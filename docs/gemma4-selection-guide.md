@@ -1,6 +1,107 @@
 # Gemma 4 31B: choose a card, build and serving policy
 
-Status: 2026-11-28. This guide covers **31B dense BF16 fine-tunes**, text only, not 26B-A4B. A weight recipe, prefill compute route, KV/ring policy and MTP setting are separate decisions. `best-medium` remains the general medium default; `best-small` remains the recommended smaller Q4. Compatible global-FP8 roleplay builder/profile/generated-launcher routes default to FP8 sliding storage; explicit BF16 storage wins. Bundled quality/balanced/context **recommendations are labels** resolved to preset + profile + flag combinations (`--list-presets`); they are not new CLI profiles.
+Status: 2026-11-30. This guide covers **31B dense BF16 fine-tunes**, text only, not an implemented 26B-A4B route. A conversion recipe, runtime profile and qualification result are separate decisions. `best-medium` remains the existing general medium **conversion** default; this does not establish general-task quality or an optimal serving policy. `best-small` remains the recommended smaller Q4. Compatible global-FP8 roleplay builder/profile/generated-launcher routes default to FP8 sliding storage; explicit BF16 storage wins. Bundled quality/balanced/context recommendations are labels resolved to preset + profile + flags (`--list-presets`), not new CLI profiles. The [native model reference](maintainer/gemma4-model.md) owns architecture, representations, cache/MTP lifecycle and the pinned Basalt implementation comparison; [benchmark evidence](maintainer/gemma4-benchmarks.md) owns results and next qualification gates.
+
+## Capability is per family, not per executable
+
+Source-checked at infernix `da4f752a` (2026-11-30). “Supported” means the native path exists,
+not that every checkpoint, task, precision choice or card is qualified. Optional components must be
+present in the artifact and explicitly enabled. Audio inference is not advertised by these rows;
+server-side PDF/image acquisition is not a separate model modality.
+
+| Family / actual backend | Text and drafting | Runtime media | Limits relevant to a Gemma reader |
+|---|---|---|---|
+| Gemma 4 **31B dense**, `gemma4` | Generation, causal scoring; separate assistant MTP, one lane | **None**: image/video/audio refused | Conversion can retain source vision tensors/config/processor, but `--vision` is refused. No native Gemma NVFP4, host-weight route, runtime LoRA/ablation, lossless route or disk prefix persistence |
+| Gemma 4 **26B-A4B** | **Planning only**, not a loadable MoE model | No runtime route | Needs router, parallel dense+expert GeGLU, geometry/format/load/execution integration; shared Qwen MoE infrastructure is not Gemma support |
+| Qwen3.5 dense (including supported Qwen3.6/3.8 27B instances), `qwen3_5` | Native text; bundled MTP/DFlash/DFlash2, supported DSpine companion | Image/video with compatible vision component and `--vision` | Not every published artifact includes every drafter/tower; family/config checks apply |
+| Qwen3.5 MoE (35B-A3B / 122B-A10B instances), `qwen3_5` | Native text/MTP and compatible bundled drafters | Image/video with matching component | Resident/offloaded expert routes and artifact-specific support differ; 122B guide owns its host/SSD requirements |
+| Qwen3.8-Flash-Next, `qwen4_exp` | Native text; MTP or external DFlash2 | Image/video through shared Qwen frontend, compatible tower and `--vision` | Host/SSD expert tiers, n-gram volume and interleaved M-RoPE constraints; no transfer to dense Gemma |
+| Inkling 2 Mini, `inkling2_loop` | Native text; DSpark or DFlash2 companion | **Images** with tower/`--vision`, optional tower offload; **video refused** | Its looped model, relative-bias attention and expert precision are not Gemma's |
+
+Source: [architecture registry](../src/models/registry.cpp), config loaders
+[Gemma](../src/models/gemma4/config.cpp), [Qwen](../src/models/qwen3_5/config.cpp),
+[Flash-Next](../src/models/qwen4_exp/config.cpp), [Inkling](../src/models/inkling2/config.cpp);
+[shared Flash frontend binding](../src/models/qwen4_exp/program/program.h),
+[Qwen media frontend](../src/models/qwen3_5/frontend/frontend.cpp),
+[Inkling image-only gate](../src/models/inkling2/frontend/frontend.cpp) and
+[Gemma text-only gate](../src/models/gemma4/frontend/frontend.cpp).
+
+## Existing general-use start, not a new qualified default
+
+The converter accepts an instruction checkpoint as well as a roleplay fine-tune.
+The [BF16 build workflow below](#bf16-fine-tune-to-supported-artifact) already supplies the practical
+`best-medium` general conversion start, prerequisite environments, own-model calibration, fresh directories,
+preflight/plan and verification commands. The full [preset table](weight-conversion.md#gemma-4-31b-builder-presets-and-the-self-contained-workflow)
+also includes `best-small`, `q5-g64`, `q4q5-mixed-a`, `q4q5-cm2`, IQ3_XS/XXS, all four research labels,
+and uncalibrated smoke-only `draft`. These are conversion recipes, not task-success certifications.
+Do not build a general recommendation by transplanting diode/C-M2 measurements to a new source.
+
+After converting/verifying, this existing launcher interface gives an **explicit general-task baseline**
+on the artifact you actually built (replace the paths; run from this checkout):
+
+```text
+python -m tools.convert.gemma4_build launcher --artifact "<artifact.ninfer>" --serve "<absolute-serve>" --out "<camp>/serve-general-baseline.cmd" --profile default --context auto --host 127.0.0.1 --port 8001 --alias gemma4-general --gemma4-qk bf16 --gemma4-sliding-kv bf16 --gemma4-q5-prefill a16 --no-mtp
+```
+
+Run that CMD, inspect startup and `http://127.0.0.1:8001/v1/models`, and use the
+[Chat API](serving.md) at `/v1/chat/completions` with `model: gemma4-general` and explicit
+`max_tokens`, `enable_thinking` and sampler/seed for a bounded request. The generated command accepts any
+model name unless `--model-match exact` is chosen. No request was executed for this documentation.
+The builder's default host is otherwise **0.0.0.0**; loopback above is deliberate.
+
+This is a reproducible control, **not a newly promoted profile**: no MTP isolates target behavior;
+generate a separate launcher without `--no-mtp` for the existing d1 route and compare complete answers.
+BF16 QK/ring avoids the measured roleplay-specific FP8 choices but global KV remains scaled FP8.
+`a16` preserves stored Uses: `best-medium` Q4 still permits W4A8; it does not force A16 across the artifact.
+For a native-Q5 A16Only build it preserves Q5 A16. A whole-artifact A16 requirement needs the documented
+lower-level A16Only conversion, not a Q5 flag applied to Q4/GGUF.
+No general instruction/chat, structured/tool, coding/factual or general long-context fidelity campaign
+has qualified these choices. Keep task scores separate from own-reference numerical KL and capacity.
+The [durable qualification handoff](maintainer/gemma4-benchmarks.md#next-experiments-and-general-qualification-handoff)
+specifies the official-Google comparison track and its prerequisites.
+
+## Profiles and override precedence
+
+All six implemented launcher profiles are below. Defaults assume global FP8 KV, BF16 logits,
+concurrency1, host-prefix budget8192 MiB, MTP d1 when the artifact contains an assistant;
+`--no-mtp` disables loading/using it. Ring storage is independent of QK compute.
+
+| Profile | Context / chunk / headroom MiB | Sliding / global storage | Q5 prefill / special behavior |
+|---|---|---|---|
+| `default` |131072 / auto /1024 | Follows global KV / ordinary K+V | `a16` preserves Uses; top-k inherited from artifact; no roleplay budget flags |
+| `memory-16gb` |auto /128 /64 | FP8 / key-only FP8 **required** | `a16`; d1 or MTP off, automatic MTP-off fit fallback; BF16 logits/global FP8 enforced; not a physical16GB or32k guarantee |
+| `q5-quality` |auto /2048 /1024 | **BF16 pinned** / ordinary | INT8-g64; top-k64; no key-only |
+| `q5-long-context` |auto /2048 /1024 | Follows global KV / ordinary | INT8-g64; top-k64; no key-only |
+| `cm2-32gb` |auto /2048 /1024 | **BF16 pinned** / ordinary | INT8-g64, top-k64; thinking8192/output16384 defaults |
+| `cm2-24gb` |auto /512 /64 | Follows global KV / **key-only on** | INT8-g64, top-k64; thinking8192/output16384 defaults; launcher `--no-gemma4-key-only-kv` opts out |
+
+Resolution comes from [ServeProfile / artifact_profile](../tools/convert/gemma4_build_launcher.py)
+and [builder CLI](../tools/convert/gemma4_build_cli.py), not a model-name heuristic:
+
+1. Explicit profile/field settings win; constrained combinations are **refused**, not silently repaired.
+   `memory-16gb` specifically requires key-only/global FP8/BF16 logits and d1 if MTP is on.
+2. With profile omitted: `q5-g64` build selects `q5-quality`; `q4q5-cm2` build selects `cm2-32gb`;
+   mixed-A/B builds keep `default` but use auto context if context is also omitted.
+   Other ordinary builds retain their documented preset contract.
+3. `launcher` on an existing artifact detects native Q5 trunk cells from its directory and selects
+   `q5-quality`; an omitted-profile **mixed Q4/Q5** launcher instead keeps ring storage following global KV.
+   Explicit `--profile q5-quality` pins BF16. Detection never selects C-M2.
+4. Explicit `--context auto` overrides the historical `default`131072. Explicit positive context is never
+   shrunk. Chunk-auto seeks a fitting chunk, not a smaller context. Global BF16 with an omitted
+   following ring resolves BF16; FP8 QK/key-only still require global FP8 and may therefore refuse.
+5. Native Engine/CLI defaults remain BF16 QK/BF16 ring and ordinary K/V, independent of builder FP8 choices.
+   Engine key-only is an enable switch: omission is off, no engine negation flag.
+6. Source tokenizer/generation resources are embedded; conversion uses `gemma4_fixed.jinja` unless a
+   resource override is given. Runtime `--chat-template` overrides the artifact template.
+   Typed request `enable_thinking` wins over template kwargs, then reasoning effort; an absent setting
+   preserves the selected template's behavior. The shipped Gemma template defaults thinking on.
+   Explicit sampler settings override presets; constrained output neutralizes preset penalties but
+   keeps explicit ones. Identical flags across engines do not necessarily define identical sampling.
+7. C-M2's **8192 thinking /16384 total output** remain the personal roleplay defaults, not general defaults.
+   Request `thinking_budget`/`max_tokens` overrides server defaults; answer room and remaining context can
+   lower the effective budget. Output includes reasoning, not16384 answer tokens plus8192 reasoning.
+   The tighter budget is context-internal, not extra allocated KV capacity.
+
 
 ## Decide by usable memory, not the box label
 
@@ -116,3 +217,17 @@ claim follows. [Final paired evidence](https://github.com/nmorgowicz-org/llama-l
 The builder's default pinned English calibration is `eaddario/imatrix-calibration` revision `e87ed55dcba9d9c3a3e41539f3e728e981b1daa4`. `--calibration-text FILE` supplies disjoint training/calibration input, not an evaluation corpus.
 
 [Reproducible roleplay tools and exact commands](roleplay-heldout.md) separately implement `tools.eval.roleplay_calibration` and `tools.eval.roleplay_heldout`, using dataset `lemonilia/roleplaying-forums-raw` revision **`6ba79e71d8266428eee590f634bf77aedead39b9`**. Fetch/build/check, exclusions, shingle checks, hashes, environment versions and paired KL commands are documented there. The dataset card reports CC-BY-4.0; no broader licensing conclusion is made here. Raw forum text stays outside the repository. If reused evaluation windows influence selection they become development evidence, as for the combined F2 study. Builder `--score` uses its own FP8-row reference and is not automatically the own-Q8 instrument used above.
+
+## Qualification boundaries to keep visible
+
+All diode/C-M2/IQ3 numbers above belong to their retained artifacts and instruments, not
+`ReadyArt/Dark-Craving-31B-v3.0`, the26B finetune, or official Google instruction checkpoints.
+C-M2's confirmed short roleplay KL advantage over mixed-A costs roughly6–12% decode against mixed-A
+and15–26% against best-medium in its clean matched run; it is not a universal speed/quality win.
+The32GB generated BF16-ring/ordinary-KV command reached131072; the24GB key-only profile reached65536
+with d1 only in **ballast-emulated** starts through1.9GiB desktop overhead (67136 auto tokens there;
+56320 at2.1GiB). Ordinary FP8 K/V starts were14.5–18k tokens below their plans for an unresolved reason.
+No physical24GB/laptop qualification follows. Beyond65k key-only quality, human-rated prose quality,
+new-checkpoint quality and matched Basalt performance remain unmeasured.
+See [the retained C-M2 capacity/fidelity record](weight-conversion.md#builder-preset-q4q5-cm2-opt-in-not-the-default-and-its-launcher-profiles)
+and [read-only new-source receipt](maintainer/gemma4-benchmarks.md#dark-craving-31b-v30-read-only-source-receipt-2026-11-30).

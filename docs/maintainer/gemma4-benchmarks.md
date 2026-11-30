@@ -1363,3 +1363,176 @@ and paired synthetic reports through `kl_compare`, including mismatch/truncation
 refusals. Perform the pinned native rescoring and adapter comparisons above, retain
 Qwen perplexity regression evidence, and run the ladder and HTTP smoke on the
 approved serialized GPU session. No thresholds may be relaxed to obtain parity.
+
+## Dark Craving 31B v3.0: read-only source receipt (2026-11-30)
+
+This is **source readiness**, not a conversion, load, benchmark or qualification. No model/GPU execution,
+weight rewrite or large-weight hash pass was performed. The inspected local tree was
+`D:/AI/CONVERSION/ReadyArt__Dark-Craving-31B-v3.0`, corresponding by HF download-cache metadata to
+[`ReadyArt/Dark-Craving-31B-v3.0` revision `67b7cc5568b4d6bb10af67405255d543798e5ee4`](https://huggingface.co/ReadyArt/Dark-Craving-31B-v3.0/tree/67b7cc5568b4d6bb10af67405255d543798e5ee4).
+All13 available download metadata files named that revision. Cache metadata is provenance evidence,
+**not proof that all current payload bytes still equal the remote object**.
+
+| Small file read/hashed locally | Bytes | SHA-256 |
+|---|---:|---|
+| `config.json` |4621| `e967dd38bc5cfd38bd09a995a7bf4a754075df2b46aba68f7fbb5a791e6d8dd1` |
+| `model.safetensors.index.json` |120246| `d4aff3b976d69c123a29d1c085d7ba4de1ac3f4ca1726a7f81e1b11462a64ea2` |
+| `tokenizer.json` |32169626| `cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f` |
+| `tokenizer_config.json` |3730| `e1cbf634369a0c33f466d2e7a1db29cfb09163535dad7672a82dcaed48878cc2` |
+| `chat_template.jinja` |18683| `ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4` |
+
+| Shard | Actual file bytes | Header bytes, excluding8-byte prefix | Header tensors | Download metadata expected ETag (not recomputed) |
+|---|---:|---:|---:|---|
+| `model-00001-of-00002.safetensors` |49784788364|136896|1009| `23eceab6aaa2634fcc7c0e79f26ae8d1eb572b55dbfb701480c902d6a107c4e6` |
+| `model-00002-of-00002.safetensors` |12761549884|23584|179| `e684b6e2004c398273742717be8ec8170190e0cd4767fc89adae523318ada59e` |
+
+The index declares1,188 tensors and62,546,177,752 payload bytes (its `total_parameters` field is
+32,682,372,656; that metadata is not an independently recomputed parameter count).
+All1,188 header dtypes are BF16;832 entries are under `model.language_model`,356 are outside it.
+Every indexed name was found in its named shard header, every header name mapped back to that shard,
+and each shard's greatest data end plus header/prefix equalled its observed file size.
+This does not check all offsets for overlap, inspect every value, establish full-file integrity,
+or attest an assistant/artifact/binary. Vision source entries remain present; runtime vision is still refused.
+
+Config: dense/non-MoE,60 blocks (50 sliding/10 global), hidden5376, MLP21504,32 Q heads,
+sliding16 KV heads/D256/window1024, global4 KV heads/D512, K=V, vocabulary262144 tied,
+source maximum262144, GELU-tanh, epsilon1e-6, softcap30, proportional factor0.25/theta1e6
+and sliding theta1e4. The source ceiling is **not a measured resident capacity**.
+All60 layers' Q/K/(sliding V)/O, gate/up/down and Q/K norm header shapes/dtypes were checked against
+that geometry, with no mismatch; global V projections were absent as required. Representative shapes:
+
+| Source tensor | Sliding layer0 | Global layer5 |
+|---|---|---|
+| Q |[8192,5376]|[16384,5376]|
+| K |[4096,5376]|[2048,5376]|
+| V |[4096,5376]|absent (shared source projection)|
+| O |[5376,8192]|[5376,16384]|
+| gate/up; down |[21504,5376]; [5376,21504]|same|
+
+The embedding header is BF16[262144,5376]. Small **text** global `k_norm` payloads were read directly
+(512 BF16 words/layer); each had exactly one distinct finite nonzero value:
+
+| Global layer | min = max = scalar c |
+|---:|---:|
+|5|0.0615234375|
+|11|0.060302734375|
+|17|0.060546875|
+|23|0.064453125|
+|29|0.0625|
+|35|0.0654296875|
+|41|0.06494140625|
+|47|0.0634765625|
+|53|0.06298828125|
+|59|0.06005859375|
+
+Thus this source passes the **scalar-norm prerequisite** for native key-only conversion, not a runtime
+or fidelity test. The converter must still record these values and the loader recheck the actual artifact.
+No matching local assistant snapshot was inspected in this docs task. Tokenizer/template hashes above
+identify the source resources, not the converter's default fixed template or a rendered prompt parity result.
+Historical diode/C-M2 results elsewhere in this document do **not** measure this checkpoint.
+
+## Next experiments and general qualification handoff
+
+The following is the accepted sequence, **not executed work or new serving defaults**. It separates the
+Dark Craving/retained-diode internal track from a reproducible **official Google instruction-model**
+general-use comparison. Keep personal C-M2 thinking8192/output16384 defaults unchanged.
+The [model contract](gemma4-model.md) and [profile/override table](../gemma4-selection-guide.md#profiles-and-override-precedence)
+are the native source baseline; the research [31B review](https://github.com/nmorgowicz-org/llama-local-tooling/blob/0f8d057/docs/plans/20261130-basalt-gemma4-31b-source-review.md)
+and [26B audit](https://github.com/nmorgowicz-org/llama-local-tooling/blob/1f14c21/docs/plans/20261113-porting_gemma4-26b-a4b_to_infernix-addendum.md#8-revision-3-2026-11-30)
+retain detailed receipts, rejected leads and prior proposals.
+
+### 1. Internal31B narrow-MMA, before broad changes
+
+- Freeze the actual current source/build, retained artifact hash, existing C-M2 profile argv, sampler,
+  token IDs, power/clocks, desktop overhead, cold/warm graphs and prefix-reuse policy. A new Dark Craving
+  build needs its own identity/calibration/quality reference; never inherit diode measurements.
+- Start **D256 sliding only** on existing BF16/scaled-FP8 cache readers, widths1/2/4/8,
+  positions31/1023/1535/4095 plus ring wrap. Compare current SIMT with grouped-KV-head MMA.
+  Hold projections, global QK, storage, high-precision PV, persistent rings and sampler fixed.
+  Include tail/empty masks, row-alone versus verify-window outputs and direct versus graph execution.
+- Before running, state the independent FP32/FP64 attention oracle, current-kernel error envelope,
+  latency noise/regression margin and resident-memory limit. Continue only if finite/correct within
+  that envelope, faster at d1 widths1/2 without material tail regression, no unplanned allocation.
+  Consider grouped-head/128-dimension slices, not one CTA geometry as a universal feasibility verdict.
+- Only then add D512 ordinary/key-only variants and a small same-artifact end-to-end A/B:
+  both shipped profiles, short and65k context, three balanced cold starts, complete-request latency,
+  acceptance and matched own-Q8 roleplay development/untouched confirmation. Preserve profile fit,
+  cancellation/partial/EOS/grammar/rejection/ring/prefix semantics; keep adverse results.
+  Failure stops adoption; a kernel microbenchmark alone cannot justify changing the default.
+- Resolve the **assistant position oracle** before changing its convention: tiny independent fixture,
+  known cache/state, one sliding and one global layer, nonzero position/window boundary, query at
+  last-fed p versus anchor p+1, exact HF assistant implementation/config pin and both coordinate layouts.
+  If that reference is unavailable, leave indexing unresolved; do not bundle a position change with MMA.
+
+### 2. Official31B general-use qualification and cross-engine comparison, before26B implementation
+
+The user approved **`google/gemma-4-31B-it` and its matching `google/gemma-4-31B-it-assistant`** as the
+general track, and official26B/assistant below. First inventory existing official local sources/receipts:
+reuse matching files, pin exact HF model/assistant/config/tokenizer/template revisions and hashes,
+then stage **only missing files** in a camp-owned directory, using **C: spillover if needed**.
+Check destination free disk and scratch/output requirements before staging; never overwrite the
+read-only source, change the original Basalt checkout, or turn this docs handoff into a download.
+No official31B weight snapshot/pin was established by the present docs task.
+
+Retain bundled vision source objects, but initially benchmark **both engines with vision OFF**.
+Freeze both source commits, compiler/build/binary identities, target GPU and effective options.
+Same source is **not same quantization**: report each engine's encoded weights, scales, calibration
+dataset/observer, activation precision, vocabulary/embedding layout and rounding, KV/QK/PV, glue,
+drafter recipe, chunk and graph policy. Compare each to a pinned **BF16 reference of that same official
+checkpoint**; an infernix own-Q8 reference can supplement but cannot silently replace that reference.
+If different templates are used, keep a byte/token-identical controlled arm separate from native-template
+behavior. Pin BOS/EOS, render bytes/IDs, preserved reasoning history, constraints and effective sampler.
+Equal temperature/top-p/seed spelling is not distribution identity across these engines.
+
+Use small, frozen, bounded fixtures first, with preregistered error/quality/noninferiority margins:
+
+| Dimension | Minimum general-track evidence; currently a gap, not a passed gate |
+|---|---|
+| Instruction/chat | Multi-turn role/instruction following, ordinary chat, default versus explicit thinking; natural final answers, not only capped thought tokens |
+| Structured/tool, where supported | JSON/schema validity and semantic correctness; required/named/parallel tool policy, results round-trip, constrained fallback and stop behavior |
+| Coding/factual | Small executable-answer or exact/scored factual fixtures; retain all failures; no claim from roleplay KL alone |
+| Budgets/MTP | Explicit shorter and longer output/thinking limits, answer room/context edge, MTP **off/on separately**, accepted/drafted/completed tokens, depth and target-distribution/transaction checks |
+| Numerical quality | Same-source BF16 teacher-forced reference, stated full-row versus capped-probability instrument, fixed token windows; short and one relevant longer context; untouched confirmation after selection |
+| Memory/capacity | Planned versus actual starts/peaks, process-attributed resident/pinned/host/page-table/staging/scratch/graph bytes; desktop overhead and physical versus emulated card clearly separate |
+| Speed | TTFT, prefill, complete-request wall time and reasoning/answer decode separately, cold startup/first-shape cost and warm reuse; balanced repetitions, variability, length/stop exclusions stated |
+| Placement | Resident versus host expert placement recorded explicitly where applicable (26B); dense31B host embedding is not expert or active-KV offload |
+
+Do not pool quality/speed across domains or call a cheap smoke a general qualification.
+Only after this31B general pass can an evidence-backed general profile be proposed; no profile is
+created/promoted by this document. Dark Craving remains the fine-tune/internal track, not replaced by Google.
+
+### 3. Then26B text, including general comparison as part of qualification
+
+Keep the own-finetune target `ReadyArt/Dark-Craving-26B-A4B-v3.0` at
+`01437b663090df07d296547031497dbda4f290d1`; do not reuse the obsolete v0.3-GGUF camp or interfere
+with an in-flight source download. Add **`google/gemma-4-26B-A4B-it` plus its matching assistant**
+as the reproducible general comparison track, inventory/pin/stage missing files as above.
+Prior audit config-only observations were Google26B `4d7ae4984b7db7de8f8457170b3f1a419ee76d52`
+and assistant `6e5aaaf4c42b98394530b8fda2e95cadd65c151c`; these are not downloaded-weight attestations.
+Read each target's five global `k_norm` vectors before promising key-only; vector norms need ordinary
+K/V or a separately implemented value-only route (currently refused). Neither31B norm values nor its
+quality/capacity evidence transfers.
+
+26B geometry:30 blocks (25 sliding/5 global), hidden2816,16 Q heads, sliding8 KV/D256,
+global2 KV/D512, dense MLP2112 **in parallel with128 top8 GeGLU experts of704**.
+Router is RMSNorm(raw post-attention residual)*scale/sqrt(hidden), FP32 softmax over128,
+top8/renormalize then per-expert scale, **no sigmoid shared gate**. Dense/expert branches have separate
+post-norms, then summed post-norm/residual/layer scalar. The4-layer/hidden1024 assistant is plain-head
+(`use_ordered_embeddings: false`), not a missing centroid implementation.
+Implement/wire config, converter/binder/byte checks, router/GeGLU CPU+GPU expert semantics and the native
+Program/prefix/MTP contracts before runtime claims. Reuse the existing tier, retain placement-invariant bits
+and heartbeat/timeout; do not import Basalt's unbounded doorbell spin.
+704-wide experts satisfy64-wide blocks; the128-wide wide route still needs a measured tile/padding decision.
+Calibrate on each finetune's own Hessians/imatrix with expert-coverage reporting; keep router/scales high
+precision and compare tiny block oracles before full-model quality. Count expert homes, pin/page tables,
+two-layer streaming/staging and host floor in admission. Source comparisons do not establish Windows
+host-placement identity, physical16/24GB fit or offload speed.
+Qualify official26B general behavior and the matched Basalt comparison **within this26B phase**,
+MTP off/on and placement separately; do not ship a guessed26B preset from external JSON aggregates.
+
+### 4. Gemma vision last
+
+Only after a real Gemma tower/processor/projector, media frontend, position/mask/cache/plan lifecycle
+and independent numerical/runtime tests are implemented should either Gemma family advertise image input
+or enter a matched image comparison. Retained conversion tensors alone do not close that gate.
+Qwen/Inkling image support is evidence for their own families, not an implicit Gemma implementation.

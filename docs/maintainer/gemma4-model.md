@@ -1,0 +1,226 @@
+# Gemma 4: native model, numerics and implementation comparison
+
+Source review: 2026-11-30, infernix `gemma4` at
+[`da4f752ace3b15ce33f7ed6be8a996cb4711e561`](https://github.com/nmorgowicz/Infernix/tree/da4f752ace3b15ce33f7ed6be8a996cb4711e561).
+This reference owns Gemma mathematics, representation and state contracts, not a second conversion workflow.
+Use the [selection guide](../gemma4-selection-guide.md) for capabilities, profiles and a general-use start,
+[weight conversion](../weight-conversion.md#gemma-4-31b-builder-presets-and-the-self-contained-workflow) for recipes,
+and [benchmark evidence and handoff](gemma4-benchmarks.md) for measured results and next gates.
+Source support is not quality qualification; no matched Gemma Basalt/infernix benchmark exists here.
+
+## Architecture and coordinate layouts
+
+The implemented adapter is **dense 31B text**, generation and causal scoring, one execution lane.
+The [converter](../../tools/convert/gemma4.py) rejects MoE; the
+[config loader](../../src/models/gemma4/config.cpp) rejects runtime vision, host embeddings/streamed weights,
+external draft models, proposal heads, YaRN and the lossless/reference route.
+An artifact retaining a vision component is therefore not a runtime multimodal model.
+
+| 31B axis | Native contract |
+|---|---|
+| Blocks | 60: five sliding then one global, repeated ten times (50/10) |
+| Widths | Hidden 5,376; dense GeGLU MLP 21,504; tied vocabulary 262,144 |
+| Sliding | 32 Q / 16 KV heads, D256, causal window 1,024, full-width RoPE theta 10,000 |
+| Global | 32 Q / 4 KV heads, D512, one source K/V projection (`attention_k_eq_v`); full causal history |
+| Global RoPE | Source theta 1,000,000, proportional factor 0.25: 64 rotated pairs, 128 dimensions |
+| Normalization | Learned headwise Q/K RMSNorm; unweighted V RMSNorm; epsilon 1e-6 |
+| Attention/logits | Attention scale **1**, not 1/sqrt(D); final logit softcap 30 |
+
+The [forward path](../../src/models/gemma4/execution/text_forward.cpp) pre-normalizes the residual,
+projects Q/K/(V), normalizes heads, rotates Q/K at **absolute** positions, writes KV, attends and projects O.
+It post-normalizes attention before adding the residual, applies pre-FFN norm, GeGLU, down projection,
+post-FFN norm and residual, then the layer scalar. Residual/norm outputs and projection interfaces are BF16;
+reductions use FP32. Fused residual/next-layer norm and GeGLU/ready-A8 down preserve these visible boundaries,
+not a promise of one unfused evaluation order. Final norm/head/softcap complete the text path.
+
+`prope_perm` maps source half-split pairs `(j, j+D/2)` to a contiguous Neox rotated prefix.
+For D512/factor0.25 the prefix is source `[0:64] + [256:320]`, followed by unrotated coordinates.
+Q/K projection rows and Q/K norm vectors are permuted; the matching O input-column order matters too.
+In this layout `theta_eff = theta ** factor`, so native partial-Neox frequencies equal source proportional
+frequencies. It is a coordinate transformation, not a context-extension setting.
+The assistant's global queries must use the target's layout.
+
+The generic adapter permutes O columns; encoded GPTQ/GGUF import paths may instead retain source-order
+O columns and declare `global_output_order: source` or a prepared input permutation. Respect the loaded
+metadata and [projection descriptor](../../src/models/gemma4/execution/projection.h), not the filename.
+Neither an unpermuted Basalt matrix nor an arbitrary GGUF block can be reinterpreted as a native permuted one.
+The converter uses BF16-rounded sqrt(hidden) for embedding scaling; weight recipes may share the resident
+tied embedding/head object with a separate embedding multiplier. Do not assume an independently scaled
+embedding and head are byte-identical merely because the HF source is tied.
+
+## Persistent tensors, Uses and compute are separate
+
+The v3 [container](artifact-container.md) stores objects, logical parameter bindings, resources and per-input
+**Uses**. [Numeric formats](tensor-formats.md) define represented values; [layouts](storage-layouts.md)
+define planes, padding and addressing. The [Gemma binder](../../src/models/gemma4/load.cpp), not the global
+format registry, defines which combinations this family actually consumes.
+
+| Gemma stored tensor | Encoding/scales and binding | Compute consequence |
+|---|---|---|
+| BF16 matrix | Direct words; complete logical matrix/row binding | A16 path; BF16 is not IEEE FP16 |
+| Native Q4 g32/g128/g256 | Signed codes [-8,7], binary16 multiplier per K group; `row_split_k128_v1` low-nibble code plane then aligned scale plane, padded K | Uses select A16Only or AllowA8; standard Q4 builders permit wide W4A8. Scale `fp16` does not mean FP16 activations |
+| Native Q5 g64 | Signed [-16,15], binary16 multiplier per64; RowSplit low4 plane, separate high-bit plane, aligned scales | **Trunk projections only**; A16Only/AllowA8 accepted. Head/assistant do not gain Q5 support from this route |
+| Row FP8 | E4M3FN code per weight, **one BF16 multiplier per logical row**, `row_scale_v1` | Vocabulary/head and assistant projections supported; head/assistant Uses must be A16Only; no automatic A8 head |
+| Imported GGUF trunk | Verbatim `ggml_rows_v1` Q2_0/Q4_K/Q5_K/Q6_K/IQ2_S/IQ3_XXS/IQ3_S/IQ4_XS/IQ4_NL blocks, each with its own ggml scale/code contract | AllowA8 permits **narrow as well as wide** approximate arithmetic; A16Only is a distinct route |
+| Norms / layer scalar | BF16 direct norm vectors on device; finite FP32 scalar on host (converted from source if necessary) | No low-bit norm inference from the trunk format |
+| NVFP4 / other shared formats | Registered elsewhere in infernix, **not accepted by this Gemma matrix binder** | No supported Gemma NVFP4 recipe/runtime cutover; shared kernels are not family support |
+
+Q/K/(V) and gate/up native groups bind consecutive whole-row ranges of one parent. Layouts that require a
+complete parent must fill it. GGUF segments can span multiple parents but cannot mix native and ggml
+formats within one fused projection. The tied vocabulary may bind one object for embedding and head;
+sharing is checked from object/range identity, not inferred from matching values.
+
+The [dispatcher](../../src/models/gemma4/execution/projection.cpp) and its workspace query agree:
+
+- Native Q5 at **64+ columns**: explicit INT8-g32/g64 uses stored Q5 codes with groupwise INT8 activations;
+  otherwise AllowA8/`--gemma4-q5-prefill fp8` uses a **transient row-FP8 weight bake** and FP8 activations.
+  Narrow decode/verification remains native Q5 A16. `a16` means preserve stored policy, not override an
+  existing AllowA8 Use. The builder's `q5-g64` artifact is A16Only.
+- A Q5 bake first decodes FP32 `q*d`, takes the row maximum and a BF16 upward-rounded scale, then encodes
+  E4M3FN with ties-to-even/saturation. It is not Q4's scale-order bound or BF16-rounded weight maximum.
+  Full rounding details stay in [the Q5 conversion reference](../weight-conversion.md#native-gptq5-group64-explicit-a16a8-permissions).
+- GGUF at 64+ columns: AllowA8 bakes E4M3 rows plus BF16 row multipliers for FP8 GEMM; A16Only widens to BF16,
+  cuBLAS FP32 sums, then BF16 output. Below64 it uses the corresponding ggml A8 or A16 route.
+- Row-FP8 A16Only uses the cuBLAS widening route from512 columns; smaller calls use native Linear.
+  These are call-local arena workspaces, not persistent duplicate weights or artifact rewrites.
+- `--gemma4-q5-prefill` affects native Q5 **trunk** only, not Q4, GGUF, vocabulary or assistant.
+  `--logits-dtype bf16` retains rounded head logits; an unrounded FP32-head route is not implemented.
+
+Changing a recipe changes stored codes/calibration; changing a Use changes allowed execution;
+changing a runtime override changes the selected route. None proves fidelity of the other two.
+
+## Attention, KV and rings
+
+[Cache layouts](../../src/models/gemma4/program/kv_layout.h) accept **BF16 or scaled FP8 only** for Gemma.
+INT8, BF16p, NVFP4, K8V4, VQ2 and K4V2 support in other families does not apply here.
+A 64-token page bundle stores K then V; each side is BF16 words, or E4M3 codes plus one **FP16 scale per256
+columns** (two scales per D512 head row, one per D256). This runtime codec is not the row-FP8 weight format.
+K is head-normalized and already rotated; V is unweighted normalized, unrotated.
+[QKV preparation](../../src/ops/launcher/gemma4_qkv_prep.cu) rounds norm/rotation to BF16 before FP8 storage.
+
+Three independent choices must be reported: global KV storage, sliding-ring storage, and global QK compute.
+Native defaults are BF16 storage/QK; the builder's compatible FP8 profiles explicitly select different settings.
+FP8 sliding storage still expands to BF16 attention arithmetic. `--gemma4-qk fp8` needs global FP8 KV and
+changes **global prompt QK at64+ query tokens**, not sliding QK, PV storage, or narrow decode.
+
+[Dispatch](../../src/ops/launcher/gemma4_attention.cu) uses tensor cores from64 queries; below64,
+D512 GQA<=8 uses shared-KV-head decode and D256 uses SIMT. Current D512 prompt attention contracts separate
+256-wide QK halves across paired warps, optionally uses FP8 QK, and uses hi+lo BF16 probability terms for PV.
+D256 stages compact FP8 rows/scales and expands them in place to BF16. D512 narrow attention stages each key
+tile once per KV-head CTA for up to8 Q heads with FP32 score/value accumulation and context split-K.
+These are current kernels, not the older spill-heavy FP8-ring or duplicate-QK implementations.
+See [D512 prompt](../../src/ops/launcher/gemma4_attention_mma_d512.cu),
+[D256 prompt](../../src/ops/launcher/gemma4_attention_mma.cu) and
+[D512 decode](../../src/ops/launcher/gemma4_attention_decode_d512.cu).
+
+**Key-only is not value-only.** With `--gemma4-key-only-kv`, global FP8 keeps rotated K codes/scales only;
+readers reconstruct `V = unRoPE(K) / c`, rounded to BF16. Every global loaded BF16 `k_norm` must be one
+finite nonzero constant **equal to converter metadata**; both planning and loaded-weight checks refuse otherwise.
+Quantization/rounding makes this a different arithmetic route, not lossless redundancy removal.
+The `ValueOnly` descriptor is explicitly unimplemented/refused, never an alias of key-only or ordinary K/V.
+Analytic 31B global payloads (excluding tables/scratch/padding): BF16 ordinary81,920 B/token,
+scaled-FP8 ordinary41,280, key-only20,640. At65,536, key-only saves1,290 MiB versus ordinary FP8.
+
+Sliding row p sees `[max(0,p-1023),p]`; absolute positions drive RoPE independently of ring modulo.
+[Program planning](../../src/models/gemma4/program/program.cpp) keeps24 persistent pages =1,536 rows per
+sliding layer at chunks>=1,024 plus **one shared** page-rounded `chunk+1023` staging ring. Wide calls copy
+old-window rows in and the retained tail back on the compute stream; at chunk512 the per-layer1,536 rows
+already suffice, with no shared stage. Keep logical reach, physical capacity and speculative writes distinct.
+`--prefill-chunk auto` tries2048/1024/512/256/128 against the **whole page-rounded requested context** and
+headroom; it does not silently shrink an explicit context. `--max-context auto` fits actual free resident VRAM,
+with minimum9,216; `--allow-shared-memory` is a separate explicit slow/nonresident escape, not a fit result.
+Weights, prepared scales, ring/stage, head/workspace, tables and startup graph/first-launch allowances all count.
+
+## MTP, transactions, graphs and prefix lifecycle
+
+The separate BF16-source Google assistant is query-only: it reads the target's last sliding/global layer via
+validated `kv_source_layers`, has no private target KV, and uses target token embedding plus the last target
+state as its stem. Assistant matrices are A16Only; four layers/hidden1,024 with a plain head are supported;
+`use_ordered_embeddings: true` (centroid head) is refused. The configs reviewed for both31B and26B set it false.
+The assistant's six-token generation recommendation is not a serving requirement: native depth is1..7,
+verify width d+1; the C-M2 profiles ship **d1**. See [draft execution](../../src/models/gemma4/execution/draft_forward.cpp).
+
+A captured round drafts greedily, verifies through the target, computes target head/penalties and accepts
+licensed tokens. At nonzero temperature infernix uses **one-hot proposal rejection**: accept d with p(d),
+on rejection sample the target support excluding d, and draw a bonus row on all-accepted. This preserves
+the target distribution for one-hot proposals; it does not promise the same seeded text as plain decode.
+Row arithmetic/reduction schedules can differ with verify width. Sampling order also matters: penalties
+precede top-k; temperature precedes top-p/min-p support construction. Gemma top-k is capped64.
+Shared wider samplers elsewhere do not expose unlimited Gemma support.
+
+[Program advance/commit](../../src/models/gemma4/program/program.cpp) separates physical-written/fed rows,
+pending licensed outputs and committed history. Verification writes target KV; drafting does not.
+Rejected physical suffixes may remain only while causal masks, frontier and ring reach keep them invisible.
+Only accepted/committed prefixes may be published; failures invalidate state, and cleanup/restore must respect
+in-flight writes. Ring wrap, zero/partial/all accept, EOS inside a window, grammar fallback, cancellation,
+failure after writes and warm-prefix replay are distinct correctness cases.
+
+The [prefix backend](../../src/models/gemma4/program/prefix/prefix_cache.h) writes global blocks through to a
+bounded pinned host slab pool and makes host-born sliding-window/partial-page images. Live global pages are
+identity mapped; there is **no retained device block pool**. Copies use the same compute stream, events retire
+batches; restore precedes forward. Layout identity includes dtype/storage model, scale geometry, sliding dtype,
+QK, layer/head geometry, window/chunk, packing version and page size; mismatched images are refused.
+Host snapshot reuse is not active host-backed attention KV, dense weight offload, or disk persistence:
+`--prefix-cache-file` is refused. Startup eagerly warms/captures configured decode/round/prompt shapes;
+sampler-capacity changes can recapture. Cold startup/capture costs must not be hidden in warmed throughput.
+
+## Pinned comparison with Basalt: implementation, not a race result
+
+Basalt pin **`3535d7777525021d3be464ae3291c482ead95679`**, reviewed2026-11-30, is the sole Basalt source identity
+in this section. The [model page][B-model] and [precision page][B-precision] describe its Google packs, not our
+finetune/artifact. There is **no matched cross-engine Gemma speed, capacity or fidelity result** in this checkout;
+Qwen/Inkling comparisons in the root README do not transfer. Neither implementation is universally superior.
+
+| Mechanism | Basalt at the pin | infernix at the reviewed pin / consequence |
+|---|---|---|
+| RoPE | Source half-split coordinates | Permuted partial-Neox prefix with O-order metadata; packs incompatible |
+| Global one-plane KV | **V only**; FP16 or unit-scale FP8, derive `RoPE(V*k_norm)` including vector norms [B-attn] | **K only**, scaled FP8, derive V; scalar norm gate. Different rounding/error direction |
+| Prompt derived-key cost | Shared full-context FP16 K scratch, rederived through current position each chunk; FP8 V expanded too [B-prompt] | No Basalt-style full-context derived-K scratch; count actual attention workspace |
+| Sliding persistence | W+2048=3072 rows/layer [B-model-code] |1536/layer + one shared stage at our2048 profile,1536 without stage at512; replacing it is not a free saving |
+| Attention | Grouped GQA heads form FP16 MMA rows even at narrow widths; decode Q/K hi+residual score terms, **single FP16 P** for PV [B-mma] | Narrow D256 SIMT is a candidate for grouped MMA; current BF16-visible storage and hi/lo prompt-PV must remain explicit controls |
+| Width invariance | Fixed per-row split/reduction and glue intended to preserve plain/window row identity [B-session] | Not a universal bit-identity guarantee; adopting this property is a separate numerical/performance experiment |
+| Dense weights | Direct-rounded NVFP4 MLP + per-matrix FP8 attention, FP32 matrix scales; prompt one-term W4A4 dense MLP [B-convert] | Own-Hessian native Q4/Q5 trunk; row-FP8 BF16 scales. No byte/quality equivalence; dense and MoE activation paths differ |
+| Vocabulary/glue | BF16 mapped-host embedding, separate row-FP8 head with FP32 scales; FP32 residual/glue | Resident possibly shared FP8 table/head; BF16 visible intermediates. Host embedding alone cannot free the still-required tied head |
+| Speculation | Sample target pick per row, accept while draft matches; within-response confidence/cost `DraftPolicy` [B-policy] | One-hot rejection is already distribution-correct. Adaptivity/seed identity are different properties; d1 remains the control |
+| Graphs/checkpoints | Lazy shape capture; ring checkpoints/parked full cells [B-session] | Eager startup capture and host-only prefix slabs; neither alone proves lower end-to-end latency |
+| Capabilities |31B/26B/12B and real Gemma vision;26B host expert compute |31B text only; MoE/vision are separate implementation gates, not flags to unlock |
+
+Basalt decode's `Qhi*Khi + Qlo*Khi + Qhi*Klo` omits low*low: a high-precision approximation, not exact FP32 QK.
+Its sample-match seed identity depends on width-invariant logits/history/RNG; copying its accept loop alone is insufficient.
+An unresolved assistant position discrepancy also remains: Basalt queries at anchor p with target state/keys ending p-1;
+infernix queries at the last-fed position. Both target-verify. Resolve with a pinned HF assistant oracle before changing
+indexing; it is not evidence of target-output corruption.
+
+External context only: Basalt's model page reports31B explanation/JSON/prose165/263/125 tok/s and16k prefill5,526
+on RTX5090 at400W, FP8 KV, vision on, drafting on, thinking **off**, second run. Its precision suite reports31B
+KLD0.0319 +/-0.0014, top1 96.34%, PPL ratio1.0338,410 conversations/203,794 assistant rows, drafting off,
+max context5,120, seven long conversations skipped; vLLM BF16 generated-chat reference with capped top probabilities
+and a remainder bucket. Those are not our thinking-on own-Q8 full-row roleplay or long-context instrument.
+The committed31B community row uses575W, FP16 KV and a different run. Do not combine them into one configuration.
+Basalt's26B results similarly do not qualify a31B or ReadyArt checkpoint.
+
+PR scope: #867 is the Gemma implementation; #926/#979 are community records (no31B kernel gain);
+#1049 K8V5 is Qwen-only and Gemma rejects it; #947 family/architecture metadata was merged **then reverted**.
+The26B community commit `111b050dac1f1ab2c561b57815cfb6791e0ab31f` is the peeled `v0.6.0` commit;
+`70c4f0f4d1ebcfc07441f86114c0ae57ae88462a` is its annotated tag object, not a competing engine revision.
+
+Basalt is MIT at the root but [third-party notices][B-license] attribute Apache-2.0 Infernix projection/expert
+kernels and llama.cpp/FlashAttention-derived attention. Preserve applicable licenses, attribution and modification
+notices when adapting code; round-tripping our kernels is not independent corroboration. Model/assistant/finetune
+licenses are separate, and this review grants no redistribution rights.
+
+Full research receipts remain in the tooling [31B source review][T-31] and [26B addendum section8][T-26].
+These retain PR metadata, external rows and rejected leads; this native reference is the engine contract.
+
+[B-model]: https://github.com/jesdga95/basalt/blob/3535d7777525021d3be464ae3291c482ead95679/docs/models/gemma4.md
+[B-precision]: https://github.com/jesdga95/basalt/blob/3535d7777525021d3be464ae3291c482ead95679/docs/precision/gemma4.md
+[B-attn]: https://github.com/jesdga95/basalt/blob/3535d7777525021d3be464ae3291c482ead95679/src/models/gemma4/kernels/attn.cu
+[B-prompt]: https://github.com/jesdga95/basalt/blob/3535d7777525021d3be464ae3291c482ead95679/src/models/gemma4/prompt.cpp
+[B-model-code]: https://github.com/jesdga95/basalt/blob/3535d7777525021d3be464ae3291c482ead95679/src/models/gemma4/model.cpp
+[B-mma]: https://github.com/jesdga95/basalt/blob/3535d7777525021d3be464ae3291c482ead95679/src/models/gemma4/kernels/attn_mma.cu
+[B-convert]: https://github.com/jesdga95/basalt/blob/3535d7777525021d3be464ae3291c482ead95679/tools/convert/checkpoint_gemma4.py
+[B-session]: https://github.com/jesdga95/basalt/blob/3535d7777525021d3be464ae3291c482ead95679/src/models/gemma4/session.cpp
+[B-policy]: https://github.com/jesdga95/basalt/blob/3535d7777525021d3be464ae3291c482ead95679/src/spec/draft_policy.cpp
+[B-license]: https://github.com/jesdga95/basalt/blob/3535d7777525021d3be464ae3291c482ead95679/THIRD_PARTY_LICENSES
+[T-31]: https://github.com/nmorgowicz-org/llama-local-tooling/blob/0f8d057/docs/plans/20261130-basalt-gemma4-31b-source-review.md
+[T-26]: https://github.com/nmorgowicz-org/llama-local-tooling/blob/1f14c21/docs/plans/20261113-porting_gemma4-26b-a4b_to_infernix-addendum.md#8-revision-3-2026-11-30

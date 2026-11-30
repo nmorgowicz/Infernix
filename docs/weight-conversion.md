@@ -604,6 +604,12 @@ Q4, Q5 or IQ3 `.ninfer` with the MTP assistant, then writes the receipts, a Wind
 collector/quantizer by an existing llama.cpp build supplied explicitly below. No other orchestration repository
 is needed. Source weights are read-only, outputs are never overwritten, and a failed build resumes with the same command.
 
+The [selection guide](gemma4-selection-guide.md) distinguishes **conversion recipe**, **runtime profile**
+and **task qualification**, with the complete six-profile override table and an existing general-use
+serving control. The [native Gemma reference](maintainer/gemma4-model.md) owns architecture/RoPE,
+tensor-format/layout/Use compatibility, KV/MTP lifecycle and the pinned Basalt source comparison.
+Nothing here promotes a new general serving default or transfers historical diode results to a new checkpoint.
+
 | preset | quantization method | stored text projections |
 |---|---|---|
 | `best-small` (recommended q4) | calibrated GPTQ, group 256 | `q4_g256_fp16` plus permutation-safe g32 global output projections |
@@ -943,9 +949,9 @@ on 24 natural requests per arm (two seed sets, deterministic per seeds): **0.770
 0.7436 — no measured acceptance penalty; on the four stage-C seed prompts the shipped INT8-g64 route reads 0.7565 (identical over all 3
 starts) against 0.783 on the earlier A16 route (n = 1 there; unresolved, operator-declared likely noise). Untouched confirmation measured
 and **confirmed** (new 36-stream draw under the R5 corpus contract, C-M2/mixed-A ratio 0.7850 [0.7598, 0.8109], C-M2/best-medium 0.5849).
-Key-only global KV has no measured short-context quality cost on this recipe (fresh 0.9758 [0.9517, 0.9993], RP-dev unresolved; the
-ring-wrapping long-context effect is unmeasured). One GPTQ pass per width, QK cost on this recipe unmeasured, physical 24 GB cards
-unmeasured. Nothing here is measured on your build.
+Key-only global KV has no measured short-context quality cost on this recipe (fresh 0.9758 [0.9517, 0.9993], RP-dev unresolved);
+the paired65k ring-wrapping result below is now available. Quality beyond65k, QK cost on this recipe, and physical24GB cards
+remain unmeasured. One GPTQ pass per width; nothing here is measured on your build.
 
 **Profiles (opt-in; `launcher --profile cm2-32gb|cm2-24gb`, or `--preset q4q5-cm2` whose omitted profile is `cm2-32gb`).**
 Both require a mixed Q4/Q5 artifact (`launcher` refuses otherwise), use INT8-g64 Q5 prefill (the scored route), FP8 global
@@ -967,9 +973,9 @@ paired 65k roleplay study scored KONLY − ORD **−0.00114 KL [−0.00248, −0
 [−0.00263, −0.00002]), ratio 0.9816, 12/16 windows lower — a resolved small improvement, not a penalty
 (llama-local-tooling `docs/plans/20261130-gemma4-keyonly-longcontext-quality.md`, ledger C14). At 32 GB the BF16 ring
 already measures 131,072, so that profile takes no change measured only through 65k.
-The residue: context beyond 65,536 on 24 GB is unreachable with this profile anyway (key-only at 2.1 GiB resolves 56,320;
-the 131k lever only matters on larger cards), human-rated roleplay is not measured (KL on one artifact and one domain), and
-the 24 GB rows are ballast-emulated, not a physical card. **To disable:** `launcher --profile cm2-24gb ... --no-gemma4-key-only-kv`
+The residue: **quality beyond65,536 remains unmeasured**, even where key-only auto capacity exceeds65k
+(78,016 tokens at1.5GiB overhead;56,320 at2.1GiB). Human-rated roleplay is unmeasured, and the24GB rows are
+ballast-emulated, not physical-card results. **To disable:** `launcher --profile cm2-24gb ... --no-gemma4-key-only-kv`
 drops the flag and restores ordinary global FP8 K/V; an imported command can delete the flag instead. The engine has no
 negation flag — `--gemma4-key-only-kv` is a switch and omission is off — so a launcher generated without it is the revert.
 
@@ -1016,7 +1022,7 @@ emulated starts resolved ≈ 14.5-18k tokens (≈ 0.63-0.78 GiB) fewer than the 
 32 GB (class C): 131,072 is measured with both rings (MTP off), the FP8 ring with MTP d1, and the full `cm2-32gb` command; the plan
 keeps every ring/KV/MTP row at 131,072 through 2.1 GiB (BF16 ring + MTP d1 has the least slack, 549 MiB of plan slack at 2.1 GiB,
 which the emulated-start offset above would consume: context is `auto`, so a heavier desktop resolves less instead of refusing).
-Not measured: physical 24 GB cards, laptops, Linux, multi-start decode/prefill timing.
+Not measured: physical24GB cards, laptops, Linux, or multi-start timing at each emulated card-class fit. The clean matched timing above has its own retained-artifact scope.
 
 ```text
 python -m tools.convert.gemma4_build --preset q4q5-cm2 --model "<BF16-dir>" --assistant "<assistant-dir>" --gptq-python "<gptq-python>" --out-dir "<camp>/q4q5-cm2" --serve "<absolute-infernix-serve-path>" --yes
