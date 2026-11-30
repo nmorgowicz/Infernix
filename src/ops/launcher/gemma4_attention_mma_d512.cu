@@ -623,8 +623,9 @@ cudaStreamAttrValue l2p_window(int l2p, const Tensor& k_pages, float* partial, i
         throw std::runtime_error("gemma4_attention l2p: no L2 access-policy window support");
     }
     cudaStreamAttrValue value{};
-    value.accessPolicyWindow.hitProp  = cudaAccessPropertyNormal;
-    value.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+    auto& window                      = value.accessPolicyWindow;
+    window.hitProp                    = cudaAccessPropertyNormal;
+    window.missProp                   = cudaAccessPropertyNormal;
     if (l2p == 1) {
         int persisting = 0;
         if (cudaDeviceGetAttribute(&persisting, cudaDevAttrMaxPersistingL2CacheSize, device) !=
