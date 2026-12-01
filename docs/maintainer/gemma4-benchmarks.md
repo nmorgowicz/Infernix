@@ -1056,6 +1056,48 @@ camp `convert/iq3xs-20261115/cm2-profile-20261130/` (llama-local-tooling `docs/p
   block [−0.00603, +0.00149]); see the [32 GB ceiling study](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261201-gemma4-longcontext-ceiling.md).
   Nothing promoted; profile defaults unchanged.
 
+## Common-reference fidelity campaign (2026-12-01)
+
+Preregistered controlled/practical full-vocabulary campaign against **our own** unquantized libllama
+BF16 GGUF of the pinned Google source (not Google ground truth), on the Q8 ladder's frozen windows:
+EN47 13,728 positions / 47 windows / 12 clusters; RP-dev 25,491 / 84 / 42; fresh72 22,877 / 72 / 36.
+FP64 KL, target NLL/PPL, PPL ratio and top-1 from full 262,144-vocabulary rows; thread/stream
+cluster bootstrap, 4,000 resamples. Pass A is cache-controlled (infernix BF16 global KV + BF16 ring +
+BF16 QK; Basalt `--kv fp16`); pass B is the shipped cache (infernix FP8 KV/ring/QK; Basalt
+`--kv fp8`). MTP off, no penalties, explicit frozen IDs.
+
+| Instrument | Arm | KL A → B | ΔKL (B−A) [95 %] |
+| --- | --- | --- | --- |
+| EN47 | best-medium | 0.09275 → 0.09431 | +0.00156 [−0.00322, +0.00724] |
+| EN47 | mixed-A | 0.06379 → 0.06616 | +0.00237 [−0.00077, +0.00534] |
+| EN47 | q5-g64 | 0.02863 → 0.03471 | +0.00608 [+0.00356, +0.00853] |
+| EN47 | Basalt pack | 0.05750 → 0.06226 | +0.00476 [+0.00122, +0.00763] |
+| RP-dev | best-medium | 0.05568 → 0.05832 | +0.00264 [+0.00159, +0.00375] |
+| RP-dev | mixed-A | 0.04029 → 0.04266 | +0.00237 [+0.00129, +0.00338] |
+| RP-dev | q5-g64 | 0.01629 → 0.01903 | +0.00273 [+0.00223, +0.00330] |
+| RP-dev | Basalt pack | 0.03615 → 0.04058 | +0.00443 [+0.00372, +0.00514] |
+| fresh72 | best-medium | 0.05601 → 0.05760 | +0.00158 [+0.00033, +0.00273] |
+| fresh72 | mixed-A | 0.03917 → 0.04166 | +0.00249 [+0.00124, +0.00366] |
+| fresh72 | q5-g64 | 0.01655 → 0.01891 | +0.00236 [+0.00187, +0.00284] |
+| fresh72 | Basalt pack | 0.03537 → 0.03928 | +0.00392 [+0.00317, +0.00467] |
+
+Q8-versus-BF16 reference error on the same positions: 0.00251 [0.00193, 0.00311] EN47, 0.00135
+[0.00118, 0.00158] RP-dev, 0.00128 [0.00107, 0.00158] fresh72. It is not subtracted from any
+candidate number.
+
+Limits: KL is combined numerical fidelity to this reference, not human/roleplay quality. Pass A is
+cache-controlled, **not codec-only** — mixed-A/q5-g64 run `int8-g64` Q5 prefill arithmetic in both
+passes, and Basalt's NVFP4/FP8 pack with value-only global KV cannot be matched by stored BF16 KV.
+The Basalt pack is the published `jesdga/Gemma-4-Basalt` `acafc654…` file, documented as built from
+Google's BF16 31B checkpoint; its source revision was not independently proven equal to our pin.
+Reference and infernix arms are batched while Basalt's gate is prefill-then-one-token; the measured
+schedule discrepancy on best-medium/EN47 is KL 0.01807 [0.01487, 0.02162] (A5 vs A0), reported not
+subtracted. The normalization gate was widened `1e-6 → 1e-4` by the validation's own derivation
+before any Basalt metric existed (measured maxima ≤1.08e-6), no row modified. 65k-0/1 is deferred
+(not run): refs would cost ≈25–40 min/shard and the full matrix ≈3.5 GPU-h more. Nothing above 65k;
+no long-context claim. Full preregistration, cache/requested-vs-observed table and receipts:
+`llama-local-tooling` `docs/plans/20261201-common-fidelity-campaign.md`.
+
 ## Route-specific measurements
 
 ### MTP selecting-logit evidence
