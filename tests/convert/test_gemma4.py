@@ -582,7 +582,7 @@ def test_26b_config_is_not_admitted_as_a_dense_model():
         num_hidden_layers=30,
         layer_types=(["sliding_attention"] * 5 + ["full_attention"]) * 5,
     )
-    with pytest.raises(ValueError, match="MoE text is unsupported: router/combine, GeGLU expert banks"):
+    with pytest.raises(ValueError, match="^Gemma 4 MoE text is not in this adapter$"):
         text_config(source)
 
 
@@ -591,7 +591,7 @@ def test_moe_checkpoint_is_refused_before_dense_parameter_mapping(tmp_path):
         source.config["text_config"].update(
             enable_moe_block=True, num_experts=128, top_k_experts=8, moe_intermediate_size=704
         )
-        with pytest.raises(ValueError, match=r"parallel dense\+expert execution are not implemented"):
+        with pytest.raises(ValueError, match="^Gemma 4 MoE text is not in this adapter$"):
             build_model(source)
 
 

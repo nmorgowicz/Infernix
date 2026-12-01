@@ -51,8 +51,8 @@ embedding and head are byte-identical merely because the HF source is tied.
 
 ### 26B-A4B initial CPU boundary (2026-12-01)
 
-26B is **not runnable**. The converter's MoE refusal now names the missing router/combine,
-GeGLU expert banks and parallel dense+expert execution. Do not remove it to admit an artifact before
+26B is **not runnable**. The converter retains its original MoE refusal verbatim; the missing capabilities
+are router/combine, GeGLU expert banks and parallel dense+expert execution. Do not remove the refusal before
 those paths, their binder and their native oracles exist. `TextConfig`, `LayerWeights` and the forward
 composition are still dense; there is no 26B schema, expert recipe, Program or launcher. The existing
 Qwen `moe_route` requires E+1 logits and emits a sigmoid shared gate; it is not Gemma routing.
@@ -61,12 +61,21 @@ Qwen `moe_route` requires E+1 logits and emits a sigmoid shared gate; it is not 
 Small reads of the pinned Google 26B (`4d7ae498…`) **and** Dark Craving 26B v3 (`01437b66…`)
 checkpoint headers and all five global BF16 key-norm payloads found constant, finite, nonzero vectors:
 layers5/11/17/23/29 have values0.062255859375/0.06005859375/0.0634765625/0.0634765625/0.0615234375.
-Each vector has512 elements and one distinct BF16 word. Thus both sources are *algebraically eligible*
-for key-only; this is not loaded-artifact eligibility, a kernel test, a quality result or a default decision.
+Each vector has512 elements and one distinct BF16 word. Both sources are **key-only candidates, unqualified**:
+the scalar-norm prerequisite passes, not the full cross-KV derivation, loaded-artifact or execution contract.
 Keep ordinary FP8 as the initial control; ValueOnly remains refused. The26B assistant header has48 tensors,
 plain embedding/head `[262144,1024]`, pre/post projections `[1024,5632]`/`[2816,1024]`, and no centroid
 tensors. `use_ordered_embeddings:false` governs the head, not the inert2048/32 centroid fields.
 Its per-kind KV sources would be `[28,28,28,29]`; the assistant position oracle remains unresolved.
+
+The conditional real-arithmetic derivation is `u=Wk*x=Wv*x`, `v=u/rms(u)` (same unweighted norm/epsilon),
+`K_p=RoPE_p(c*v)=c*RoPE_p(v)`, hence `v=unRoPE_p(K_p)/c`. This requires the same projection and norm,
+one finite nonzero scalar over the complete head, matching head/coordinate permutation and absolute position.
+It does **not** prove bit equality through separate BF16 casts or FP8 encode/decode; key-only stores K unchanged
+but reconstructs V approximately. Assistant sources0/1/2→target28 are sliding ordinary-K/V; source3→target29
+would have to use that target layer's scalar, permutation, head mapping, cache identity and visible key positions,
+not the assistant layer index or query position for inverse RoPE. Metadata agrees, but no26B Program exists to
+prove this wiring or its rounding boundaries. E3/E4 must establish it; ordinary FP8 remains the control.
 
 The native bank boundary is important: RowSplit Q4/Q5 **matrix formats are not offloaded expert banks**.
 The existing offloaded expert path accepts NVFP4 records or its GGML/block-FP8 banks at registered Qwen
