@@ -139,26 +139,32 @@ validated `kv_source_layers`, has no private target KV, and uses target token em
 state as its stem. Assistant matrices are A16Only; four layers/hidden1,024 with a plain head are supported;
 `use_ordered_embeddings: true` (centroid head) is refused. The configs reviewed for both31B and26B set it false.
 The assistant's six-token generation recommendation is not a serving requirement: native depth is1..7,
-verify width d+1; the C-M2 profiles ship **d1**. A sampled, thinking-on roleplay screen (T 1.0/top-p 0.95/
-top-k 64/min-p 0, seed, 8,192 thinking budget) measured d2 +3.22 % at 131,072 configured capacity
-(117,023-117,042 prompt) and +9.73 % at 65,536 capacity (32,658-32,701 prompt) on C-M2, descriptively
-without a default change. The follow-up d2 qualification (existing MTP tests with d2 arms, `--plan` on all
-six profiles, a 24 GB-emulated start, and sampled 32k cells on mixed-A/q5-g64) measured d2 +11.74 % /
-+9.41 % at 32k and a 526,336 B memory cost, but its correctness suite exited 1 on the **d1 reference arm**
-(the d2 arm passed its greedy/accounting/resume checks), so at that point **d2 was not adopted** and
-`--draft-tokens 1` remained the default; no inferential non-inferiority, quality or
-distribution-correctness claim followed then (tooling ledger C17).
-**2026-12-01 amendment (C18):** the candidate-local near-tie MTP screen re-ran and cleared the d1 gate
-arm, and the 31B ServeProfile launchers now emit **d2 as the default** (engine `e557ba79`, tooling
-`4ba9e72`/C18); the paragraph above stays the historical C17 record.
+with up to d+1 verification rows. **2026-12-01 guidance closeout:** generated 31B ServeProfile
+launchers use d2 since `e557ba7934`; `memory-16gb` and GUI automatic depth remain d1,
+and explicit process-level overrides win. No default changes here. d2 issues at most two
+drafts and a full all-accepted round can commit **three outputs**, not a fixed two.
+C-M2 sampled thinking-on synthetic RP measured d1/d2/d3 medians63.95/66.01/65.95 at
+117,023–117,042 actual prompt /131,072 capacity, and84.40/92.61/91.50 at
+32,658–32,701 /65,536. The +3.22%/+9.73% d2 gains are descriptive, not quality,
+inferential non-inferiority or distribution equivalence. Google greedy/thinking-off prose
+favoring d3 at4,093/32,743 does not transfer to this finetune or RP sampler.
+The original Gate1 failure was on d1; the corrected candidate-local C-M2 BF16 test passed,
+alongside retained memory/tier evidence (C17/C18). It is not the approved FP8 serve,
+and its sampled opening-frequency probe is off/d5, not sampled d2 qualification.
+See [measured regimes and remaining gates](../gemma4-selection-guide.md#draft-depth-guidance-closeout-2026-12-01)
+and [counter definitions/terminal limits](gemma4-benchmarks.md#draft-depth-accounting-closeout-2026-12-01).
 See [draft execution](../../src/models/gemma4/execution/draft_forward.cpp).
 
 A captured round drafts greedily, verifies through the target, computes target head/penalties and accepts
 licensed tokens. At nonzero temperature infernix uses **one-hot proposal rejection**: accept d with p(d),
-on rejection sample the target support excluding d, and draw a bonus row on all-accepted. This preserves
-the target distribution for one-hot proposals; it does not promise the same seeded text as plain decode.
-Row arithmetic/reduction schedules can differ with verify width. Sampling order also matters: penalties
-precede top-k; temperature precedes top-p/min-p support construction. Gemma top-k is capped64.
+on rejection sample the target support excluding d, and draw a bonus row on all-accepted.
+For a fixed selecting target law this one-hot rejection construction preserves that law;
+it does **not** establish the same law as plain decode when row arithmetic/reduction
+schedules change with verify width, nor the same seeded text. No end-to-end d2 distribution
+equivalence is qualified by that algebra. The Google-source general-use battery also retained
+greedy off/d2 text differences; these do not isolate a cause or prove RP quality loss.
+Sampling order also matters: penalties precede top-k; temperature precedes top-p/min-p
+support construction. Gemma top-k is capped64.
 Shared wider samplers elsewhere do not expose unlimited Gemma support.
 
 [Program advance/commit](../../src/models/gemma4/program/program.cpp) separates physical-written/fed rows,
@@ -203,7 +209,7 @@ Neither implementation is universally superior.
 | Width invariance | Fixed per-row split/reduction and glue intended to preserve plain/window row identity [B-session] | Not a universal bit-identity guarantee; adopting this property is a separate numerical/performance experiment |
 | Dense weights | Direct-rounded NVFP4 MLP + per-matrix FP8 attention, FP32 matrix scales; prompt one-term W4A4 dense MLP [B-convert] | Own-Hessian native Q4/Q5 trunk; row-FP8 BF16 scales. No byte/quality equivalence; dense and MoE activation paths differ |
 | Vocabulary/glue | BF16 mapped-host embedding, separate row-FP8 head with FP32 scales; FP32 residual/glue | Resident possibly shared FP8 table/head; BF16 visible intermediates. Host embedding alone cannot free the still-required tied head |
-| Speculation | Sample target pick per row, accept while draft matches; within-response confidence/cost `DraftPolicy` [B-policy] | One-hot rejection is already distribution-correct. Adaptivity/seed identity are different properties; d1 remains the control |
+| Speculation | Sample target pick per row, accept while draft matches; within-response confidence/cost `DraftPolicy` [B-policy] | One-hot rejection preserves a fixed selecting target law; plain/window arithmetic equivalence is unqualified. Adaptivity/seed identity are separate; d1 remains the control |
 | Graphs/checkpoints | Lazy shape capture; ring checkpoints/parked full cells [B-session] | Eager startup capture and host-only prefix slabs; neither alone proves lower end-to-end latency |
 | Capabilities |31B/26B/12B and real Gemma vision;26B host expert compute |31B text only; MoE/vision are separate implementation gates, not flags to unlock |
 

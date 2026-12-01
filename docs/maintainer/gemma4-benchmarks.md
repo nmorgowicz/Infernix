@@ -1277,6 +1277,67 @@ and the sliding D256 attention differs by <= 1 ulp through its token-count-deriv
 (plus same-scale width-dispatched per-row kernels), amplified across sixty BF16 layers. The screen was
 changed accordingly; these older drift magnitudes remain historical observations.
 
+### Draft-depth accounting closeout (2026-12-01)
+
+CPU-only interpretation of retained receipts; no model/build/GPU run or default change.
+Current generated 31B profiles use d2 except `memory-16gb`; GUI automatic depth stays
+d1 and explicit overrides win. Keep historical d1 timing rows labelled d1.
+The [selection guide](../gemma4-selection-guide.md#draft-depth-guidance-closeout-2026-12-01)
+separates official-Google greedy/thinking-off and C-M2 sampled/thinking-on regimes,
+actual prompts from configured capacities, and measured d1/d2/d3 choices.
+
+Source definitions: [Gemma Program](../../src/models/gemma4/program/program.cpp)
+`round_drafts_now`/`round_body`/`decode`/`commit`,
+[runtime commit](../../src/runtime/engine/engine_core.h), and
+[native serialization](../../src/serve/request_log.cpp), also inspected at compiled
+serve revision `79a0e522` (`c06625b5…`), not inferred from campaign checkout HEAD.
+Let D=issued draft positions, R=speculative verification transactions, A=accepted
+draft positions retained by commit, F=one-row fallback steps. Issued width can shrink
+at output/capacity edges; report **D/R**, not configured d as realised depth.
+Acceptance is **A/D**, not A/output. `accepted_per_position` sums to A; offered at i
+is the sum of `rounds_by_draft_length[k−1]` for k≥i. A_i/offered_i is distinct from
+the conditional counter ratio A_i/A_(i−1).
+
+Each k-draft round evaluates k+1 target token-rows (anchor plus drafts) and, when
+not terminally clipped, commits accepted drafts plus a correction/bonus output.
+**d2 can commit three outputs.** For these no-control-injection receipts,
+Q=sum(completion_tokens−1) is committed decode output: first output came from
+prefill, thinking/generated stop tokens count, visible answer text alone does not.
+Counter-derived target rows/output is **E/Q=(D+R+F)/Q**, not `(d+1)/(d·acceptance)`.
+The steady full-width/nonterminal approximation `(d+1)/(1+d·acceptance)` is not
+a substitute for actual counters. E excludes assistant work and is not a profiler
+kernel-row, traffic or latency measurement.
+
+| Retained C-M2 regime | arm | D | R | A | F | Q | E | D/R | A/D | E/Q |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| greedy130,033 /131,072 capacity; three requests | d1 | 885 | 885 | 645 | 3 | 1533 | 1773 | 1.0000 | 0.7288 | 1.1566 |
+| same greedy regime | d2 | 1368 | 684 | 846 | 3 | 1533 | 2055 | 2.0000 | 0.6184 | 1.3405 |
+| same greedy regime | d3 | 1833 | 612 | 921 | 0 | 1533 | 2445 | 2.9951 | 0.5025 | 1.5949 |
+| sampled117,023–117,042 /131,072; nine requests | d1 | 3975 | 3975 | 2702 | 0 | 6675 | 7950 | 1.0000 | 0.6797 | 1.1910 |
+| same sampled regime | d2 | 6068 | 3034 | 3346 | 0 | 6372 | 9102 | 2.0000 | 0.5514 | 1.4284 |
+| same sampled regime | d3 | 8172 | 2724 | 3921 | 0 | 6637 | 10896 | 3.0000 | 0.4798 | 1.6417 |
+
+For sampled natural stops, R+A+F exceeds Q by2/8/8 tokens at117k and8/5/8
+at32k (d1/d2/d3). `commit` counts `min(round_accepted, committed_extent)`:
+EOS inside accepted drafts can end the request without the extra correction/bonus.
+Use the retained completion/generated-token counts, not an invented missing output.
+Per-round committed extents and standalone profiler verified-row counts are **unknown**.
+d2's measured faster decode despite higher E/Q than d1 is descriptive, not explained
+by fewer target rows or proven caused by acceptance. C-M2 greedy d2/d5 also ran in
+a later lease/subset, not simultaneous matched pairs.
+
+The C18 candidate-local gate passed a C-M2 native BF16 KV/QK test build, five
+prompts/128 outputs at4,096 capacity, not the approved FP8-serving executable.
+Its three-opening/300-seed sampled frequency probe compared off/d5, not d2.
+The [fresh Google battery](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261201-google31b-general-use-battery.md#mtp-identity-and-manual-chat-reading)
+retained greedy off/d2 text differences, with thinking off/on. That limits lossless
+or exact-text claims, not a causal quality-loss finding or d2 distribution
+qualification. Same-artifact/build/serving-route distribution/fidelity at the intended
+sampler/context remains unqualified. No artifact transfer, human/population quality
+claim or RP-default veto follows. Exact pooled Google/C-M2 counts and retained limits:
+[greedy closeout](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261201-gemma4-mtp-draft-depth.md#cpu-only-guidance-closeout-2026-12-01)
+and [sampled closeout](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261201-gemma4-draft-depth-roleplay.md#cpu-only-accounting-and-guidance-closeout-2026-12-01).
+
 ### Decode speed, best-medium (q4_g32 GPTQ, MTP d1)
 
 FP8 KV and FP8 QK, 3 timed reps per length after a discarded warmup, one server per run (median
