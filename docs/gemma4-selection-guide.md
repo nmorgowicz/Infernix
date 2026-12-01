@@ -160,6 +160,29 @@ Public end-to-end/second-finetune qualification:
 Historical diode results are not measurements of a new fine-tune.
 
 
+## Measured Google-source ladder (2026-12-01)
+
+The three supported q4/q5 presets were measured on the **Google official** `gemma-4-31B-it` (the diode numbers above
+are a different model and reference and are not ranked against these). Reference: llama.cpp Q8_0 of the same pinned
+BF16 source, 32,635,677,024 B (8.50 bpw), SHA-256 `73fdeff5…`. Five retained corpora (EN47 13,728 positions, RP-dev
+25,491, fresh72 22,877, 65k shards 0+1 16,384); paired thread-cluster bootstrap, 4,000 resamples, seed `2026113005`.
+
+| preset | bytes | bpw | EN47 KL [95 %] | RP-dev KL [95 %] | fresh72 KL [95 %] | 65k(0+1) KL [95 %] |
+| --- | ---: | ---: | --- | --- | --- | --- |
+| `best-medium` | 18,405,488,900 | 4.750 | 0.09247 [0.07702, 0.10609] | 0.05695 [0.05384, 0.06027] | 0.05664 [0.05299, 0.06098] | 0.09396 [0.08679, 0.10121] |
+| `q4q5-mixed-a` | 19,344,787,716 | 4.992 | 0.06452 [0.05351, 0.07479] | 0.04122 [0.03861, 0.04439] | 0.04030 [0.03754, 0.04363] | 0.07883 [0.07298, 0.08467] |
+| `q5-g64` | 21,151,119,620 | 5.458 | 0.03033 [0.02592, 0.03455] | 0.01742 [0.01641, 0.01845] | 0.01698 [0.01543, 0.01912] | 0.03690 [0.03461, 0.03914] |
+
+Every arm shares the instrument's reference cache; KL is ordered `q5-g64 < mixed-A < best-medium` on every corpus and
+every paired interval excludes 0 (0/12, 0/42, 0/36 and 0/16 clusters reverse). Ratios to best-medium: mixed-A 0.6977
+[0.6499, 0.7433] EN47, 0.7239 [0.6982, 0.7537] RP-dev, 0.7116 [0.6914, 0.7327] fresh72, 0.8390 [0.8173, 0.8612]
+65k; q5-g64 0.3280 [0.2966, 0.3602], 0.3059 [0.2913, 0.3222], 0.2998 [0.2842, 0.3172], 0.3928 [0.3709, 0.4168].
+The 65k arm KL additionally has 64-position block intervals (best-medium [0.09008, 0.09828], mixed-A [0.07517,
+0.08307], q5-g64 [0.03559, 0.03835]). **No speed, serving, MTP or capacity row was measured for the new arms**; the
+existing best-medium timing rows are unchanged and not re-timed. Full argv, costs, retained deviations and the absent
+rows: [quality-ladder plan and results](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261130-google31b-quality-ladder.md#results-executed-2026-11-30-2047--2026-12-01-0004-preregistered-at-e004cb34c5).
+The bpw column uses the documented 31.0e9-parameter count, the same convention as the 4.75 figure above.
+
 Historical clean warmed65k MTP-on medians on that 5090: best-medium **3380 PP /95.0 TG**, mixed-A **3234/83.5**, mixed-B **3110/76.1** tok/s. Three cold starts per arm, Latin-square order, allocation warmups excluded,256-token caps, cache fully disabled, FP8 global KV/QK and BF16 ring, chunk2048, pre-staging frozen engine. These are throughput probes, not current-layout speed or completed-answer quality. Ranges are start-level ranges, **not confidence intervals**. Full observations, exact hashes, counters and quality intervals are in the [receipt matrix](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/GEMMA4-DECISION-MATRIX.md).
 
 ## BF16 fine-tune to supported artifact

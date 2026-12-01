@@ -628,6 +628,10 @@ Nothing here promotes a new general serving default or transfers historical diod
 See the [canonical four-tier comparison](maintainer/gemma4-benchmarks.md#four-tier-comparison) for measured
 text-plus-MTP bytes, model/reference-specific KL, matched thinking-enabled serving and limitations. In particular,
 do not compare the plain-model IQ3 KL numbers to a diode-model q4 number or mix FP8-row and Q8_0 references.
+The three supported q4/q5 presets also have a measured same-source ladder on the **Google official** checkpoint
+against its own Q8_0 (bytes 18.41/19.34/21.15 GB at 4.750/4.992/5.458 bpw; EN47 KL 0.0925/0.0645/0.0303, wider
+corpora in the [selection guide](gemma4-selection-guide.md#measured-google-source-ladder-2026-12-01)); those rows do
+not transfer to a fine-tune and are not a default change.
 The two-level 6-bit `q4_g32_s6_fp16` and calibrated round-to-nearest `lite-*` presets are not built here.
 
 GPTQ runs in its own interpreter, pinned by `tools/gptq/requirements.txt`, and never in the converter's: create
