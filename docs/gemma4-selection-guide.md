@@ -111,7 +111,7 @@ Plan over **1.5–2.1 GiB desktop overhead**, usually **1.5–1.7 GiB**, and acc
 |---|---|---|
 | 16 GB, e.g. RTX 5070 Ti / 5080 | Bundled: balanced = `forum-iq3-16gb --assistant-encoding q4-g32` + `memory-16gb`; context = the same preset with `q4-g256`; quality = `forum-iq3-16gb-quality` (MTP off by default). Research-only labels, measured on the diode finetune. Public fallback: `iq3-xxs` plus `memory-16gb`; inspect resolved context, optionally disable MTP | F2 bundles passed explicit 32k+MTP under active ballast (dedicated peaks 13,815.95 / 13,791.95 MiB, g32 / g256); fresh-superiority unresolved, historical <0.85 gates still failed. The public XXS recipe **did not meet 32k with the registered 64 MiB margin**. IQ3_XS and Q4/Q5 do not solve this envelope. Standard RTX 5070 is not a 16 GB example. |
 | 24 GB, including laptop class | `best-small` context-first or `best-medium` balanced, ordinary FP8 global KV/FP8 ring, chunk512 | Current medium plans span 94,400→80,256 MTP tokens across 1.5→2.1 GiB overhead. Mixed-A ordinary FP8-ring plans reach 64k only at 1.5/1.7 GiB (73,728/68,992; below 64k at 1.9/2.1: 64,256 / 59,584), and its BF16 ring reaches it at none of the four overheads (60,736 / 56,000 / 51,264 / 46,528), so mixed-A launchers keep the FP8 ring (measured FP8-ring KL cost on the retained chunk-128 R4 route: +4.2 % to +7.8 %, all resolved; 65k shard0 +2.9 % resolved, shard1 unresolved). Q5 does not reach 64k. Plans are not real starts or laptop qualification; key-only remains a separate explicit trade, except that the opt-in C-M2 `cm2-24gb` profile enables it by default on this class (`--no-gemma4-key-only-kv` opts out). |
-| 32 GB desktop | `best-medium`, ordinary FP8 global KV/FP8 ring, chunk2048, MTP | Current study starts resolved 131,072 for Q4/IQ3/mixed-A with either ring. Q5 ordinary-FP8-ring 131k at overhead through 1.9 GiB is derived sizing (BF16 ring: only about 1.5 GiB or less); real Q5 starts did not reach 131k: FP8 ring 101,632-104,128 (adoption study) and 112,768 (lower-free-budget paired-study start), BF16 ring 98,688 (the `q5-quality` fidelity launcher), 87,616-89,216 (adoption) and 99,200. The `q5-quality` BF16-ring pin therefore costs Q5 capacity on this card. Inspect actual startup instead of promising 131k or adding key-only implicitly. |
+| 32 GB desktop | `best-medium`, ordinary FP8 global KV/FP8 ring, chunk2048, MTP d1 (d2 measured faster at 131k prose; see the draft-depth paragraph) | Current study starts resolved 131,072 for Q4/IQ3/mixed-A with either ring. Q5 ordinary-FP8-ring 131k at overhead through 1.9 GiB is derived sizing (BF16 ring: only about 1.5 GiB or less); real Q5 starts did not reach 131k: FP8 ring 101,632-104,128 (adoption study) and 112,768 (lower-free-budget paired-study start), BF16 ring 98,688 (the `q5-quality` fidelity launcher), 87,616-89,216 (adoption) and 99,200. The `q5-quality` BF16-ring pin therefore costs Q5 capacity on this card. Inspect actual startup instead of promising 131k or adding key-only implicitly. |
 
 Only the **AM4/DDR4/PCIe4 x16 RTX 5090 Windows desktop** was measured. Historical smaller-card starts used active ballast; current card-range rows are plans/derived sizing, not physical smaller-card fits or speed. Neither laptop speed nor Linux is measured. The old fixed usable budgets 22,509 /14,357 /29,473 MiB for 24 /16 /32 GB correspond to 1.9 GiB overhead and are historical anchors, not required current budgets. Actual WDDM availability and other applications govern.
 
@@ -129,6 +129,23 @@ measured at 131,072 (new diode-Q8 reference, 4 packed windows): KONLY − ORD **
 unresolved at N=4; the 65k pair is −0.00114 resolved. Key-only is therefore a real 262,144 capacity lever, but its
 above-65k fidelity is bounded, not proven; fidelity at 163,840/262,144 is unmeasured. Full table, refusal logs and
 limits: [32 GB ceiling study](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261201-gemma4-longcontext-ceiling.md).
+
+**Measured MTP draft-depth curve (2026-12-01; greedy prose, thinking off, three starts per cell).** On the same
+desktop, serve `c06625b5…`, chunk 2048 and no prefix reuse, with MTP off as the control: C-M2 at a 130,033-token
+prompt and the 131,072 window decoded **48.65 / 65.29 / 68.35 / 65.78 / 63.13 / 56.20 tok/s for
+off/d1/d2/d3/d5/d7**; d2 is the resolved 131k winner (+4.69 % over d1, non-overlapping start ranges, every start
+higher), d3 is +0.76 %, d5 −3.31 % and d7 −13.92 %. Google `best-medium` at 4,093/32,743/64,483 prompt tokens:
+d1 115.69/105.07/90.52, d2 135.57/120.22/101.80, d3 **150.12/121.53/101.40**, d5 149.37/113.32/100.77, d7
+139.83/109.88/77.05 tok/s. So d3 is the short-context winner (+29.8 % at 4k, +15.7 % at 32k), d2 is the
+long-context and cross-context winner (65k tie with d3; 131k +4.7 %), and d7 falls below d1 at 65k and 131k;
+acceptance (d1 0.71-0.77, d2 0.61-0.65, d3 0.50-0.54, d5 0.36-0.42, d7 0.27-0.31) does not rank the depths by
+itself because the wider verify costs more target rows per accepted token. TTFT had no depth penalty; peaks were
+23,970-24,442 MiB (Google) and 28,014-28,484 MiB (C-M2 131k), all spill-free with `capacity | 65,536/131,072`.
+The shipped launcher default stays **d1**: the measured win is greedy prose, while the operator default is sampled
+thinking-on roleplay, and earlier g256 roleplay rows found d2 slightly negative above 64k; `--draft-tokens 2` is
+the measured explicit long-context choice and `--draft-tokens 3` the measured ≤32k choice until a roleplay 131k
+check is registered. Full curves, acceptance decay and lease receipts:
+[MTP draft-depth plan](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261201-gemma4-mtp-draft-depth.md).
 
 **Research presets, now reproducible from any BF16 fine-tune** (still research-only labels, measured on the diode
 finetune, never defaults): `forum-iq3-16gb` is the measured F2 recipe — the balanced32k bundle uses
