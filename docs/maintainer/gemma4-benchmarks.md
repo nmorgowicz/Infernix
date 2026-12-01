@@ -1501,6 +1501,17 @@ Do not pool quality/speed across domains or call a cheap smoke a general qualifi
 Only after this31B general pass can an evidence-backed general profile be proposed; no profile is
 created/promoted by this document. Dark Craving remains the fine-tune/internal track, not replaced by Google.
 
+**2026-11-30 status: started, no measurement row obtained.** The tooling prerequisite work is
+preregistered in the tooling repository (`docs/plans/20261130-google31b-general-comparison.md`, with two
+dated amendments): source pins and local full-file SHA-256, the infernix `best-medium` primary versus
+Basalt's own pack, the named precision differences, the fixed battery and the stop rules. Verified: Basalt's
+shipped `bin/` predates the Gemma adapter, while an isolated `3535d777` build succeeds in 237.7 s; the
+infernix `best-medium` artifact of this source exists (18,405,488,900 B, SHA-256
+`c1b9417a33704ee4d9952370e93234e13ab3f7f49030b96604560839627b8e5d`); a 131,072-token start plans to fit
+(26.31 GB planned, 3.82 GB left). Not produced: the Basalt pack (20.67 GB partial at the budget stop) and the
+`fp8_row` near-lossless reference, so **no TTFT, decode, memory or KL row exists and neither engine is
+ranked**. Do not cite this paragraph as a comparison result; the section's gaps above remain gaps.
+
 ### 3. Then26B text, including general comparison as part of qualification
 
 Keep the own-finetune target `ReadyArt/Dark-Craving-26B-A4B-v3.0` at
