@@ -100,7 +100,10 @@ def text_config(source: dict) -> dict:
     if raw.get("hidden_activation") != "gelu_pytorch_tanh":
         raise ValueError("Gemma 4 text MLP must be gelu_pytorch_tanh")
     if raw.get("enable_moe_block"):
-        raise ValueError("Gemma 4 MoE text is not in this adapter")
+        raise ValueError(
+            "Gemma 4 MoE text is unsupported: router/combine, GeGLU expert banks, "
+            "and parallel dense+expert execution are not implemented"
+        )
     layers = raw.get("layer_types")
     count = _positive(raw.get("num_hidden_layers"), "text.num_hidden_layers")
     if (

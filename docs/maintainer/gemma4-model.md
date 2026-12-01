@@ -49,6 +49,42 @@ The converter uses BF16-rounded sqrt(hidden) for embedding scaling; weight recip
 tied embedding/head object with a separate embedding multiplier. Do not assume an independently scaled
 embedding and head are byte-identical merely because the HF source is tied.
 
+### 26B-A4B initial CPU boundary (2026-12-01)
+
+26B is **not runnable**. The converter's MoE refusal now names the missing router/combine,
+GeGLU expert banks and parallel dense+expert execution. Do not remove it to admit an artifact before
+those paths, their binder and their native oracles exist. `TextConfig`, `LayerWeights` and the forward
+composition are still dense; there is no 26B schema, expert recipe, Program or launcher. The existing
+Qwen `moe_route` requires E+1 logits and emits a sigmoid shared gate; it is not Gemma routing.
+`resident_moe_experts` is SwiGLU-only and lacks a host route. A geometry alias alone cannot fix either.
+
+Small reads of the pinned Google 26B (`4d7ae498…`) **and** Dark Craving 26B v3 (`01437b66…`)
+checkpoint headers and all five global BF16 key-norm payloads found constant, finite, nonzero vectors:
+layers5/11/17/23/29 have values0.062255859375/0.06005859375/0.0634765625/0.0634765625/0.0615234375.
+Each vector has512 elements and one distinct BF16 word. Thus both sources are *algebraically eligible*
+for key-only; this is not loaded-artifact eligibility, a kernel test, a quality result or a default decision.
+Keep ordinary FP8 as the initial control; ValueOnly remains refused. The26B assistant header has48 tensors,
+plain embedding/head `[262144,1024]`, pre/post projections `[1024,5632]`/`[2816,1024]`, and no centroid
+tensors. `use_ordered_embeddings:false` governs the head, not the inert2048/32 centroid fields.
+Its per-kind KV sources would be `[28,28,28,29]`; the assistant position oracle remains unresolved.
+
+The native bank boundary is important: RowSplit Q4/Q5 **matrix formats are not offloaded expert banks**.
+The existing offloaded expert path accepts NVFP4 records or its GGML/block-FP8 banks at registered Qwen
+geometries, not arbitrary RowSplit expert tensors. The initial CPU representation fixture chooses to retain
+router projection/input scale and per-expert scale separately (scale in combine), preserving the BF16 source
+objects; it does not add a loader or quantizer. `ExpertGeometry` accepts64-divisible dimensions, and exact
+W4A16 wide limb tiles useK=64, but `A4Planes` still requires128-divisible I. I704 is not a universal supported
+shape, nor does that assert block every exact route. An explicit Q4/Q5 bank/scale/record design and64-wide
+versus padded execution qualification must precede enabling conversion. Keep logicalI704 distinct from
+physicalK padding; do not silently turn experts intoI768.
+
+The tooling [initial-gates receipt][T-26-initial] owns the B0 payload/header hashes, revised E0–E7 status,
+bounded B1 scalar FP64/FP32 folding experiment, subsequent file ownership and Qwen nonregression gates.
+Its synthetic oracle does not execute production CUDA. Converter behavior tests cover fail-closed MoE,
+existing dense mapping, plain assistant wiring and ordered-head refusal; no C++/GPU support is inferred.
+
+[T-26-initial]: https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261113-porting_gemma4-26b-a4b_to_infernix-addendum.md#9-initial-cpu-gates-2026-12-01
+
 ## Persistent tensors, Uses and compute are separate
 
 The v3 [container](artifact-container.md) stores objects, logical parameter bindings, resources and per-input

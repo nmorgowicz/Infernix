@@ -564,3 +564,50 @@ def test_vision_without_text_is_rejected(tmp_path):
     with _checkpoint(tmp_path / "source", vision=True) as source:
         with pytest.raises(ValueError, match="text, mtp, and vision"):
             build_model(source, components=("vision",))
+
+
+def test_26b_config_is_not_admitted_as_a_dense_model():
+    from tools.convert.gemma4 import text_config
+
+    source = _config(hidden=2816, inter=2112, dim=256)
+    source["text_config"].update(
+        enable_moe_block=True,
+        num_experts=128,
+        top_k_experts=8,
+        moe_intermediate_size=704,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        num_global_key_value_heads=2,
+        global_head_dim=512,
+        num_hidden_layers=30,
+        layer_types=(["sliding_attention"] * 5 + ["full_attention"]) * 5,
+    )
+    with pytest.raises(ValueError, match="MoE text is unsupported: router/combine, GeGLU expert banks"):
+        text_config(source)
+
+
+def test_moe_checkpoint_is_refused_before_dense_parameter_mapping(tmp_path):
+    with _checkpoint(tmp_path / "source") as source:
+        source.config["text_config"].update(
+            enable_moe_block=True, num_experts=128, top_k_experts=8, moe_intermediate_size=704
+        )
+        with pytest.raises(ValueError, match=r"parallel dense\+expert execution are not implemented"):
+            build_model(source)
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+def test_assistant_centroid_fields_follow_ordered_embedding_flag(tmp_path, ordered):
+    with _checkpoint(tmp_path / "source") as source, _assistant(tmp_path / "assistant") as assistant:
+        assistant.config.update(
+            num_centroids=2048, centroid_intermediate_top_k=32, use_ordered_embeddings=ordered
+        )
+        if ordered:
+            with pytest.raises(ValueError, match="centroid head is not in this adapter"):
+                build_model(source, components=("text", "mtp"), companions={"mtp": assistant})
+        else:
+            model = build_model(source, components=("text", "mtp"), companions={"mtp": assistant})
+            assert model.components["mtp"]["config"]["kv_source_layers"] == [0, 1]
+            assert torch.equal(
+                _values(model, "mtp/output_head").reshape(-1),
+                assistant.read_flat("model.embed_tokens.weight", 0, 64),
+            )
