@@ -48,7 +48,7 @@ NVIDIA GeForce RTX 5090.
 
 The `gemma4` branch also implements dense Gemma 4 31B text generation and causal scoring
 (`Gemma4ForCausalLM`), with one execution lane, its BF16-source MTP assistant, native/GGUF
-weight routes, BF16/FP8 global KV and QK, opt-in key-only globals/FP8 sliding rings, and
+weight routes, BF16/FP8 global KV and QK, opt-in key-only globals, profile-selected BF16/FP8 sliding rings, and
 Host-only checkpoints. Conversion preserves source vision objects; the text serving route
 does not accept vision/audio inputs. Gemma's supported profiles and conversion presets live
 in [weight conversion](docs/weight-conversion.md). Research presets, including

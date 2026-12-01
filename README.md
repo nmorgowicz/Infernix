@@ -27,17 +27,18 @@ Gemma's scope and profile are listed in its model section.
 For Gemma, start with the [capability/profile and general-use guide](docs/gemma4-selection-guide.md)
 and the [native model/numerics reference](docs/maintainer/gemma4-model.md), including a pinned Basalt
 implementation comparison. Gemma 31B text is supported; 26B-A4B is planning-only and retained vision
-tensors do not imply runtime vision. There is no matched Gemma cross-engine benchmark here; the
-Qwen/Inkling results below are not evidence of universal or Gemma-specific superiority.
+tensors do not imply runtime vision. A [separate directional Gemma comparison](docs/performance/engine-comparison.md#gemma-4-31b-infernix-and-basalt)
+now reports serving, fidelity and capacity; it is not precision-matched. The Qwen/Inkling results
+below are not evidence of universal or Gemma-specific superiority.
 
 ## Headline results
 
-One RTX 5090 on PCIe Gen5 x8, 2026-10-30/31. Every engine ran its latest version at the time,
+For the Qwen headline comparisons only: one RTX 5090 on PCIe Gen5 x8, 2026-10-30/31. Every engine ran its latest version at the time,
 natively on Windows, with its own recommended settings and drafter and the same 84 GiB RAM budget.
 **Context**: one request, ~8K to ~250K tokens. **Replay**: an agentic coding workload, two requests
 at a time. Full tables and methods: [Benchmarks](#benchmarks).
 
-**Speed without precision shortcuts.** Infernix keeps every activation at the precision the
+**Speed without precision shortcuts (the Qwen routes below, not Gemma).** Infernix keeps every activation at the precision the
 checkpoint specifies (16 bits where the others round to 8), runs every routed expert (no expert tail
 skipping) and computes the full output head (no 2-bit screen). Basalt, which computes with fewer
 bits (6-bit dense layers on NVFP4; on IQ3_S 8-bit activations, an 8-bit copy of the hyper-connection
@@ -78,8 +79,8 @@ yet).
 
 ### Activation precision
 
-Infernix computes each model at the activation precision its checkpoint specifies; options change
-it:
+For the Qwen/Inkling routes in this table, Infernix computes at the checkpoint's specified activation
+precision; options change it. Gemma's approved AllowA8 routes are separate:
 
 | Weights | Default | Options |
 |---|---|---|
@@ -140,7 +141,7 @@ for agents. Both options change the output; their quality is not measured yet.
 
 ## At a glance
 
-One RTX 5090 under Windows 11, every engine at its latest release with its own recommended settings and
+For the Qwen rows below: one RTX 5090 under Windows 11, every engine at its latest release with its own recommended settings and
 drafter (2026-11-27/28). The **agentic workload** replays coding-agent sessions two requests at a time; the
 other columns are one request at about 8K to 250K tokens of context (230K on the 27B).
 
@@ -336,13 +337,20 @@ DSpark on short prompts and slower on long contexts and in agentic use
 
 ## Benchmarks
 
-RTX 5090 (32 GB) on **PCIe Gen5 x8**, Core i9-13900K, 96 GB DDR5, Windows 11, 2026-11-27/28 (Inkling 2 Mini
+For the Qwen/Inkling sections below: RTX 5090 (32 GB) on **PCIe Gen5 x8**, Core i9-13900K, 96 GB DDR5, Windows 11, 2026-11-27/28 (Inkling 2 Mini
 2026-11-29/30). Every engine ran
 its latest release natively on Windows with its own recommended settings and drafter and the same 84 GiB RAM
 budget; in the agentic replay each engine also had the same system RAM for itself and its prompt cache. Gen5
 x16 reads Flash-Next's prompts up to twice as fast. TTFT: time to the first token; bold: best in its row. The
 full tables, what each engine computes, Infernix's precision options, drafter comparisons and methods:
 [Engine comparisons](docs/performance/engine-comparison.md).
+
+**Gemma 4 31B (separate machine/methods):** on a Ryzen 7 5800XT/64 GiB, PCIe Gen4 x16 RTX5090,
+32,681-input/512-output cold requests had median wire TG off/spec of **68.32/118.55**
+(best-medium), **61.10/107.14** (mixed-A), **51.75/87.60** (q5-g64), **50.32/81.98**
+(Basalt). Infernix fixed d2 versus Basalt adaptive cap7; different weights, arithmetic, caches,
+host placement and unproved template/source equality make these directional observations, not a
+quality or universal speed ranking. [All four lengths, TTFT, fidelity, capacity and adverse results](docs/performance/engine-comparison.md#gemma-4-31b-infernix-and-basalt).
 
 ### Qwen3.8-Flash-Next NVFP4: Infernix vs Strata and Basalt
 
@@ -610,9 +618,11 @@ The explicit higher-quality `q5-g64` preset builds native GPTQ5 group64 with own
 FP8 vocabulary and the BF16-source assistant in one A16Only artifact. Select prefill compute separately:
 `--gemma4-q5-prefill a16|fp8|int8-g32|int8-g64`. Q5 builds and existing native-Q5 launcher generation
 select `q5-quality` when `--profile` is omitted: **INT8 g64 prefill, BF16 sliding ring pinned regardless of global
-KV (fidelity-first), auto context, chunk2048 and top-k64**. The pin costs capacity: no measured Q5 MTP d1 start on a
-32 GB card reached 131k with either ring, and measured auto starts resolved 98,688 tokens with the BF16 ring against 101,632-104,128
-with the FP8 ring. `q5-long-context` keeps the FP8 ring with global FP8 KV; neither enables key-only KV, and
+KV (fidelity-first), auto context, chunk2048 and top-k64**. The pin costs capacity: historical
+diode/prefix-enabled Q5 MTP d1 starts on a 32 GB card did not reach 131k with either ring; those
+auto starts resolved 98,688 tokens with the BF16 ring against 101,632-104,128 with the FP8 ring.
+The separate Google/prefix-disabled comparison exercised130,481 inputs with131,072 capacity;
+neither configuration guarantees the other's fit. `q5-long-context` keeps the FP8 ring with global FP8 KV; neither enables key-only KV, and
 a launcher for a mixed Q4/Q5 artifact keeps the FP8 ring (mixed-A at class B: 64,256 versus 51,264 tokens).
 Explicit compute/ring/option choices win; explicit `--profile default` and other tiers retain the
 general settings (`a16`, 131k, auto chunk). FP8 QK remains the roleplay/prose default, not a
@@ -668,7 +678,9 @@ Measure a Gemma quantization on unseen roleplay-forum prose with the reproducibl
 
 **Serve it.** Q4/IQ3 (or explicit `--profile default`) generated launchers use the profile below (`0.0.0.0:8001`, alias `131k`, any model name accepted); Q5 uses the defaults above with alias `gemma4-q5`:
 `--max-context 131072 --kv-dtype fp8 --gemma4-qk fp8 --prefill-chunk auto --logits-dtype bf16 --max-concurrency 1
---spec mtp --draft-tokens 1 --device-snapshot-slots 0 --host-context-mib 8192`. Bound beyond loopback with no API key,
+--spec mtp --draft-tokens 2 --device-snapshot-slots 0 --host-context-mib 8192`. Generated 31B profiles use d2;
+`memory-16gb` and GUI automatic depth remain d1, explicit overrides win. This is a descriptive RP/prose
+throughput choice, not plain-decode text/distribution equivalence. Bound beyond loopback with no API key,
 so on Windows the serving executable needs an inbound firewall rule for its path.
 
 **Continuing turns** resume where the new prompt leaves the previous request: on the state the lane still holds,
@@ -699,8 +711,8 @@ infernix.exe model.ninfer --max-context 2048 --prefill-chunk 128 --kv-dtype bf16
 
 The one-shot CLI above disables prefix reuse and is the historical scoring configuration; `INFERNIX_TMP_Q4_EXACT=1`
 selects the exact W4A8 prefill route for scoring only (decode and serving do not need it). MTP drafts with Google's
-assistant when the artifact carries it: `--spec mtp --draft-tokens N` (`1..7`, `auto` = 6; the launcher uses 1); the
-assistant reads the target's KV and keeps none of its own, and constrained rows decode plainly. `--spec auto` decodes
+assistant when the artifact carries it: `--spec mtp --draft-tokens N` (`1..7`, `auto` = 6; generated profiles
+use d2 except `memory-16gb`, while GUI automatic depth stays d1); the assistant reads the target's KV and keeps none of its own, and constrained rows decode plainly. `--spec auto` decodes
 plainly. Native full-vocabulary KL, the HTTP tail, MTP and soak campaigns and the selecting-logit evidence contract are
 in [Gemma4 benchmark tools](docs/maintainer/gemma4-benchmarks.md).
 

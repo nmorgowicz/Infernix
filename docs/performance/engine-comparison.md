@@ -2,19 +2,20 @@
 
 [Performance index](../performance.md) · [Quality](../quality.md) · [README summary](../../README.md#benchmarks)
 
-Infernix against Strata, Basalt, llama.cpp, NInfer and Ignis on the same PC: the full tables, what each engine
-computes, the options that change Infernix's precision, and how the runs were made. The README shows excerpts.
+Qwen and Inkling comparisons against Strata, Basalt, llama.cpp, NInfer and Ignis share the older PC
+and methods below. [Gemma 4 31B](#gemma-4-31b-infernix-and-basalt) is a separate campaign on a different
+64 GiB machine, with its own artifacts, receipts and methods. The README shows excerpts.
 
-## Summary
+## Summary — Qwen and Inkling only
 
-One RTX 5090 on PCIe Gen5 x8, 2026-11-27/28 (Inkling 2 Mini 2026-11-29/30). Every engine ran its latest release, natively on Windows,
+For the Qwen/Inkling sections only: one RTX 5090 on PCIe Gen5 x8, 2026-11-27/28 (Inkling 2 Mini 2026-11-29/30). Every engine ran its latest release, natively on Windows,
 with its own recommended settings and drafter and the same 84 GiB RAM budget; in the agentic replay every
 engine also had the same system RAM for itself and its prompt cache. **Context**: one request, ~8K to
 ~250K tokens. **Replay**: an agentic coding workload, two requests at a time.
 
 **Speed without precision shortcuts.** Infernix keeps every activation at the precision the checkpoint
-specifies for the families measured in this document (16 bits where the others round to 8), runs every routed
-expert and computes every logit of the output head. This is a scope statement about these comparisons, not a
+specifies for the Qwen/Inkling families summarized here (16 bits where the others round to 8), runs every routed
+expert and computes every logit of the output head. This is a scope statement about those comparisons, not a
 global "16-bit everywhere" policy: other families have approved sub-16-bit routes, and Gemma 4's stored
 Q4/GGUF `AllowA8` Uses are one (see [Activation precision](#activation-precision)). On NVIDIA's NVFP4 weights it reaches the first token 1.2-1.5× sooner than Strata and Basalt and
 finishes the agentic workload 22 % sooner than Basalt and 57 % sooner than Strata, though Basalt decodes 16 %
@@ -65,15 +66,15 @@ not yet).
 
 ## Activation precision
 
-Scope: this table describes the families compared here and is not a universal Infernix precision policy.
+Scope: this table describes the Qwen/Inkling routes below, not the separate Gemma campaign or a universal Infernix precision policy.
 "16-bit everywhere" in a row means that listed artifact on that route, not every family; other artifacts
 have approved approximate routes. In particular, Gemma 4's native Q4 (`AllowA8`) and imported-GGUF
 (`AllowA8`) Uses are an approved 8-bit activation route and are not an overridden or accidental precision
 reduction, so the Gemma route is not this document's "16-bit everywhere" claim. Do not transplant the
 Flash-Next/Qwen rows to Gemma.
 
-Infernix computes each model at the activation precision its checkpoint specifies; options change
-it:
+For the Qwen/Inkling routes in this table, Infernix computes at the checkpoint's specified activation
+precision; options change it:
 
 | Weights | Default | Options |
 |---|---|---|
@@ -98,12 +99,14 @@ The options on Dense8 (RTX 5090, one request; 2026-11-27):
 Only the 4-bit route reads prompts on the RTX 5090's FP4 tensor cores, which makes it the fastest
 for agents. Both options change the output; their quality is not measured yet.
 
-## Test system
+## Test system — Qwen and Inkling
 
-RTX 5090 (32 GB) on **PCIe Gen5 x8**, Core i9-13900K, 96 GB DDR5, Windows 11; Gen5 x16 reads
-Flash-Next's prompts up to twice as fast ([measured](#pcie-gen5-x8-against-x16)). TTFT: time to the
-first token; bold: best in its row. Methods and every engine's settings are at the end of each
-section and [below](#how-the-benchmarks-were-run).
+The Qwen/Inkling comparisons use RTX 5090 (32 GB) on **PCIe Gen5 x8**, Core i9-13900K, 96 GB DDR5,
+Windows 11; Gen5 x16 reads Flash-Next's prompts up to twice as fast
+([measured](#pcie-gen5-x8-against-x16)). TTFT: time to the first token; bold: best in its row.
+These hardware, release, RAM-budget, cache and precision statements do not apply to Gemma.
+Methods and every engine's settings are at the end of each section and
+[below](#how-the-benchmarks-were-run).
 
 ## Qwen3.8-Flash-Next NVFP4: Infernix vs Strata and Basalt
 
@@ -570,6 +573,9 @@ changed. Prompts gain the most; decode only 2-7 %.
 NVFP4 Dense8, INT8 KV, `infernix_bench` (means of 3-5 runs, tok/s per request).
 
 ## How the benchmarks were run
+The following method applies to the older Qwen/Inkling sections, with their section-specific exceptions;
+it is not the Gemma protocol.
+
 
 - **Versions**: Infernix [`windows-2026.11.27`](https://github.com/Wallawalla47/Infernix/releases/tag/windows-2026.11.27).
   The context-length sessions and the Flash-Next replays ran its candidate
@@ -609,3 +615,254 @@ NVFP4 Dense8, INT8 KV, `infernix_bench` (means of 3-5 runs, tok/s per request).
   n-gram tables on the same kind of drive (Samsung 990 PRO); no thinking caps; every draft verified; and
   every switchable option that computes below the checkpoint's precision or changes which experts run
   turned off (Ignis excepted: its shipped defaults).
+
+## Gemma 4 31B: Infernix and Basalt
+
+**Separate measurements, not a matched-codec or universal engine ranking.** The official Google
+31B artifacts were measured in the 2026-12-01 serving/fidelity/battery campaigns; the separately
+dated 2026-12-02 extension uses a Q8 reference. This is not the Qwen/Inkling machine, latest-release
+comparison, 84 GiB RAM budget, agentic replay, cache policy or “16-bit everywhere” route above.
+Roleplay/prose is the operator's primary use; the small general-use battery is separate.
+
+### Gemma measured system and provenance
+
+RTX 5090 (32 GB), driver **621.40**, reported **575 W** cap, **PCIe Gen4 x16**;
+Ryzen 7 **5800XT**, 8 cores/16 threads; **2 × 32 GiB RAM**, reported/configured 3600 MHz;
+MSI B550 TOMAHAWK; Windows **10.0.26300 x64**. The retained serving `hardware.json` is the
+hardware receipt. There was no 84 GiB host budget. Basalt intentionally gathers its
+**2,818,572,288-byte BF16 embedding from mapped host RAM**: hybrid host-embedding/device-trunk
+placement is part of this machine's result, not accidental device spill or an all-GPU placement match.
+It also stores an FP8 GPU head; moving the host table is not deleting a duplicate GPU embedding.
+No isolated quality ablation qualifies such a move, and none was made.
+
+Infernix artifacts use `google/gemma-4-31B-it` revision
+`842da3794eaa0b77d5f08bae87a17459d91ff475` and Google's assistant (staged pin `627c5ec1458b`),
+own-model GPTQ Hessians from pinned English calibration (`eaddario/imatrix-calibration@e87ed55d`).
+Basalt is the published `jesdga/Gemma-4-Basalt@aec7c37c4ed2c0066d56d8597aa064f0114c81e6`
+`Gemma-4-31B-it-NVFP4-F8.basalt`; its authors report Google BF16 input, but the pack's exact
+source revision and calibration provenance were **not independently proved**.
+
+| Artifact | Whole-file bytes | SHA-256 |
+| --- | ---: | --- |
+| best-medium (Q4 g32 GPTQ) | 18,405,488,900 | `c1b9417a33704ee4d9952370e93234e13ab3f7f49030b96604560839627b8e5d` |
+| mixed-A (Q4 g32 / Q5 g64 projections) | 19,344,787,716 | `5dec4a79813091b446babd727579b7d27de452f73fe94be6a9af3476e78d2f85` |
+| q5-g64 (GPTQ5) | 21,151,119,620 | `d85f8b2622d1d4a51f736cd4a15ca94a2a920162b5cd63cd7cc3b715ae9edbb3` |
+| Basalt (FP8 attention/NVFP4 MLP) | 26,128,119,876 | `acafc6548e0ce2ca604c5940c961d114fa126100c2a74376312ced42b0040e2c` |
+
+Whole-file storage is not matched codec bpw or traffic: Infernix includes its assistant/resources;
+Basalt additionally includes vision and a separate BF16 embedding/FP8 head. Neither file bytes times
+tok/s nor nominal bytes × 8 / 31 billion measures hardware bandwidth.
+
+Serving Infernix SHA-256
+`c06625b56fa0ba8a676c9a51ed496db96adb58cec7ea939c40f9937a71eefc74` reports compiled source
+`79a0e522`, **not** the campaign checkout HEAD. Basalt SHA-256
+`379296d7237b20d8b07fe13587033349874cbd449786cc3e47087e5c4a84432f` is the isolated
+CUDA 13.5/MSVC 19.44 build of `3535d7777525021d3be464ae3291c482ead95679`, not the older shipped binary.
+No build/runtime/default change was made for this publication.
+
+Commit-pinned extended methods and source tables below require authenticated access to the
+**private tooling repository**. These are not anonymous public reproducibility links.
+The aggregate results, measured system, identities, settings and interpretation limits are
+published in this engine section independently of that access; publication is not independent
+reproducibility of the undistributed inputs/receipts.
+
+- [Serving preregistration, all ranges, block tables, memory and capacity](https://github.com/nmorgowicz-org/llama-local-tooling/blob/90324b040754651536c22f7c87de7b8cbcd0222e/docs/plans/20261130-google31b-general-comparison.md#amendment-7--bounded-fresh-start-serving-comparison-2026-12-01-preregistration).
+- [Common BF16 fidelity: identities, explicit positions, passes A/B and schedule controls](https://github.com/nmorgowicz-org/llama-local-tooling/blob/90324b040754651536c22f7c87de7b8cbcd0222e/docs/plans/20261201-common-fidelity-campaign.md).
+- [Corrected 131k Q8 extension and adverse same-token context contrast](https://github.com/nmorgowicz-org/llama-local-tooling/blob/90324b040754651536c22f7c87de7b8cbcd0222e/docs/plans/20261202-common-fidelity-131k-google-extension.md).
+- [General-use battery, strict failures and template provenance](https://github.com/nmorgowicz-org/llama-local-tooling/blob/90324b040754651536c22f7c87de7b8cbcd0222e/docs/plans/20261201-google31b-general-use-battery.md).
+- [Current d2 guidance and remaining equivalence gate](https://github.com/nmorgowicz-org/llama-local-tooling/blob/90324b040754651536c22f7c87de7b8cbcd0222e/docs/plans/20261201-gemma4-mtp-draft-depth.md#cpu-only-guidance-closeout-2026-12-01).
+
+Raw payloads are retained locally, **not downloadable repository evidence**. Serving camp:
+`D:/AI/CONVERSION/_tools/gemma4/serving-comparison-20261201/`, with `manifest.json`,
+`prompts.json`, `hardware.json`, `counter-boundaries.json`, phase/resume schedules,
+`final-instrument-identities.json`, `campaign-status.json`, `summary.json`, `tables.md`,
+`blocks.md`, `capacity.md`, and `<length>-<bm|ma|q5|bs>-<off|spec>-r<N>/`
+`receipt.json`, `request.json`, `sse.jsonl`, native logs and matching `lease-*.receipt.json`.
+Measurement harness SHA-256:
+`b59d1959460993a4c7e2e9df80f546e02218bb50c80e2e46b975229c1a3f5e0c`.
+Fidelity camp: `C:/AI/CONVERSION/_tools/gemma4/common-fidelity-campaign-20261201/`
+(`analysis.json`, `refs/bf16-<EN47|RP|FR>.nklref`, per-cell rows/receipts/`positions.jsonl`).
+Extension camp: `C:/AI/CONVERSION/_tools/gemma4/common-fidelity-131k-20261202/`
+(`analysis/analysis.json`, `cells/<artifact>-131k/report.json`, `refs/`, `refs65/`, `cells65/`).
+Battery camp: `D:/AI/CONVERSION/_tools/gemma4/general-use-battery-20261201/`
+(`manifest.json`, `summary.json`, per-request JSON/SSE/response/scoring,
+`template-provenance.json`, `derived-reasoning-channels.json`).
+The private linked plans provide further row hashes and commands; these local pointers do not
+imply that raw receipts or model/corpus payloads are publicly distributed.
+
+### Practical serving: cold wire TTFT and output throughput
+
+One lane, greedy, thinking off, natural EOS, **512 actual output tokens** in all 120 requests;
+cache0 throughout, no early EOS/transport errors. First generation of each fresh process, no warmup.
+Actual inputs are **3,981 / 32,681 / 64,981 / 130,481**, not the nominal length labels.
+Reservations are 65,536 for the first three and 131,072 for the last. These are one repeated-prose
+family, not RP conversations or long-context quality tests. Total **136 starts / 1.548 GPU-h**
+includes the 16 higher-context capacity-only starts below.
+
+Infernix: ordinary scaled global FP8 **K+V**, QK FP8 (narrow path remains BF16), chunk2048,
+BF16 logits, 1024 MiB headroom, prefix reuse disabled; best-medium/mixed-A ring FP8,
+q5-g64 ring BF16. Q5 prefill is `a16` / `int8-g64` / `int8-g64` respectively (best-medium has
+no Q5 projections). Stored Q4 uses W4A8 wide/A16 narrow. Basalt: its own `--kv fp8`,
+value-only global cache/derived K, FP8 sliding cache, FP16 attention arithmetic, W8A8/W4A4 prompt
+projections, own narrow decode, prompt-cache0 and reserve1024 MiB. Infernix BF16 residual/logit
+rounding and Basalt FP32 glue/logits differ too. No templates or runtime rendered token IDs were
+proved equal; matching prompt counts and source-body bytes do not prove equality.
+
+**Off and speculation are separate arms:** Infernix fixed **d2** (one-hot proposal rejection)
+versus Basalt **adaptive cap7** (sample-match), not equal issued depth or acceptance denominators.
+Values below are **median[min,max]**, not confidence intervals; the [extended source tables](https://github.com/nmorgowicz-org/llama-local-tooling/blob/90324b040754651536c22f7c87de7b8cbcd0222e/docs/plans/20261130-google31b-general-comparison.md#serving-results--amended32k-block-six-fresh-starts-per-cell)
+(private/authenticated) additionally retain native counters and per-start evidence. Three starts per cell,
+except six at 32,681. Cross-engine rows are **directional practical observations**, not
+precision-, calibration-, template-, cache-, arithmetic- or drafter-matched codec comparisons.
+
+| Actual input | Artifact | Wire TTFT s off | Wire TTFT s d2 / cap7 | Wire TG tok/s off | Wire TG tok/s d2 / cap7 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 3,981 | best-medium | 0.61 [0.60,0.61] | 0.62 [0.60,0.63] | 72.87 [72.75,73.07] | 134.83 [134.45,136.24] |
+| 3,981 | mixed-A | 0.68 [0.67,0.68] | 0.67 [0.67,0.67] | 64.61 [64.57,64.84] | 123.66 [123.43,123.77] |
+| 3,981 | q5-g64 | 0.79 [0.79,0.80] | 0.79 [0.79,0.80] | 54.56 [54.12,54.62] | 96.11 [95.75,96.39] |
+| 3,981 | Basalt | 0.55 [0.53,0.56] | 0.56 [0.54,0.57] | 57.48 [57.26,57.61] | 115.40 [115.34,115.46] |
+| 32,681 | best-medium | 7.05 [7.01,7.08] | 7.07 [6.99,7.25] | 68.32 [68.14,68.36] | 118.55 [117.12,119.04] |
+| 32,681 | mixed-A | 7.55 [7.52,7.59] | 7.54 [7.50,7.56] | 61.10 [58.21,61.18] | 107.14 [106.74,107.27] |
+| 32,681 | q5-g64 | 8.49 [8.45,8.99] | 8.49 [8.47,8.49] | 51.75 [51.61,51.89] | 87.60 [87.17,87.64] |
+| 32,681 | Basalt | 6.82 [6.80,6.84] | 6.82 [6.78,6.84] | 50.32 [50.16,50.39] | 81.98 [79.01,82.35] |
+| 64,981 | best-medium | 18.95 [18.87,18.99] | 19.01 [18.89,19.02] | 63.64 [63.60,63.76] | 104.62 [104.56,104.63] |
+| 64,981 | mixed-A | 19.92 [19.90,19.94] | 19.91 [19.86,19.93] | 57.27 [57.16,57.29] | 90.13 [90.07,90.26] |
+| 64,981 | q5-g64 | 21.77 [21.77,21.80] | 21.78 [21.76,21.81] | 48.79 [48.77,48.82] | 76.16 [76.16,76.16] |
+| 64,981 | Basalt | 20.11 [20.09,20.17] | 20.10 [20.07,20.13] | 43.59 [43.56,43.59] | 64.32 [63.55,64.33] |
+| 130,481 | best-medium | 58.41 [57.55,58.64] | 58.54 [58.17,59.08] | 55.98 [55.35,56.15] | 76.03 [73.75,76.06] |
+| 130,481 | mixed-A | 61.70 [59.92,61.92] | 60.87 [60.07,61.13] | 49.14 [48.97,50.65] | 68.97 [68.04,69.07] |
+| 130,481 | q5-g64 | 63.85 [63.68,64.33] | 63.75 [63.70,65.93] | 43.47 [42.50,43.88] | 61.67 [59.87,61.84] |
+| 130,481 | Basalt | 68.64 [67.22,69.23] | 68.44 [67.03,69.09] | 33.73 [33.65,35.07] | 45.17 [43.59,45.27] |
+
+Wire TTFT is client send → first nonempty content/reasoning delta. Wire TG is
+`(actual output − 1)/(last visible delta − first visible delta)`; SSE buffering and speculative
+multi-token bursts can bias that boundary. **No native PP ratio crosses engines:** Infernix's
+CUDA prefill interval covers uploads/text layers before head/first decode; Basalt `read_prompt`
+ends before the first decode window and times n−1 conditioning positions. Native TG denominators
+also differ (Infernix 511 intervals, Basalt 512/full-window wall time); they remain separate.
+
+At 32k the original mode precedence was imperfect (Basalt spec-first and mixed-A off-first in
+all rounds). Three added reversed-pair starts per cell balance those original pairs, but are a
+**later sequential block**, not randomization or removal of time/thermal confounding:
+
+| 32,681 input | Original wire TG off / spec | Reversal wire TG off / spec |
+| --- | --- | --- |
+| best-medium | 68.33 / 118.28 | 68.32 / 118.67 |
+| mixed-A | 61.09 / 107.04 | 61.12 / 107.22 |
+| q5-g64 | 51.69 / 87.57 | 51.82 / 87.63 |
+| Basalt | 50.27 / 81.81 | 50.38 / 82.14 |
+
+Ranges, TTFT block splits and outliers are retained in the full tables; these are not equivalence
+intervals. Later lengths alternate each artifact's mode precedence. A 131k preflight paused after
+two best-medium observations on transient process/context enumeration; resume retained those two
+and ran only unstarted cells. **The user reports no active overlays or VRAM applications.**
+Process-name snapshots did not prove GPU activity or interference; no slowdown is attributed to
+them. The schedule gap remains a limitation. The historical warmed-cache Basalt 4k TTFT is excluded
+in its older sweep and is not pooled with these independently fresh-prefix observations.
+
+### Memory and bounded capacity, not maxima or quality
+
+At 131,072 reservation, observed whole-device peak MiB off / spec was best-medium
+**26,238–26,247 / 26,713–26,864**, mixed-A **27,141 / 27,607**, q5-g64
+**29,475 / 29,943**, Basalt **28,809 / 29,283**. Host process-tree peak RSS was
+about 2.24–2.29 GiB for Infernix and 3.68 GiB for Basalt (RSS is not unique physical weight
+residency; private bytes are not resident RAM). Full ready/peak/process/WDDM tables are linked above.
+Native placement, WDDM dedicated/shared and free-VRAM observations are residency-consistent:
+**no unplanned spill observed**, not eviction-free proof. Eviction/global system-commit counters
+were not sampled. Ready/request Shared Usage stays108MiB /2764MiB respectively; it cannot be
+subtracted from source bytes to attribute allocations. Samples every 0.565–0.740 s can miss spikes;
+clocks/temperatures vary and reach83.39°C, not matched thermal states or energy measurements.
+
+| Capacity-only requested context | best-medium off / d2 | mixed-A off / d2 | q5-g64 off / d2 | Basalt off / cap7 |
+| ---: | --- | --- | --- | --- |
+| 163,840 | ready / ready | ready / ready | ready / refused | ready / ready |
+| 196,608 | ready / ready | ready / ready | refused / refused | ready / ready |
+
+Exactly **16 starts:13 ready,3 native budget refusals; zero application requests** at these rungs.
+Settings/headroom were unchanged, no force-fit flag. Every artifact/mode exercised only
+**130,481 input +512 output =130,993 positions**, with131,072 capacity. Higher readiness is
+not exercised context, maximum capacity, long-context no-spill qualification or fidelity.
+This prefix-disabled one-lane route does not override prefix-enabled/other-desktop fit results.
+
+Exact Q5 refusal planner bytes (required Engine runtime reservation / available after weights):
+**163,840 d2:9,768,115,968 /9,576,963,072**;
+**196,608 off:11,119,721,472 /10,063,769,088**;
+**196,608 d2:11,120,785,152 /9,576,963,072**. The legacy raw refusal screen missed this
+native wording; nonzero exits/raw fields were kept. Derived classification reads required>available;
+no refusal was retried or hidden.
+
+### Short controlled fidelity is a different experiment
+
+Full-vocabulary **KL(reference‖candidate)**, MTP off, explicit frozen IDs (no chat rendering).
+Reference is **our unquantized BF16 GGUF/libllama**, not Google ground truth:61,413,189,984 B,
+SHA-256 `3dce1b2b111a2c8494a238a212421c56c416144edd13b2822f05eea759cb44b9`.
+Producer SHA-256 `6ac468c5557aa73e5d4ec13bc1601ba345b14570e0b2987024540cd21e9dfaba`,
+llama.cpp source `7f106b545`; scorer SHA-256
+`871e4ca56d0c20a2e02aed69c18801849c91a703f4f0748b7837fc9e92f3917a`.
+Source declares F16 reference KV; runtime observed-cache fields are null, and copied FP8 protocol
+labels are not storage witnesses. Frozen EN47/RP-dev/fresh72 instruments have
+13,728/25,491/22,877 positions,47/84/72 windows and12/42/36 stream/thread clusters.
+Full tables retain 95% cluster-bootstrap intervals (4,000 resamples, seed2026113005).
+
+Pass A requests Infernix BF16 global KV/ring/QK, Basalt `--kv fp16`; pass B requests Infernix
+FP8 global KV/ring/QK, Basalt `--kv fp8`. Q5 prefill remains `int8-g64` on mixed-A/q5.
+**Pass B is not the serving table's q5 BF16-ring arm.** Pass A controls cache requests as far as
+possible; value-only versus K+V, attention, projections and logit arithmetic remain unmatched.
+
+| Artifact | EN47 KL A / B | RP-dev KL A / B | fresh72 KL A / B |
+| --- | --- | --- | --- |
+| best-medium | 0.09275 /0.09431 | 0.05568 /0.05832 | 0.05601 /0.05760 |
+| mixed-A | 0.06379 /0.06616 | 0.04029 /0.04266 | 0.03917 /0.04166 |
+| q5-g64 | 0.02863 /0.03471 | 0.01629 /0.01903 | 0.01655 /0.01891 |
+| Basalt, native incremental schedule | 0.05750 /0.06226 | 0.03615 /0.04058 | 0.03537 /0.03928 |
+
+**There is no clean cross-engine numeric fidelity ranking here.** Basalt's native incremental
+teacher-forcing gate differs from the wide/batched reference and Infernix schedule.
+On best-medium/EN47 alone, switching wide to incremental gives KL(A0‖A5)
+**0.01807 [0.01487,0.02162]**; that is neither a bound nor a correction for Basalt.
+Within Infernix, q5-g64 is closer than mixed-A than best-medium on these instruments;
+this is combined numerical fidelity, not weight-only error or human/RP preference.
+Q8-vs-BF16 KL is0.00251/0.00135/0.00128 on the same short positions and is **never subtracted**.
+Pass B's increased KL is resolved on RP/fresh for every Infernix tier and on EN47 only for Q5;
+Basalt's fp8−fp16 increment is0.00392–0.00476, with all three intervals excluding zero.
+Lower target PPL is not synonymous with closer distributions.
+
+The normalization gate was amended from1e−6 to1e−4 under the pre-existing derivation rule after
+Basalt mass residuals near1.08e−6; no rows were renormalized, filtered or changed. Failed minimum-
+context and normalization attempts remain in receipts. This bounds admitted row mass, not oracle
+correctness. The independent tiny/sliding-boundary controls do not establish a general masking oracle.
+BF16 fidelity at65k/131k is still deferred, not proven impossible on this host.
+
+### 131k Q8 extension and general-use adverse results
+
+The separate extension cost **2.10 GPU-h**:4 packed two-thread windows,4,096 tail positions.
+**KL(Q8‖arm), not BF16**, at131,072 is best-medium **0.11982**, mixed-A **0.09794**,
+q5-g64 **0.04853**. Four dependent windows, exact4/4 sign-test p=0.125: exploratory,
+instrument-local intervals, **not population significance**. The1,024-row retention margin checks
+eviction geometry, not wide attention/masking correctness; there is no per-131k mask oracle.
+These are unrelated forum threads packed together with the chat prefix65k from scored text,
+not coherent RP, retrieval ability or human quality. Basalt fidelity at131k is absent.
+On identical target IDs, the Q8 reference predicts **worse** at131k than65k (+0.10429 nats);
+Q5's ΔKL is+0.00604 (window interval positive), mixed-A+0.01010 and best-medium+0.01552
+have window intervals spanning zero. Extra context is not demonstrated quality improvement.
+
+The separate general-use spot check made **94 real requests /0.234630 GPU-h**,8 starts;
+all80 base answers naturally stopped, no caps/empty base finals/transport errors, but loop health
+was uninstrumented. Frozen mechanical successes conceal **16/16 fenced JSON** (strict JSON0/16),
+**16/16 fenced functions** (function-only0/16), and **all8 thinking-off functions failing adjacency
+and mutating input**. Thinking-on adjacency/nonmutation each pass6/8, jointly5/8.
+Infernix's six native tool calls and follow-ups passed; Basalt's two requests were supported but
+**failed** with tool-boundary markers inside arguments and finish`stop` instead of`tool_calls`;
+no repaired or invented follow-up. Cause was not isolated; this is not broad tool incapability.
+Greedy off/d2 texts differed on chat for all three Infernix tiers and some other tasks; Basalt
+off/cap7 texts matched here, not an equivalence proof. Native runtime token-ID equality remains
+unobserved; CPU reconstruction/count agreement is weaker evidence, with a three-token
+thinking-on template difference. These tiny formatting/coding/tool observations are not a
+general capability ranking and do not override the operator's RP priority.
+
+Generated 31B profiles currently use **d2**, except `memory-16gb` and GUI automatic depth **d1**.
+The separate C-M2 sampled RP screen's d2 median gains (+3.22% at117,023–117,042 inputs,
++9.73% at32,658–32,701) are descriptive under one seed/three scenes and varying lengths/prefix
+paths, not population inference, distribution equivalence or human-quality evidence. Same-artifact,
+same-build, intended-serving-route d2 distribution/fidelity qualification remains open. No new
+CLI, optimization, profile change, GPU run or default promotion follows from this publication.
