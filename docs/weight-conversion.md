@@ -968,6 +968,13 @@ key-only global KV** (`--gemma4-key-only-kv`), the measured 65k lever on that ti
 | `cm2-32gb` (class C) | **BF16, pinned** | off | 2048 | 1,024 MiB | `--max-context auto --kv-capacity auto --vram-headroom-mib 1024 --kv-dtype fp8 --default-max-tokens 16384 --gemma4-sliding-kv bf16 --gemma4-q5-prefill int8-g64 --gemma4-qk fp8 --max-concurrency 1 --prefill-chunk 2048 --logits-dtype bf16 --top-k 64 --default-thinking-budget 8192 --spec mtp --draft-tokens 1 --device-snapshot-slots 0 --host-context-mib 8192` |
 | `cm2-24gb` (class B) | follows global KV (FP8) | **on** (`--gemma4-key-only-kv`) | 512 | 64 MiB | as `cm2-32gb` with `--vram-headroom-mib 64 --gemma4-key-only-kv --gemma4-sliding-kv fp8 --prefill-chunk 512` |
 
+A sampled, thinking-on roleplay screen on C-M2 (T 1.0/top-p 0.95/top-k 64/min-p 0, 8,192 thinking budget,
+12,288 output cap, three adult-roleplay continuations, three fresh starts) measured `--draft-tokens 2`
+**+3.22 %** at 131,072 configured capacity and **+9.73 %** at 65,536, descriptively; every completion was a
+natural stop. The generated profiles keep **`--draft-tokens 1`**: the screen is not inferential
+non-inferiority and sampled text was not byte-identical across prefix-reuse paths, so no default changed
+(tooling ledger C16).
+
 Why `cm2-24gb` takes key-only and `cm2-32gb` does not: key-only stores the global FP8 K plane alone and rebuilds V from K,
 halving the global KV payload — 41,280 → 20,640 B/token over the ten global layers, i.e. **1,290 MiB at 65,536** and
 2,580 MiB at 131,072. At the 24 GB class (ballast-emulated) that is what holds **65,536 with MTP d1 at ≤ 1.9 GiB desktop

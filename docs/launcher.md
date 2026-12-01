@@ -274,7 +274,9 @@ other: each of its Gemma options has a control, an explicit `--gemma4-sliding-kv
 omitted one), and the generated `--device-snapshot-slots 0` is dropped for Gemma as for every Gemma command. The roleplay defaults it
 emits (`--default-thinking-budget 8192`, `--default-max-tokens 16384`) import into the form's **Default thinking budget** and
 **Default output limit** controls, where they stay editable. The launcher has no
-profile concept of its own.
+profile concept of its own. A sampled, thinking-on roleplay screen measured `--draft-tokens 2` +3.22 % at
+131,072 configured capacity and +9.73 % at 65,536 on C-M2 (descriptive; no default change), so **Draft tokens**
+remains an editable per-request/launch choice (tooling ledger C16).
 
 **Will it fit?** asks the installed `infernix-serve` to size the configuration without loading it
 (`infernix-serve --plan`): the VRAM it would take (weights, DFlash2's draft screen, the adapters (a LoRA adapter's

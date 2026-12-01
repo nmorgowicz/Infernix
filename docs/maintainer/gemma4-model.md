@@ -138,7 +138,11 @@ validated `kv_source_layers`, has no private target KV, and uses target token em
 state as its stem. Assistant matrices are A16Only; four layers/hidden1,024 with a plain head are supported;
 `use_ordered_embeddings: true` (centroid head) is refused. The configs reviewed for both31B and26B set it false.
 The assistant's six-token generation recommendation is not a serving requirement: native depth is1..7,
-verify width d+1; the C-M2 profiles ship **d1**. See [draft execution](../../src/models/gemma4/execution/draft_forward.cpp).
+verify width d+1; the C-M2 profiles ship **d1**. A sampled, thinking-on roleplay screen (T 1.0/top-p 0.95/
+top-k 64/min-p 0, seed, 8,192 thinking budget) measured d2 +3.22 % at 131,072 configured capacity
+(117,023-117,042 prompt) and +9.73 % at 65,536 capacity (32,658-32,701 prompt) on C-M2, descriptively and
+without a default change; no inferential non-inferiority or MTP distribution-correctness claim follows.
+See [draft execution](../../src/models/gemma4/execution/draft_forward.cpp).
 
 A captured round drafts greedily, verifies through the target, computes target head/penalties and accepts
 licensed tokens. At nonzero temperature infernix uses **one-hot proposal rejection**: accept d with p(d),
