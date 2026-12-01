@@ -130,8 +130,8 @@ changed. Full result: tooling ledger C16.
 29,965 MiB free of 32,607), C-M2 `36fb362f…`, serve `c06625b5…`, chunk 2048, 1,024 MiB headroom, FP8 QK: **ordinary
 scaled-FP8 global K+V starts at 131,072 with the BF16 ring (MTP off or d1) or FP8 ring + d1, at 163,840 only with the
 FP8 ring and MTP off, and refuses 196,608**; the 163,840 start exercised 155,294 tokens. **Key-only global FP8 K starts
-at the model maximum 262,144 in every BF16/FP8 ring × MTP off/d1 combination** (BF16 ring + d1 ready at 29,508 MiB;
-exercised 253,604 of 262,144). Every refusal is `Gemma4 KV capacity cannot hold --max-context`. The lighter Google
+at the model maximum 262,144 in every BF16/FP8 ring × MTP off/d1 combination** (a discrete tested rung, not a universal
+maximum for other desktops/headroom; BF16 ring + d1 ready at 29,508 MiB; exercised 253,604 of 262,144). Every refusal is `Gemma4 KV capacity cannot hold --max-context`. The lighter Google
 `best-medium` reaches **196,608 with the FP8 ring and MTP off** (163,840 with d1; exercised 188,054) and refuses
 229,376. **The 131,072 setting is a conservative serving choice, not the model limit.** Key-only fidelity above 65k was
 measured at 131,072 (new diode-Q8 reference, 4 packed windows): KONLY − ORD **−0.00199 KL [−0.00801, +0.00206]**,
@@ -142,7 +142,7 @@ limits: [32 GB ceiling study](https://github.com/nmorgowicz-org/llama-local-tool
 **Measured MTP draft-depth curve (2026-12-01; greedy prose, thinking off, three starts per cell).** On the same
 desktop, serve `c06625b5…`, chunk 2048 and no prefix reuse, with MTP off as the control: C-M2 at a 130,033-token
 prompt and the 131,072 window decoded **48.65 / 65.29 / 68.35 / 65.78 / 63.13 / 56.20 tok/s for
-off/d1/d2/d3/d5/d7**; d2 is the resolved 131k winner (+4.69 % over d1, non-overlapping start ranges, every start
+off/d1/d2/d3/d5/d7**; under the plan's descriptive three-start rule d2 is the 131k winner (+4.69 % over d1, non-overlapping start ranges, every start
 higher), d3 is +0.76 %, d5 −3.31 % and d7 −13.92 %. Google `best-medium` at 4,093/32,743/64,483 prompt tokens:
 d1 115.69/105.07/90.52, d2 135.57/120.22/101.80, d3 **150.12/121.53/101.40**, d5 149.37/113.32/100.77, d7
 139.83/109.88/77.05 tok/s. So d3 is the short-context winner (+29.8 % at 4k, +15.7 % at 32k), d2 is the
@@ -231,6 +231,13 @@ The 65k arm KL additionally has 64-position block intervals (best-medium [0.0900
 existing best-medium timing rows are unchanged and not re-timed. Full argv, costs, retained deviations and the absent
 rows: [quality-ladder plan and results](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261130-google31b-quality-ladder.md#results-executed-2026-11-30-2047--2026-12-01-0004-preregistered-at-e004cb34c5).
 The bpw column uses the documented 31.0e9-parameter count, the same convention as the 4.75 figure above.
+**Scope (2026-12-01 amendment):** these KL values are **combined numerical fidelity to this particular
+Q8_0/libllama reference**, not BF16 weight-only error or human quality. Q8_0 is quantized, and the reference
+writer copies stub KV/QK labels while audited current llama source defaults K/V to F16, so the reference's actual
+linked cache/arithmetic is not proven; do not relabel it as FP8 or BF16 as fact. The bpw values are **nominal
+whole-file ratios** against `31.0e9`, not matched codec bpw: source headers count 30,697,345,340 text / 575,743,536
+vision / 469,518,596 assistant unique parameters, and `.ninfer` includes assistant/resources with different
+embedding/head storage from GGUF. The bpw ordering is a storage ratio, not a fidelity proof.
 
 Historical clean warmed65k MTP-on medians on that 5090: best-medium **3380 PP /95.0 TG**, mixed-A **3234/83.5**, mixed-B **3110/76.1** tok/s. Three cold starts per arm, Latin-square order, allocation warmups excluded,256-token caps, cache fully disabled, FP8 global KV/QK and BF16 ring, chunk2048, pre-staging frozen engine. These are throughput probes, not current-layout speed or completed-answer quality. Ranges are start-level ranges, **not confidence intervals**. Full observations, exact hashes, counters and quality intervals are in the [receipt matrix](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/GEMMA4-DECISION-MATRIX.md).
 
@@ -299,7 +306,8 @@ and15–26% against best-medium in its clean matched run; it is not a universal 
 The32GB generated BF16-ring/ordinary-KV command reached131072; the24GB key-only profile reached65536
 with d1 only in **ballast-emulated** starts through1.9GiB desktop overhead (67136 auto tokens there;
 56320 at2.1GiB). Ordinary FP8 K/V starts were14.5–18k tokens below their plans for an unresolved reason.
-No physical24GB/laptop qualification follows. Beyond65k key-only quality, human-rated prose quality,
-new-checkpoint quality and matched Basalt performance remain unmeasured.
+No physical24GB/laptop qualification follows. Key-only fidelity is measured at 65k (resolved slight improvement) and at
+131,072 (4 packed windows, unresolved; bounded below +0.00149 block), but not above 131,072; human-rated prose quality,
+new-checkpoint quality and matched precision-controlled Basalt performance remain unmeasured.
 See [the retained C-M2 capacity/fidelity record](weight-conversion.md#builder-preset-q4q5-cm2-opt-in-not-the-default-and-its-launcher-profiles)
 and [read-only new-source receipt](maintainer/gemma4-benchmarks.md#dark-craving-31b-v30-read-only-source-receipt-2026-11-30).

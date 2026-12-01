@@ -1051,7 +1051,10 @@ camp `convert/iq3xs-20261115/cm2-profile-20261130/` (llama-local-tooling `docs/p
   *Key-only global KV on C-M2* (RP-dev + fresh, flags identical to the retained BF16-ring cells plus `--gemma4-key-only-kv`, paired vs
   those cells, 4,000 resamples, seed 20261129): RP-dev 0.03017 vs 0.03039 — ratio 0.9927 [0.9667, 1.0178], unresolved; fresh 0.03148 vs
   0.03226 — ratio 0.9758 [0.9517, 0.9993]. No measured short-context quality cost for the 24 GB 65k lever; short cells cannot wrap the
-  sliding ring, so the long-context key-only effect on this recipe stays unmeasured. Nothing promoted; profile defaults unchanged.
+  sliding ring. The long-context effect is measured separately: 65k roleplay (16 windows) is a resolved slight improvement
+  (−0.00114 KL, ledger C14), and 131,072 (4 packed windows) is unresolved at −0.00199 (window [−0.00801, +0.00206],
+  block [−0.00603, +0.00149]); see the [32 GB ceiling study](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261201-gemma4-longcontext-ceiling.md).
+  Nothing promoted; profile defaults unchanged.
 
 ## Route-specific measurements
 
@@ -1443,6 +1446,13 @@ retain detailed receipts, rejected leads and prior proposals.
 
 ### 1. Internal31B narrow-MMA, before broad changes
 
+**2026-11-30 status: executed as a bounded negative, no prototype adopted.** The A1 forced 64-row prompt tile at
+widths 1-16 was slower than the shipped SIMT path, no A2 (width-2 native ring-read tile) exists, and the reported
+88 %/607 GB/s are requested-byte rates, not measured DRAM traffic. The former "ceiling of any replacement"
+(2.6 %/3.1 % of a step) is historical op-level proxy arithmetic for this geometry, not a universal or
+committed-output limit. Tooling ledger U5 holds the corrected record; the gate list below stays as the
+preregistered method, not an open queue.
+
 - Freeze the actual current source/build, retained artifact hash, existing C-M2 profile argv, sampler,
   token IDs, power/clocks, desktop overhead, cold/warm graphs and prefix-reuse policy. A new Dark Craving
   build needs its own identity/calibration/quality reference; never inherit diode measurements.
@@ -1501,7 +1511,7 @@ Do not pool quality/speed across domains or call a cheap smoke a general qualifi
 Only after this31B general pass can an evidence-backed general profile be proposed; no profile is
 created/promoted by this document. Dark Craving remains the fine-tune/internal track, not replaced by Google.
 
-**2026-11-30 status: directional rows measured, no matched pair and no KL.** The tooling
+**2026-11-30 status: directional rows measured; no matched precision-controlled pair and no cross-engine KL.** The tooling
 preregistration (`docs/plans/20261130-google31b-general-comparison.md`, four dated amendments) fixes the
 sources, artifacts, protocol and stop rules. Infernix `best-medium` of this source: **18,405,488,900 B**,
 SHA-256 `c1b9417a33704ee4d9952370e93234e13ab3f7f49030b96604560839627b8e5d`, 4.75 bpw. Basalt's published
@@ -1514,6 +1524,27 @@ Basalt TTFT 6,636/19,915 ms, decode 49.6/41.2 tok/s (spec 7: 92.1/59.2, acc 63/7
 artifacts differ in codec, calibration, activation precision, KV scheme, attention arithmetic, sampler and
 template; no winner is claimed. KL for this source, mixed-A/Q5 rows, and context above 131,072 are
 **unmeasured** here. Do not cite this paragraph as a matched comparison.
+
+**2026-12-01 amendment (post-measurement evidence audit; interpretation only, no row or receipt rewritten).**
+The `4.75`/`6.74` bpw figures are **nominal whole-file storage ratios** against `31.0e9`, not matched codec
+accounting: the Basalt pack includes vision and drafter, the infernix artifact excludes vision and includes its
+host embedding/head treatment, and the source has 30,697,345,340 text / 575,743,536 vision / 469,518,596 assistant
+unique parameters (tied logical parameters and physically duplicated head/embedding storage differ). Whole-artifact
+and component bytes are valid storage; no bpw ordering establishes distributional fidelity, and no pack-size ×
+tok/s value is measured GPU traffic or achieved bandwidth. Cross-engine fidelity is **unmeasured, not
+unmeasurable**: Basalt's pinned tree already contains full-vocabulary teacher-forced scoring
+(`tools/quality_suite/basalt_score.py --top 0`; `PplGate score_top=0`; binary int64 predictor + int32 target + V
+float32 normalized log-probability rows), so a common-reference comparison needs an offline adapter/reader, not an
+engine fork or HTTP full logits. The Google-source own-Q8 ladder is **within-engine combined numerical fidelity to
+its particular Q8_0/libllama reference**, not BF16 weight-only error or human quality; its copied FP8/BF16 cache
+labels do not prove the historical producer's resolved runtime (audited current llama source defaults K/V to F16).
+These rows are one start per engine/MTP arm with Basalt's cached-4k TTFT excluded and no common rendered-token-ID
+receipt; infernix disabled prefix reuse. Treat them as directional, not causal engine-only differences. Infernix
+serve logs retained clocks, watts, temperature and power-cap state; what is missing is matched phase-aligned Basalt
+telemetry, not all telemetry. Finally,
+keep identities distinct: serve `c06625b5…` reports compiled build `…g79a0e522`; campaign checkout HEADs are not
+compiled revisions, and scorer/producer/linked-library identity must be recorded separately rather than inferred
+from a checkout or from copied labels.
 
 ### 3. Then26B text, including general comparison as part of qualification
 

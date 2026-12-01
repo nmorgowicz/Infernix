@@ -13,8 +13,10 @@ engine also had the same system RAM for itself and its prompt cache. **Context**
 ~250K tokens. **Replay**: an agentic coding workload, two requests at a time.
 
 **Speed without precision shortcuts.** Infernix keeps every activation at the precision the checkpoint
-specifies (16 bits where the others round to 8), runs every routed expert and computes every logit of the
-output head. On NVIDIA's NVFP4 weights it reaches the first token 1.2-1.5× sooner than Strata and Basalt and
+specifies for the families measured in this document (16 bits where the others round to 8), runs every routed
+expert and computes every logit of the output head. This is a scope statement about these comparisons, not a
+global "16-bit everywhere" policy: other families have approved sub-16-bit routes, and Gemma 4's stored
+Q4/GGUF `AllowA8` Uses are one (see [Activation precision](#activation-precision)). On NVIDIA's NVFP4 weights it reaches the first token 1.2-1.5× sooner than Strata and Basalt and
 finishes the agentic workload 22 % sooner than Basalt and 57 % sooner than Strata, though Basalt decodes 16 %
 faster on short contexts. On the IQ3_S GGUF Basalt, which computes with fewer bits there (8-bit activations,
 an 8-bit copy of the hyper-connection matrices, logits from a 2-bit copy of the head), decodes 1.2-1.6× as
@@ -62,6 +64,13 @@ not yet).
    Q8_0 where the release keeps them at 16 bits ([below](#inkling-2-mini-infernix-vs-ninfer-basalt-and-llamacpp)).
 
 ## Activation precision
+
+Scope: this table describes the families compared here and is not a universal Infernix precision policy.
+"16-bit everywhere" in a row means that listed artifact on that route, not every family; other artifacts
+have approved approximate routes. In particular, Gemma 4's native Q4 (`AllowA8`) and imported-GGUF
+(`AllowA8`) Uses are an approved 8-bit activation route and are not an overridden or accidental precision
+reduction, so the Gemma route is not this document's "16-bit everywhere" claim. Do not transplant the
+Flash-Next/Qwen rows to Gemma.
 
 Infernix computes each model at the activation precision its checkpoint specifies; options change
 it:
@@ -564,10 +573,13 @@ NVFP4 Dense8, INT8 KV, `infernix_bench` (means of 3-5 runs, tok/s per request).
 
 - **Versions**: Infernix [`windows-2026.11.27`](https://github.com/Wallawalla47/Infernix/releases/tag/windows-2026.11.27).
   The context-length sessions and the Flash-Next replays ran its candidate
-  [`2c18e6f8`](https://github.com/Wallawalla47/Infernix/commit/2c18e6f8). It refused one request of the IQ3_S replay
+  [`2c18e6f8`](https://github.com/Wallawalla47/Infernix/commit/2c18e6f8). The release tag names the compiled
+  executable; the commit identifies the source those runs came from. Keep them separate: a checkout HEAD does not
+  by itself identify a compiled binary, and later HEADs did not rebuild that executable. It refused one request of the IQ3_S replay
   (seed 42) with HTTP 503: an idle Engine's KV pool did not grow when the device refused the memory its free-memory
-  reading offered. The release fixes that ([`97c216b9`](https://github.com/Wallawalla47/Infernix/commit/97c216b9)),
-  and that seed, the llama.cpp comparison, the 27B replays and the drafter table ran on it. On that seed the fix
+  reading offered. The release that contains that fix (source pin
+  [`97c216b9`](https://github.com/Wallawalla47/Infernix/commit/97c216b9), not a binary hash) is the binary that ran
+  that seed, the llama.cpp comparison, the 27B replays and the drafter table. On that seed the fix
   changed the replay's wall time by +2.9 % against a 16 % spread between two runs of the candidate. The other
   engines were each the latest release on 2026-11-27: Strata v0.2.22, Basalt v0.5.7, llama.cpp b12810, Ignis v0.11.1,
   and NInfer `master` at `40dec5ff3` (it publishes no releases).

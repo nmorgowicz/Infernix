@@ -6,7 +6,8 @@ This reference owns Gemma mathematics, representation and state contracts, not a
 Use the [selection guide](../gemma4-selection-guide.md) for capabilities, profiles and a general-use start,
 [weight conversion](../weight-conversion.md#gemma-4-31b-builder-presets-and-the-self-contained-workflow) for recipes,
 and [benchmark evidence and handoff](gemma4-benchmarks.md) for measured results and next gates.
-Source support is not quality qualification; no matched Gemma Basalt/infernix benchmark exists here.
+Source support is not quality qualification; the directional general-serving rows below are not a matched
+Gemma Basalt/infernix benchmark.
 
 ## Architecture and coordinate layouts
 
@@ -172,8 +173,17 @@ sampler-capacity changes can recapture. Cold startup/capture costs must not be h
 
 Basalt pin **`3535d7777525021d3be464ae3291c482ead95679`**, reviewed2026-11-30, is the sole Basalt source identity
 in this section. The [model page][B-model] and [precision page][B-precision] describe its Google packs, not our
-finetune/artifact. There is **no matched cross-engine Gemma speed, capacity or fidelity result** in this checkout;
-Qwen/Inkling comparisons in the root README do not transfer. Neither implementation is universally superior.
+finetune/artifact. This section is frozen at the source review below and does not itself measure either engine. Directional
+general-serving rows exist in the tooling comparison (one start per engine/MTP arm, Basalt's cached-4k TTFT
+excluded, no common rendered-token-ID receipt, different codecs/activation/KV/sampler/template), but there is
+**no matched, precision-controlled cross-engine Gemma speed, capacity or fidelity result** in this checkout;
+Qwen/Inkling comparisons in the root README do not transfer. Cross-engine fidelity is **unmeasured, not
+unmeasurable**: Basalt already supports full-vocabulary teacher-forced scoring (`basalt_score.py --top 0`;
+`PplGate score_top=0`; binary int64 predictor + int32 target + V float32 normalized-log-probability rows), so a
+common-reference comparison is offline work, not an engine or HTTP-logits gap. Different weights and runtime
+permit a combined-fidelity comparison, not codec-only attribution. The Google-source own-Q8 ladder is a
+within-engine measurement against its particular Q8_0/libllama reference and does not substitute for this.
+Neither implementation is universally superior.
 
 | Mechanism | Basalt at the pin | infernix at the reviewed pin / consequence |
 |---|---|---|
