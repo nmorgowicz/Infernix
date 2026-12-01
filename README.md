@@ -580,6 +580,9 @@ specific to explicit `memory-16gb`, opt-in `cm2-24gb`, or the explicit key-only 
 with a host-only, non-persistent prefix cache and up to 131,072 tokens measured on retained artifacts, subject to actual free memory. Native Gemma
 tokenizer/template, rings and attention are not a Qwen model cast. The head preserves BF16 rounding:
 select `--logits-dtype bf16`; unrounded FP32 head sums are not implemented.
+The 31B profile defaults, including the current MTP draft depth, are kept in the
+[selection guide](docs/gemma4-selection-guide.md); numbers in this section are historical measurements at
+the settings they name.
 
 Gemma4 supports an Engine-level multiplicative repetition penalty, disabled by default (`1`):
 CLI/serve `--repetition-penalty`, or Chat `repetition_penalty` (alias `repeat_penalty`; conflicting

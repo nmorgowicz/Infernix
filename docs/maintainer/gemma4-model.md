@@ -145,9 +145,12 @@ top-k 64/min-p 0, seed, 8,192 thinking budget) measured d2 +3.22 % at 131,072 co
 without a default change. The follow-up d2 qualification (existing MTP tests with d2 arms, `--plan` on all
 six profiles, a 24 GB-emulated start, and sampled 32k cells on mixed-A/q5-g64) measured d2 +11.74 % /
 +9.41 % at 32k and a 526,336 B memory cost, but its correctness suite exited 1 on the **d1 reference arm**
-(the d2 arm passed its greedy/accounting/resume checks), so **d2 is not adopted** and `--draft-tokens 1`
-remains the default; no inferential non-inferiority, quality or distribution-correctness claim follows
-(tooling ledger C17).
+(the d2 arm passed its greedy/accounting/resume checks), so at that point **d2 was not adopted** and
+`--draft-tokens 1` remained the default; no inferential non-inferiority, quality or
+distribution-correctness claim followed then (tooling ledger C17).
+**2026-12-01 amendment (C18):** the candidate-local near-tie MTP screen re-ran and cleared the d1 gate
+arm, and the 31B ServeProfile launchers now emit **d2 as the default** (engine `e557ba79`, tooling
+`4ba9e72`/C18); the paragraph above stays the historical C17 record.
 See [draft execution](../../src/models/gemma4/execution/draft_forward.cpp).
 
 A captured round drafts greedily, verifies through the target, computes target head/penalties and accepts

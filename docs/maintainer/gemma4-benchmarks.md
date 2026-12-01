@@ -1294,6 +1294,10 @@ and capacity information. `--dry-run` on these clients builds prompts without HT
 
 ## HTTP tail and MTP campaigns
 
+**2026-12-01:** generated 31B ServeProfile launchers now emit MTP d2 by default (C18, engine
+`e557ba79`); rows below taken at MTP d1 (and the historical commands here, unchanged) measure d1, so
+their decode and MTP-acceptance columns are not directly comparable with a d2 launcher start.
+
 All five campaign scripts accept explicit local `--artifact`, `--manifest`, optional
 `--tokenizer`, and `--pool-domains`. Corpus counts are nominal: use server-reported
 prompt token counts for actual lengths.
