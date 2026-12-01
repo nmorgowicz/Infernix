@@ -52,8 +52,8 @@ embedding and head are byte-identical merely because the HF source is tied.
 ### 26B-A4B initial CPU boundary (2026-12-01)
 
 26B is **not runnable**. The converter retains its original MoE refusal verbatim; the missing capabilities
-are router/combine, GeGLU expert banks and parallel dense+expert execution. Do not remove the refusal before
-those paths, their binder and their native oracles exist. `TextConfig`, `LayerWeights` and the forward
+are router/combine, GeGLU expert-bank execution and parallel dense+expert execution. Do not remove the refusal
+before those paths, their binder and their native oracles exist. `TextConfig`, `LayerWeights` and the forward
 composition are still dense; there is no 26B schema, expert recipe, Program or launcher. The existing
 Qwen `moe_route` requires E+1 logits and emits a sigmoid shared gate; it is not Gemma routing.
 `resident_moe_experts` is SwiGLU-only and lacks a host route. A geometry alias alone cannot fix either.
@@ -86,6 +86,14 @@ W4A16 wide limb tiles useK=64, but `A4Planes` still requires128-divisible I. I70
 shape, nor does that assert block every exact route. An explicit Q4/Q5 bank/scale/record design and64-wide
 versus padded execution qualification must precede enabling conversion. Keep logicalI704 distinct from
 physicalK padding; do not silently turn experts intoI768.
+
+**Converter-side contract only (2026-12-02).** [`tools/convert/gemma4_experts.py`](../../tools/convert/gemma4_experts.py)
+now maps the fused `[E,2I,H]`/`[E,H,I]` header geometry, packs and verifies a `gemma4_expert_rs_k64_v1` Q4/Q5
+record (`gate || up || down`, RowSplit payloads at group32/64, 4096-byte stride) and refuses coarse
+`q4_g128/q4_g256` at I704 with the same group-division reason as `weight_view.cpp`. This identity is deliberately
+**not** in the storage registry, has no binder/open path, no recipe, no CLI wiring and no kernel; `text_config`
+still raises its MoE refusal. Treat its bytes as an unadmitted contract for later B3 work, never as a loadable
+artifact or a capability change.
 
 The tooling [initial-gates receipt][T-26-initial] owns the B0 payload/header hashes, revised E0–E7 status,
 bounded B1 scalar FP64/FP32 folding experiment, subsequent file ownership and Qwen nonregression gates.
