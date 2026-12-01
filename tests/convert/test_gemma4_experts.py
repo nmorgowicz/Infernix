@@ -9,6 +9,7 @@ artifact layout registry must stay without the contract layout.
 from __future__ import annotations
 
 import json
+import struct
 
 import pytest
 from safetensors.torch import save_file
@@ -175,6 +176,19 @@ def test_verify_refuses_a_nonzero_padding_code():
     )
     payload[code_byte] = 0x01
     with pytest.raises(ValueError, match="zero scale group hides a nonzero code"):
+        verify_expert_bank(bytes(payload), contract)
+
+
+@pytest.mark.parametrize(
+    "word, message",
+    [(0x7C00, "not finite"), (0xBC00, "negative")],
+)
+def test_verify_refuses_a_nonfinite_or_negative_logical_scale(word, message):
+    gate_up, down = _fused(1, 128, 64, 0.5, 1.0, 2.0)
+    contract = expert_bank_contract("q4_g64_fp16", (1, 128, 64))
+    payload = bytearray(pack_expert_bank(gate_up, down, "q4_g64_fp16"))
+    struct.pack_into("<H", payload, contract.down_offset + contract.down.scale_offset, word)
+    with pytest.raises(ValueError, match=message):
         verify_expert_bank(bytes(payload), contract)
 
 
