@@ -27,6 +27,12 @@
 
 namespace infernix::ops::canon {
 
+// The gate function of a gated FFN (the activation a bank's experts are stored for). It is a separate
+// axis from ExpertActivation (w4a4_expert.h: an expert's stored precision, W4A4 or W4A16), so a bank
+// names its gate without changing its arithmetic. Only kSwiglu is admitted by a registered expert
+// geometry today; kGegluTanh is the Gemma 4 checkpoint's gelu_pytorch_tanh (docs addendum §9.2, §9.7).
+enum class GateFunction : std::uint8_t { kSwiglu, kGegluTanh };
+
 // ---------------------------------------------------------------------------- IEEE helpers
 
 INFERNIX_CANON_HD std::uint32_t f32_bits(float x) {
@@ -379,6 +385,40 @@ INFERNIX_CANON_HD float sigmoid_c(float x) {
     if (x >= 0.0F) { return div_rn(1.0F, add_rn(1.0F, exp_c(-x))); }
     const float e = exp_c(x);
     return div_rn(e, add_rn(1.0F, e));
+}
+
+// GELU with the tanh approximation, the checkpoint's gelu_pytorch_tanh:
+//   g * 0.5 * (1 + tanh(sqrt(2/pi) * (g + 0.044715 g^3))).
+// The gate factor 0.5 (1 + tanh a) is sigmoid(2a) exactly, but 1 + tanh a cancels for a < 0 (its
+// relative error is that of tanh in ulps of 1, which is unbounded as tanh -> -1); sigmoid_c(2a) has
+// the same value with no cancellation, so this is the same tanh approximation evaluated stably. The
+// result is a function of the input bits alone (exp_c and sigmoid_c are the canonical ones). A NaN
+// input or NaN result is the canonical NaN.
+INFERNIX_CANON_HD float gelu_tanh_c(float g) {
+    if (g != g) { return f32_from_bits(kCanonicalNan); }
+    const float g3 = mul_rn(mul_rn(g, g), g);
+    const float a  = mul_rn(0.7978845608028654F, add_rn(g, mul_rn(0.044715F, g3)));
+    const float r  = mul_rn(g, sigmoid_c(mul_rn(2.0F, a)));
+    return r != r ? f32_from_bits(kCanonicalNan) : r;
+}
+
+// GELU_tanh(g) * u on BF16 inputs, rounded to BF16 once: bf16_rn(gelu_tanh_c(g) * u). The same
+// boundary discipline as swiglu_bf16 (both operands promoted, one BF16 rounding of the product).
+INFERNIX_CANON_HD std::uint16_t geglu_bf16(std::uint16_t gate_bf16, std::uint16_t up_bf16) {
+    return f32_to_bf16_rn(mul_rn(gelu_tanh_c(bf16_to_f32(gate_bf16)), bf16_to_f32(up_bf16)));
+}
+
+// The gate's product for a compile-time gate function: h = bf16(gate_fn(gate) * up). Kernels take the
+// gate as a template parameter (from their expert geometry or a defaulted kernel parameter), so the
+// choice costs no runtime branch in an inner loop. kSwiglu is exactly swiglu_bf16's bits.
+template <GateFunction Gate>
+INFERNIX_CANON_HD std::uint16_t gate_mul_bf16(std::uint16_t gate_bf16, std::uint16_t up_bf16) {
+    if constexpr (Gate == GateFunction::kSwiglu) {
+        return swiglu_bf16(gate_bf16, up_bf16);
+    } else {
+        static_assert(Gate == GateFunction::kGegluTanh, "unknown gate function");
+        return geglu_bf16(gate_bf16, up_bf16);
+    }
 }
 
 // ln(x) for a positive normal or subnormal x: x = m 2^k with m in [sqrt(1/2), sqrt(2)), f = m - 1 (exact, Sterbenz),

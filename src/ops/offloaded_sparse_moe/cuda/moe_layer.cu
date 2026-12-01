@@ -1279,6 +1279,9 @@ struct GateUpShared {
 
 static_assert(sizeof(GateUpShared) + 1024 <= 102400 / 2, "two gate/up CTAs must fit an SM");
 
+// Flash-Next's W4A4 experts: their geometry type carries no gate, so the gate is a defaulted template
+// parameter (SwiGLU, the only admitted bank) rather than a runtime branch in the epilogue.
+template <canon::GateFunction Gate = canon::GateFunction::kSwiglu>
 __global__ void __launch_bounds__(kThreads, 2)
     gate_up_kernel(const bf16* __restrict__ x, int hidden, MoeDispatch dispatch,
                    MoeExpertSource source, int top_k, const std::uint8_t* const* __restrict__ job_records,
@@ -1329,7 +1332,7 @@ __global__ void __launch_bounds__(kThreads, 2)
         }
         __syncthreads();
         for (int k = threadIdx.x; k < 16; k += blockDim.x) {
-            sm.h[k] = canon::swiglu_bf16(sm.y[2 * k], sm.y[2 * k + 1]);
+            sm.h[k] = canon::gate_mul_bf16<Gate>(sm.y[2 * k], sm.y[2 * k + 1]);
         }
         __syncthreads();
         if (threadIdx.x == 0) {
@@ -1410,18 +1413,18 @@ void launch_expert_pass(const bf16* x, const MoeDispatch& dispatch, const MoeExp
                         canon::A4Block* h_blocks, int columns_out, bf16* outputs, cudaStream_t stream,
                         PassPhase phase = PassPhase::All, PassPart part = PassPart::Both) {
     static const bool configured = [] {
-        return cudaFuncSetAttribute(gate_up_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        return cudaFuncSetAttribute(gate_up_kernel<>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     static_cast<int>(sizeof(GateUpShared))) == cudaSuccess &&
                cudaFuncSetAttribute(down_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     static_cast<int>(sizeof(DownShared))) == cudaSuccess &&
-               cudaFuncSetAttribute(gate_up_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+               cudaFuncSetAttribute(gate_up_kernel<>, cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared) == cudaSuccess &&
                cudaFuncSetAttribute(down_kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared) == cudaSuccess;
     }();
     if (!configured) { throw std::runtime_error("offloaded_sparse_moe: the W4A4 narrow kernels' shared memory"); }
     if (part != PassPart::Down) {
-        gate_up_kernel<<<dim3(kGateUpCtas, jobs), kThreads, sizeof(GateUpShared), stream>>>(
+        gate_up_kernel<> <<<dim3(kGateUpCtas, jobs), kThreads, sizeof(GateUpShared), stream>>>(
             x, moe::kHidden, dispatch, source, top_k, job_records, flags, base, h_blocks, phase);
         check_launch("gate/up");
     }
@@ -1650,7 +1653,7 @@ __device__ __forceinline__ void gate_up_a16_body(const bf16* __restrict__ x, int
         for (int i = threadIdx.x; i < 16 * n; i += blockDim.x) {
             const int k = i % 16, c = i / 16;
             h_plane[static_cast<std::size_t>(first + pass + c) * moe::wide::A16Planes<G>::kHRowElements + 16 * slice + k] =
-                canon::swiglu_bf16(sm.y[c][2 * k], sm.y[c][2 * k + 1]);
+                canon::gate_mul_bf16<G::kGate>(sm.y[c][2 * k], sm.y[c][2 * k + 1]);
         }
     }
 }
@@ -1915,6 +1918,7 @@ struct GateUpSharedA4r {
 
 static_assert(sizeof(GateUpSharedA4r) + 1024 <= 102400 / 2, "two two-term gate/up CTAs must fit an SM");
 
+template <canon::GateFunction Gate = canon::GateFunction::kSwiglu>
 __global__ void __launch_bounds__(kThreads, 2)
     gate_up_kernel_a4r(const bf16* __restrict__ x, MoeDispatch dispatch, MoeExpertSource source, int top_k,
                        const std::uint8_t* const* __restrict__ job_records, const std::int32_t* __restrict__ cpu_flags,
@@ -1963,7 +1967,7 @@ __global__ void __launch_bounds__(kThreads, 2)
         if (threadIdx.x < 16) {
             const int k = static_cast<int>(threadIdx.x);
             h_plane[static_cast<std::size_t>(first + c) * moe::wide::kA16HRowElements + 16 * slice + k] =
-                canon::swiglu_bf16(sm.y[2 * k], sm.y[2 * k + 1]);
+                canon::gate_mul_bf16<Gate>(sm.y[2 * k], sm.y[2 * k + 1]);
         }
     }
 }
@@ -2038,18 +2042,18 @@ void launch_expert_pass_a4r(const bf16* x, const MoeDispatch& dispatch, const Mo
                             std::uint16_t* h_plane, bf16* outputs, cudaStream_t stream, PassPhase phase,
                             PassPart part) {
     static const bool configured = [] {
-        return cudaFuncSetAttribute(gate_up_kernel_a4r, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        return cudaFuncSetAttribute(gate_up_kernel_a4r<>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     static_cast<int>(sizeof(GateUpSharedA4r))) == cudaSuccess &&
                cudaFuncSetAttribute(down_kernel_a4r, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     static_cast<int>(sizeof(DownSharedA4r))) == cudaSuccess &&
-               cudaFuncSetAttribute(gate_up_kernel_a4r, cudaFuncAttributePreferredSharedMemoryCarveout,
+               cudaFuncSetAttribute(gate_up_kernel_a4r<>, cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared) == cudaSuccess &&
                cudaFuncSetAttribute(down_kernel_a4r, cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared) == cudaSuccess;
     }();
     if (!configured) { throw std::runtime_error("offloaded_sparse_moe: the two-term narrow kernels' shared memory"); }
     if (part != PassPart::Down) {
-        gate_up_kernel_a4r<<<dim3(kGateUpCtas, jobs), kThreads, sizeof(GateUpSharedA4r), stream>>>(
+        gate_up_kernel_a4r<> <<<dim3(kGateUpCtas, jobs), kThreads, sizeof(GateUpSharedA4r), stream>>>(
             x, dispatch, source, top_k, job_records, flags, base, h_plane, phase);
         check_launch("A4 residual gate/up");
     }

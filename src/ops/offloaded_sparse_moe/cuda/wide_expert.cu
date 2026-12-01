@@ -820,12 +820,12 @@ void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
         return;
     }
     if (wide_t64(call)) {
-        launch<Matrix::GateUp, WarpTile64<Schedule>>(call, pass, GateUpEpilogue{call.scales, call.h_plane}, stream);
+        launch<Matrix::GateUp, WarpTile64<Schedule>>(call, pass, GateUpEpilogue<>{call.scales, call.h_plane}, stream);
         launch<Matrix::Down, WarpTile64<Schedule>>(call, pass, DownEpilogue{call.scales, call.dispatch.entries, call.outputs},
                                                    stream);
         return;
     }
-    launch<Matrix::GateUp>(call, pass, GateUpEpilogue{call.scales, call.h_plane}, stream);
+    launch<Matrix::GateUp>(call, pass, GateUpEpilogue<>{call.scales, call.h_plane}, stream);
     launch<Matrix::Down>(call, pass, DownEpilogue{call.scales, call.dispatch.entries, call.outputs}, stream);
 }
 

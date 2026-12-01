@@ -396,11 +396,14 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
 
 // ------------------------------------------------------------------------------------- epilogues
 
-// SwiGLU of the gate/up tile and A4 of h with the down input scale, into the entry's h row. The
-// four lanes of a group hold the 16 intermediates of one h block for a column (lane tig: block
-// elements tig, 4 + tig, 8 + tig, 12 + tig), so the block maximum and the code bytes are formed
-// with two shuffles each, and lane tig owns code bytes tig and 4 + tig of the plane layout.
+// The gate's product of the gate/up tile and A4 of h with the down input scale, into the entry's h
+// row. The four lanes of a group hold the 16 intermediates of one h block for a column (lane tig:
+// block elements tig, 4 + tig, 8 + tig, 12 + tig), so the block maximum and the code bytes are
+// formed with two shuffles each, and lane tig owns code bytes tig and 4 + tig of the plane layout.
 // Every epilogue takes a warp's T 16-column MMA tiles (T = 2: Schedule's; 4: WarpTile64's).
+// Flash-Next's W4A4 geometry has no gate in its geometry type, so the gate is a defaulted template
+// parameter: SwiGLU (the only admitted bank) unless a caller names another explicitly.
+template <canon::GateFunction Gate = canon::GateFunction::kSwiglu>
 struct GateUpEpilogue {
     const ExpertScales* scales;
     std::uint8_t* h_plane;
@@ -422,7 +425,7 @@ struct GateUpEpilogue {
                 for (int r = 0; r < S::kMmaRows; ++r) {
                     const std::uint16_t gate = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half], sc.alpha_gate));
                     const std::uint16_t up = canon::f32_to_bf16_rn(canon::mul_rn(acc[m][r][2 * half + 1], sc.alpha_up));
-                    h[r]           = canon::swiglu_bf16(gate, up);
+                    h[r]           = canon::gate_mul_bf16<Gate>(gate, up);
                     const float a  = canon::f32_from_bits(canon::f32_bits(canon::bf16_to_f32(h[r])) & 0x7FFFFFFFU);
                     amax           = a > amax ? a : amax;
                 }
@@ -486,7 +489,7 @@ struct DownEpilogue {
 };
 
 // Two-term A4 (W4A16 fast path) at expert geometry G: the accumulators are in units of the row scale,
-// so the gate/up outputs are bf16_rn(acc * row_scale(token) * alpha), h = swiglu_bf16(gate, up) is
+// so the gate/up outputs are bf16_rn(acc * row_scale(token) * alpha), h = G's gate product is
 // written as the entry's BF16 h row (the A16 h_rows layout), and its terms are formed by a separate
 // pass. An entry's token is entry_column (a shared-expert job's entries follow the routed ones).
 template <class G = FlashNextExperts>
@@ -518,7 +521,8 @@ struct GateUpEpilogueResidual {
                         canon::f32_to_bf16_rn(canon::mul_rn(canon::mul_rn(acc[m][r][2 * half], rs), sc.alpha_gate));
                     const std::uint16_t up =
                         canon::f32_to_bf16_rn(canon::mul_rn(canon::mul_rn(acc[m][r][2 * half + 1], rs), sc.alpha_up));
-                    h[(ctx.row_block * S::kBlockRows + tile_row(ctx.warp_n, r, ctx.tig)) / 2] = canon::swiglu_bf16(gate, up);
+                    h[(ctx.row_block * S::kBlockRows + tile_row(ctx.warp_n, r, ctx.tig)) / 2] =
+                        canon::gate_mul_bf16<G::kGate>(gate, up);
                 }
             }
         }

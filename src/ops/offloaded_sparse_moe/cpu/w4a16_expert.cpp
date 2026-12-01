@@ -530,6 +530,7 @@ void rg16_row_sums_a16(CpuIsa isa, const Rg16Matrix& matrix, int rg_begin, int r
     throw std::invalid_argument("offloaded_moe: unsupported CPU ISA");
 }
 
+template <canon::GateFunction Gate>
 void gate_up_units_a16(CpuIsa isa, const ExpertShape& shape, const Rg16Record& record,
                        const ExpertScales& scales, const canon::A16Block* const* x, const int* x_exp, int ncols,
                        int unit_begin, int unit_end, std::uint16_t* const* h, int prefetch_bytes) {
@@ -543,7 +544,7 @@ void gate_up_units_a16(CpuIsa isa, const ExpertShape& shape, const Rg16Record& r
                 g[i] = canon::a16_row_output(s[static_cast<std::size_t>(2 * i) * ncols + c], x_exp[c], scales.alpha_gate);
                 p[i] = canon::a16_row_output(s[static_cast<std::size_t>(2 * i + 1) * ncols + c], x_exp[c], scales.alpha_up);
             }
-            swiglu_bf16_n(isa, g, p, 16, &h[c][16 * u]);
+            gate_mul_bf16_n<Gate>(isa, g, p, 16, &h[c][16 * u]);
         }
     }
 }
@@ -563,6 +564,7 @@ void down_rows_a16(CpuIsa isa, const ExpertShape& shape, const Rg16Record& recor
     }
 }
 
+template <canon::GateFunction Gate>
 void expert_forward_a16(CpuIsa isa, const ExpertShape& shape, const Rg16Record& record,
                         const ExpertScales& scales, int ncols, const std::uint16_t* const* x,
                         std::uint16_t* const* y, int prefetch_bytes) {
@@ -582,12 +584,25 @@ void expert_forward_a16(CpuIsa isa, const ExpertShape& shape, const Rg16Record& 
         hv_ptr[c] = &hv[static_cast<std::size_t>(c) * shape.intermediate];
         h_ptr[c]  = &hb[static_cast<std::size_t>(c) * h_blocks];
     }
-    gate_up_units_a16(isa, shape, record, scales, x_ptr, x_exp, ncols, 0, h_blocks, hv_ptr, prefetch_bytes);
+    gate_up_units_a16<Gate>(isa, shape, record, scales, x_ptr, x_exp, ncols, 0, h_blocks, hv_ptr, prefetch_bytes);
     for (int c = 0; c < ncols; ++c) {
         h_exp[c] = encode_a16(hv_ptr[c], shape.intermediate, &hb[static_cast<std::size_t>(c) * h_blocks]);
     }
     down_rows_a16(isa, shape, record, scales, h_ptr, h_exp, ncols, 0, shape.down_row_groups(), y,
                   prefetch_bytes);
 }
+
+template void gate_up_units_a16<canon::GateFunction::kSwiglu>(CpuIsa, const ExpertShape&, const Rg16Record&,
+                                                              const ExpertScales&, const canon::A16Block* const*,
+                                                              const int*, int, int, int, std::uint16_t* const*, int);
+template void gate_up_units_a16<canon::GateFunction::kGegluTanh>(CpuIsa, const ExpertShape&, const Rg16Record&,
+                                                                const ExpertScales&, const canon::A16Block* const*,
+                                                                const int*, int, int, int, std::uint16_t* const*, int);
+template void expert_forward_a16<canon::GateFunction::kSwiglu>(CpuIsa, const ExpertShape&, const Rg16Record&,
+                                                               const ExpertScales&, int, const std::uint16_t* const*,
+                                                               std::uint16_t* const*, int);
+template void expert_forward_a16<canon::GateFunction::kGegluTanh>(CpuIsa, const ExpertShape&, const Rg16Record&,
+                                                                 const ExpertScales&, int, const std::uint16_t* const*,
+                                                                 std::uint16_t* const*, int);
 
 } // namespace infernix::ops::offloaded_moe

@@ -41,11 +41,15 @@ static_assert(kRecordBytes == 675 * 4096);
 // and the reference route).
 // The record is the gate/up matrix (2I rows, interleaved gate/up, of H) then the down matrix
 // (H rows of I), each as row-group-major 144-byte units.
-template <int Hidden, int Intermediate>
+template <int Hidden, int Intermediate,
+          canon::GateFunction Gate = canon::GateFunction::kSwiglu>
 struct ExpertGeometry {
     static_assert(Hidden % 64 == 0 && Intermediate % 64 == 0);
     static constexpr int kHidden          = Hidden;
     static constexpr int kIntermediate    = Intermediate;
+    // The bank's gate function: a compile-time axis, so a kernel's epilogue emits one activation and
+    // a gate selection never branches in an inner loop.
+    static constexpr canon::GateFunction kGate = Gate;
     static constexpr int kGateUpRowGroups = 2 * Intermediate / 16;
     static constexpr int kGateUpBlocks    = Hidden / 16;
     static constexpr int kDownRowGroups   = Hidden / 16;
@@ -124,11 +128,30 @@ inline constexpr int kMaxHidden = Qwen3_5_122BExperts::kHidden;
 }
 
 // Calls f.template operator()<Geometry>() with the geometry of `shape`, which the caller has checked
-// is registered (registered_shape).
+// is registered (registered_shape). The geometry's gate is SwiGLU, the only gate a registered
+// geometry admits (gate_admitted).
 template <class F>
 decltype(auto) with_expert_geometry(const ExpertShape& shape, F&& f) {
     if (shape == kQwen3_5_122BShape) { return f.template operator()<Qwen3_5_122BExperts>(); }
     return f.template operator()<FlashNextExperts>();
+}
+
+// The same at another compile-time gate, for a caller that has explicitly chosen one (a test, or a
+// future loader that registers a GeGLU bank). Instantiates the existing route kernels at that gate;
+// it does not make a shape registered.
+template <canon::GateFunction Gate, class F>
+decltype(auto) with_expert_geometry_as(const ExpertShape& shape, F&& f) {
+    if (shape == kQwen3_5_122BShape) {
+        return f.template operator()<ExpertGeometry<3072, 1024, Gate>>();
+    }
+    return f.template operator()<ExpertGeometry<kHidden, kIntermediate, Gate>>();
+}
+
+// Whether a bank of `shape` may take `gate` today. No registered geometry is a GeGLU bank, so only
+// SwiGLU is admitted: a GeGLU source is refused by the loader and the CPU service rather than
+// silently computed with the wrong activation.
+[[nodiscard]] constexpr bool gate_admitted(const ExpertShape& shape, canon::GateFunction gate) {
+    return registered_shape(shape) && gate == canon::GateFunction::kSwiglu;
 }
 
 // Per-expert scalars from the checkpoint (design §6.1). alpha = fl32(weight_scale_2 * input_scale)
@@ -205,9 +228,16 @@ void quantize_a4(CpuIsa isa, const std::uint16_t* v, int n, float input_scale, c
 // for bit (the SwiGLU of every CPU expert route: NVFP4, GGUF and block FP8).
 void swiglu_bf16_n(CpuIsa isa, const std::uint16_t* g, const std::uint16_t* u, int n, std::uint16_t* h);
 
-// Phase A for 16-intermediate units [unit_begin, unit_end): gate/up rows, SwiGLU, and A4 of h
-// with the down input scale. `x_gate[col]` / `x_up[col]` are x quantized with the gate and up
+// h[i] = canon::gate_mul_bf16<Gate>(g[i], u[i]) for i < n. Gate is compile-time: kSwiglu is exactly
+// swiglu_bf16_n (the AVX2 path included); kGegluTanh is the scalar canonical GeGLU (no new SIMD
+// kernel). Explicitly instantiated for both gates.
+template <canon::GateFunction Gate>
+void gate_mul_bf16_n(CpuIsa isa, const std::uint16_t* g, const std::uint16_t* u, int n, std::uint16_t* h);
+
+// Phase A for 16-intermediate units [unit_begin, unit_end): gate/up rows, the gate's product, and A4
+// of h with the down input scale. `x_gate[col]` / `x_up[col]` are x quantized with the gate and up
 // input scales (the same pointers when the scales are equal). Writes h_blocks[col][unit].
+template <canon::GateFunction Gate = canon::GateFunction::kSwiglu>
 void gate_up_units(CpuIsa isa, const Rg16Record& record, const ExpertScales& scales,
                    const canon::A4Block* const* x_gate, const canon::A4Block* const* x_up,
                    int ncols, int unit_begin, int unit_end, canon::A4Block* const* h_blocks,
@@ -218,7 +248,9 @@ void down_rows(CpuIsa isa, const Rg16Record& record, const ExpertScales& scales,
                const canon::A4Block* const* h_blocks, int ncols, int rg_begin, int rg_end,
                std::uint16_t* const* y, int prefetch_bytes = kDefaultPrefetchBytes);
 
-// Whole expert on one thread: y[col][0..2560) from x[col][0..2560), both BF16.
+// Whole expert on one thread: y[col][0..2560) from x[col][0..2560), both BF16. Gate is the bank's
+// compile-time gate function (default SwiGLU: every registered bank).
+template <canon::GateFunction Gate = canon::GateFunction::kSwiglu>
 void expert_forward(CpuIsa isa, const Rg16Record& record, const ExpertScales& scales, int ncols,
                     const std::uint16_t* const* x, std::uint16_t* const* y,
                     int prefetch_bytes = kDefaultPrefetchBytes);

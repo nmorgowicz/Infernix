@@ -328,7 +328,8 @@ __device__ __forceinline__ void gate_up_a16_finish(SumsA16& sums, const TileCont
             for (int r = 0; r < S::kMmaRows; ++r) {
                 const std::uint16_t gate = canon::a16_row_output(sums[m][r][2 * half], emax, sc.alpha_gate);
                 const std::uint16_t up   = canon::a16_row_output(sums[m][r][2 * half + 1], emax, sc.alpha_up);
-                h[(ctx.row_block * S::kBlockRows + a16_tile_row(ctx.warp_n, r, ctx.tig)) / 2] = canon::swiglu_bf16(gate, up);
+                h[(ctx.row_block * S::kBlockRows + a16_tile_row(ctx.warp_n, r, ctx.tig)) / 2] =
+                    canon::gate_mul_bf16<G::kGate>(gate, up);
             }
         }
     }

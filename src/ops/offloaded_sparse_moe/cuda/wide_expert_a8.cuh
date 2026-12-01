@@ -305,7 +305,8 @@ struct GateUpEpilogueA8 {
                 for (int r = 0; r < S::kMmaRows; ++r) {
                     const std::uint16_t gate = nvfp4_a8::row_output(acc[m][r][2 * half], sc.alpha_gate);
                     const std::uint16_t up   = nvfp4_a8::row_output(acc[m][r][2 * half + 1], sc.alpha_up);
-                    h[(ctx.row_block * S::kBlockRows + 16 * ctx.warp_n + 8 * r + 2 * ctx.tig) / 2] = canon::swiglu_bf16(gate, up);
+                    h[(ctx.row_block * S::kBlockRows + 16 * ctx.warp_n + 8 * r + 2 * ctx.tig) / 2] =
+                        canon::gate_mul_bf16<G::kGate>(gate, up);
                 }
             }
         }

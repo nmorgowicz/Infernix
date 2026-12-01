@@ -273,7 +273,8 @@ __global__ void __launch_bounds__(Nmma16GateUpWarps<KSplit>::kThreads) gate_up_n
                 const int c = 2 * t + (i & 1);
                 const int k = group * 8 + g / 2 + (i < 2 ? 0 : 4); // rows g, g + 8: intermediates g / 2, g / 2 + 4
                 if (c < count) {
-                    h[static_cast<std::size_t>(first + c) * moe::wide::A16Planes<G>::kHRowElements + k] = canon::swiglu_bf16(y[i], up[i]);
+                    h[static_cast<std::size_t>(first + c) * moe::wide::A16Planes<G>::kHRowElements + k] =
+                        canon::gate_mul_bf16<G::kGate>(y[i], up[i]);
                 }
             }
         }

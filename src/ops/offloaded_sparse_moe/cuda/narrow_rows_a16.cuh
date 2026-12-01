@@ -210,7 +210,7 @@ __global__ void __launch_bounds__(kThreads, kRowsMinCtas) gate_up_rows_kernel(Ro
         if (threadIdx.x < 8) {
             const int k = static_cast<int>(threadIdx.x);
             a.h_rows[static_cast<std::size_t>(first + c) * moe::wide::A16Planes<G>::kHRowElements + 8 * g + k] =
-                canon::swiglu_bf16(sm.y[2 * k], sm.y[2 * k + 1]);
+                canon::gate_mul_bf16<G::kGate>(sm.y[2 * k], sm.y[2 * k + 1]);
             // Counted for the job's down CTAs: fire-and-forget, the release orders this thread's h store before it.
             // Eight per column and row group, one per element, so every store is covered without a barrier.
             asm volatile("red.release.gpu.global.add.u32 [%0], 1;" ::"l"(a.job_counts + job) : "memory");

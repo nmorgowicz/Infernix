@@ -333,7 +333,7 @@ __global__ void __launch_bounds__(kRingThreads, kRingMinBlocksPerSm) narrow_ring
             for (int i = ctid; i < 8 * n; i += RingConsumers::kThreads) {
                 const int kk = i % 8, c = i / 8;
                 a.h_rows[static_cast<std::size_t>(t.first + c) * moe::wide::A16Planes<G>::kHRowElements + 8 * t.rg + kk] =
-                    canon::swiglu_bf16(sm.y[c][2 * kk], sm.y[c][2 * kk + 1]);
+                    canon::gate_mul_bf16<G::kGate>(sm.y[c][2 * kk], sm.y[c][2 * kk + 1]);
             }
             __threadfence();
             RingConsumers::sync();

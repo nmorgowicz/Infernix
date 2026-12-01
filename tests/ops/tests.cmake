@@ -523,6 +523,13 @@ infernix_add_family_op_test(infernix_offloaded_moe_a16_cpu_test FAMILY offloaded
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_a16_cpu.cpp"
   LIBRARIES infernix_offloaded_moe_cpu)
 
+# The expert gate-function axis (canonical_math.h GateFunction): GeGLU_tanh against FP64, SwiGLU's bits
+# and goldens unchanged, and the exact W4A16 CPU route under both gates at both registered geometries.
+# Host-only; no GeGLU geometry is registered or admitted (gate_admitted).
+infernix_add_family_op_test(infernix_offloaded_moe_gate_cpu_test FAMILY moe_gate
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_gate_cpu.cpp"
+  LIBRARIES infernix_offloaded_moe_cpu)
+
 # The two-term A4 activations of W4A16 experts (expert-a4-residual-decode) and their CPU route against
 # independent binary64 and FP64 oracles, on every ISA and team size; host-only.
 infernix_add_family_op_test(infernix_offloaded_moe_a4r_cpu_test FAMILY offloaded_moe

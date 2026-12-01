@@ -250,7 +250,7 @@ __global__ void __launch_bounds__(kNmma4GuThreads) gate_up_nmma4_kernel(Nmma4Arg
             for (int i = 0; i < 4; ++i) {
                 const int c = 2 * t + (i & 1);
                 const int k = rg * 8 + g / 2 + (i < 2 ? 0 : 4); // rows g, g + 8: intermediates g / 2, g / 2 + 4
-                if (c < count) { sm.h[c][k] = canon::swiglu_bf16(y[i], up[i]); }
+                if (c < count) { sm.h[c][k] = canon::gate_mul_bf16<G::kGate>(y[i], up[i]); }
             }
         }
     }

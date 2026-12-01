@@ -229,8 +229,8 @@ __global__ void __launch_bounds__(kNvfp4A8Threads, kNvfp4A8MinBlocks)
                         std::uint16_t* h = h_plane +
                                            static_cast<std::size_t>(first + pass + c) * moe::wide::A16Planes<G>::kHRowElements +
                                            8 * group + i / 2;
-                        h[0] = canon::swiglu_bf16(ya, ua); // rows i, i + 1: intermediate 8 group + i / 2
-                        h[4] = canon::swiglu_bf16(yb, ub); // rows i + 8, i + 9: four intermediates on
+                        h[0] = canon::gate_mul_bf16<G::kGate>(ya, ua); // rows i, i + 1: intermediate 8 group + i / 2
+                        h[4] = canon::gate_mul_bf16<G::kGate>(yb, ub); // rows i + 8, i + 9: four intermediates on
                     }
                 }
             }

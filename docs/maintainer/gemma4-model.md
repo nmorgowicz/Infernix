@@ -87,6 +87,23 @@ shape, nor does that assert block every exact route. An explicit Q4/Q5 bank/scal
 versus padded execution qualification must precede enabling conversion. Keep logicalI704 distinct from
 physicalK padding; do not silently turn experts intoI768.
 
+**Gate axis (2026-12-01).** [`canonical_math.h`](../../src/ops/common/canonical_math.h) now has a
+`GateFunction` (`kSwiglu`, `kGegluTanh`), `gelu_tanh_c`/`geglu_bf16` and `gate_mul_bf16<Gate>`. GeGLU is the
+checkpoint's `gelu_pytorch_tanh`: `g * 0.5 * (1 + tanh(sqrt(2/pi)(g + 0.044715 g^3)))`, evaluated as the
+mathematically identical `g * sigmoid(2a)` because `1 + tanh a` cancels for negative `a`; the operands are
+promoted, the product is rounded to BF16 once, the same boundary as `swiglu_bf16`. `kSwiglu` is
+`swiglu_bf16`'s bits, unchanged. `ExpertGeometry<H,I,Gate>` carries the gate as a compile-time type parameter
+(default SwiGLU; `FlashNextExperts`/`Qwen3_5_122BExperts` unchanged), and the narrow/wide expert epilogues on
+the CPU and CUDA take it through the geometry (`gate_mul_bf16<G::kGate>`) or a defaulted template parameter on
+the Flash-Next-only kernels, so no inner loop branches at run time. The CPU W4A4 and W4A16 routes take the gate
+as a defaulted template parameter (`expert_forward<Gate>`, `gate_up_units<Gate>`, `gate_up_units_a16<Gate>`,
+`expert_forward_a16<Gate>`; `gate_mul_bf16_n<Gate>` keeps the AVX2 SwiGLU path and adds a scalar canonical GeGLU
+path). **No bank may select GeGLU yet:** `gate_admitted` is true only for SwiGLU at a registered geometry, no
+GeGLU geometry or artifact is registered, and `text_config`/`build_model` still raise the MoE refusal. The
+CUDA GeGLU instantiations are contract-only: they have not been run, timed or qualified on a GPU. The exact
+W4A16 limb layout is structurally K64-capable, but the A4-residual `%128` assertion is not relaxed and no new
+K64 kernel was added; the K64-versus-K128 evidence in the [addendum][T-26-initial] remains a prerequisite.
+
 **Converter-side contract only (2026-12-02).** [`tools/convert/gemma4_experts.py`](../../tools/convert/gemma4_experts.py)
 now maps the fused `[E,2I,H]`/`[E,H,I]` header geometry, packs and verifies a `gemma4_expert_rs_k64_v1` Q4/Q5
 record (`gate || up || down`, RowSplit payloads at group32/64, 4096-byte stride) and refuses coarse
