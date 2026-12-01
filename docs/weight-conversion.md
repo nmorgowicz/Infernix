@@ -1094,6 +1094,12 @@ serving passed 32768/36864/38912 and refused 39936 under ballast with MTP off.
 
 MTP embedding (the stored assistant and its encoding) stays separate from MTP enable (the launcher/runtime).
 
+Both forum presets build the **16 GB serve profile** by default (`--profile memory-16gb`: key-only FP8 global KV and
+ring, chunk 128, auto context, 64 MiB headroom, MTP d1, a plan-then-fallback launcher), because that is the layout
+their capacity anchors were measured on. `--profile default` builds
+the general 131k launcher instead (FP8 K+V, chunk auto, MTP d2) for a card that can hold it, and is not the measured
+16 GB configuration.
+
 #### Research-only preset: `iq3-xxs-feedback` (campaign X5 stage 1)
 
 `--preset iq3-xxs-feedback` reproduces the registered X5 Hessian-feedback recipe from any BF16 fine-tune: the

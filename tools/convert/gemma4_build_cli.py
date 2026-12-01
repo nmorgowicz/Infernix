@@ -101,6 +101,8 @@ the public and diode matrices are never reused). forum-iq3-16gb defaults to the 
 q4-g32 (balanced, better observed acceptance) or q4-g256 (smallest, higher tested context) stores the draft smaller.
 forum-iq3-16gb-quality embeds the FP8 assistant but generates its launcher without MTP; the serve-<name>-mtp.cmd
 launcher beside it is the explicit opt-in override (native --spec mtp --draft-tokens 1 --allow-shared-memory).
+Both forum presets build the 16 GB serve profile by default (key-only FP8 global KV, chunk 128, auto context, MTP d1,
+64 MiB headroom); --profile default builds the general 131k launcher instead, for a larger card.
 iq3-xxs-feedback (campaign X5 stage 1) re-solves all 410 XXS-role projections with Hessian error feedback at the
 same encoded bytes: KL ratios 0.44-0.53 of the deployed XXS (confirmed at the historical strength on an untouched
 confirmation draw). Its imatrix defaults to the campaign-faithful generic templated English corpus;
@@ -197,7 +199,8 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
     """The launcher flags shared by a build and the `launcher` subcommand; `prefix` names the command in help."""
     add = parser.add_argument
     add("--profile", choices=launcher_tools.SERVE_PROFILES, default=None,
-        help="omitted: q5-quality for q5-g64 builds/native Q5 artifacts, default for other tiers. "
+        help="omitted: q5-quality for q5-g64 builds/native Q5 artifacts, memory-16gb for the forum 16 GB presets, "
+        "default for other tiers. "
         "Explicit default keeps the general 131k roleplay settings. Q5 profiles default to int8-g64 "
         "prefill, auto context, chunk 2048, top-k 64 and no key-only KV; q5-quality pins the BF16 "
         "sliding ring (an omitted-profile launcher for a mixed Q4/Q5 artifact keeps the FP8 ring), "
@@ -411,10 +414,18 @@ def serve_check_parser() -> argparse.ArgumentParser:
 # ---------------------------------------------------------------- build
 
 
+# The forum 16 GB presets are measured and documented on the memory-16gb layout (key-only FP8 global KV, chunk 128,
+# auto context, MTP d1); their launchers default to it, and an explicit --profile default builds the general one.
+FORUM_16GB_PRESETS = ("forum-iq3-16gb", "forum-iq3-16gb-quality")
+MEMORY_16GB_PRESETS = ("iq3-xxs", *FORUM_16GB_PRESETS)
+
+
 def resolve_config(args: argparse.Namespace) -> tuple[BuildConfig, ServeSettings, Path | None]:
     """Turn flags into a config; every argument-only mistake is refused here, before any probe."""
     if args.preset is None and args.profile == "memory-16gb":
         args.preset = "iq3-xxs"
+    if args.preset in FORUM_16GB_PRESETS and args.profile is None:
+        args.profile = "memory-16gb"
     if args.profile in ("q5-quality", "q5-long-context"):
         if args.preset is None:
             args.preset = "q5-g64"
@@ -425,8 +436,9 @@ def resolve_config(args: argparse.Namespace) -> tuple[BuildConfig, ServeSettings
             args.preset = "q4q5-cm2"
         elif args.preset != "q4q5-cm2":
             raise ValueError(f"--profile {args.profile} builds --preset q4q5-cm2 only")
-    if args.profile == "memory-16gb" and args.preset != "iq3-xxs":
-        raise ValueError("--profile memory-16gb builds --preset iq3-xxs only")
+    if args.profile == "memory-16gb" and args.preset not in MEMORY_16GB_PRESETS:
+        raise ValueError("--profile memory-16gb builds --preset iq3-xxs, forum-iq3-16gb or "
+                         "forum-iq3-16gb-quality only")
     if args.profile == "memory-16gb" and args.with_vision:
         raise ValueError("--profile memory-16gb is text-only; omit --with-vision")
     if args.preset is None:

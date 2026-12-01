@@ -1588,8 +1588,22 @@ def test_memory_profile_reuses_iq3_xxs_builder_and_does_not_change_default(env):
     assert not default.gemma4_key_only_kv and default.vram_headroom_mib == 1024 and not default.mtp_fallback
 
 
+@pytest.mark.parametrize("preset", ["forum-iq3-16gb", "forum-iq3-16gb-quality"])
+def test_forum_16gb_presets_build_the_measured_16gb_profile_by_default(env, preset):
+    """The 16 GB forum presets are measured on memory-16gb; their launchers default to it (d1, key-only, chunk 128)."""
+    cfg, profile, _ = cli.resolve_config(cli.build_parser().parse_args(env.argv(preset)))
+    assert cfg.preset is build.PRESETS[preset] and profile.profile == "memory-16gb"
+    assert (profile.draft_tokens, profile.prefill_chunk) == ("1", "128")
+    assert profile.context == "auto" and profile.gemma4_key_only_kv and profile.vram_headroom_mib == 64
+    explicit = cli.resolve_config(cli.build_parser().parse_args(env.argv(preset, "--profile", "memory-16gb")))[1]
+    assert explicit.profile == "memory-16gb" and explicit.draft_tokens == "1"
+    general = cli.resolve_config(cli.build_parser().parse_args(env.argv(preset, "--profile", "default")))[1]
+    assert general.context == 131072 and general.prefill_chunk == "auto" and general.draft_tokens == "2"
+    assert not general.gemma4_key_only_kv
+
+
 @pytest.mark.parametrize("extra, message", [
-    (["--preset", "best-small"], "iq3-xxs only"),
+    (["--preset", "best-small"], "iq3-xxs, forum-iq3-16gb"),
     (["--with-vision"], "text-only"),
     (["--prefill-chunk", "auto"], "--prefill-chunk"),
     (["--prefill-chunk", "1024"], "--prefill-chunk"),
@@ -2113,9 +2127,11 @@ def test_mixed_preset_keeps_general_compute_with_auto_context_and_refuses_other_
     assert serve.gemma4_q5_prefill == "a16" and serve.context == "auto"
     args = cli.build_parser().parse_args(env.argv("q4q5-mixed-a", "--gemma4-q5-prefill", "int8-g64"))
     assert cli.resolve_config(args)[1].gemma4_q5_prefill == "int8-g64"
-    for profile, preset in (("q5-quality", "q5-g64"), ("q5-long-context", "q5-g64"), ("memory-16gb", "iq3-xxs")):
+    for profile, message in (("q5-quality", "builds --preset q5-g64 only"),
+                             ("q5-long-context", "builds --preset q5-g64 only"),
+                             ("memory-16gb", "builds --preset iq3-xxs, forum-iq3-16gb")):
         args = cli.build_parser().parse_args(env.argv("q4q5-mixed-a", "--profile", profile))
-        with pytest.raises(ValueError, match=f"builds --preset {preset} only"):
+        with pytest.raises(ValueError, match=message):
             cli.resolve_config(args)
 
 
@@ -2422,8 +2438,9 @@ def test_cm2_build_defaults_to_the_class_c_profile_and_refuses_other_pairings(en
         for preset in ("q4q5-mixed-a", "best-medium", "q5-g64"):
             with pytest.raises(ValueError, match=f"--profile {profile} builds --preset q4q5-cm2 only"):
                 resolved("--profile", profile, preset=preset)
-    for profile, preset in (("q5-quality", "q5-g64"), ("memory-16gb", "iq3-xxs")):
-        with pytest.raises(ValueError, match=f"builds --preset {preset} only"):
+    for profile, message in (("q5-quality", "builds --preset q5-g64 only"),
+                             ("memory-16gb", "builds --preset iq3-xxs, forum-iq3-16gb")):
+        with pytest.raises(ValueError, match=message):
             resolved("--profile", profile)
     # the existing mixed presets keep the general profile
     assert resolved(preset="q4q5-mixed-a")[1].profile == "default"
@@ -2540,7 +2557,9 @@ def test_research_labels_and_evidence_are_surface(env):
 
 def test_forum_quality_launcher_defaults_to_mtp_off_with_explicit_override(env):
     cfg = env.config("forum-iq3-16gb-quality")
-    builder, runner, _ = make_builder(env, cfg)
+    # The 16 GB quality bundle (build.PROFILE_BUNDLES["16gb"]["quality"]) serves this preset with memory-16gb:
+    # its qualified layout is d1-only, so the override launcher starts with --draft-tokens 1.
+    builder, runner, _ = make_builder(env, cfg, profile="memory-16gb")
     provenance = cfg.work("calibration", "rp-corpus", "provenance.json")
     base_runner = builder.runner
 
@@ -2563,7 +2582,13 @@ def test_forum_quality_launcher_defaults_to_mtp_off_with_explicit_override(env):
     flags = list(override.flags)
     assert flags[flags.index("--spec") + 1] == "mtp"
     assert flags[flags.index("--draft-tokens") + 1] == "1"
-    assert "--allow-shared-memory" in flags
+    # The memory-16gb override is staged: an MTP resident start, then MTP off, and only that last resort adds
+    # --allow-shared-memory. The parsed command is the resident MTP start, so the flag stays off it.
+    assert "--allow-shared-memory" not in flags
+    lines = (env.out / f"serve-{cfg.name}-mtp.cmd").read_text(encoding="utf-8").splitlines()
+    shared_at = lines.index(":shared_memory")
+    assert "--allow-shared-memory" not in " ".join(lines[:shared_at])
+    assert "--allow-shared-memory" in " ".join(lines[shared_at:])
     summary = (env.out / "BUILD-SUMMARY.md").read_text()
     assert "MTP override launcher" in summary and "--allow-shared-memory" in summary
     assert "ninfer-rp-forum-calibration-v1" in summary and "Roleplay calibration provenance" in summary
