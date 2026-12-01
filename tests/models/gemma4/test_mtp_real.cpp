@@ -2,7 +2,7 @@
 // INFERNIX_GEMMA4_ARTIFACT selects an artifact with the `mtp` component; absent means skip (77).
 // INFERNIX_GEMMA4_KV=fp8 runs FP8 global KV (default bf16); INFERNIX_GEMMA4_QK=fp8 adds FP8 QK.
 //
-// 1. Greedy: MTP at 1 and 5 drafts gives plain decode's tokens, except where the two schedules round a
+// 1. Greedy: MTP at 1, 2 and 5 drafts gives plain decode's tokens, except where the two schedules round a
 //    near tie differently (the verify forward is K+1 columns wide, plain decode one): a divergence
 //    passes only when the ORIGINAL plain reference's candidate gap is within the near-tie band widened
 //    by the two schedules' measured winner-logit drift over their shared prefix; no scoring replay.
@@ -101,7 +101,7 @@ void greedy_equality(const Setup& setup) {
     std::vector<GreedyTrace> plain;
     // Observe selecting logits from the ORIGINAL graph/eager calls, never a fresh scoring replay:
     // a replay has another prefill schedule and cannot adjudicate a decode near tie.
-    for (const std::uint32_t drafts : {0U, 1U, 5U}) {
+    for (const std::uint32_t drafts : {0U, 1U, 2U, 5U}) {
         infernix::DeviceContext device(0);
         infernix::models::LoadOptions load;
         load.speculative = drafts ? infernix::SpeculativeBackend::Mtp : infernix::SpeculativeBackend::None;

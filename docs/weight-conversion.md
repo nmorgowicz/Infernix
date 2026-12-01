@@ -973,7 +973,11 @@ A sampled, thinking-on roleplay screen on C-M2 (T 1.0/top-p 0.95/top-k 64/min-p 
 **+3.22 %** at 131,072 configured capacity and **+9.73 %** at 65,536, descriptively; every completion was a
 natural stop. The generated profiles keep **`--draft-tokens 1`**: the screen is not inferential
 non-inferiority and sampled text was not byte-identical across prefix-reuse paths, so no default changed
-(tooling ledger C16).
+(tooling ledger C16). A later qualification ran the existing MTP tests with d2 arms, `--plan` on all six
+31B profiles, a 24 GB-emulated `cm2-24gb` start and sampled 32k cells on mixed-A/q5-g64: d2 costs only
+**526,336 B** more and passed the memory and tier gates (mixed-A +11.74 %, q5-g64 +9.41 % at 32k), but the
+correctness suite exited 1 on its **d1 reference arm**, so **d2 is still not adopted** and every generated
+profile keeps `--draft-tokens 1` (tooling ledger C17; reopen on a matching-build Gate 1).
 
 Why `cm2-24gb` takes key-only and `cm2-32gb` does not: key-only stores the global FP8 K plane alone and rebuilds V from K,
 halving the global KV payload — 41,280 → 20,640 B/token over the ten global layers, i.e. **1,290 MiB at 65,536** and

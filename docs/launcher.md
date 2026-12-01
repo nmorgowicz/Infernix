@@ -205,7 +205,9 @@ when the artifact holds its `proposal/token_rank` parameter and DSpark drafter. 
 (`--kv-window-dtype`) beside **KV cache format** for Inkling 2 only. Gemma 4's defaults are one lane, FP8 KV,
 `--prefill-chunk auto`, BF16 logits, no prefix reuse and its assistant as `--spec mtp --draft-tokens 1` (plain decode
 without one); its own controls (FP8 QK, key-only global KV, sliding-ring format, Q5 prefill, shared memory) show only
-for it, and adapters, ablation, expert tiers, n-gram drafting and the SSD cache stay out of its command line. The **DFlash2 drafter** and **N-gram volume**
+for it, and adapters, ablation, expert tiers, n-gram drafting and the SSD cache stay out of its command line. The
+draft depth remains a per-launch control: the 2026-12-01 d2-default qualification did not pass its correctness
+gate, so **d1 is still the default** and `--draft-tokens 2` is an explicit throughput choice (tooling ledger C17). The **DFlash2 drafter** and **N-gram volume**
 pickers (Qwen3.8-Flash-Next) list the compatible
 files found and write `--draft-model` and `--ngram-volume`. On the Qwen3.8-27B the drafter picker is the **DSpine
 drafter**, an opt-in for long agent and coding sessions (never a default): naming one writes `--spec dspine` and

@@ -512,7 +512,7 @@ int main(int argc, char** argv) {
             repetition_only(parameters, device, frontend, model->config().text.vocab_size, chunk);
             return 0;
         }
-        for (const auto drafts : {1U, 7U}) {
+        for (const auto drafts : {1U, 2U, 7U}) {
             g4::ProgramOptions options;
             options.max_context = capacity;
             options.prefill_chunk = chunk;

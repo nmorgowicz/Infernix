@@ -141,8 +141,13 @@ state as its stem. Assistant matrices are A16Only; four layers/hidden1,024 with 
 The assistant's six-token generation recommendation is not a serving requirement: native depth is1..7,
 verify width d+1; the C-M2 profiles ship **d1**. A sampled, thinking-on roleplay screen (T 1.0/top-p 0.95/
 top-k 64/min-p 0, seed, 8,192 thinking budget) measured d2 +3.22 % at 131,072 configured capacity
-(117,023-117,042 prompt) and +9.73 % at 65,536 capacity (32,658-32,701 prompt) on C-M2, descriptively and
-without a default change; no inferential non-inferiority or MTP distribution-correctness claim follows.
+(117,023-117,042 prompt) and +9.73 % at 65,536 capacity (32,658-32,701 prompt) on C-M2, descriptively
+without a default change. The follow-up d2 qualification (existing MTP tests with d2 arms, `--plan` on all
+six profiles, a 24 GB-emulated start, and sampled 32k cells on mixed-A/q5-g64) measured d2 +11.74 % /
++9.41 % at 32k and a 526,336 B memory cost, but its correctness suite exited 1 on the **d1 reference arm**
+(the d2 arm passed its greedy/accounting/resume checks), so **d2 is not adopted** and `--draft-tokens 1`
+remains the default; no inferential non-inferiority, quality or distribution-correctness claim follows
+(tooling ledger C17).
 See [draft execution](../../src/models/gemma4/execution/draft_forward.cpp).
 
 A captured round drafts greedily, verifies through the target, computes target head/penalties and accepts
