@@ -63,10 +63,10 @@ specifies the official-Google comparison track and its prerequisites.
 ## Profiles and override precedence
 
 All six implemented launcher profiles are below. Defaults assume global FP8 KV, BF16 logits,
-concurrency1, host-prefix budget8192 MiB, MTP d1 when the artifact contains an assistant;
-`--no-mtp` disables loading/using it. Ring storage is independent of QK compute. The 2026-12-01 d2
-qualification did not pass its correctness gate, so **d1 remains the default**; `--draft-tokens 2` stays an
-explicit per-run choice (see the draft-depth paragraphs and tooling ledger C17).
+concurrency1, host-prefix budget8192 MiB, MTP d2 when the artifact contains an assistant (`memory-16gb`
+stays d1); `--no-mtp` disables loading/using it. Ring storage is independent of QK compute. The 2026-12-01
+candidate-local Gate 1 re-run passed for d1/d2/d5, so **d2 is the default on every 31B MTP profile except
+`memory-16gb`**; it is a throughput choice with no fidelity claim (tooling ledger C18).
 
 | Profile | Context / chunk / headroom MiB | Sliding / global storage | Q5 prefill / special behavior |
 |---|---|---|---|
@@ -113,11 +113,11 @@ Plan over **1.5–2.1 GiB desktop overhead**, usually **1.5–1.7 GiB**, and acc
 |---|---|---|
 | 16 GB, e.g. RTX 5070 Ti / 5080 | Bundled: balanced = `forum-iq3-16gb --assistant-encoding q4-g32` + `memory-16gb`; context = the same preset with `q4-g256`; quality = `forum-iq3-16gb-quality` (MTP off by default). Research-only labels, measured on the diode finetune. Public fallback: `iq3-xxs` plus `memory-16gb`; inspect resolved context, optionally disable MTP | F2 bundles passed explicit 32k+MTP under active ballast (dedicated peaks 13,815.95 / 13,791.95 MiB, g32 / g256); fresh-superiority unresolved, historical <0.85 gates still failed. The public XXS recipe **did not meet 32k with the registered 64 MiB margin**. IQ3_XS and Q4/Q5 do not solve this envelope. Standard RTX 5070 is not a 16 GB example. |
 | 24 GB, including laptop class | `best-small` context-first or `best-medium` balanced, ordinary FP8 global KV/FP8 ring, chunk512 | Current medium plans span 94,400→80,256 MTP tokens across 1.5→2.1 GiB overhead. Mixed-A ordinary FP8-ring plans reach 64k only at 1.5/1.7 GiB (73,728/68,992; below 64k at 1.9/2.1: 64,256 / 59,584), and its BF16 ring reaches it at none of the four overheads (60,736 / 56,000 / 51,264 / 46,528), so mixed-A launchers keep the FP8 ring (measured FP8-ring KL cost on the retained chunk-128 R4 route: +4.2 % to +7.8 %, all resolved; 65k shard0 +2.9 % resolved, shard1 unresolved). Q5 does not reach 64k. Plans are not real starts or laptop qualification; key-only remains a separate explicit trade, except that the opt-in C-M2 `cm2-24gb` profile enables it by default on this class (`--no-gemma4-key-only-kv` opts out). |
-| 32 GB desktop | `best-medium`, ordinary FP8 global KV/FP8 ring, chunk2048, MTP d1 (d2 measured faster at 131k in greedy prose and in sampled thinking-on screens, but the 2026-12-01 d2 qualification's correctness suite exited 1 on its d1 reference arm, so **d2 is not adopted** and remains an explicit option; see the draft-depth paragraphs) | Current study starts resolved 131,072 for Q4/IQ3/mixed-A with either ring. Q5 ordinary-FP8-ring 131k at overhead through 1.9 GiB is derived sizing (BF16 ring: only about 1.5 GiB or less); real Q5 starts did not reach 131k: FP8 ring 101,632-104,128 (adoption study) and 112,768 (lower-free-budget paired-study start), BF16 ring 98,688 (the `q5-quality` fidelity launcher), 87,616-89,216 (adoption) and 99,200. The `q5-quality` BF16-ring pin therefore costs Q5 capacity on this card. Inspect actual startup instead of promising 131k or adding key-only implicitly. |
+| 32 GB desktop | `best-medium`, ordinary FP8 global KV/FP8 ring, chunk2048, MTP d1 (d2 measured faster at 131k in greedy prose and in sampled thinking-on screens; the 2026-12-01 d2 qualification's correctness suite first exited 1 on its d1 reference arm, but the preregistered candidate-local screen fix and Gate 1 re-run then passed for d1/d2/d5 and made **d2 the profile default** — C18; this row's measurements remain d1.) | Current study starts resolved 131,072 for Q4/IQ3/mixed-A with either ring. Q5 ordinary-FP8-ring 131k at overhead through 1.9 GiB is derived sizing (BF16 ring: only about 1.5 GiB or less); real Q5 starts did not reach 131k: FP8 ring 101,632-104,128 (adoption study) and 112,768 (lower-free-budget paired-study start), BF16 ring 98,688 (the `q5-quality` fidelity launcher), 87,616-89,216 (adoption) and 99,200. The `q5-quality` BF16-ring pin therefore costs Q5 capacity on this card. Inspect actual startup instead of promising 131k or adding key-only implicitly. |
 
 Only the **AM4/DDR4/PCIe4 x16 RTX 5090 Windows desktop** was measured. Historical smaller-card starts used active ballast; current card-range rows are plans/derived sizing, not physical smaller-card fits or speed. Neither laptop speed nor Linux is measured. The old fixed usable budgets 22,509 /14,357 /29,473 MiB for 24 /16 /32 GB correspond to 1.9 GiB overhead and are historical anchors, not required current budgets. Actual WDDM availability and other applications govern.
 
-**C-M2 (`q4q5-cm2`, opt-in; launcher profiles `cm2-32gb` / `cm2-24gb`; [details](weight-conversion.md#builder-preset-q4q5-cm2-opt-in-not-the-default-and-its-launcher-profiles)).** The generated commands carry the roleplay thinking defaults: `--default-thinking-budget 8192` (the measured default-request band is 600-1,400 thinking tokens; 8192 leaves headroom for heavy world-building reasoning) and `--default-max-tokens 16384` — both per-request overridable, the answer room lowers the budget where the output limit leaves less, and neither changes the capacity plans. 32 GB: the generated `cm2-32gb` command (BF16 sliding ring pinned, FP8 QK, INT8-g64 Q5 prefill, MTP d1, chunk 2048, auto context) started at 131,072 tokens on the measured desktop with six `serve-check` probes passing; the BF16 ring costs this tier no context there, while the FP8 ring costs C-M2 +2.1 % (65k) to +6.7 % (EN47) KL. 24 GB (**ballast-emulated on a 32 GB card, not a physical card**): the generated `cm2-24gb` command emits key-only global KV, which resolves 78,016 / 67,136 / 56,320 tokens at 1.5 / 1.9 / 2.1 GiB overhead and is what holds **65,536 with MTP d1 at ≤ 1.9 GiB** (it halves the global KV plane: 1,290 MiB at 65,536); with `--no-gemma4-key-only-kv` the same profile resolves 42,496 / 39,552 / 36,608 / 30,656 at 1.5 / 1.7 / 1.9 / 2.1 GiB (FP8 KV, FP8 ring, MTP d1) — **never 65,536**, not even with MTP off (53,248 at 1.5 GiB). The 65k quality cost of the lever is **measured as none**: KONLY − ORD −0.00114 KL [−0.00248, −0.00028] window, ratio 0.9816, 12/16 windows lower, resolved (16 windows/16 threads; tooling ledger C14); short-context quality on C-M2 was also no cost (fresh 0.9758 [0.9517, 0.9993], RP-dev unresolved). Unmeasured: context beyond 65,536 (unreachable on 24 GB with this profile anyway), human-rated roleplay, a physical card. When 24 GB must hold 65k prefer `best-medium` (wave-1 ballast start 71.2k; plans 80-94k, which overstate real emulated starts by ≈ 14.5k tokens for C-M2 and mixed-A). 16 GB: not possible. Quality and speed (2026-11-30 follow-up): the untouched-confirmation contrast is **confirmed** (new 36-stream draw, C-M2/mixed-A 0.7850 [0.7598, 0.8109]); clean 3-cold-start timing gives decode 94.9 / 91.0 / 76.4 tok/s at 1k / 16k / 64.5k prompts vs best-medium 114.9 / 115.2 / 89.9 (≈ −15 to −26 %) and mixed-A 107.3 / 97.4 / 81.1 (≈ −6 to −12 %), with completed-only MTP acceptance 0.7709 [0.7637, 0.7779] vs best-medium 0.7436 — no measured acceptance penalty.
+**C-M2 (`q4q5-cm2`, opt-in; launcher profiles `cm2-32gb` / `cm2-24gb`; [details](weight-conversion.md#builder-preset-q4q5-cm2-opt-in-not-the-default-and-its-launcher-profiles)).** The generated commands carry the roleplay thinking defaults: `--default-thinking-budget 8192` (the measured default-request band is 600-1,400 thinking tokens; 8192 leaves headroom for heavy world-building reasoning) and `--default-max-tokens 16384` — both per-request overridable, the answer room lowers the budget where the output limit leaves less, and neither changes the capacity plans. 32 GB: the generated `cm2-32gb` command (BF16 sliding ring pinned, FP8 QK, INT8-g64 Q5 prefill, MTP d2, chunk 2048, auto context) started at 131,072 tokens on the measured desktop with six `serve-check` probes passing; the BF16 ring costs this tier no context there, while the FP8 ring costs C-M2 +2.1 % (65k) to +6.7 % (EN47) KL. 24 GB (**ballast-emulated on a 32 GB card, not a physical card**): the generated `cm2-24gb` command emits key-only global KV, which resolves 78,016 / 67,136 / 56,320 tokens at 1.5 / 1.9 / 2.1 GiB overhead and is what holds **65,536 with MTP d1 at ≤ 1.9 GiB** (it halves the global KV plane: 1,290 MiB at 65,536); with `--no-gemma4-key-only-kv` the same profile resolves 42,496 / 39,552 / 36,608 / 30,656 at 1.5 / 1.7 / 1.9 / 2.1 GiB (FP8 KV, FP8 ring, MTP d1) — **never 65,536**, not even with MTP off (53,248 at 1.5 GiB). The 65k quality cost of the lever is **measured as none**: KONLY − ORD −0.00114 KL [−0.00248, −0.00028] window, ratio 0.9816, 12/16 windows lower, resolved (16 windows/16 threads; tooling ledger C14); short-context quality on C-M2 was also no cost (fresh 0.9758 [0.9517, 0.9993], RP-dev unresolved). Unmeasured: context beyond 65,536 (unreachable on 24 GB with this profile anyway), human-rated roleplay, a physical card. When 24 GB must hold 65k prefer `best-medium` (wave-1 ballast start 71.2k; plans 80-94k, which overstate real emulated starts by ≈ 14.5k tokens for C-M2 and mixed-A). 16 GB: not possible. Quality and speed (2026-11-30 follow-up): the untouched-confirmation contrast is **confirmed** (new 36-stream draw, C-M2/mixed-A 0.7850 [0.7598, 0.8109]); clean 3-cold-start timing gives decode 94.9 / 91.0 / 76.4 tok/s at 1k / 16k / 64.5k prompts vs best-medium 114.9 / 115.2 / 89.9 (≈ −15 to −26 %) and mixed-A 107.3 / 97.4 / 81.1 (≈ −6 to −12 %), with completed-only MTP acceptance 0.7709 [0.7637, 0.7779] vs best-medium 0.7436 — no measured acceptance penalty.
 
 **Sampled roleplay depth screen (2026-12-01).** On C-M2 at 131,072 configured capacity with a
 117,023-117,042-token prompt (T 1.0 / top-p 0.95 / top-k 64 / min-p 0 / seed 20261201, 8,192 thinking
@@ -125,10 +125,11 @@ budget, 12,288 output cap, three adult-roleplay continuations, three fresh start
 d1 63.95 tok/s (+3.22 %, every matched start higher)**; at 65,536 capacity with a 32,658-32,701 prompt it
 decoded **92.61 vs 84.40 (+9.73 %)**. All 54 completions were natural stops with non-empty answers and every
 cell was spill-free. The screen is **descriptive, not inferential non-inferiority**, and sampled text was
-not byte-identical across prefix-reuse paths; the generated commands keep **MTP d1** and no default
-changed. Full result: tooling ledger C16.
+not byte-identical across prefix-reuse paths; that descriptive screen alone changed no default. The later
+candidate-local correctness re-run did: **MTP d2 is the profile default on five profiles**, and
+`memory-16gb` stays d1 (C18). Full result: tooling ledger C16.
 
-**d2 qualification for a 31B-wide default (2026-12-01; not adopted).** The separate correctness/memory/tier
+**d2 qualification for a 31B-wide default (2026-12-01; adopted after the C18 screen fix).** The separate correctness/memory/tier
 confirmation [C15/C16 named](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261201-gemma4-d2-qualification.md)
 ran the existing MTP tests with d2 arms, `--plan` on all six profiles, a 24 GB-emulated `cm2-24gb` start,
 and sampled 32k cells on mixed-A and q5-g64. **Gate 1 did not pass:** the real-test executable exited 1
@@ -139,12 +140,13 @@ transaction/accounting/resume target, and the CPU units passed. **Gate 2 passed:
 `cm2-24gb` d2 start held fixed **65,536** tokens (peak 30,472 MiB, natural stop, spill-free). **Gate 3
 passed descriptively:** at a 32,658-32,701-token prompt and 65,536 capacity, mixed-A (FP8 ring, A16) read
 **103.90 vs 92.98 tok/s (+11.74 %)** and q5-g64 (BF16 ring, A16) **79.89 vs 73.01 (+9.41 %)**, every
-matched scene higher, all sanity gates passing, peaks 24,919 / 27,263 MiB. Because the registered rule
-requires all three gates, **d2 is not adopted; `--draft-tokens 1` remains every 31B MTP profile's
-default**, and `--draft-tokens 2` remains the measured explicit throughput choice with no fidelity or
-distribution-correctness claim. The test build was the current source, not the shipped `c06625b5…` serve;
-a matching-build Gate 1 is the reopen condition. Full numbers and the retained invalid first Gate 3
-attempt: tooling ledger C17.
+matched scene higher, all sanity gates passing, peaks 24,919 / 27,263 MiB. At the time the registered rule
+required all three gates, so **d2 was not adopted and `--draft-tokens 1` remained the default**. The
+reopen condition (a Gate 1 rerun on a corrected screen) was then executed as ledger C18: the preregistered
+candidate-local near-tie screen passed d1/d2/d5 with the suite exit 0, and **`--draft-tokens 2` is now the
+profile default on five profiles; `memory-16gb` stays d1**. The Gate 2/3 numbers above are unchanged. d2 is
+a throughput choice with no fidelity or distribution-correctness claim. Full numbers and the retained
+invalid first Gate 3 attempt: tooling ledger C17/C18.
 
 **Measured 32 GB long-context ceiling (2026-12-01).** A bounded-start ladder on the measured desktop (2,223 MiB used,
 29,965 MiB free of 32,607), C-M2 `36fb362f…`, serve `c06625b5…`, chunk 2048, 1,024 MiB headroom, FP8 QK: **ordinary
@@ -179,10 +181,11 @@ top-k 64 / min-p 0 / seed 20261201, 8,192 thinking budget, 12,288 output cap, th
 continuations, three fresh starts) measured **d2 66.01 vs d1 63.95 tok/s at 131k (+3.22 %)** and **92.61
 vs 84.40 at 32k (+9.73 %)**, with every matched start higher and every completion a natural stop with a
 non-empty answer. That screen is **descriptive, not inferential non-inferiority**, and sampled outputs
-were not byte-identical across prefix-reuse paths; **no default changed**. `--draft-tokens 2` is therefore
-the measured explicit long-context choice in both greedy prose and this sampled roleplay screen,
-`--draft-tokens 3` the measured ≤32k choice on Google prose, and a default change still needs paired
-uncertainty plus MTP/quality-correctness confirmation. Full curves, acceptance, sanity and determinism:
+were not byte-identical across prefix-reuse paths; that screen alone changed no default. `--draft-tokens 2` was therefore
+the measured explicit long-context choice in both greedy prose and this sampled roleplay screen, and
+`--draft-tokens 3` the measured ≤32k choice on Google prose. The default change was made on the separate
+candidate-local correctness re-run (C18), not on this descriptive screen: **`--draft-tokens 2` is now the
+profile default on five profiles**, and `memory-16gb` stays d1. Full curves, acceptance, sanity and determinism:
 [MTP draft-depth plan](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261201-gemma4-mtp-draft-depth.md)
 and [roleplay screen](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261201-gemma4-draft-depth-roleplay.md).
 

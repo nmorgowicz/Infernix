@@ -136,7 +136,7 @@ other; --check/--dry-run print the placement.
 The GPTQ scripts run in their own Python (--gptq-python, ${GPTQ_PYTHON_ENV}, or <checkout>/.venv-gptq); the converter
 runs in the interpreter that started this command.
 The serve launcher runs infernix-serve with the operator profile: 131072 context (alias 131k), FP8 global KV and
-sliding K/V storage, FP8 attention QK, one lane, --prefill-chunk auto, MTP with one draft token when the file has it, BF16 logits, a host-only
+sliding K/V storage, FP8 attention QK, one lane, --prefill-chunk auto, MTP with two draft tokens (memory-16gb stays at one) when the file has it, BF16 logits, a host-only
 prefix cache of 8192 MiB, listening on 0.0.0.0:8001. The server accepts any API key. With --model-match any (the
 default) it also accepts any model name; with exact, OpenAI-style requests must use the --alias model name.
 For Q5 builds/native-Q5 artifacts, omitted --profile selects q5-quality instead: int8-g64 prefill,
@@ -244,9 +244,9 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
     add("--prefill-chunk",
         help="prefill chunk: Q5 default 2048; memory-16gb 128; general default auto (the server picks the largest "
         "of 2048/1024/512/256/128 that fits full context after weights load), or a multiple of 128 up to 16384")
-    add("--draft-tokens", default=launcher_tools.DEFAULT_DRAFT_TOKENS,
-        help="MTP drafts per round: 1 (default, best for growing roleplay context), 2..7, or auto (6). Ignored "
-        "without an MTP assistant")
+    add("--draft-tokens", default=None,
+        help="MTP drafts per round: 2 (the 31B profile default; memory-16gb stays 1), 1 or 3..7, or auto (6). "
+        "Ignored without an MTP assistant")
     add("--logits-dtype", choices=launcher_tools.LOGITS_DTYPES, default=launcher_tools.DEFAULT_LOGITS_DTYPE,
         help="the head's logits the sampler reads: bf16 (default, rounded once as Transformers returns them) or fp32")
     add("--host-context-mib", type=int, default=launcher_tools.DEFAULT_HOST_CONTEXT_MIB,
@@ -369,7 +369,7 @@ def launcher_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m tools.convert.gemma4_build launcher",
         description="Write a Windows .cmd that starts infernix-serve on a .ninfer with the operator profile: FP8 KV "
-        "cache and sliding K/V storage, FP8 attention QK, --prefill-chunk auto, MTP with one draft token, BF16 logits, a host-only prefix "
+        "cache and sliding K/V storage, FP8 attention QK, --prefill-chunk auto, MTP with two draft tokens (memory-16gb stays at one), BF16 logits, a host-only prefix "
         "cache, 0.0.0.0:8001, alias 131k. Native-Q5 artifacts instead default to q5-quality: int8-g64 prefill, "
         "BF16 ring, auto context, chunk 2048, top-k 64, alias gemma4-q5; a mixed Q4/Q5 artifact keeps the ring "
         "following global KV (FP8). Explicit --profile default keeps "

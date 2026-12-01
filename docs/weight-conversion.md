@@ -959,25 +959,28 @@ remain unmeasured. One GPTQ pass per width; nothing here is measured on your bui
 
 **Profiles (opt-in; `launcher --profile cm2-32gb|cm2-24gb`, or `--preset q4q5-cm2` whose omitted profile is `cm2-32gb`).**
 Both require a mixed Q4/Q5 artifact (`launcher` refuses otherwise), use INT8-g64 Q5 prefill (the scored route), FP8 global
-KV, FP8 QK, MTP d1, `--max-context auto`, top-k 64, alias `gemma4-cm2`, and — the roleplay thinking
+KV, FP8 QK, MTP d2, `--max-context auto`, top-k 64, alias `gemma4-cm2`, and — the roleplay thinking
 defaults — `--default-thinking-budget 8192` and `--default-max-tokens 16384`; explicit flags win. **`cm2-24gb` also emits
 key-only global KV** (`--gemma4-key-only-kv`), the measured 65k lever on that tier; `cm2-32gb` keeps ordinary global K/V:
 
 | Profile | Ring | Key-only global KV | Chunk | Headroom | Command flags (after the artifact path) |
 |---|---|---|---:|---:|---|
-| `cm2-32gb` (class C) | **BF16, pinned** | off | 2048 | 1,024 MiB | `--max-context auto --kv-capacity auto --vram-headroom-mib 1024 --kv-dtype fp8 --default-max-tokens 16384 --gemma4-sliding-kv bf16 --gemma4-q5-prefill int8-g64 --gemma4-qk fp8 --max-concurrency 1 --prefill-chunk 2048 --logits-dtype bf16 --top-k 64 --default-thinking-budget 8192 --spec mtp --draft-tokens 1 --device-snapshot-slots 0 --host-context-mib 8192` |
+| `cm2-32gb` (class C) | **BF16, pinned** | off | 2048 | 1,024 MiB | `--max-context auto --kv-capacity auto --vram-headroom-mib 1024 --kv-dtype fp8 --default-max-tokens 16384 --gemma4-sliding-kv bf16 --gemma4-q5-prefill int8-g64 --gemma4-qk fp8 --max-concurrency 1 --prefill-chunk 2048 --logits-dtype bf16 --top-k 64 --default-thinking-budget 8192 --spec mtp --draft-tokens 2 --device-snapshot-slots 0 --host-context-mib 8192` |
 | `cm2-24gb` (class B) | follows global KV (FP8) | **on** (`--gemma4-key-only-kv`) | 512 | 64 MiB | as `cm2-32gb` with `--vram-headroom-mib 64 --gemma4-key-only-kv --gemma4-sliding-kv fp8 --prefill-chunk 512` |
 
 A sampled, thinking-on roleplay screen on C-M2 (T 1.0/top-p 0.95/top-k 64/min-p 0, 8,192 thinking budget,
 12,288 output cap, three adult-roleplay continuations, three fresh starts) measured `--draft-tokens 2`
 **+3.22 %** at 131,072 configured capacity and **+9.73 %** at 65,536, descriptively; every completion was a
-natural stop. The generated profiles keep **`--draft-tokens 1`**: the screen is not inferential
-non-inferiority and sampled text was not byte-identical across prefix-reuse paths, so no default changed
-(tooling ledger C16). A later qualification ran the existing MTP tests with d2 arms, `--plan` on all six
-31B profiles, a 24 GB-emulated `cm2-24gb` start and sampled 32k cells on mixed-A/q5-g64: d2 costs only
-**526,336 B** more and passed the memory and tier gates (mixed-A +11.74 %, q5-g64 +9.41 % at 32k), but the
-correctness suite exited 1 on its **d1 reference arm**, so **d2 is still not adopted** and every generated
-profile keeps `--draft-tokens 1` (tooling ledger C17; reopen on a matching-build Gate 1).
+natural stop. That screen alone changed no default (tooling ledger C16). A later qualification ran the
+existing MTP tests with d2 arms, `--plan` on all six 31B profiles, a 24 GB-emulated `cm2-24gb` start and
+sampled 32k cells on mixed-A/q5-g64: d2 costs only **526,336 B** more and passed the memory and tier gates
+(mixed-A +11.74 %, q5-g64 +9.41 % at 32k). Its first correctness run exited 1 on the **d1 reference arm**
+because the near-tie screen measured only the plain winner's drift; a preregistered candidate-local screen
+was then fixed (exact plain top-2 tie, both picks in the other row's top-8, gap bounded by the candidate
+drift over the top-8 union), and the Gate 1 rerun exited 0 for d1/d2/d5. **`--draft-tokens 2` is therefore
+the generated-profile default** on `default`, `q5-quality`, `q5-long-context`, `cm2-32gb` and `cm2-24gb`;
+`memory-16gb` keeps 1 (its qualified layout and validator are d1-only). d2 is a throughput choice with **no
+fidelity claim**; the per-request/CLI override is unchanged (tooling ledger C18).
 
 Why `cm2-24gb` takes key-only and `cm2-32gb` does not: key-only stores the global FP8 K plane alone and rebuilds V from K,
 halving the global KV payload — 41,280 → 20,640 B/token over the ten global layers, i.e. **1,290 MiB at 65,536** and
@@ -1140,7 +1143,7 @@ receipt check enforces the registered same-bytes facts: 410 projections at exact
 bytes and the planned artifact size. The receipt and `BUILD-SUMMARY.md` record the imatrix, stage-0 gate,
 damping, tool/solver/config and candidate SHAs.
 
-Launcher defaults follow the mixed-A style: default serve profile, MTP with one draft token, **auto context**.
+Launcher defaults follow the mixed-A style: default serve profile, MTP with two draft tokens (memory-16gb stays at one), **auto context**.
 Memory expectations: the file is 13.02 GB; the measured 32k+MTP anchors were taken on the F2 forum allocation,
 **not** on this container — treat any 16 GB capacity claim for this exact container as unmeasured.
 
@@ -1352,8 +1355,8 @@ throughput are in the canonical comparison.
 
 
 The launcher runs `infernix-serve` with the operator roleplay profile: `--max-context 131072` (alias `131k`),
-`--kv-dtype fp8`, `--gemma4-qk fp8`, `--prefill-chunk auto`, one lane, `--spec mtp --draft-tokens 1` when the
-file carries the assistant, `--logits-dtype bf16`, a host-only prefix cache (`--device-snapshot-slots 0
+`--kv-dtype fp8`, `--gemma4-qk fp8`, `--prefill-chunk auto`, one lane, `--spec mtp --draft-tokens 2` when the
+file carries the assistant (`memory-16gb` stays at 1), `--logits-dtype bf16`, a host-only prefix cache (`--device-snapshot-slots 0
 --host-context-mib 8192`), `--any-model-name`, and `0.0.0.0:8001`. The server binary is
 `apps/Release/infernix-serve.exe` (or a `build*/apps/Release` of the checkout) unless `--serve` names another.
 Every setting has a flag; `--gemma4-qk bf16` omits the QK flag.

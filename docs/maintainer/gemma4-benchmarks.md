@@ -1072,14 +1072,17 @@ A greedy near-tie check records both original selecting distributions at the
 first token divergence, while their generated contexts still match. A fresh
 causal-scoring replay is not a substitute: its prefill/verification widths may
 change the arithmetic. The real MTP test requires each chosen token to be its
-own column's argmax and the candidate gap under the original plain reference
-to be at most the 0.125 near-tie band widened by the run's measured
-winner-logit drift over the two schedules' shared prefix (the K+1-column
-verify forward rounds differently from plain decode; measured winner drift
-reaches 0.875 on q4_g32 and 2.0 on BF16P mixed-A). The candidate
-distribution's gap is retained as diagnostic evidence, not used as a second
-reference. This check does not replace the separate paired KL/NLL or
-sampled-distribution gates.
+own column's argmax and, at the first divergence, an **exact** plain top-2 tie
+(bit-equal BF16 logits; a changed argmax at a non-tie column is a hard failure),
+the verify pick in the plain top-8 and the plain pick in the verify top-8, and
+the plain candidate gap at most the unchanged 0.125 band plus the maximum
+candidate drift over the union of the two top-8 sets **at that column**
+(`D = max |P_v - M_v|`, `P_a - P_b <= 0.125 + D`). The old widening by the run's
+plain-winner prefix drift is still printed as a non-gating legacy verdict; it was
+retired because it bounds candidate movement only when a flip rides the winner
+(2026-12-01 diagnosis, tooling ledger C18). The candidate distribution's gap is
+retained as diagnostic evidence, not used as a second reference. This check does
+not replace the separate paired KL/NLL or sampled-distribution gates.
 
 The real MTP test also prints, per prompt, the logit drift between the MTP and plain paths over the
 positions before their first token difference. Measured 2026-11-14 (FP8 KV and QK, 128 outputs, ten
@@ -1088,6 +1091,11 @@ prompt/draft cells each): the plain winner's logit moves by a mean of 0.03-0.04 
 to 6.2 on g32 (low-probability tokens). A greedy divergence therefore needs a near tie, and g256 simply
 met none on those prompts while g32 met a few. It is rounding-scale and is not an arithmetic defect of one
 quantization. Forcing the q4 GEMV for T=2..8 did not remove the g32 divergences; BF16 KV/QK did not either.
+**Mechanism correction (2026-12-01, tooling ledger C18):** the seed is not the "K+1-column GEMM" — the
+trunk projections and output head measure bit-identical at T=2/T=3 on C-M2, D512 attention is exactly 0,
+and the sliding D256 attention differs by <= 1 ulp through its token-count-derived split-key combine
+(plus same-scale width-dispatched per-row kernels), amplified across sixty BF16 layers. The screen was
+changed accordingly; these older drift magnitudes remain historical observations.
 
 ### Decode speed, best-medium (q4_g32 GPTQ, MTP d1)
 

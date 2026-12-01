@@ -731,7 +731,7 @@ def test_deliverables_summary_and_the_launcher_carry_the_operator_profile(env):
     assert plan.server == env.server.resolve() and plan.artifact == cfg.artifact.resolve()
     assert plan.effective_profile() == {
         "host": "0.0.0.0", "port": 8001, "model_id": "131k", "model_match": "any", "max_context": 131072,
-        "kv_dtype": "fp8", "gemma4_qk": "fp8", "prefill_chunk": "auto", "draft_tokens": "1",
+        "kv_dtype": "fp8", "gemma4_qk": "fp8", "prefill_chunk": "auto", "draft_tokens": "2",
         "logits_dtype": "bf16", "host_context_mib": 8192, "device_snapshot_slots": 0,
         "gemma4_sliding_kv": "fp8",
     }
@@ -790,7 +790,7 @@ def test_iq3_runner_resumes_after_quantizer_failure_and_records_its_representati
     assert "own Q8_0 reference" in summary
     assert "4-bit weights" not in summary
     profile = build.parse_launcher(cfg.out_dir / f"serve-{cfg.name}.cmd")
-    assert profile.draft_tokens == "1" and profile.prefill_chunk == "auto"
+    assert profile.draft_tokens == "2" and profile.prefill_chunk == "auto"
     third, rerun, _ = make_builder(env, cfg)
     third.run()
     assert not rerun.calls
@@ -1055,7 +1055,7 @@ def test_the_default_launcher_is_the_operator_roleplay_profile(tmp_path):
     assert plan.server == Path("C:/bin/infernix-serve.exe") and plan.artifact == Path("D:/models/a.ninfer")
     assert plan.effective_profile() == {
         "host": "0.0.0.0", "port": 8001, "model_id": "131k", "model_match": "any", "max_context": 131072,
-        "kv_dtype": "fp8", "gemma4_qk": "fp8", "prefill_chunk": "auto", "draft_tokens": "1",
+        "kv_dtype": "fp8", "gemma4_qk": "fp8", "prefill_chunk": "auto", "draft_tokens": "2",
         "logits_dtype": "bf16", "host_context_mib": 8192, "device_snapshot_slots": 0,
         "gemma4_sliding_kv": "fp8",
     }
@@ -1167,7 +1167,7 @@ def test_thinking_control_flags_are_optional_and_flow_into_the_launcher(tmp_path
     # A message with spaces and CMD metacharacters is one quoted word and reads back whole.
     assert plan.flags[plan.flags.index("--thinking-budget-message") + 1] == "Time to act now: <channel|>"
     assert plan.flags[plan.flags.index("--reasoning-loop") + 1] == "conclude"
-    assert plan.effective_profile()["draft_tokens"] == "1"
+    assert plan.effective_profile()["draft_tokens"] == "2"
     only_loop = lines_profile(
         launcher.launcher_lines("S", "A", launcher.ServeProfile(reasoning_loop="stop"), mtp=False, vision=False),
         tmp_path)
@@ -1217,7 +1217,7 @@ def test_write_launcher_detects_components_and_never_overwrites(tmp_path):
     data = out.read_bytes()
     assert b"\r\n" in data and data.rstrip().endswith(b"%errorlevel%")
     plan = build.parse_launcher(out)
-    assert "--vision" in plan.flags and plan.draft_tokens == "1"
+    assert "--vision" in plan.flags and plan.draft_tokens == "2"
     assert Path(plan.flags[plan.flags.index("--chat-template") + 1]) == template.resolve()  # a path with a space
     with pytest.raises(FileExistsError):
         launcher.write_launcher(out, artifact, server, info=info)
@@ -1596,6 +1596,7 @@ def test_memory_profile_reuses_iq3_xxs_builder_and_does_not_change_default(env):
     (["--context", "8192"], "at least 9216"),
     (["--kv-dtype", "bf16"], "--kv-dtype fp8"),
     (["--draft-tokens", "3"], "--draft-tokens 1"),
+    (["--draft-tokens", "2"], "--draft-tokens 1"),
     (["--no-gemma4-key-only-kv"], "requires --gemma4-key-only-kv"),
 ])
 def test_memory_profile_refuses_outside_qualified_settings(env, extra, message):
@@ -1859,7 +1860,7 @@ def test_q5_profiles_recommend_int8_and_preserve_explicit_ring_choices(env, prof
     assert serve.gemma4_sliding_kv == ("bf16" if profile == "q5-quality" else "fp8")
     assert serve.gemma4_q5_prefill == "int8-g64" and not serve.gemma4_key_only_kv
     assert serve.context == "auto" and serve.prefill_chunk == "2048"
-    assert serve.draft_tokens == "1" and not serve.mtp_fallback
+    assert serve.draft_tokens == "2" and not serve.mtp_fallback
     args = cli.build_parser().parse_args(env.argv(
         "q5-g64", "--profile", profile, "--gemma4-sliding-kv", "bf16",
         "--gemma4-q5-prefill", "a16", "--alias", "own", "--top-k", "64"))
@@ -2182,7 +2183,7 @@ def test_mixed_build_launcher_and_receipt_preserve_context_precedence(env, monke
                             "gptq-q5-check", "convert"]
     plan = build.parse_launcher(cfg.out_dir / f"serve-{cfg.name}.cmd")
     assert plan.context == expected_context and plan.gemma4_q5_prefill == (compute or "a16")
-    assert plan.prefill_chunk == "auto" and plan.draft_tokens == "1" and plan.gemma4_sliding_kv == "fp8"
+    assert plan.prefill_chunk == "auto" and plan.draft_tokens == "2" and plan.gemma4_sliding_kv == "fp8"
     assert not plan.gemma4_key_only_kv and "--top-k" not in plan.flags and "--allow-shared-memory" not in plan.flags
     expected_argv = launcher.serve_argv(server, cfg.artifact, expected, mtp=True, vision=False)
     assert list(plan.flags) == expected_argv[2:]
@@ -2265,7 +2266,7 @@ def test_cm2_32gb_profile_pins_the_bf16_ring_and_keeps_roleplay_compute_defaults
     assert (profile.context, profile.prefill_chunk, profile.vram_headroom_mib, profile.top_k, profile.alias) == (
         "auto", "2048", 1024, 64, "gemma4-cm2")
     assert (profile.gemma4_sliding_kv, profile.gemma4_qk, profile.gemma4_q5_prefill, profile.draft_tokens) == (
-        "bf16", "fp8", "int8-g64", "1")
+        "bf16", "fp8", "int8-g64", "2")
     assert not profile.gemma4_key_only_kv and not profile.allow_shared_memory
     # Unlike cm2-24gb, this tier keeps ordinary global K/V: the BF16 ring pin already holds 131,072 here, so it
     # takes no change measured only through 65k.
@@ -2274,7 +2275,7 @@ def test_cm2_32gb_profile_pins_the_bf16_ring_and_keeps_roleplay_compute_defaults
     assert flags[flags.index("--gemma4-sliding-kv") + 1] == "bf16" and "--gemma4-qk" in flags
     assert flags[flags.index("--gemma4-q5-prefill") + 1] == "int8-g64" and flags[flags.index("--prefill-chunk") + 1] == "2048"
     assert flags[flags.index("--vram-headroom-mib") + 1] == "1024" and flags[flags.index("--top-k") + 1] == "64"
-    assert flags[flags.index("--spec") + 1] == "mtp" and flags[flags.index("--draft-tokens") + 1] == "1"
+    assert flags[flags.index("--spec") + 1] == "mtp" and flags[flags.index("--draft-tokens") + 1] == "2"
     # The roleplay defaults: model-origin thinking capped at 8192 (the measured band is 600-1,400; headroom
     # for heavy world-building reasoning), output limit 16384 for requests without max_tokens.
     assert profile.default_thinking_budget == launcher.ROLEPLAY_DEFAULT_THINKING_BUDGET == 8192
@@ -2361,7 +2362,7 @@ def test_cm2_profiles_are_opt_in_on_a_mixed_artifact(tmp_path):
     text = out.read_text(encoding="utf-8")
     parsed = build.parse_launcher(out)
     assert parsed.gemma4_sliding_kv == "bf16" and parsed.gemma4_q5_prefill == "int8-g64" and parsed.context == "auto"
-    assert parsed.prefill_chunk == "2048" and parsed.draft_tokens == "1" and not parsed.gemma4_key_only_kv
+    assert parsed.prefill_chunk == "2048" and parsed.draft_tokens == "2" and not parsed.gemma4_key_only_kv
     assert "cm2-32gb fidelity default" in text and "131,072 tokens were measured with this ring and MTP d1" in text
     out24 = tmp_path / "m24.cmd"
     launcher.write_launcher(out24, artifact, server, launcher.artifact_profile(info, profile="cm2-24gb"), info=info)
@@ -2925,7 +2926,7 @@ def test_feedback_build_end_to_end_records_the_provenance(env, monkeypatch):
     summary = (env.out / "BUILD-SUMMARY.md").read_text()
     assert "Hessian-feedback provenance" in summary and "research-only" in summary
     profile = build.parse_launcher(env.out / "serve-m-feedback.cmd")
-    assert profile.draft_tokens == "1"  # MTP d1 default
+    assert profile.draft_tokens == "2"  # MTP d2 default
 
 
 def test_feedback_defaults_auto_context_and_is_labelled(env, capsys):

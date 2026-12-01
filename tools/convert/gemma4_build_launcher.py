@@ -1,9 +1,10 @@
 """Windows launcher for `infernix-serve` on a Gemma 4 31B artifact, the server binary search, and binary checks.
 
 The default `ServeProfile` is the operator roleplay profile: 131,072 context (alias `131k`), FP8 global KV and
-sliding K/V storage, FP8 attention QK, one lane, `--prefill-chunk auto`, MTP with one draft token when the artifact carries the assistant,
-BF16-rounded logits, a host-only prefix cache (no device snapshot slots, 8192 MiB host context), any model name
-accepted, listening on `0.0.0.0:8001`. Every field can be changed; `--gemma4-qk bf16` omits the QK flag so the
+sliding K/V storage, FP8 attention QK, one lane, `--prefill-chunk auto`, MTP with two draft tokens (d2, the
+measured throughput default; `memory-16gb` stays d1) when the artifact carries the assistant, BF16-rounded logits, a
+host-only prefix cache (no device snapshot slots, 8192 MiB host context), any model name accepted, listening on
+`0.0.0.0:8001`. Every field can be changed; `--gemma4-qk bf16` omits the QK flag so the
 engine default applies without changing ring storage. Omitted ring storage follows global KV, except the
 `q5-quality` fidelity profile, which pins BF16 storage; an explicit ring always wins. A launcher generated for an
 existing mixed Q4/Q5 artifact with `--profile` omitted selects `q5-quality` but keeps the ring following global KV
@@ -35,7 +36,7 @@ DEFAULT_GEMMA4_QK = "fp8"
 DEFAULT_PREFILL_CHUNK = "auto"
 LOGITS_DTYPES = ("bf16", "fp32")
 DEFAULT_LOGITS_DTYPE = "bf16"
-DEFAULT_DRAFT_TOKENS = "1"
+DEFAULT_DRAFT_TOKENS = "2"
 DEFAULT_HOST_CONTEXT_MIB = 8192
 DEFAULT_VRAM_HEADROOM_MIB = 1024
 SMALL_VRAM_HEADROOM_MIB = 64  # memory-16gb default; any value >= 0 (docs/weight-conversion.md, 16 GB profile)
@@ -115,7 +116,7 @@ class ServeProfile:
     model_match: str = DEFAULT_MODEL_MATCH
     gemma4_qk: str = DEFAULT_GEMMA4_QK
     prefill_chunk: str | None = None
-    draft_tokens: str = DEFAULT_DRAFT_TOKENS
+    draft_tokens: str | None = None
     logits_dtype: str = DEFAULT_LOGITS_DTYPE
     host_context_mib: int = DEFAULT_HOST_CONTEXT_MIB
     vram_headroom_mib: int | None = None
@@ -146,6 +147,9 @@ class ServeProfile:
         requested_key_only = self.gemma4_key_only_kv
         defaults = {
             "context": "auto" if small or q5 else DEFAULT_CONTEXT,
+            # MTP depth 2 is the adopted 31B default (2026-12-01 candidate-local Gate 1 re-run); the 16 GB
+            # layout is qualified and validated for d1 only.
+            "draft_tokens": "1" if small else DEFAULT_DRAFT_TOKENS,
             "prefill_chunk": "128" if small else "512" if class_b else "2048" if q5 else DEFAULT_PREFILL_CHUNK,
             "vram_headroom_mib": SMALL_VRAM_HEADROOM_MIB if small else CLASS_B_VRAM_HEADROOM_MIB if class_b
             else DEFAULT_VRAM_HEADROOM_MIB,

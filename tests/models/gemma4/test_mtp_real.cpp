@@ -4,8 +4,9 @@
 //
 // 1. Greedy: MTP at 1, 2 and 5 drafts gives plain decode's tokens, except where the two schedules round a
 //    near tie differently (the verify forward is K+1 columns wide, plain decode one): a divergence
-//    passes only when the ORIGINAL plain reference's candidate gap is within the near-tie band widened
-//    by the two schedules' measured winner-logit drift over their shared prefix; no scoring replay.
+//    passes only at an exact plain top-2 tie, with both picks in the other row's top-8 and the plain
+//    candidate gap inside the band widened by the maximum candidate drift over the two top-8 sets at
+//    that column; no scoring replay. The old winner-drift widening is still printed, not gating.
 // 2. Sampled: the first three generated tokens have plain decode's distribution (300 seeds each,
 //    temperature 1.5, top_k 20): the three most common openings match within four standard errors.
 //    A seed repeats its tokens, another seed changes them, and drafts are accepted at temperature 1.
@@ -25,12 +26,18 @@
 namespace {
 using namespace prefix_real;
 
-// The near-tie band proper. The verify forward's K+1-column GEMM rounds differently from plain decode's
-// one-column GEMM, so the acting path's winner logit drifts by rounding scale before an argmax: measured
-// winner drift over shared prefixes reaches 0.875 on q4_g32 and 2.0 on BF16P (real fixtures, 2026-11-24;
-// docs/maintainer/gemma4-benchmarks.md "MTP-vs-plain logit drift": mean 0.03-0.04, worst up to 1.0 on
-// g32). A divergence is therefore adjudicated against the band widened by that run's own measured drift.
+// The near-tie band proper. The verify forward's K+1 columns round differently from plain decode's one
+// column, so the acting path's winner logit drifts before an argmax. Measured on C-M2 (2026-12-01,
+// docs/plans/20261201-gemma4-mtp-reference-diagnosis.md): the trunk projections and the head are
+// bit-identical at T=2/T=3, D512 attention is 0, and the one-ulp seed is the sliding attention's
+// token-count-derived split-key combine (plus same-scale width-dispatched per-row kernels), amplified
+// across sixty BF16 layers - not a K+1-column GEMM. Drift reaches mean 0.03-0.04, winner worst up to
+// 2.0 on BF16P; this constant is unchanged.
 constexpr float kMtpTie = 0.125F;
+// The candidate-local screen: both picks must be in the other row's top-K, and the plain gap must fit
+// the band plus the maximum candidate drift over the union of the two top-K sets at the divergence
+// column. K matches the top-8 set the diagnosis measured (8/8 overlap on every arm).
+constexpr std::size_t kMtpTieTopK = 8;
 
 struct Setup {
     const char* artifact = nullptr;
@@ -80,6 +87,31 @@ struct GreedyTrace {
 
 float bf16_value(std::uint16_t value) {
     return std::bit_cast<float>(static_cast<std::uint32_t>(value) << 16);
+}
+
+// The top-k positions of a selecting-logit row: value descending, lower token id first on equality. Ties
+// are exact BF16 equality, the comparison the engine's argmax uses.
+std::vector<std::size_t> row_top(std::span<const std::uint16_t> row, std::size_t k) {
+    const auto better = [row](std::size_t x, std::size_t y) {
+        const float left = bf16_value(row[x]), right = bf16_value(row[y]);
+        return left > right || (left == right && x < y);
+    };
+    std::vector<std::size_t> best;
+    best.reserve(k);
+    for (std::size_t v = 0; v < row.size(); ++v) {
+        if (best.size() < k) {
+            best.push_back(v);
+            std::sort(best.begin(), best.end(), better);
+        } else if (better(v, best.back())) {
+            best.back() = v;
+            std::sort(best.begin(), best.end(), better);
+        }
+    }
+    return best;
+}
+
+bool row_top_contains(const std::vector<std::size_t>& top, std::size_t id) {
+    return std::find(top.begin(), top.end(), id) != top.end();
 }
 
 void greedy_equality(const Setup& setup) {
@@ -165,8 +197,9 @@ void greedy_equality(const Setup& setup) {
             {
                 // Diagnostic: how far the MTP path's logits sit from the plain path's at positions both
                 // produced from the same context (everything before the first token difference). The
-                // worst winner-logit drift also widens the near-tie envelope below: it is the rounding
-                // scale this run actually exhibited between the two schedules.
+                // worst winner-logit drift is the LEGACY widening below (still reported, not gating): it
+                // bounds candidate movement only when the flip rides the winner, which the 2026-12-01
+                // diagnosis showed is not the case at an exact three-way tie.
                 const std::size_t shared = std::min(same + 1, std::min(trace.tokens.size(), reference.tokens.size()));
                 float worst = 0.0F; std::size_t worst_at = 0; double winner_sum = 0.0;
                 for (std::size_t p = 0; p < shared; ++p) {
@@ -188,17 +221,54 @@ void greedy_equality(const Setup& setup) {
             } else if (same < trace.tokens.size() && same < reference.tokens.size()) {
                 const auto a = reference.tokens[same], b = trace.tokens[same];
                 const auto offset = same * vocab;
-                const float pa = bf16_value(reference.logits[offset + a]), pb = bf16_value(reference.logits[offset + b]);
-                const float ma = bf16_value(trace.logits[offset + a]), mb = bf16_value(trace.logits[offset + b]);
+                const auto plain_row = std::span<const std::uint16_t>(reference.logits).subspan(offset, vocab);
+                const auto verify_row = std::span<const std::uint16_t>(trace.logits).subspan(offset, vocab);
+                const float pa = bf16_value(plain_row[a]), pb = bf16_value(plain_row[b]);
+                const float ma = bf16_value(verify_row[a]), mb = bf16_value(verify_row[b]);
+                const auto plain_top = row_top(plain_row, kMtpTieTopK);
+                const auto verify_top = row_top(verify_row, kMtpTieTopK);
+                const bool exact_tie = plain_top.size() >= 2 &&
+                    bf16_value(plain_row[plain_top[0]]) == bf16_value(plain_row[plain_top[1]]);
+                const bool b_in_plain = row_top_contains(plain_top, b);
+                const bool a_in_verify = row_top_contains(verify_top, a);
+                float candidate_drift = 0.0F;
+                for (const auto v : plain_top) {
+                    candidate_drift = std::max(candidate_drift,
+                        std::fabs(bf16_value(plain_row[v]) - bf16_value(verify_row[v])));
+                }
+                for (const auto v : verify_top) {
+                    candidate_drift = std::max(candidate_drift,
+                        std::fabs(bf16_value(plain_row[v]) - bf16_value(verify_row[v])));
+                }
+                std::size_t overlap = 0;
+                for (const auto v : plain_top) { overlap += row_top_contains(verify_top, v) ? 1U : 0U; }
+                const float legacy_bound = kMtpTie + winner_worst;
+                const float local_bound = kMtpTie + candidate_drift;
+                const bool legacy_pass = pa - pb <= legacy_bound;
+                const bool local_pass = exact_tie && b_in_plain && a_in_verify && pa - pb <= local_bound;
                 std::printf("%s: first divergence output %zu: plain (%d %.6f, %d %.6f), MTP (%.6f, %.6f)\n",
                             name.c_str(), same, a, pa, b, pb, ma, mb);
+                std::printf("  tie column: plain top-2 %d %.6f / %d %.6f -> %s; top-8 overlap %zu/%zu\n",
+                            static_cast<int>(plain_top[0]), bf16_value(plain_row[plain_top[0]]),
+                            plain_top.size() > 1 ? static_cast<int>(plain_top[1]) : -1,
+                            plain_top.size() > 1 ? bf16_value(plain_row[plain_top[1]]) : 0.0F,
+                            exact_tie ? "exact" : "not exact", overlap, kMtpTieTopK);
+                std::printf("  memberships: b %d in plain top-8 %s; a %d in verify top-8 %s; D %.6f\n",
+                            static_cast<int>(b), b_in_plain ? "yes" : "no",
+                            static_cast<int>(a), a_in_verify ? "yes" : "no", candidate_drift);
+                std::printf("  legacy winner-drift screen: %.6f <= %.6f (kMtpTie %.6f + winner %.6f) -> %s\n",
+                            pa - pb, legacy_bound, kMtpTie, winner_worst, legacy_pass ? "PASS" : "FAIL");
+                std::printf("  candidate-local screen: %.6f <= %.6f (kMtpTie %.6f + D %.6f) -> %s\n",
+                            pa - pb, local_bound, kMtpTie, candidate_drift, local_pass ? "PASS" : "FAIL");
+                std::string verdict = "candidate-local bound";
+                if (!exact_tie) { verdict = "divergence at a non-tie column (plain top-2 not exactly equal)"; }
+                else if (!b_in_plain) { verdict = "verify pick outside the plain top-8"; }
+                else if (!a_in_verify) { verdict = "plain pick outside the verify top-8"; }
+                else if (pa - pb > local_bound) { verdict = "plain gap exceeds kMtpTie + candidate drift"; }
                 // The plain pick is its row's argmax and the acceptance check above pinned every MTP pick
-                // to its own column's argmax, so pb <= pa here: the gap is how far past the reference's
-                // near-tie band the verify forward's rounding had to reach. Roundings beyond the band
-                // plus this run's measured winner drift indicate a real forward divergence, not a tie
-                // rounding differently.
-                expect(pa - pb <= kMtpTie + winner_worst,
-                       name + " selects within the original plain reference's near-tie envelope widened by the measured drift");
+                // to its own column's argmax, so pb <= pa here. A divergence now needs an exact plain
+                // top-2 tie and a candidate-local gap; a changed argmax at a non-tie column is hard-failed.
+                expect(local_pass, name + " selects within the candidate-local near-tie bound: " + verdict);
             } else { expect(false, name + " has a different output length"); }
         }
         if (drafts) { expect(rounds > 0 && accepted > 0, "d" + std::to_string(drafts) + " drafts are accepted"); }
