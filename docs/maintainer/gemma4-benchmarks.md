@@ -1098,6 +1098,86 @@ before any Basalt metric existed (measured maxima ≤1.08e-6), no row modified. 
 no long-context claim. Full preregistration, cache/requested-vs-observed table and receipts:
 `llama-local-tooling` `docs/plans/20261201-common-fidelity-campaign.md`.
 
+## Fresh-start Google31B serving comparison (2026-12-01)
+
+A separately preregistered, bounded serving campaign compares the existing Google-source
+best-medium/mixed-A/q5-g64 files with the published Basalt31B pack. It does not change
+engine behavior, presets or fidelity results. Authority: tooling
+[`20261130-google31b-general-comparison.md`, Amendment7](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261130-google31b-general-comparison.md#amendment-7--bounded-fresh-start-serving-comparison-2026-12-01-preregistration).
+Preregistration `ee174dec90` was pushed before the first measured start.
+
+The4k/32k/65k blocks completed: **six fresh starts per artifact×mode at32k,
+three at4k/65k** (96starts,0.876GPU-h). The32k count includes the preregistered reversed
+mode-order block: an initial parity defect kept Basalt spec-first/mixed-A off-first.
+Original and reversal results remain separate in the owning plan; their descriptive
+similarity is not equivalence proof or elimination of time/thermal confounding.
+131k remains pending at this checkpoint, within a2GPU-h ceiling. Infernix uses fixed d2, Basalt
+an adaptive verify-window cap7: these are practical settings, **not equivalent depths**.
+Each measured request is its process's first generation request, cache disabled, greedy,
+thinking off, output cap512 with natural EOS honored. Old forced-output or cache-warmed
+rows are not reused as exact-identity repetitions.
+
+Infernix direct PP is its CUDA-event text-layer/upload interval, excluding head/first decode;
+its HTTP `prompt_ms` is admission→first output, **not direct PP**. Basalt native `read_prompt`
+is wall time over n−1 conditioning positions before the final prompt token's first decode
+window; its successful `read_n` nevertheless labels all n fresh inputs. Direct-PP rates must
+use the actual timed denominator, and no CUDA/wall cross-engine PP speedup ratio is valid.
+Native Infernix TG uses output−1 committed-token intervals; native Basalt TG uses all outputs
+over its decode-window time, including final-prompt/first-window work: **do not directly
+rank those native rates**. The table uses one common client implementation's
+`(actual_output−1)/(last visible content/reasoning delta−first visible delta)` and separately
+reports send→first-delta wire TTFT, **after load/readiness**. SSE buffering/speculative bursts
+can make visible deltas contain several committed tokens; this is a sustained wire estimate,
+not a per-token hardware counter.
+Basalt intentionally maps its BF16 embedding from host RAM: hybrid placement, not an
+all-GPU residency match. WDDM dedicated/shared totals, native placements, ready/peak
+memory, available VRAM and sampled clocks/power/temperature qualify every result.
+No spill-free claim can be stronger than those observations; eviction counters are absent.
+Raw receipts/harness: `D:/AI/CONVERSION/_tools/gemma4/serving-comparison-20261201/`.
+
+All rows: actual input3,981/32,681/64,981, actual output512, cache0, finish`length`, no early EOS;
+65,536 requested/native capacity, no client warmup (intrinsic startup warmup retained),
+greedy/thinking off. Practical infernix FP8 global KV/QK; FP8 ring on best-medium/mixed-A,
+BF16 ring on q5-g64; chunk2048; Q5 prefill INT8-g64 on mixed-A/q5, stored Q4 route on
+best-medium. Basalt NVFP4/FP8 pack with its own FP8 cache, adaptive cap7 and mapped host
+embedding. These are **directional**, not precision-, template-ID- or residency-matched rows.
+Identical message bytes/counts do not prove rendered token-ID identity. Basalt's published
+source revision is not independently proven equal to our Google source pin.
+
+Medians; off/spec pairs (spec=d2 or adaptive cap7). Full per-start ranges and blocks are in
+the owning plan/camp; no confidence intervals are claimed:
+
+| Actual input | Artifact | Starts/mode | Infernix PP CUDA s off/spec | Basalt read_prompt s off/spec | Wire TTFT s off/spec | Wire TG tok/s off/spec |
+| --- | --- | ---: | --- | --- | --- | --- |
+| 3,981 | best-medium | 3 | 0.58 /0.58 | — | 0.61 /0.62 | 72.87 /134.83 |
+| 3,981 | mixed-A | 3 | 0.64 /0.64 | — | 0.68 /0.67 | 64.61 /123.66 |
+| 3,981 | q5-g64 | 3 | 0.76 /0.76 | — | 0.79 /0.79 | 54.56 /96.11 |
+| 3,981 | Basalt published31B | 3 | — | 0.48 /0.49 | 0.55 /0.56 | 57.48 /115.40 |
+| 32,681 | best-medium | 6 | 6.97 /6.98 | — | 7.05 /7.07 | 68.32 /118.55 |
+| 32,681 | mixed-A | 6 | 7.47 /7.47 | — | 7.55 /7.54 | 61.10 /107.14 |
+| 32,681 | q5-g64 | 6 | 8.39 /8.40 | — | 8.49 /8.49 | 51.75 /87.60 |
+| 32,681 | Basalt published31B | 6 | — | 6.71 /6.70 | 6.82 /6.82 | 50.32 /81.98 |
+| 64,981 | best-medium | 3 | 18.83 /18.83 | — | 18.95 /19.01 | 63.64 /104.62 |
+| 64,981 | mixed-A | 3 | 19.80 /19.78 | — | 19.92 /19.91 | 57.27 /90.13 |
+| 64,981 | q5-g64 | 3 | 21.64 /21.63 | — | 21.77 /21.78 | 48.79 /76.16 |
+| 64,981 | Basalt published31B | 3 | — | 19.97 /19.95 | 20.11 /20.10 | 43.59 /64.32 |
+
+Hardware: RTX5090/driver621.40, reported575W cap, PCIe4×16, Ryzen7 5800XT8C/16T,
+64GiB RAM at configured3600MHz, B550/Windows10.0.26300. Basalt's source-established
+BF16 mapped host embedding is2,818,572,288B; observed WDDM Shared Usage is reported
+separately (2,764MiB versus108MiB on infernix), not subtracted to attribute a residual.
+All96 starts are residency-consistent with no unplanned spill observed, not proven
+eviction-free; GPU eviction counters are unavailable. Native placements/reservations,
+WDDM dedicated/shared ready/request peaks and available VRAM corroborate that classification.
+The original all-start shared-memory screen remains raw and is not used as a spill verdict.
+No human quality, long-context fidelity, codec-only ranking or default promotion follows.
+
+Identities: serve `c06625b5…`, compiled `79a0e522` (not current checkout HEAD);
+Basalt `379296d7…`, source `3535d777`; artifact SHA256 prefixes best-medium `c1b9417a…`,
+mixed-A `5dec4a79…`, q5-g64 `d85f8b26…`, published Basalt pack `acafc654…`.
+No binary/artifact rebuild, runtime optimization or default change occurred. Full hashes,
+argv, requests, raw SSE, native logs, timestamps, memory and telemetry remain in the camp.
+
 ## Route-specific measurements
 
 ### MTP selecting-logit evidence
