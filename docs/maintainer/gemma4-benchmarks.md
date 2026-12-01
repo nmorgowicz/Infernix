@@ -1106,12 +1106,13 @@ engine behavior, presets or fidelity results. Authority: tooling
 [`20261130-google31b-general-comparison.md`, Amendment7](https://github.com/nmorgowicz-org/llama-local-tooling/blob/research/tooling-reorganization/docs/plans/20261130-google31b-general-comparison.md#amendment-7--bounded-fresh-start-serving-comparison-2026-12-01-preregistration).
 Preregistration `ee174dec90` was pushed before the first measured start.
 
-The4k/32k/65k blocks completed: **six fresh starts per artifact×mode at32k,
-three at4k/65k** (96starts,0.876GPU-h). The32k count includes the preregistered reversed
+All four serving lengths completed: **six fresh starts per artifact×mode at32k,
+three at4k/65k/131k** (120starts,1.481GPU-h before the separate capacity-only starts).
+The32k count includes the preregistered reversed
 mode-order block: an initial parity defect kept Basalt spec-first/mixed-A off-first.
 Original and reversal results remain separate in the owning plan; their descriptive
 similarity is not equivalence proof or elimination of time/thermal confounding.
-131k remains pending at this checkpoint, within a2GPU-h ceiling. Infernix uses fixed d2, Basalt
+The campaign stays within a2GPU-h ceiling. Infernix uses fixed d2, Basalt
 an adaptive verify-window cap7: these are practical settings, **not equivalent depths**.
 Each measured request is its process's first generation request, cache disabled, greedy,
 thinking off, output cap512 with natural EOS honored. Old forced-output or cache-warmed
@@ -1135,8 +1136,9 @@ memory, available VRAM and sampled clocks/power/temperature qualify every result
 No spill-free claim can be stronger than those observations; eviction counters are absent.
 Raw receipts/harness: `D:/AI/CONVERSION/_tools/gemma4/serving-comparison-20261201/`.
 
-All rows: actual input3,981/32,681/64,981, actual output512, cache0, finish`length`, no early EOS;
-65,536 requested/native capacity, no client warmup (intrinsic startup warmup retained),
+Serving rows: actual input3,981/32,681/64,981/130,481, actual output512, cache0,
+finish`length`, no early EOS;65,536 native capacity for4k/32k/65k and131,072 for131k.
+There is no client warmup (intrinsic startup warmup retained);
 greedy/thinking off. Practical infernix FP8 global KV/QK; FP8 ring on best-medium/mixed-A,
 BF16 ring on q5-g64; chunk2048; Q5 prefill INT8-g64 on mixed-A/q5, stored Q4 route on
 best-medium. Basalt NVFP4/FP8 pack with its own FP8 cache, adaptive cap7 and mapped host
@@ -1161,12 +1163,16 @@ the owning plan/camp; no confidence intervals are claimed:
 | 64,981 | mixed-A | 3 | 19.80 /19.78 | — | 19.92 /19.91 | 57.27 /90.13 |
 | 64,981 | q5-g64 | 3 | 21.64 /21.63 | — | 21.77 /21.78 | 48.79 /76.16 |
 | 64,981 | Basalt published31B | 3 | — | 19.97 /19.95 | 20.11 /20.10 | 43.59 /64.32 |
+| 130,481 | best-medium | 3 | 58.19 /58.32 | — | 58.41 /58.54 | 55.98 /76.03 |
+| 130,481 | mixed-A | 3 | 61.48 /60.65 | — | 61.70 /60.87 | 49.14 /68.97 |
+| 130,481 | q5-g64 | 3 | 63.66 /63.53 | — | 63.85 /63.75 | 43.47 /61.67 |
+| 130,481 | Basalt published31B | 3 | — | 68.42 /68.19 | 68.64 /68.44 | 33.73 /45.17 |
 
 Hardware: RTX5090/driver621.40, reported575W cap, PCIe4×16, Ryzen7 5800XT8C/16T,
 64GiB RAM at configured3600MHz, B550/Windows10.0.26300. Basalt's source-established
 BF16 mapped host embedding is2,818,572,288B; observed WDDM Shared Usage is reported
 separately (2,764MiB versus108MiB on infernix), not subtracted to attribute a residual.
-All96 starts are residency-consistent with no unplanned spill observed, not proven
+All120 serving starts are residency-consistent with no unplanned spill observed, not proven
 eviction-free; GPU eviction counters are unavailable. Native placements/reservations,
 WDDM dedicated/shared ready/request peaks and available VRAM corroborate that classification.
 The original all-start shared-memory screen remains raw and is not used as a spill verdict.
@@ -1177,6 +1183,58 @@ Basalt `379296d7…`, source `3535d777`; artifact SHA256 prefixes best-medium `c
 mixed-A `5dec4a79…`, q5-g64 `d85f8b26…`, published Basalt pack `acafc654…`.
 No binary/artifact rebuild, runtime optimization or default change occurred. Full hashes,
 argv, requests, raw SSE, native logs, timestamps, memory and telemetry remain in the camp.
+
+131k exercised130,481+512=130,993 positions inside131,072, on every artifact/mode.
+This is the cache-disabled, one-lane configuration, **not a prefix-enabled launcher capacity
+guarantee**. An unexpected Windows overlay preflight interrupted131k after the first two
+best-medium observations; the overlays subsequently exited, those observations were retained,
+and only unstarted cells resumed. No overlay app was killed or allowlisted. The gap and possible desktop
+interference remain limitations, not grounds for favorable repeats or a clean thermal claim.
+
+131k memory ranges over three starts; GPU is whole-device MiB (desktop included), host RSS
+is summed process-tree working sets, not unique physical pages:
+
+| Artifact | Ready GPU MiB off/spec | Peak GPU MiB off/spec | Host RSS GiB ready off/spec | Host RSS GiB peak off/spec |
+| --- | --- | --- | --- | --- |
+| best-medium | 26238–26247 /26704–26713 | 26238–26247 /26713–26864 | 2.25 /2.26 | 2.26 /2.27 |
+| mixed-A | 27141 /27607 | 27141 /27607 | 2.25 /2.26 | 2.25–2.28 /2.26–2.29 |
+| q5-g64 | 29475 /29943 | 29475 /29943 | 2.18 /2.19 | 2.24 /2.24 |
+| Basalt published31B | 28807 /29267 | 28809 /29283 | 3.44 /3.44 | 3.68 /3.68 |
+
+The owning plan and camp include the per-start private bytes, WDDM dedicated/shared,
+available host/device memory and sampled clocks/power/temperature. Global system committed
+bytes were not sampled; process private bytes must not be relabeled resident host weights.
+The measurements are one synthetic prose family, not completed-answer quality, arbitrary
+roleplay throughput, long-context fidelity or a clean cross-engine codec ranking.
+
+**Bounded higher starts — capacity only, one start per artifact×mode×rung.** No application
+prompt or generated output was sent at these rungs; these are not exercised-context, speed or
+fidelity qualifications and do not establish a universal maximum. Settings were unchanged.
+
+| Requested context | Artifact | Off | Practical spec | Ready/peak device MiB off/spec |
+| --- | --- | --- | --- | --- |
+| 163,840 | best-medium | ready | ready | 27567 /28033 |
+| 163,840 | mixed-A | ready | ready | 28461 /28927 |
+| 163,840 | q5-g64 | ready | refused | 30795 /— |
+| 163,840 | Basalt published31B | ready | ready | 29703 /30165 |
+| 196,608 | best-medium | ready | ready | 28847 /29313 |
+| 196,608 | mixed-A | ready | ready | 29741 /30207 |
+| 196,608 | q5-g64 | refused | refused | — /— |
+| 196,608 | Basalt published31B | ready | ready | 30599 /31061 |
+
+Q5 refusals are native pre-upload runtime-reservation budget refusals, not force-fit starts.
+The legacy raw classifier missed that wording and returned exit1; the raw receipts remain
+unchanged, derived classification records the refusals, and only unstarted cases resumed.
+No ring/cache/MTP/headroom change or retry converted a refusal into a fit.
+Total campaign: **136 starts =120 serving +16 capacity-only**,13 of the latter ready,
+3 refused; **5,573.9s =1.548GPU-h** including refusals, below the2h ceiling.
+All requested serving lengths are complete; nothing above196,608 was probed.
+
+Observed peak summaries include sampler maxima and explicit ready snapshots; the raw receipt
+`peak_*` fields are sampler-only. Actual sampling interval0.565–0.740s (median0.582s) can
+miss shorter spikes. Minimum sampled available physical RAM was44.319GiB. Verification
+is scoped to the camp harness/callers, real receipts/SSE, and these two documentation sections;
+the owning plan gives exact CPU commands and the camp retains the verification transcript.
 
 ## Route-specific measurements
 
