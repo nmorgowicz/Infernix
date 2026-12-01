@@ -1501,16 +1501,19 @@ Do not pool quality/speed across domains or call a cheap smoke a general qualifi
 Only after this31B general pass can an evidence-backed general profile be proposed; no profile is
 created/promoted by this document. Dark Craving remains the fine-tune/internal track, not replaced by Google.
 
-**2026-11-30 status: started, no measurement row obtained.** The tooling prerequisite work is
-preregistered in the tooling repository (`docs/plans/20261130-google31b-general-comparison.md`, with two
-dated amendments): source pins and local full-file SHA-256, the infernix `best-medium` primary versus
-Basalt's own pack, the named precision differences, the fixed battery and the stop rules. Verified: Basalt's
-shipped `bin/` predates the Gemma adapter, while an isolated `3535d777` build succeeds in 237.7 s; the
-infernix `best-medium` artifact of this source exists (18,405,488,900 B, SHA-256
-`c1b9417a33704ee4d9952370e93234e13ab3f7f49030b96604560839627b8e5d`); a 131,072-token start plans to fit
-(26.31 GB planned, 3.82 GB left). Not produced: the Basalt pack (20.67 GB partial at the budget stop) and the
-`fp8_row` near-lossless reference, so **no TTFT, decode, memory or KL row exists and neither engine is
-ranked**. Do not cite this paragraph as a comparison result; the section's gaps above remain gaps.
+**2026-11-30 status: directional rows measured, no matched pair and no KL.** The tooling
+preregistration (`docs/plans/20261130-google31b-general-comparison.md`, four dated amendments) fixes the
+sources, artifacts, protocol and stop rules. Infernix `best-medium` of this source: **18,405,488,900 B**,
+SHA-256 `c1b9417a33704ee4d9952370e93234e13ab3f7f49030b96604560839627b8e5d`, 4.75 bpw. Basalt's published
+pack (`jesdga/Gemma-4-Basalt@aec7c37c`, 26,128,119,876 B, `acafc654…`, 6.74 bpw incl. vision/drafter)
+**loads and answers** in an isolated `3535d777` build at 32,768/`fp8`. At 65,536 context, greedy, thinking
+off, prompts 3,987/31,528/64,028 +512 tokens: infernix TTFT 619/7,391/21,505 ms, decode
+72.2/67.8/63.2 tok/s (MTP d1 117.4/105.5/89.5, acceptance 82.1/83.5/83.5 %), peak VRAM 24,852–25,319 MiB;
+Basalt TTFT 6,636/19,915 ms, decode 49.6/41.2 tok/s (spec 7: 92.1/59.2, acc 63/71 %), peak VRAM
+27,989–28,499 MiB. Basalt's 4k TTFT is excluded (warmup prefix hit). All rows are **directional**: the
+artifacts differ in codec, calibration, activation precision, KV scheme, attention arithmetic, sampler and
+template; no winner is claimed. KL for this source, mixed-A/Q5 rows, and context above 131,072 are
+**unmeasured** here. Do not cite this paragraph as a matched comparison.
 
 ### 3. Then26B text, including general comparison as part of qualification
 
