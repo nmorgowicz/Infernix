@@ -329,6 +329,17 @@ infernix_add_test(infernix_gemma4_26b_decode_cache_real_test
 set_tests_properties(infernix_gemma4_26b_decode_cache_real_test
   PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 900)
 
+# Per-layer stage capture of the batched vs incremental 26B causal-score schedules at the frozen pilot
+# positions (INFERNIX_GEMMA4_ARTIFACT, INFERNIX_GEMMA4_26B_CACHE_INPUTS and
+# INFERNIX_GEMMA4_SCHEDULE_EVIDENCE_DIR; skips 77 without them). Diagnostic only: the stage observer
+# forces an eager prefill, dumps the eight full-vocabulary rows and every named stage of the capture
+# column, and changes no arithmetic. Addendum §9.29.
+infernix_add_test(infernix_gemma4_26b_decode_schedule_stage_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma4_26b_decode_schedule_stage_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+set_tests_properties(infernix_gemma4_26b_decode_schedule_stage_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 900)
+
 # Actual generated multi-turn 26B chat through the public Program/Engine path and the real artifact chat
 # template/tokenizer (INFERNIX_GEMMA4_ARTIFACT and INFERNIX_GEMMA4_26B_MULTITURN_FIXTURES; skips 77
 # without either). Two predeclared three-turn fixtures (roleplay/prose, instruction/order follow-up),

@@ -2288,6 +2288,10 @@ struct ScoreOptions {
     StageObserver stage_observer;
     // With stage_observer: pass every column (token-major flatten) instead of the capture column.
     bool stage_full_columns = false;
+    // With stage_observer: the input position (within the scored tokens, at most tokens.size()-2)
+    // whose stages are captured. Unset keeps the default capture column, the last input position
+    // (tokens.size()-2). Test/diagnostic only; never set on a production path.
+    std::optional<std::uint32_t> stage_capture_position;
     // Test/diagnostic only, 26B-A4B route only (any other model rejects it): evaluate both FFN
     // GeGLU sites with the pinned HF two-round boundary (BF16 activation, then BF16 product)
     // instead of the native canonical one-round boundary. Forces an eager prefill and is never set

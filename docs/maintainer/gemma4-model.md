@@ -1314,6 +1314,27 @@ At the derived boundary, batched vs cache-cold mean KL is `8.97e-6` / `1.35e-6` 
 cells. Router near-ties can amplify a schedule-arithmetic difference; no global bit-identity or quality
 claim follows.
 
+**Cause of that difference, measured (2026-12-02).** Per-layer stage capture at positions 23, 27 and 30
+(addendum §9.29) now attributes it. At position 23 the two arms both run a ≥24-column call, so the dense
+projections (column-invariant chain kernel, 9..64 columns) and the router (one CTA per column, ascending
+fold) are the same route: L0 `qkv_projection`, `q_norm_rope` and `attention` are **bit-identical**, and the
+first difference is `attention` at L1–L3 with maximum absolute one BF16 ulp on identical (q, K, V). The
+attention context-split count is a function of `tokens * kv_heads` (1 vs 2 splits on the 16-KV-head sliding
+layers, 6 vs 8 on the 4-KV-head global layers), so the FP32 partial-sum merge differs and the BF16 store
+rounds a few elements differently. At the one-column positions the skinny (1..8) versus chain (9..64) dense
+routes add a further seed, but it is 1–3 orders smaller (L0 `qkv` relative L2 ≤ 8.6e-6). The divergence then
+grows geometrically (4e-3 at L1 to 0.04–0.17 at L29) and every one of 84 top-8 set flips is margin-limited
+(the 8th/9th margin is at or below the largest router-logit difference over the 16 candidates); the flipped
+expert's weight×output term is 31–100 % (median 76 %) of that layer's combined-MoE difference. The
+chunk-24-versus-incremental control is bit-identical on all 30 layers, so this is not a cache, ring, prope
+or position defect. Bound for serving: within one schedule the engine is deterministic and same-width paths
+are bit-identical; across schedules the measured distribution is the bound (mean KL 0.012–0.300,
+per-position up to 1.58, top-1 8/8 on rp-a/rp-b and 5/8 on instruction at these positions). Prefill and
+decode must not be mixed inside one quality measurement, and MTP verification (d+1 columns in one call) must
+be compared against same-width columns, not against one-column plain decode; winner drift is expected only
+at margin-limited ties. This is not a quality qualification, and the head's own width contribution is not
+separately measured.
+
 **Cost and admission.** The restore counter reports 210,821,376 B for a 16-token prefix and 227.9/230.5 MB
 for the ~1024-token boundary, but these are **reservation/accounting bytes, not wire bytes or latency**:
 the 26B state image reserves one full `W-1` (1023-token) sliding-ring window per sliding layer (25 layers,

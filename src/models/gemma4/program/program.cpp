@@ -2357,6 +2357,9 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
         throw std::invalid_argument(
             "Gemma4 HF two-round GeGLU is a 26B-A4B diagnostic and this model is not that route");
     }
+    if (options.stage_capture_position && *options.stage_capture_position >= n - 1) {
+        throw std::invalid_argument("Gemma4 score stage capture position is not an input position");
+    }
     ScoreResult result;
     result.logprobs.reserve(scored); result.top_ids.reserve(scored * options.top_k);
     result.top_logprobs.reserve(scored * options.top_k);
@@ -2371,6 +2374,10 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
     bool hidden_captured = false;
     if (capture_hidden) {
         p.hidden_capture.assign(static_cast<std::size_t>(p.config().num_hidden_layers) * p.config().hidden_size, 0);
+    } else {
+        // A previous call on this Program may have captured hidden rows; the stage observer alone
+        // must not run the hidden observer (its size check is the only guard).
+        p.hidden_capture.clear();
     }
     try {
         for (std::uint32_t cursor = 0; cursor < n - 1;) {
@@ -2381,9 +2388,11 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
             // Only a chunk with a predictor reads its final hidden state; an earlier one only feeds K/V.
             const bool predicts = std::max(cursor, first_target - 1) < cursor + width;
             // The last input position scoring actually processes: tokens[n-1] is only a target, so
-            // the comparable residual is at n-2 (HF hidden_states[:, -2]).
-            const auto capture_position = static_cast<std::uint32_t>(n - 2);
-            const bool capture_now = capture_hidden && !hidden_captured && capture_position >= cursor &&
+            // the comparable residual is at n-2 (HF hidden_states[:, -2]). A diagnostic capture may
+            // name any earlier input position instead.
+            const auto capture_position = options.stage_capture_position.value_or(n - 2);
+            const bool capture_now = (capture_hidden || static_cast<bool>(options.stage_observer)) &&
+                                     !hidden_captured && capture_position >= cursor &&
                                      capture_position < cursor + width;
             p.capture_column = capture_now ? static_cast<std::int32_t>(capture_position - cursor) : -1;
             p.run_layers(std::span<const TokenId>(tokens).subspan(cursor, width), cursor, nullptr, predicts,
