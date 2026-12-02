@@ -856,7 +856,7 @@ int main() {
             std::fprintf(stderr, "%d hard expectation(s) failed\n", failures);
             return 1;
         }
-        std::printf("PASS: cache state restoration is bit-identical on the aligned schedules; %d soft checks\n",
+        std::printf("PASS: cache state restoration is bit-identical on the aligned schedules; %d failed expectation(s)\n",
                     failures);
         return 0;
     } catch (const std::exception& error) {

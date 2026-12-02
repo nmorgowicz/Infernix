@@ -1152,7 +1152,7 @@ claim follows.
 
 **Cost and admission.** The 26B snapshot image is large at short prefixes: a 16-token restore moved
 210,821,376 B, because the image carries the sliding-ring window, and the ~1024-token boundary restores moved
-227.9/230.5 MB. GPU cost for the whole matrix was 47.40 s in one wrapper lease (minimum free RAM 39.95 GiB),
+227.9/230.5 MB. GPU cost for the whole matrix was 47.40 s in one wrapper lease (minimum free RAM 39.67 GiB),
 with 140,599,131 B of retained evidence over 45 files. The 26B prefix cache therefore remains
 **experimental, test-only**: no default launcher, no public frontend change, no persisted cache
 (`attach_prefix_cache_file` still refuses; the test asserts that refusal), and no cache-on/off claim for the HF pilot. The next bounded step
@@ -1163,5 +1163,5 @@ image cost is amortized; it is not a broader benchmark.
 **FAILED**, and the pilot's `KL(S||N) 0.8226`, `KL(S||R) 0.9047`, `KL(R||N) 0.5411` are unchanged and not
 reinterpreted. This section adds a scheduler/state check only. Evidence:
 `D:/AI/CONVERSION/_evidence/gemma4-26b-decode-cache-20261202/`; `summary.json` SHA-256
-`7ad977f31dcb23bf2fe2b86720c47431ce6ec338a28a811157efd8dced61943d`, `manifest.json` SHA-256
-`8da17c262ed5bc7c02bcd20b92288591a24c19678437f89e6773345644ba74dc`.
+`dc236b66235c1eaf1c0579121036bb2830bd08f3cc8176b2edb144695b553989`, `manifest.json` SHA-256
+`fb87105458b26f542506e438fa64e8b1a385f472c469e6d230392c672d35bd0b`.
