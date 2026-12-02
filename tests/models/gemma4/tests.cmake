@@ -232,3 +232,20 @@ infernix_op_oracle_options(infernix_gemma4_host_expert_test)
 if(MSVC)
   target_compile_options(infernix_gemma4_host_expert_test PRIVATE /fp:precise)
 endif()
+
+# GPU RowSplit A16 GeGLU expert operator over a bound gemma4_expert_rs_k64_v1 bank: the real
+# [128,2816,704] q4_g32/q4_g64/q5_g64 banks, tiny exhaustive coverage, selected-expert pipeline
+# widths/placement/combine, matrix-boundary fixtures (K64 vs explicitly zero-padded K128, terminal
+# pulses, padding lanes, guards) and refusals, all bit-identical to the untouched CPU reference and
+# the independent host route. Kernel modules are real; no loader, recipe, registry, gate admission
+# or 26B enablement change is part of the target.
+infernix_add_test(infernix_gemma4_gpu_expert_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gpu_expert.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/reference/moe_reference.cpp"
+  LIBRARIES infernix_model_runtime infernix_artifact)
+infernix_op_oracle_options(infernix_gemma4_gpu_expert_test)
+if(MSVC)
+  target_compile_options(infernix_gemma4_gpu_expert_test PRIVATE /fp:precise)
+endif()
+set_tests_properties(infernix_gemma4_gpu_expert_test
+  PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 900)

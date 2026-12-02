@@ -1,0 +1,121 @@
+#pragma once
+
+// GPU execution of one routed Gemma 4 26B expert over the registered gemma4_expert_rs_k64_v1 bank
+// planes (`row_split_k128_v1` codes, Q5 high plane, one FP16 scale per logical group). The numeric
+// contract is pinned by docs/maintainer/gemma4-model.md and addendum §9.10/§9.12, and this route
+// reproduces it bit for bit:
+//
+//   emax      = canonical A16 column exponent of the BF16 activation (canon::a16_column_exponent)
+//   X_j       = canon::a16_value(v_j, emax), |X_j| < 2^21
+//   P_g       = sum_{lane in logical group g} signed_code * X_j              (exact int64)
+//   c_g       = fl32(P_g) * 2^(emax - 147) * scale_g
+//   acc       = (((c_0 + c_1) + c_2) + ...), ascending logical group, every add binary32 RN
+//   output    = bf16_rn(acc)
+//
+// A logical group is the accumulation unit (G = 32 or 64); physical K padding to 128 and every
+// padding group are never read. The two traversals (Traversal::k64 and Traversal::k128) walk the
+// same encoded planes with 64- or 128-element tiles and fold whole logical groups in ascending
+// order, so they are bit-identical by construction and are both exercised by the qualification
+// test. Physical padding is not a second encoding: comparing k64 with an explicitly zero-padded
+// k128 traversal is a traversal check on the same codes and scales, not a g64/g128 requantization.
+//
+// Representation reuse: the planes are read with q4_rowsplit_storage's nibble pairing (byte j low
+// nibble = lane 2j, high nibble = lane 2j+1; Q5 high bit l%8 of high byte l/8), and the row's exact
+// integer product uses the same mad.wide.s32 primitive as the wide A16 route (a16_limbs.cuh). The
+// wide route's record layout (144-byte NVFP4 units with E4M3 block scales) and its GEMM
+// accumulation are NOT reused: they cannot represent a per-logical-group FP16 scale followed by an
+// ascending binary32 group fold, and decoding codes to BF16 weights before an MMA would change the
+// bits. Only canonical_math.h and the integer multiply-add instruction are shared.
+//
+// Steady state allocates and copies nothing: every buffer is caller-owned device memory in
+// Workspace, and a call only enqueues kernels on `stream`. The bank must have passed
+// artifact::verify_gemma4_expert_bank (finite nonnegative scales, zero padding groups and record
+// tail) before it reaches here; this layer does not re-scan scales on the host.
+
+#include "ops/common/canonical_math.h"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <stdexcept>
+
+namespace infernix::ops::gemma4_moe {
+
+using GateFunction = canon::GateFunction;
+
+// One RowSplit matrix's three device planes. `codes`/`high`/`scales` are the payload plane starts
+// of ONE expert's matrix (codes at payload offset 0, high at plan.high_offset, scales at
+// plan.scale_offset); the row/group strides are the registered plan fields.
+struct RowSplitMatrix {
+    const std::uint8_t* codes  = nullptr;
+    const std::uint8_t* high   = nullptr; // Q5 only, null for Q4
+    const std::uint8_t* scales = nullptr; // FP16 words, one per logical group
+    std::int32_t rows               = 0;
+    std::int32_t k                  = 0; // logical K
+    std::int32_t padded_columns     = 0; // physical K, a multiple of 128
+    std::int32_t groups_per_row     = 0;
+    std::int32_t base_row_bytes     = 0;
+    std::int32_t high_row_bytes     = 0;
+    std::int32_t scale_row_bytes    = 0;
+    std::int32_t group_size         = 0; // 32 or 64
+    std::int32_t bits               = 0; // 4 or 5
+};
+
+struct Expert {
+    RowSplitMatrix gate; // [intermediate, hidden]
+    RowSplitMatrix up;   // [intermediate, hidden]
+    RowSplitMatrix down; // [hidden, intermediate]
+};
+
+// The two contract-preserving tilings of the same logical groups.
+enum class Traversal : std::uint8_t { k64, k128 };
+
+// Caller-owned device scratch for one prepared bank geometry. The caller sizes it from the bound
+// geometry (hidden/intermediate) and keeps it alive across every selected expert and call.
+struct Workspace {
+    std::int32_t* x_encoded       = nullptr; // [hidden]
+    std::int32_t* x_exponent      = nullptr; // [1]
+    std::int32_t* middle_encoded  = nullptr; // [intermediate]
+    std::int32_t* middle_exponent = nullptr; // [1]
+    std::uint16_t* middle         = nullptr; // [intermediate]
+    std::uint16_t* gate_values    = nullptr; // [intermediate] or null
+    std::uint16_t* up_values      = nullptr; // [intermediate] or null
+};
+
+[[nodiscard]] bool same_plan(const RowSplitMatrix& a, const RowSplitMatrix& b) noexcept;
+[[nodiscard]] bool same_expert(const Expert& a, const Expert& b) noexcept;
+
+// Validate the plan arithmetic and the [I,H]/[H,I] relation. `require_geometry` ignores the device
+// pointers (used once by the runtime workspace's prepare); `require_expert` additionally requires
+// the planes and the workspace pointers. Both throw std::invalid_argument naming the field/rule.
+void require_geometry(const Expert& expert);
+void require_expert(const Expert& expert, const Workspace& workspace);
+
+// Exact A16 encoding of one BF16 column into caller-owned device storage: exponent_out receives
+// canon::kA16NonFinite for a non-finite column and encoded is zeroed. One CTA; no allocation.
+void encode_a16_launch(const std::uint16_t* values, std::int32_t count, std::int32_t* encoded,
+                       std::int32_t* exponent_out, cudaStream_t stream);
+
+// One matrix's BF16 rows over an already encoded column. rows == matrix.rows; out is [rows].
+void project_launch(const RowSplitMatrix& matrix, const std::int32_t* encoded,
+                    const std::int32_t* exponent, std::uint16_t* out, Traversal traversal,
+                    cudaStream_t stream);
+
+// Encode `x` then run gate/up -> GeGLU -> middle -> down. `x` is BF16 [hidden], `y` BF16 [hidden].
+// Writes gate_values/up_values only when the workspace carries them.
+void expert_forward_launch(const Expert& expert, const std::uint16_t* x, std::uint16_t* y,
+                           const Workspace& workspace, GateFunction gate, Traversal traversal,
+                           cudaStream_t stream);
+
+// The same, reusing an already encoded column (workspace.x_encoded/x_exponent).
+void expert_forward_encoded_launch(const Expert& expert, std::uint16_t* y,
+                                   const Workspace& workspace, GateFunction gate,
+                                   Traversal traversal, cudaStream_t stream);
+
+// m[h] = bf16_rn(sum_slot fl32(weights[slot] * fl32(y[slot][h]))) in ascending slot order, one BF16
+// rounding. `outputs` is [count][stride] device BF16, `weights` device binary32 [count].
+void combine_launch(const std::uint16_t* outputs, std::uint64_t stride, const float* weights,
+                    std::int32_t count, std::uint16_t* out, std::int32_t hidden,
+                    cudaStream_t stream);
+
+} // namespace infernix::ops::gemma4_moe

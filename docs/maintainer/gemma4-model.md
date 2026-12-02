@@ -219,10 +219,70 @@ the reusable workspace ran one routed top-8 expert set at real geometry in 155.5
 q4_g64 / q5_g64, best of three, synthetic 441/417/515 MB banks, router excluded); the earlier per-call-allocation
 version measured 142.8 / 122.8 / 236.8 ms on the same bounded fixture. Those are single-run fixture measurements
 for a future host tier, not a serving, throughput, GPU or real-weight claim. **Still not provable from this**: real checkpoint
-weights, GPU execution/qualification, model-level runs, quality, budget/placement, loader/recipe/CLI wiring or
-loadability. 26B remains unloadable:
+weights, model-level runs, quality, budget/placement, loader/recipe/CLI wiring or loadability (GPU execution is
+a separate qualification below and still does not prove any of these). 26B remains unloadable:
 `text_config`/`build_model` still raise `Gemma 4 MoE text is not in this adapter`, no `ExpertShape{2816,704}`
 is registered, `gate_admitted` still refuses GeGLU, and the binder/host route remain uncalled by production.
+
+**GPU RowSplit A16 GeGLU expert operator, still unwired (2026-12-02).**
+[`src/ops/gemma4_moe/rowsplit_a16_expert.{h,cu}`](../../src/ops/gemma4_moe/rowsplit_a16_expert.h)
+holds the device kernels (compiled into the non-RDC `infernix_gemma4_ops` archive);
+[`src/models/gemma4/execution/gpu_expert.{h,cpp}`](../../src/models/gemma4/execution/gpu_expert.h) is the
+runtime adapter and per-geometry device workspace (compiled into `infernix_model_runtime`). It executes one
+routed expert directly from the bank's `row_split_k128_v1` planes and reproduces the contract above bit for
+bit: canonical A16 encoding, an exact int64 sum of signed code times X per logical group, the stored FP16 scale
+widened exactly, `fl32(P_g) * 2^(emax-147) * scale_g` in two exact power-of-two steps and one binary32 multiply,
+the ascending binary32 group fold and one BF16 rounding, then `canon::gate_mul_bf16<kGegluTanh>`; GeGLU's
+device transcendental path is canonical_math.h's, so it matches the CPU reference's bits. Physical K padding,
+padding groups, plane alignment and the record tail are never read; a non-finite activation column yields the
+canonical A16 NaNs. Both the K64 and K128 traversals are implemented on the same encoded planes and are
+bit-identical; this is a traversal check, not a g64/g128 requantization.
+
+**Reuse boundary.** The representation is read as stored: q4_rowsplit_storage's nibble pairing, the Q5 high
+plane and one FP16 scale per logical group. The existing offloaded NVFP4 A16 route is not reused (its 16-element
+units and E4M3 block scales cannot express the per-group FP16 rounding), and its wide GEMM is not reused either
+(decoding codes to BF16 weights before an MMA changes the bits). Only `canonical_math.h` and the IMAD.WIDE
+instruction (`mad.wide.s32`) are shared.
+
+**Workspace and pipeline.** A caller creates one `Workspace` per bank geometry: `prepare()` validates the full
+plan/geometry contract once and allocates the encoded activation, encoded middle and BF16 middle (gate/up only
+when a trace is requested). Every call reuses those device buffers, so steady state allocates and copies
+nothing. `moe_experts_forward()` encodes the activation once, runs every routed expert in slot order into a
+caller-owned `[count][hidden]` BF16 buffer and combines
+`m = bf16_rn(sum_slot fl32(w_slot * bf16(y_slot)))` in ascending slot order with one BF16 store. The bank must
+already have passed `verify_gemma4_expert_bank` (finite nonnegative scales, zero padding groups/tail), which is
+where a negative/non-finite scale still fails closed; the kernels do not re-scan scales.
+
+**Implemented, verified (synthetic banks, single GPU qualification run).**
+`infernix_gemma4_gpu_expert_test` requires GPU bit identity (no tolerance) against both independent CPU
+decoders, the untouched reference and the host route, and against a test-local raw-plan oracle for the
+boundary fixtures. It passed: real `[128,2816,704]` q4_g32/q4_g64/q5_g64 banks for the router's top-8 plus
+experts 0/127, ordinary/wide-range/tiny/cancellation/non-finite activations, with y/gate/up/middle identical
+and k64 == k128; exhaustive 128-expert tiny `[128,128,192]` coverage for all three formats; selected-expert
+pipeline widths 1/2/4/8/16/32 and rotated slot placement with every expert and the combine bit-identical to the
+CPU oracles; K64 versus an explicitly zero-padded K128 traversal on the same encoded weights; logical terminal
+lanes 639/640/703 and ignored padding lanes 704..767; guard bytes around bank, activation, outputs and combine
+buffers intact; and refusals for malformed plans, an out-of-range expert, a null bank and a wrong-geometry
+workspace. Bounded GPU time for one routed selected-8 pipeline (router excluded, synthetic bank) was 0.435 /
+0.219 / 0.288 ms for q4_g32/q4_g64/q5_g64 on the RTX 5090 host (best of three; single fixture, not a
+throughput or serving claim). The whole GPU qualification took 10.0 s, under the 900 s test ceiling and the
+30-minute packet ceiling. The unchanged NumPy FP64 oracle passed, and the 14-suite narrow CPU regression
+(offloaded MoE CPU, artifact reader/bank, reference, binder, host expert) passed 14/14 in 49.6 s.
+
+**Implemented but not used on real checkpoint weights.** The operator and pipeline are implemented and
+verified only on synthetic fixture banks. Their behavior on Google/Dark Craving weight distributions is
+untested use, not a missing implementation; no loader, recipe or Program calls them.
+
+**Not implemented.** GPU router (RMSNorm, logits, softmax, top-8, per-expert scale), GPU norms/dense GeGLU
+branch/block glue, a `Program`/residency path, loader/recipe/CLI wiring, `ExpertShape{2816,704}`,
+`gate_admitted` GeGLU admission, real-checkpoint conversion and the resident 26B text path. 26B stays
+unloadable: `config.cpp::text` still refuses `enable_moe_block: true`, no expert shape is registered, GeGLU is
+still refused, and nothing in production calls the binder, host route or this operator.
+
+**Proposed next integration slice.** GPU router over the same residual, producing the selected ids and combine
+weights on device, then a minimal resident-block call site (router -> selected-expert pipeline -> existing
+combine) behind a capability-specific admission that remains off until the real converted pack passes the
+block oracle and a bounded real-model smoke. The pack must first be opened through the binder on real weights.
 
 The tooling [initial-gates receipt][T-26-initial] owns the B0 payload/header hashes, revised E0–E7 status,
 bounded B1 scalar FP64/FP32 folding experiment, subsequent file ownership and Qwen nonregression gates.

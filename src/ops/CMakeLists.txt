@@ -30,6 +30,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/gemma4_small_ops.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/gemma4_q4.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/gemma4_fp8.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/gemma4_attention.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/gemma4_moe/sources.cmake")
 
 include(basic_sources.cmake)
 include("${CMAKE_CURRENT_LIST_DIR}/attn_input_proj/sources.cmake")
