@@ -2176,6 +2176,12 @@ struct Gemma4HostLayerStats {
 struct Gemma4HostExpertTotals {
     std::uint32_t host_experts     = 0;
     std::uint32_t resident_experts = 0;
+    // Exact bytes: the host prefix records (mapped read-only, not copied) and the compact resident
+    // bank DeviceBuffers. `prepared_weights_bytes` includes those bank bytes plus other prepared
+    // device weights (row scales) that MemorySummary.weights now counts.
+    std::uint64_t host_mapped_bytes = 0;
+    std::uint64_t resident_bank_bytes = 0;
+    std::uint64_t prepared_weights_bytes = 0;
     std::uint64_t host_slots       = 0;
     std::uint64_t resident_slots   = 0;
     std::uint64_t d2h_bytes        = 0;
@@ -2410,6 +2416,10 @@ struct MemorySummary {
     std::optional<Gemma4KvMemorySummary> gemma4_kv;
     // Present only for the 26B static CPU prefix (--gemma4-host-experts).
     std::optional<Gemma4HostExpertTotals> gemma4_host_experts;
+    // Device weight bytes prepared outside the materialized arena (the static CPU prefix's compact
+    // resident bank, and row scales). Already included in `weights`; subtract this when adding
+    // `weights` and `runtime_reservation_bytes` so the plan is not double counted.
+    std::uint64_t prepared_weights_bytes = 0;
     ArenaMemorySummary weights;
     // Beside the weights' arena: the DFlash2 drafter's proposal-head screen, and a LoRA adapter's factors (--lora).
     std::size_t draft_screen_bytes = 0;
@@ -2459,7 +2469,11 @@ struct EnginePlanGpu {
 // Engine::plan's device memory. Empty optionals are quantities the architecture does not have.
 struct EnginePlanVram {
     // The dense weights' device arena (with offloaded experts: everything but the routed experts).
+    // The 26B static CPU-prefix route also counts its prepared compact resident bank here.
     std::uint64_t weights_bytes = 0;
+    // Of weights_bytes, prepared outside the materialized arena and already inside the Program's
+    // runtime reservation; subtract it when summing weights and reservation.
+    std::uint64_t prepared_weights_bytes = 0;
     // The KV cache's payload and token capacity as the start would size them (0 when nothing fits).
     std::uint64_t kv_bytes  = 0;
     std::uint32_t kv_tokens = 0;

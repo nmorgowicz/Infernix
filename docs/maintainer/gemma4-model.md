@@ -856,9 +856,16 @@ placeholder/error and forged-binding failures checked; post-failure recovery equ
 artifact with the frozen 32-token teacher-forced prefix and the short greedy prompt, N=0 and N=32
 produced byte-identical `logits.f32` and `hidden.f32`; the N=32 counters recorded 1852 CPU / 5588
 resident slots, 30/30 layers with both, 5,301,000 B D2H, 10,430,464 B H2D and 30 explicit syncs. The
-CLI N=32 run kept "Paris", stopped on the same token, used a 5.84 GiB compact device bank versus
-17.5 GiB resident, and was much slower (25.9 s prefill, 1.1 s decode) — a single-sample bring-up cost,
-not a throughput result. The Google artifact was not run. Full receipts and hashes are in the tooling
+CLI N=32 run kept "Paris", stopped on the same token, and was much slower (25.9 s prefill, 1.1 s
+decode) — a single-sample bring-up cost, not a throughput result. The compact suffix is a separate
+`Parameters` allocation of exactly 30 × 96 × 3,256,320 = 9,378,201,600 B (8.734 GiB), priced in
+`prepared_row_scales`/`fixed_bytes`. `MemorySummary.weights` and `EnginePlanVram.weights_bytes` now
+include `prepared_weights_bytes`; the CLI subtracts that overlap from the reservation display, so the
+same artifact reports 14.6 GiB weights, 9.04 GiB runtime reservation and an unchanged 14.9 GiB planned
+total (the historical pre-fix 5.84 GiB line was only the materialized storage arena). Bank+dense
+weights are about 5.855 + 8.734 = 14.589 GiB versus 17.5 GiB resident; row scales make the tracked
+weight figure 14.6 GiB. The 2.911 GiB host prefix is mmap only. This is accounting, not measured
+physical VRAM residency/fit; no process/dedicated-use reading was taken. The Google artifact was not run. Full receipts and hashes are in the tooling
 addendum §9.28.1.
 
 ### Reference-conformance diagnosis (2026-12-02)

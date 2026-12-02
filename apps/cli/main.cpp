@@ -225,7 +225,8 @@ void print_generation_summary(const infernix::GenerationResult& result,
                  format_rate(static_cast<double>(generated), model_seconds));
 
     const std::uint64_t reserved = static_cast<std::uint64_t>(memory.weights.capacity_bytes) +
-                                   memory.draft_screen_bytes + memory.adapter_bytes + memory.runtime_reservation_bytes;
+                                   memory.draft_screen_bytes + memory.adapter_bytes +
+                                   memory.runtime_reservation_bytes - memory.prepared_weights_bytes;
     print_metric("device", std::to_string(memory.device));
     print_metric("max context", std::to_string(memory.max_context));
     print_metric("KV capacity policy", format_kv_capacity_mode(memory.kv_capacity_mode));
@@ -265,6 +266,9 @@ void print_generation_summary(const infernix::GenerationResult& result,
         print_metric("gemma4 host experts",
                      std::to_string(host->host_experts) + " CPU / " + std::to_string(host->resident_experts) +
                          " resident per layer");
+        print_metric("gemma4 host bank",
+                     format_bytes(host->host_mapped_bytes) + " mapped host, " +
+                         format_bytes(host->resident_bank_bytes) + " resident device");
         print_metric("gemma4 host slots",
                      std::to_string(host->host_slots) + " CPU, " + std::to_string(host->resident_slots) +
                          " resident; " + std::to_string(covered) + "/30 layers both");

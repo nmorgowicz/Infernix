@@ -264,6 +264,10 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
     auto cold_plan = models::gemma4::plan_load(reader, load_options);
     const std::uint64_t weight_bytes = cold_plan.device_bytes();
     auto geometry = models::gemma4::plan_model(std::move(cold_plan));
+    const std::uint64_t prepared_weights =
+        options.gemma4_host_experts != 0
+            ? models::gemma4::execution::Parameters::geometry(*geometry).derived_device_bytes
+            : 0;
     if (options.gemma4_q5_prefill != Gemma4Q5Prefill::A16 && !has_native_q5(*geometry)) {
         throw std::invalid_argument(std::string("--gemma4-q5-prefill ") + gemma4_q5_prefill_name(options.gemma4_q5_prefill) +
                                     " needs an artifact with native Q5 (q5_g64_fp16) trunk projections");
@@ -309,7 +313,8 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
             if (!planned) { throw std::invalid_argument(refusal); }
             planned->architecture = "Gemma4ForCausalLM";
             plan_readings(*planned, device.props.name, before, host_memory_snapshot(), options);
-            planned->vram.weights_bytes = weight_bytes;
+            planned->vram.weights_bytes = weight_bytes + prepared_weights;
+            planned->vram.prepared_weights_bytes = prepared_weights;
             plan_refuse(*planned, refusal);
             return {};
         }
@@ -350,7 +355,8 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
     if (planned) {
         planned->architecture = "Gemma4ForCausalLM";
         plan_readings(*planned, device.props.name, before, host_memory_snapshot(), options);
-        planned->vram.weights_bytes = weight_bytes;
+        planned->vram.weights_bytes = weight_bytes + prepared_weights;
+        planned->vram.prepared_weights_bytes = prepared_weights;
         const auto available = planned_free_after_weights(before.device_free, weight_bytes);
         try {
             require_auto_readings(before);

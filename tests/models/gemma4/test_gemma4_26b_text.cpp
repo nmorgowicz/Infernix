@@ -12,6 +12,10 @@
 #include "artifact/schema.h"
 #include "infernix/engine.h"
 #include "infernix/types.h"
+#include "models/gemma4/load.h"
+#include "models/gemma4/program/program.h"
+#include "models/load_options.h"
+#include "models/registry.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -138,6 +142,44 @@ int main() {
             bad.speculative.draft_tokens = 1;
         }, "MTP");
         expect_refused([](EngineOptions& bad) { bad.logits_dtype = LogitsDtype::FP32; }, "BF16");
+        // Behavioral accounting: the static CPU prefix must add exactly its compact resident-bank
+        // bytes to prepared device weights and to the fixed device total, while the MoE workspace
+        // stays the same. This planning path needs no GPU.
+        {
+            auto base = models::load_options(options, models::Architecture::Gemma4);
+            base.gemma4_host_experts = 0;
+            auto host = base;
+            host.gemma4_host_experts = 32;
+            artifact::Reader accounting_reader(artifact);
+            auto model_0 = models::gemma4::plan_model(models::gemma4::plan_load(accounting_reader, base));
+            auto model_32 = models::gemma4::plan_model(models::gemma4::plan_load(accounting_reader, host));
+            models::gemma4::ProgramOptions accounting;
+            accounting.max_context = 512;
+            accounting.prefill_chunk = 128;
+            accounting.kv_capacity_tokens = 512;
+            accounting.kv_cache = KvCacheStorage::BFloat16;
+            accounting.sliding_kv_cache = KvCacheStorage::BFloat16;
+            const auto plan_0 = models::gemma4::Program::plan_device(
+                *model_0, accounting, model_0->config().text.vocab_size);
+            const auto plan_32 = models::gemma4::Program::plan_device(
+                *model_32, accounting, model_32->config().text.vocab_size);
+            constexpr std::uint64_t kExpectedBank = 30ULL * 96ULL * 3'256'320ULL;
+            if (plan_32.prepared_row_scales - plan_0.prepared_row_scales != kExpectedBank) {
+                throw std::runtime_error("the static CPU prefix did not price exactly its compact resident bank");
+            }
+            if (plan_32.fixed_bytes() - plan_0.fixed_bytes() != kExpectedBank) {
+                throw std::runtime_error("the static CPU prefix changed the fixed device total by another amount");
+            }
+            if (plan_32.moe_workspace != plan_0.moe_workspace) {
+                throw std::runtime_error("the static CPU prefix changed the MoE device workspace price");
+            }
+            std::printf("accounting: N=0 prepared %llu B, N=32 prepared %llu B, delta %llu B; "
+                        "fixed delta %llu B\n",
+                        static_cast<unsigned long long>(plan_0.prepared_row_scales),
+                        static_cast<unsigned long long>(plan_32.prepared_row_scales),
+                        static_cast<unsigned long long>(plan_32.prepared_row_scales - plan_0.prepared_row_scales),
+                        static_cast<unsigned long long>(plan_32.fixed_bytes() - plan_0.fixed_bytes()));
+        }
         Engine engine(options);
         ScoreOptions score;
         score.top_k = 8;

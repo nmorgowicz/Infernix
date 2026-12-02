@@ -57,7 +57,9 @@ std::optional<KvCapacityResolution> plan_capacity(EnginePlan& plan, const KvCapa
                                                   const SequenceCapacityCurve& curve,
                                                   std::size_t free_after_weights, std::size_t headroom) {
     EnginePlanVram& vram           = plan.vram;
-    vram.minimum_reservation_bytes = curve.minimum_device_reservation_bytes;
+    vram.minimum_reservation_bytes = curve.minimum_device_reservation_bytes > vram.prepared_weights_bytes
+                                         ? curve.minimum_device_reservation_bytes - vram.prepared_weights_bytes
+                                         : 0;
     vram.bytes_per_page_group      = curve.bytes_per_additional_main_page_group;
     vram.page_group_tokens         = curve.main_page_tokens;
     // resolve_kv_capacity applies the headroom to an automatic capacity only.
@@ -65,7 +67,8 @@ std::optional<KvCapacityResolution> plan_capacity(EnginePlan& plan, const KvCapa
     try {
         const KvCapacityResolution resolution = resolve_kv_capacity(policy, curve, free_after_weights, headroom);
         vram.kv_tokens     = resolution.resolved_tokens;
-        vram.planned_bytes = vram.weights_bytes + planned_beside_weights_bytes(vram) + resolution.runtime_reservation_bytes;
+        vram.planned_bytes = vram.weights_bytes + planned_beside_weights_bytes(vram) + resolution.runtime_reservation_bytes -
+                             vram.prepared_weights_bytes;
         const std::uint64_t used =
             static_cast<std::uint64_t>(resolution.runtime_reservation_bytes) + vram.headroom_bytes;
         vram.left_bytes = free_after_weights > used ? free_after_weights - used : 0;
@@ -73,7 +76,8 @@ std::optional<KvCapacityResolution> plan_capacity(EnginePlan& plan, const KvCapa
     } catch (const std::invalid_argument& refusal) {
         vram.kv_tokens     = 0;
         vram.kv_bytes      = 0;
-        vram.planned_bytes = vram.weights_bytes + planned_beside_weights_bytes(vram) + curve.minimum_device_reservation_bytes;
+        vram.planned_bytes = vram.weights_bytes + planned_beside_weights_bytes(vram) +
+                             curve.minimum_device_reservation_bytes - vram.prepared_weights_bytes;
         vram.left_bytes    = 0;
         plan_refuse(plan, refusal.what());
         return std::nullopt;

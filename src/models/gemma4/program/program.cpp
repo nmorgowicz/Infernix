@@ -2237,6 +2237,14 @@ std::optional<Gemma4HostExpertTotals> Program::gemma4_host_expert_totals() const
     out.resident_experts = static_cast<std::uint32_t>(layers.front().moe->geometry.experts) - out.host_experts;
     out.host_slots = stats.host_slots;
     out.resident_slots = stats.resident_slots;
+    for (const auto& layer : layers) {
+        if (!layer.moe) { continue; }
+        const auto& g = layer.moe->geometry;
+        out.host_mapped_bytes += static_cast<std::uint64_t>(out.host_experts) * g.record_stride;
+        out.resident_bank_bytes +=
+            (g.experts - static_cast<std::uint64_t>(out.host_experts)) * g.record_stride;
+    }
+    out.prepared_weights_bytes = p.parameters.derived_device_bytes();
     out.d2h_bytes = stats.d2h_bytes;
     out.h2d_bytes = stats.h2d_bytes;
     out.host_syncs = stats.host_syncs;
@@ -2251,9 +2259,13 @@ std::optional<Gemma4HostExpertTotals> Program::gemma4_host_expert_totals() const
 MemorySummary Program::memory_summary() const noexcept {
     const auto& p = *impl_; MemorySummary result;
     result.device = p.device.device; result.max_context = p.options.max_context;
-    result.weights.capacity_bytes = static_cast<std::size_t>(p.parameters.model.storage_stats().device_capacity_bytes);
+    const std::uint64_t prepared_weights =
+        p.options.gemma4_host_experts != 0 ? p.parameters.derived_device_bytes() : 0;
+    result.weights.capacity_bytes = static_cast<std::size_t>(
+        p.parameters.model.storage_stats().device_capacity_bytes + prepared_weights);
     result.weights.used_bytes = result.weights.capacity_bytes;
     result.weights.peak_used_bytes = result.weights.capacity_bytes;
+    result.prepared_weights_bytes = prepared_weights;
     result.kv_capacity = p.plan.kv_pages * kPage; result.kv_capacity_page_groups = p.plan.kv_pages;
     result.kv_capacity_max_page_groups = pages_for(p.options.max_context);
     // kv_cache is the global format; gemma4_kv states the sliding rings' format (bf16 or fp8) explicitly.
