@@ -49,7 +49,11 @@ The converter uses BF16-rounded sqrt(hidden) for embedding scaling; weight recip
 tied embedding/head object with a separate embedding multiplier. Do not assume an independently scaled
 embedding and head are byte-identical merely because the HF source is tied.
 
-### 26B-A4B initial CPU boundary (2026-12-01)
+### 26B-A4B initial CPU boundary (2026-12-01, historical)
+
+> **Superseded 2026-12-02 by the resident route below.** This subsection records the boundary before the
+> resident text path existed; its "not runnable"/"unwired" statements and the unresolved assistant position
+> are no longer current. The pinned assistant header facts remain valid.
 
 26B is **not runnable**. The converter retains its original MoE refusal verbatim. As of 2026-12-02 the
 test-only paths for the missing arithmetic exist: a CPU reference block, a host-tier expert route, a GPU
@@ -69,7 +73,13 @@ the scalar-norm prerequisite passes, not the full cross-KV derivation, loaded-ar
 Keep ordinary FP8 as the initial control; ValueOnly remains refused. The26B assistant header has48 tensors,
 plain embedding/head `[262144,1024]`, pre/post projections `[1024,5632]`/`[2816,1024]`, and no centroid
 tensors. `use_ordered_embeddings:false` governs the head, not the inert2048/32 centroid fields.
-Its per-kind KV sources would be `[28,28,28,29]`; the assistant position oracle remains unresolved.
+Its per-kind KV sources are `[28,28,28,29]`. The pinned HF candidate generator fixes the query position:
+`inputs_embeds = cat([embedding(last_token), last_hidden_state], -1)`, `position_ids = [[input_ids.shape[1]-1]]`
+(the last **seen** token, not the next one), and every draft step reuses that constant position while reading
+the target's shared K/V cropped to the same length. Infernix's `gemma4_draft_step` uses the same last-fed
+position and reads the target cache before the verify append, so the two agree on the absolute query position
+and the final-normed carry boundary. The real 26B stage oracle (native target state fed to HF) is the
+qualification; the source read alone is not a receipt.
 
 The conditional real-arithmetic derivation is `u=Wk*x=Wv*x`, `v=u/rms(u)` (same unweighted norm/epsilon),
 `K_p=RoPE_p(c*v)=c*RoPE_p(v)`, hence `v=unRoPE_p(K_p)/c`. This requires the same projection and norm,
@@ -77,8 +87,10 @@ one finite nonzero scalar over the complete head, matching head/coordinate permu
 It does **not** prove bit equality through separate BF16 casts or FP8 encode/decode; key-only stores K unchanged
 but reconstructs V approximately. Assistant sources0/1/2→target28 are sliding ordinary-K/V; source3→target29
 would have to use that target layer's scalar, permutation, head mapping, cache identity and visible key positions,
-not the assistant layer index or query position for inverse RoPE. Metadata agrees, but no26B Program exists to
-prove this wiring or its rounding boundaries. E3/E4 must establish it; ordinary FP8 remains the control.
+not the assistant layer index or query position for inverse RoPE. The resident Program now binds sources
+0/1/2 to target 28's ordinary sliding K/V and source 3 to target 29. With the initial MTP route the 26B cache
+is BF16 K+V/QK, so the stored V planes are read directly and the key-only inverse-RoPE derivation is not on
+that path. Key-only + MTP remains unqualified; ordinary FP8 remains the control.
 
 The native bank boundary is important: RowSplit Q4/Q5 **matrix formats are not offloaded expert execution**;
 the registered `gemma4_expert_rs_k64_v1` identity below is reader-only.
@@ -613,6 +625,25 @@ with up to d+1 verification rows. **2026-12-01 guidance closeout:** generated 31
 launchers use d2 since `e557ba7934`; `memory-16gb` and GUI automatic depth remain d1,
 and explicit process-level overrides win. No default changes here. d2 issues at most two
 drafts and a full all-accepted round can commit **three outputs**, not a fixed two.
+
+**26B-A4B MTP (2026-12-02).** The same assembly is now admitted on the resident 26B route. `config.cpp`
+parses the 26B assistant and refuses only `--gemma4-host-experts` + MTP; `program.cpp` refuses the same
+host-tier combination and keeps the 26B BF16 K+V/QK cache restriction. `tools/convert/gemma4_26b.py
+--mtp-assistant DIR` embeds the plain four-layer BF16 assistant as the `mtp` component, preserving the text
+expert banks and the provenance receipt; the assistant's per-kind sources are `[28,28,28,29]`. The draft
+position is the last fed absolute index for every step of a round, and the carry is the target final-normed
+hidden. Initial route: resident experts only, BF16 K+V and BF16 QK, d1. Not yet a qualified feature until a
+fresh artifact and the bounded real evidence below pass; no 31B acceptance, cost or quality number transfers.
+
+The stage oracle is `tests/models/gemma4/test_gemma4_26b_mtp_stage.cpp` +
+`gemma4_26b_assistant_stage_oracle.py`: the native target produces the exact gather, carry and layers 28/29
+K/V, then the pinned HF assistant runs on those bytes at the same absolute position. A wrong stem order,
+normalizer boundary, query position or source mapping fails the argmax/carry checks. The bounded real test
+`test_gemma4_26b_mtp_real` gates the acceptance contract on the actual verify columns (licensed token = its
+column's argmax, accepted = licensed - 1, round/counter sums) and reports/limits token divergence only under
+the candidate-local BF16 near-tie screen; an optional two-turn cache check compares a restored follow-up with
+a cache-off lane.
+
 C-M2 sampled thinking-on synthetic RP measured d1/d2/d3 medians63.95/66.01/65.95 at
 117,023–117,042 actual prompt /131,072 capacity, and84.40/92.61/91.50 at
 32,658–32,701 /65,536. The +3.22%/+9.73% d2 gains are descriptive, not quality,
@@ -728,7 +759,8 @@ These retain PR metadata, external rows and rejected leads; this native referenc
 The first real Google 26B-A4B text path is now implemented end to end; it is a bring-up route, not a quality
 qualification. `TextConfig`/`LayerWeights` carry the MoE fields, `config.cpp::text` admits `enable_moe_block`
 only for this route (explicit `attention_k_eq_v`, `top_k_experts == 8`, `hidden_size` and
-`moe_intermediate_size` divisible by 64, no MTP, no GGUF/KeyOnly/FP8/NVFP4 KV), the loader binds a
+`moe_intermediate_size` divisible by 64, explicit BF16 K+V; resident MTP d1 is admitted by the separate
+MTP route above, while `--gemma4-host-experts` + MTP is refused), the loader binds a
 `gemma4_expert_rs_k64_v1` q4_g64 bank plus the router projection/scale/per-expert scale and the three extra
 norms, `Parameters` prepares `gpu::BlockWeights` and the bank's device base, and `text_forward` calls
 `gpu::moe_block_forward` (production registered dense branch) on the post-attention residual. `Program` prices
@@ -788,7 +820,10 @@ is not waived retrospectively and was not retried with a different cap, fixture 
 **experimental loadability, determinism and cache-state coverage only** — the banks are uncalibrated RTN
 q4_g64, no quality/GPTQ/imatrix claim is made, and the Google artifact's `2^-6` gate failure and pilot KL
 values do not transfer. MTP/vision, dynamic host/streamed experts (the static CPU prefix is separate), FP8/key-only KV, long context,
-arbitrary-frontier restore and full-reference fidelity remain unmeasured. No implicit defaults changed.
+arbitrary-frontier restore and full-reference fidelity remain unmeasured. **Update 2026-12-02:** the *code* path
+for resident 26B MTP d1 now exists and its CPU admission/oracle harnesses are in the tree, but no fresh 26B
+text+mtp artifact or real acceptance/cost run had been produced when this paragraph was written; until that
+evidence lands, 26B MTP is untested, not a qualified feature. No implicit defaults changed.
 
 Storage/layout debt: the owning camp/model is
 `D:/AI/CONVERSION/ReadyArt__Dark-Craving-26B-A4B-v3.0`, but this artifact and its evidence were written to

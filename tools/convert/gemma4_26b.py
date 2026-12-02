@@ -1,4 +1,4 @@
-"""Convert a pinned Gemma 4 26B-A4B text checkpoint (Google base or finetune) to a resident text-only v3 artifact.
+"""Convert a pinned Gemma 4 26B-A4B text checkpoint (Google base or finetune) to a resident v3 artifact.
 
 This is the first end-to-end 26B path, not a general recipe framework:
 
@@ -8,7 +8,10 @@ This is the first end-to-end 26B path, not a general recipe framework:
   (``tools.convert.gemma4_experts.pack_gemma4_expert_bank``);
 * no GPTQ/imatrix calibration: the expert banks are RTN q4_g64 bring-up, and no quality claim is
   implied;
-* no vision component and no MTP assistant.
+* optional ``--mtp-assistant`` embeds the agent ``Gemma4AssistantForCausalLM`` checkpoint as the
+  ``mtp`` component, BF16 (the same plain four-layer drafter the 31B route already runs). Without
+  it the artifact is text-only; ``--no-mtp`` states that choice explicitly.
+* no vision component.
 
 The source is read per expert through the safetensors header, so a 50 GB checkpoint is never
 materialized whole and no FP32 model copy exists.
@@ -37,6 +40,24 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def assistant_identity(path: Path) -> dict:
+    """Provenance receipt for the assistant checkpoint; no weight bytes are read twice."""
+    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    weights = sorted(
+        (name, (path / name).stat().st_size) for name in (p.name for p in path.glob("*.safetensors"))
+    )
+    if not weights:
+        raise ValueError(f"the MTP assistant has no safetensors weights: {path}")
+    return {
+        "path": str(path.resolve()),
+        "architecture": config.get("architectures"),
+        "backbone_hidden_size": config.get("backbone_hidden_size"),
+        "use_ordered_embeddings": config.get("use_ordered_embeddings"),
+        "config_sha256": sha256_file(path / "config.json"),
+        "weights": [{"name": name, "bytes": size} for name, size in weights],
+    }
+
+
 def build_recipe(model, model_dir: Path, *, format: str = "q4_g64_fp16") -> Recipe:
     recipe = Recipe(model)
     config = model.config
@@ -62,6 +83,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rows-per-chunk", type=int, default=512)
     parser.add_argument("--name", default=None)
     parser.add_argument(
+        "--mtp-assistant",
+        type=Path,
+        default=None,
+        help="local gemma-4-26B-A4B-it-assistant checkpoint embedded as the mtp component "
+        "(BF16 plain head)",
+    )
+    parser.add_argument(
+        "--no-mtp",
+        action="store_true",
+        help="explicitly build without the MTP assistant (the default)",
+    )
+    parser.add_argument(
+        "--assistant-source",
+        default="google/gemma-4-26B-A4B-it-assistant",
+        help="provenance assistant source name (default: google/gemma-4-26B-A4B-it-assistant)",
+    )
+    parser.add_argument(
+        "--assistant-revision",
+        default="6e5aaaf4c42b98394530b8fda2e95cadd65c151c",
+        help="provenance assistant revision (default: the pinned 26B assistant)",
+    )
+    parser.add_argument(
         "--source",
         default="google/gemma-4-26B-A4B-it",
         help="provenance source name written to the artifact "
@@ -78,13 +121,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="Apache-2.0",
         help="provenance license note written to the artifact (default: Apache-2.0)",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.mtp_assistant is not None and args.no_mtp:
+        parser.error("--mtp-assistant and --no-mtp are mutually exclusive")
+    if args.mtp_assistant is not None:
+        for name in ("config.json",):
+            if not (args.mtp_assistant / name).is_file():
+                parser.error(f"--mtp-assistant is missing {name}")
+        if not any(args.mtp_assistant.glob("*.safetensors")):
+            parser.error("--mtp-assistant has no safetensors weights")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     source = SafetensorsSource(args.checkpoint)
-    model = build_model(source, components=("text",))
+    assistant_source = (
+        SafetensorsSource(args.mtp_assistant) if args.mtp_assistant is not None else None
+    )
+    model = build_model(
+        source,
+        components=("text", "mtp") if assistant_source is not None else ("text",),
+        companions={"mtp": assistant_source} if assistant_source is not None else None,
+    )
     recipe = build_recipe(model, args.checkpoint, format=args.format)
     config_path = args.checkpoint / "config.json"
     index_path = args.checkpoint / "model.safetensors.index.json"
@@ -96,13 +155,26 @@ def main(argv: list[str] | None = None) -> int:
         "index_sha256": sha256_file(index_path) if index_path.is_file() else None,
         "expert_format": args.format,
         "expert_method": "rtn_q4_g64_no_imatrix",
-        "artifact": "text-only; explicit global K==V; no vision; no MTP",
+        "artifact": (
+            "text + BF16 MTP assistant; explicit global K==V; no vision"
+            if assistant_source is not None
+            else "text-only; explicit global K==V; no vision; no MTP"
+        ),
     }
+    if assistant_source is not None:
+        provenance["assistant"] = assistant_identity(args.mtp_assistant)
+        provenance["assistant_source"] = args.assistant_source
+        provenance["assistant_revision"] = args.assistant_revision
     report = convert(
         model,
         recipe,
         args.output,
-        name=args.name or "Gemma 4 26B-A4B text (q4_g64 experts, BF16 rest)",
+        name=args.name
+        or (
+            "Gemma 4 26B-A4B text + BF16 MTP assistant (q4_g64 experts)"
+            if assistant_source is not None
+            else "Gemma 4 26B-A4B text (q4_g64 experts, BF16 rest)"
+        ),
         provenance=provenance,
         device=args.device,
         rows_per_chunk=args.rows_per_chunk,

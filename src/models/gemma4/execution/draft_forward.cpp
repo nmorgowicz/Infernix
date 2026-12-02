@@ -85,7 +85,7 @@ std::size_t gemma4_draft_workspace_bytes(const Gemma4DraftWeights& draft) {
 void gemma4_draft_step(const Tensor& token, const Tensor& position, Tensor& carry, Tensor& next,
                        const Gemma4Embedding& token_embedding, const Gemma4DraftWeights& draft,
                        std::span<const Gemma4CacheLayer> target_caches, ops::Fp8RowCublasContext& gemm,
-                       WorkspaceArena& workspace, DeviceExecutionView execution) {
+                       WorkspaceArena& workspace, DeviceExecutionView execution, Tensor* logits) {
     const cudaStream_t stream = execution.stream;
     const int backbone = draft.backbone;
     const int hidden = draft.hidden;
@@ -115,9 +115,15 @@ void gemma4_draft_step(const Tensor& token, const Tensor& position, Tensor& carr
                     execution);
     }
     ops::rmsnorm(x, norm_weight(draft.final_norm, hidden), draft.rms_eps, false, hn, stream);
-    auto logits = workspace.alloc(DType::BF16, {draft.vocab, 1});
-    project(hn, draft.output_head, ops::LinearPolicy::A16Only, logits, gemm, workspace, stream);
-    ops::argmax(logits, next, draft.vocab, stream);
+    Tensor logits_row = workspace.alloc(DType::BF16, {draft.vocab, 1});
+    if (logits != nullptr) {
+        if (logits->dtype != DType::BF16 || logits->ne[0] != draft.vocab || logits->ne[1] != 1) {
+            throw std::invalid_argument("gemma4 draft: logits must be BF16 [vocab,1]");
+        }
+        logits_row = *logits;
+    }
+    project(hn, draft.output_head, ops::LinearPolicy::A16Only, logits_row, gemm, workspace, stream);
+    ops::argmax(logits_row, next, draft.vocab, stream);
     project(hn, draft.output_projection, ops::LinearPolicy::A16Only, carry, gemm, workspace, stream);
 }
 

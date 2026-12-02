@@ -27,7 +27,7 @@ using infernix::test::artifact_fixture::require;
 bool allowed(QType format) {
     return format == QType::BF16 || format == QType::FP8_E4M3FN_ROW_BF16 ||
            format == QType::Q4_G32_FP16 || format == QType::Q4_G128_FP16 ||
-           format == QType::Q4_G256_FP16;
+           format == QType::Q4_G256_FP16 || format == QType::Q5_G64_FP16;
 }
 
 void check_receipt(const artifact::Reader& reader, const std::filesystem::path& path) {

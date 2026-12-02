@@ -141,7 +141,18 @@ int main() {
             bad.purpose = EnginePurpose::Generation;
             bad.speculative.backend = SpeculativeBackend::Mtp;
             bad.speculative.draft_tokens = 1;
-        }, "MTP");
+            bad.gemma4_host_experts = 32;
+        }, "host-experts");
+        // A text-only artifact has no assistant and refuses the resident route at config parse; a
+        // text+mtp artifact (the MTP qualification build) admits it, so only assert the refusal when
+        // the component is actually absent.
+        if (!reader.directory().components.contains("mtp")) {
+            expect_refused([](EngineOptions& bad) {
+                bad.purpose = EnginePurpose::Generation;
+                bad.speculative.backend = SpeculativeBackend::Mtp;
+                bad.speculative.draft_tokens = 1;
+            }, "MTP component");
+        }
         expect_refused([](EngineOptions& bad) { bad.logits_dtype = LogitsDtype::FP32; }, "BF16");
         // Behavioral accounting: the static CPU prefix must add exactly its compact resident-bank
         // bytes to prepared device weights and to the fixed device total, while the MoE workspace

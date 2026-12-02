@@ -41,10 +41,11 @@ struct Gemma4DraftWeights {
 // step of a round queries there), reading target_caches[kv_source[i]] without writing K/V. Then
 // next = argmax(output_head(final_norm(x))) (no softcap: argmax is invariant to it) and
 // carry = output_projection(final_norm(x)). token/position/next are I32 [1]; carry is BF16
-// [backbone,1] and is updated in place.
+// [backbone,1] and is updated in place. logits, when non-null, is the BF16 [vocab,1] selecting row
+// the argmax reads (a diagnostic/test seam; production passes nothing).
 void gemma4_draft_step(const Tensor& token, const Tensor& position, Tensor& carry, Tensor& next,
                        const Gemma4Embedding& token_embedding, const Gemma4DraftWeights& draft,
                        std::span<const Gemma4CacheLayer> target_caches, ops::Fp8RowCublasContext& gemm,
-                       WorkspaceArena& workspace, DeviceExecutionView execution);
+                       WorkspaceArena& workspace, DeviceExecutionView execution, Tensor* logits = nullptr);
 
 } // namespace infernix::models::gemma4

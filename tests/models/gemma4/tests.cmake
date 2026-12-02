@@ -131,9 +131,34 @@ infernix_add_test(infernix_gemma4_mtp_real_test
 set_tests_properties(infernix_gemma4_mtp_real_test
   PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
+# Bounded 26B-A4B MTP d1: two prompts/32 outputs, acceptance contract and candidate-local screen on
+# the actual verify columns, then (INFERNIX_GEMMA4_26B_MTP_CACHE) a restored follow-up against a
+# cache-off lane. Explicit artifact; skips (77) without one.
+infernix_add_test(infernix_gemma4_26b_mtp_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma4_26b_mtp_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+set_tests_properties(infernix_gemma4_26b_mtp_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 1800)
+
+# Native assistant stage evidence on the real 26B text+mtp artifact: target gather, final-normed
+# carry, layers 28/29 BF16 K/V and one native draft step. gemma4_26b_assistant_stage_oracle.py
+# consumes the directory with the pinned HF assistant.
+infernix_add_test(infernix_gemma4_26b_mtp_stage_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma4_26b_mtp_stage.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+set_tests_properties(infernix_gemma4_26b_mtp_stage_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 900)
+
 infernix_add_test(infernix_gemma4_mtp_options_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mtp_options.cpp"
   LIBRARIES infernix_engine infernix_model_runtime)
+
+# CPU-only admission: the resident 26B-A4B route now parses its plain assistant (KV sources are the
+# target's last layer of each kind); the host-expert placement, other purposes and foreign/mismatched
+# assistants are refused before any allocation.
+infernix_add_test(infernix_gemma4_mtp_config_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mtp_config.cpp"
+  LIBRARIES infernix_model_loading)
 
 # --repetition-only: bounded d1/r=1.15 target-logit oracle, root replay/interleaving,
 # forced-token history rebuilding and accepted/rejected pending exits (same schedules only).

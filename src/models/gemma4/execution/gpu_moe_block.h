@@ -16,10 +16,10 @@
 // axis; each column has its own activation, its own top-8 ids and its own combine weights. The
 // caller-owned BlockWorkspace is prepared once and reused; every launch only enqueues kernels.
 //
-// Reachability is deliberately unchanged. This module is compiled into infernix_model_runtime; no
-// production loader, config, recipe, CLI, residency plan or Program calls it. `config.cpp::text`
-// still refuses `enable_moe_block: true`, no ExpertShape{2816,704} is registered, `gate_admitted`
-// still admits only SwiGLU, the binder is uncalled by production and 26B stays unloadable. The bank
+// Reachability. This module is compiled into infernix_model_runtime. The resident 26B-A4B text route
+// (config.cpp's MoE admission, execution::Parameters' bank binding, program.cpp's prepared
+// BlockWorkspace) calls it on every layer; the optional --gemma4-host-experts prefix is the same
+// block with a host tier. The MTP verify round uses the same call at its K+1 column width. The bank
 // must already have passed artifact::verify_gemma4_expert_bank; the device kernels read only the
 // registered logical groups and never padding groups or the record tail.
 

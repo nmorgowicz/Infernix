@@ -316,9 +316,12 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             if (options.gemma4_host_experts >= out.text.num_experts) {
                 throw ArtifactError("--gemma4-host-experts must be smaller than the 128-experts bank");
             }
-        }
-        if (out.text.enable_moe_block && options.mtp()) {
-            throw ArtifactError("26B MoE text does not support the MTP assistant");
+            // The 26B MTP route is qualified only with every routed expert device-resident. The host
+            // tier's eager D2H handoff is a separate, unqualified draft path; refuse it here rather
+            // than accept a combination whose assistant carry is computed beside a host tier.
+            if (options.mtp()) {
+                throw ArtifactError("26B MoE text does not support the MTP assistant with --gemma4-host-experts");
+            }
         }
         if (options.mtp()) {
             if (!directory.components.contains("mtp")) {

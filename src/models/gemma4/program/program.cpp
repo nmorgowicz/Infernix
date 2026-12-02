@@ -183,8 +183,10 @@ void validate_options(const Model& model, const ProgramOptions& o, std::uint32_t
             o.global_kv_storage != KvStorageModel::KeyEqualsValue) {
             throw std::invalid_argument("26B MoE text supports BF16 attention KV with explicit K+V only");
         }
-        if (o.draft_tokens != 0) {
-            throw std::invalid_argument("26B MoE text does not support speculative drafts");
+        if (o.draft_tokens != 0 && o.gemma4_host_experts != 0) {
+            // MTP is qualified on the resident 26B route only; the host tier's expert placement is a
+            // separate draft path and stays refused until it has its own oracle and receipts.
+            throw std::invalid_argument("26B MoE host-expert placement does not support speculative drafts");
         }
         if (o.gemma4_host_experts != 0) {
             // The host tier synchronizes once per block to hand its CPU experts their ids/input. That
