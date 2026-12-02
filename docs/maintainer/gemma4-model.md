@@ -1322,7 +1322,8 @@ first difference is `attention` at L1–L3 with maximum absolute one BF16 ulp on
 attention context-split count is a function of `tokens * kv_heads` (1 vs 2 splits on the 16-KV-head sliding
 layers, 6 vs 8 on the 4-KV-head global layers), so the FP32 partial-sum merge differs and the BF16 store
 rounds a few elements differently. At the one-column positions the skinny (1..8) versus chain (9..64) dense
-routes add a further seed, but it is 1–3 orders smaller (L0 `qkv` relative L2 ≤ 8.7e-6). The divergence then
+routes add a further seed, but it is at or below the attention seed at the same layer (1.4–20× smaller; L0
+`qkv` relative L2 ≤ 8.7e-6). The divergence then
 grows geometrically (4e-3 at L1 to 0.04–0.17 at L29) and every one of 84 top-8 set flips is margin-limited
 (the 8th/9th margin is at or below the largest router-logit difference over the 16 candidates); the flipped
 expert's weight×output term is 31–100 % (median 76 %) of that layer's combined-MoE difference. The
