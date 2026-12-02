@@ -234,3 +234,31 @@ imports these scripts. To move off the shipped pin:
 
 Receipts record the full version freeze either way. The newest mutually compatible set known at the time of writing
 is llmcompressor 0.15.0, transformers 5.21.0, torch 2.14.1, compressed-tensors 0.20.1.
+
+## 7. Bounded 26B-A4B expert calibration (opt-in proof)
+
+`expert_calibration.py` is a separate, opt-in proof tool for the MoE experts. It does **not** change this runner's
+recipe, defaults, solver or the 31B route. It exists because `targets=["Linear"]` leaves `Gemma4TextExperts`
+unquantized, the fused solver does not cover every expert shape, and the converter packs expert banks with RTN.
+The tool:
+
+* builds a truncated text tree from the 26B checkpoint. `tools.convert.gemma4_q4.normalize_config` refuses 26B-A4B
+  (`Gemma 4 conversion requires 31B dense BF16; 26B-A4B MoE is unsupported`); the 26B `text_config` already carries
+  `global_head_dim` and `num_global_key_value_heads` and has no `per_layer_config`, so the bounded workaround uses it
+  directly and truncates only the layer list. No converter default changes;
+* captures the real layer-6 expert input and the expert's own `act_fn(gate) * up` (**not** the pre-FFN hidden state);
+  the config's default `grouped_mm` expert implementation does not expose that tensor, so the capture instrument sets
+  `_experts_implementation="eager"` and proves its loop bit-identical to the eager forward before use;
+* runs matched `rtn_abs` (native max-abs), `rtn_weighted` (pinned `imatrix_mse` weighted grid, exact fp16 scale) and
+  `gptq` (the same fp16 scale, stock `quantize_weight` block solve) controls, for routed-only and labelled
+  all-expert-off-distribution arms;
+* packs the produced codes/scales with `encode_row_split` and verifies them with an independent NumPy parser (signed
+  codes, exact fp16 scale words, zero padding group, no `quantize_matrix` call) before reporting held-out projection
+  errors.
+
+Every produced cell is bounded by a preregistered sparse-Hessian fallback (`n < 2K` or a failed damped Cholesky →
+weighted RTN, labelled). It does not convert a whole model, change the converter's expert packing, or produce a
+preset. The packet and its results are in
+`llama-local-tooling/docs/plans/20261202-dc-26b-gptq-expert-calibration.md`; the tests are
+`tests/convert/test_gptq_expert_calibration.py`. The 26B run needs the pinned environment above and a GPU; no full
+26B artifact is built by this route.
