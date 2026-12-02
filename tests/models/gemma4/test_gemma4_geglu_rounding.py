@@ -30,6 +30,14 @@ def one_round(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     return canonical_bf16(torch.nn.functional.gelu(gate.float(), approximate="tanh") * up.float())
 
 
+def native_canonical_one_round(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """canonical_math.h::geglu_bf16: stable sigmoid act, one product rounding (native default)."""
+    g = gate.float()
+    g3 = g * g * g
+    a = 0.7978845608028654 * (g + 0.044715 * g3)
+    return canonical_bf16(g * torch.sigmoid(2.0 * a) * up.float())
+
+
 def two_round(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     return (torch.nn.functional.gelu(gate, approximate="tanh") * up).to(torch.bfloat16)
 
@@ -52,6 +60,34 @@ def main() -> int:
 
     gates = torch.linspace(-8.0, 8.0, 40001, dtype=torch.float32).to(torch.bfloat16)
     ups = torch.tensor([1.0, 0.5, 2.0, -1.0, 1.5], dtype=torch.bfloat16)
+
+    # Deterministic consumer-visible fixtures against the actual installed HF MLP.
+    # (-2.375, 1.5): the two-round product is exactly BF16-representable; the native canonical
+    # one-round product is one ulp lower. (-6.0, 1.5): the ATen 1+tanh expression saturates to
+    # zero (product -0.0), while the native stable sigmoid keeps a small negative product.
+    deterministic = (
+        (-2.375, 1.5, 0xBCFC, 0xBCFC, 0xBCFB),
+        (-6.0, 1.5, 0x0000, 0x8000, 0xAF0B),
+    )
+    for gate_value, up_value, hf_bits, reference_hf_bits, native_bits_expected in deterministic:
+        pair = torch.tensor([[gate_value, up_value]], dtype=torch.bfloat16)
+        module_out = mlp(pair)[0, 0]
+        module_bits = module_out.view(torch.int16).item() & 0xFFFF
+        gate_one = torch.tensor([gate_value], dtype=torch.bfloat16)
+        up_one = torch.tensor([up_value], dtype=torch.bfloat16)
+        native_bits = native_canonical_one_round(gate_one, up_one).view(torch.int16).item() & 0xFFFF
+        reference_bits = two_round(gate_one, up_one).view(torch.int16).item() & 0xFFFF
+        print(
+            "deterministic gate={} up={}: actual_HF_MLP=0x{:04x} two_round_geglu=0x{:04x} "
+            "native_canonical_one_round=0x{:04x}".format(
+                gate_value, up_value, module_bits, reference_bits, native_bits
+            )
+        )
+        # The MLP's down projection turns a -0.0 GeGLU product into the accumulator's +0.0; the
+        # intermediate two_round reference keeps the signed zero. The magnitude is what is visible.
+        assert module_bits == hf_bits, (gate_value, module_bits, hf_bits)
+        assert reference_bits == reference_hf_bits, (gate_value, reference_bits, reference_hf_bits)
+        assert native_bits == native_bits_expected, (gate_value, native_bits, native_bits_expected)
     found = None
     for gate in gates:
         for up in ups:

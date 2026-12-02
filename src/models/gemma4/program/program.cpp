@@ -367,6 +367,7 @@ struct ProgramImpl {
     // ScoreOptions::stage_observer: named stage tensors of the same capture column.
     ScoreOptions::StageObserver stage_observer;
     bool stage_full_columns = false;
+    bool hf_two_round_geglu = false;
     std::vector<float> stage_host;
     std::vector<std::uint16_t> stage_u16;
     std::vector<std::int32_t> stage_i32;
@@ -771,7 +772,7 @@ struct ProgramImpl {
         }
         gemma4_layers(input, out, parameters.embedding, parameters.layers, caches, pos,
             gemm, workspace, stream, final_hidden, stage(), moe_workspace.get(), observer_ptr,
-            stage_trace_ptr);
+            stage_trace_ptr, hf_two_round_geglu);
         (void)force_eager;
     }
     void head_body(int first, int n, int output_first = 0) {
@@ -2297,6 +2298,10 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
             throw std::invalid_argument("Gemma4 score logits positions must be strictly ascending within the scored range");
         }
     }
+    if (options.gemma4_hf_two_round_geglu && !p.config().enable_moe_block) {
+        throw std::invalid_argument(
+            "Gemma4 HF two-round GeGLU is a 26B-A4B diagnostic and this model is not that route");
+    }
     ScoreResult result;
     result.logprobs.reserve(scored); result.top_ids.reserve(scored * options.top_k);
     result.top_logprobs.reserve(scored * options.top_k);
@@ -2306,6 +2311,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
     p.occupied = true; p.fed = p.physical_written = 0;
     p.stage_observer = options.stage_observer;
     p.stage_full_columns = options.stage_full_columns;
+    p.hf_two_round_geglu = options.gemma4_hf_two_round_geglu;
     const bool capture_hidden = options.prompt_hidden_states;
     bool hidden_captured = false;
     if (capture_hidden) {
@@ -2326,7 +2332,8 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
                                      capture_position < cursor + width;
             p.capture_column = capture_now ? static_cast<std::int32_t>(capture_position - cursor) : -1;
             p.run_layers(std::span<const TokenId>(tokens).subspan(cursor, width), cursor, nullptr, predicts,
-                         capture_hidden || static_cast<bool>(options.stage_observer));
+                         capture_hidden || static_cast<bool>(options.stage_observer) ||
+                             options.gemma4_hf_two_round_geglu);
             if (capture_now) {
                 hidden_captured = true;
                 p.capture_column = -1;
@@ -2370,6 +2377,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
             }
         }
         p.stage_observer = {};
+        p.hf_two_round_geglu = false;
         p.clear();
         return result;
     } catch (...) {
@@ -2450,6 +2458,7 @@ ScoreResult Program::diagnostic_score_bound(SequenceHandle sequence, std::uint32
         p.host_logits.resize(p.config().vocab_size);
         p.prefix_finish(false);
         p.stage_observer = {};
+        p.hf_two_round_geglu = false;
         p.clear();
         return result;
     } catch (...) {

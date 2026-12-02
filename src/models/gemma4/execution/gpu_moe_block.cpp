@@ -55,16 +55,22 @@ void registered_dense(const std::uint16_t* weights, const std::uint16_t* x, std:
     ops::linear(x_tensor, weight, out_tensor, stream);
 }
 
-// The registered GeGLU op in its canonical evaluation form, the same BF16 boundary the routed
-// experts and the pinned HF dense FFN use. `kTanh` (the op's default) is bit-different and is not
-// the 26B production gate.
+// The registered GeGLU op in the caller's evaluation form. The production 26B boundary is
+// canonical one-round (`kCanonical`); the HF two-round diagnostic selects `kHfTwoRound`, the same
+// boundary the routed experts evaluate under `kGegluTanhTwoRound`. `kTanh` is not a 26B gate.
 void registered_geglu(const std::uint16_t* gate, const std::uint16_t* up, std::uint16_t* out,
-                      std::int32_t rows, std::int32_t columns, cudaStream_t stream) {
+                      std::int32_t rows, std::int32_t columns, ops::canon::GateFunction gate_function,
+                      cudaStream_t stream) {
+    ops::GegluVariant variant = ops::GegluVariant::kCanonical;
+    switch (gate_function) {
+    case ops::canon::GateFunction::kGegluTanh: break;
+    case ops::canon::GateFunction::kGegluTanhTwoRound: variant = ops::GegluVariant::kHfTwoRound; break;
+    default: reject("the dense block's gate function is not GeGLU");
+    }
     Tensor gate_tensor(const_cast<std::uint16_t*>(gate), DType::BF16, {rows, columns});
     Tensor up_tensor(const_cast<std::uint16_t*>(up), DType::BF16, {rows, columns});
     Tensor out_tensor(out, DType::BF16, {rows, columns});
-    ops::geglu(gate_tensor, up_tensor, out_tensor, stream, nullptr, nullptr,
-               ops::GegluVariant::kCanonical);
+    ops::geglu(gate_tensor, up_tensor, out_tensor, stream, nullptr, nullptr, variant);
 }
 
 } // namespace
@@ -262,7 +268,8 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
                          workspace.dense_up_values_view(), dense_intermediate, hidden, columns,
                          stream);
         registered_geglu(workspace.dense_gate_values_view(), workspace.dense_up_values_view(),
-                         workspace.dense_middle_view(), dense_intermediate, columns, stream);
+                         workspace.dense_middle_view(), dense_intermediate, columns, expert_gate,
+                         stream);
         registered_dense(weights.dense_down, workspace.dense_middle_view(),
                          workspace.dense_out_view(), hidden, dense_intermediate, columns, stream);
     } else {
@@ -278,7 +285,7 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
             workspace.dense_gate_values_view(), workspace.dense_up_values_view(),
             workspace.dense_middle_view(),
             static_cast<std::int32_t>(static_cast<std::int64_t>(columns) * dense_intermediate),
-            stream);
+            expert_gate, stream);
         gpuops::dense_launch(weights.dense_down, workspace.dense_middle_view(),
                              workspace.dense_out_view(), hidden, dense_intermediate, columns,
                              stream);

@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "ops/common/hf_gelu_tanh.h"
+
 #if defined(__CUDACC__)
 #    define INFERNIX_CANON_HD __host__ __device__ __forceinline__
 #else
@@ -31,7 +33,10 @@ namespace infernix::ops::canon {
 // axis from ExpertActivation (w4a4_expert.h: an expert's stored precision, W4A4 or W4A16), so a bank
 // names its gate without changing its arithmetic. Only kSwiglu is admitted by a registered expert
 // geometry today; kGegluTanh is the Gemma 4 checkpoint's gelu_pytorch_tanh (docs addendum §9.2, §9.7).
-enum class GateFunction : std::uint8_t { kSwiglu, kGegluTanh };
+// kGegluTanhTwoRound is the same gelu_pytorch_tanh activation with two BF16 boundaries: the
+// activation tensor is rounded to BF16 before the product, then the product is rounded to BF16.
+// It exists for the Gemma 4 26B HF-boundary diagnostic and is never a registered default.
+enum class GateFunction : std::uint8_t { kSwiglu, kGegluTanh, kGegluTanhTwoRound };
 
 // ---------------------------------------------------------------------------- IEEE helpers
 
@@ -408,6 +413,16 @@ INFERNIX_CANON_HD std::uint16_t geglu_bf16(std::uint16_t gate_bf16, std::uint16_
     return f32_to_bf16_rn(mul_rn(gelu_tanh_c(bf16_to_f32(gate_bf16)), bf16_to_f32(up_bf16)));
 }
 
+// Gemma 4 26B HF boundary (diagnostic): the ATen gelu_pytorch_tanh expression rounded to BF16,
+// then its product with the BF16 up operand rounded to BF16. Two consumer-visible roundings
+// where geglu_bf16 has one; the unit and model fixtures distinguish them by a BF16 ulp.
+INFERNIX_CANON_HD std::uint16_t hf_geglu_two_round_bf16(std::uint16_t gate_bf16,
+                                                       std::uint16_t up_bf16) {
+    const std::uint16_t activated =
+        f32_to_bf16_rn(hf_gelu_tanh_f32(bf16_to_f32(gate_bf16)));
+    return f32_to_bf16_rn(mul_rn(bf16_to_f32(activated), bf16_to_f32(up_bf16)));
+}
+
 // The gate's product for a compile-time gate function: h = bf16(gate_fn(gate) * up). Kernels take the
 // gate as a template parameter (from their expert geometry or a defaulted kernel parameter), so the
 // choice costs no runtime branch in an inner loop. kSwiglu is exactly swiglu_bf16's bits.
@@ -415,9 +430,11 @@ template <GateFunction Gate>
 INFERNIX_CANON_HD std::uint16_t gate_mul_bf16(std::uint16_t gate_bf16, std::uint16_t up_bf16) {
     if constexpr (Gate == GateFunction::kSwiglu) {
         return swiglu_bf16(gate_bf16, up_bf16);
-    } else {
-        static_assert(Gate == GateFunction::kGegluTanh, "unknown gate function");
+    } else if constexpr (Gate == GateFunction::kGegluTanh) {
         return geglu_bf16(gate_bf16, up_bf16);
+    } else {
+        static_assert(Gate == GateFunction::kGegluTanhTwoRound, "unknown gate function");
+        return hf_geglu_two_round_bf16(gate_bf16, up_bf16);
     }
 }
 

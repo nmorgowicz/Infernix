@@ -793,16 +793,24 @@ stage input to one operator at a time gives (relative L2):
 | pre-FFN norm, dense gate/up/GeGLU/down | 0 / 2.70e-5 / 0 / 3.42e-8 / 0 | 3.05e-5 / 0 / 0 / 0 / 1.49e-6 | 0 / 3.36e-8 / 0 / 0 / 0 |
 | `h1`, `mixed`, final norm, final scale | 0 | 3.54e-5 / 0 / 0 / 0 | 0 |
 
-These are local operator replays on the same captured native inputs. At L7 and L18 every local operator is
-bit-identical or within 3.6e-5; the stack failure is therefore propagation/amplification, not a local
-operator defect at those layers.
+These are local operator replays on the same captured native inputs. At L7 and L18 every tested operator is
+bit-identical or within 3.6e-5; that sparse sample does not by itself exclude a local defect at other layers or
+positions, nor a norm/reduction contribution. The 30-layer x 7-position replay below is the stronger statement.
 
 **GeGLU contract.** The pinned HF `Gemma4TextMLP`/`Gemma4TextExperts` compute `act_fn(gate) * up` with two
-BF16 roundings (the activation tensor, then the product). The native canonical `geglu_bf16` computes the
-product in FP32 and rounds once. This is a real semantic difference if the parent's canonical choice is the
-HF BF16 boundary, not an oracle bug. A deterministic case: `gate=-4.625`, `up=1.5`, one-round `0xb67a`,
-two-round HF `0xb679` (one BF16 ulp); `tests/models/gemma4/test_gemma4_geglu_rounding.py` exercises the
-actual HF MLP and asserts the two-round result.
+BF16 roundings (the activation tensor, then the product), and the act is ATen's literal
+`0.5*x*(1+tanh(sqrt(2/pi)*(x+0.044715 x^3)))` in FP32. That differs from the resident
+`canonical_math.h::geglu_bf16` in two ways, not one: the resident form evaluates the same function with the
+stable `sigmoid(2a)` rearrangement (so it never underflows the `1+tanh` cancellation, while ATen saturates to
+exactly zero below `gate ~= -5.05`) and rounds the product once instead of twice. Deterministic consumer-visible
+cases (actual installed `Gemma4TextMLP`, not a kernel emulation): `gate=-4.625, up=1.5` gives ATen one-round
+`0xb67a` and HF two-round `0xb679`; `gate=-6.0, up=1.5` gives HF two-round `-0.0` while the stable canonical
+one-round keeps `0xaf0b`; `gate=-2.375, up=1.5` gives canonical one-round `0xbcfb` and HF two-round `0xbcfc`
+(robust product-rounding difference). `tests/models/gemma4/test_gemma4_geglu_rounding.py` asserts both the
+actual module and the independent two-round reference; the GPU op fixtures are in `tests/ops/test_geglu.cpp`.
+Note that the earlier D' arm used ATen's float `gelu` (the saturating act) with one product rounding, so it was
+not the resident canonical boundary; on the captured gates this differs from the resident canonical form by at
+most 1.31e-3 locally and is 3.4e-8..4e-8 at most positions.
 
 D' is the **native-matched diagnostic** (one-round GeGLU, canonical RNE combine, exact A16 K64). It improves
 L0 (1.678e-3 vs D 1.995e-3) and L7 (1.6292e-2 vs D 1.7637e-2), but L18 is 1.8429e-1 vs D 1.294e-1 and the
@@ -818,11 +826,61 @@ BF16; native keeps FP32. That is a cross-arithmetic comparison at those boundari
 establish that the frozen envelope is unattainable or that no engine defect exists. All matched arms B/C/D/D'
 still fail; the full-stack attribution is unresolved.
 
-**26B-only GeGLU recommendation.** If the parent contract is HF BF16 semantics, a 26B-only two-round GeGLU
-mode is the evidence-backed candidate, but it must not change the 31B/shared default. The current evidence
-does not justify shipping it: D (two-round, otherwise native arithmetic) also fails, and D vs D' is not a
-monotone improvement. The next step is a 26B-only diagnostic opt-in plus the full-stack paired replay before
-any production semantic change.
+**26B-only HF two-round GeGLU: paired native experiment (2026-12-02).** A 26B-only diagnostic switch now
+selects the actual HF boundary at both FFN GeGLU sites through the existing gate/variant templates
+(`GegluVariant::kHfTwoRound`, `canon::GateFunction::kGegluTanhTwoRound`, `ScoreOptions::
+gemma4_hf_two_round_geglu`, test env `INFERNIX_GEMMA4_26B_GEGLU=two_round`). The default one-round bits of
+every 31B/Qwen caller and of the resident 26B path are unchanged; the option is rejected for non-MoE models
+and forces an eager prefill. Two native runs used the same artifact, the same eight frozen token ids, the same
+positions/KV flags (`first_target=1`, one prefill chunk, no CUDA graph) and the same build; `native-one` is
+byte-identical to the retained A evidence. Against the **unchanged** actual-HF reference:
+
+| Native arm | First hidden exceed | Hidden max | Logits max | Argmax |
+|---|---|---|---|---|
+| one-round (resident) | L7 1.7437e-2 | L18 1.8471e-1 | 1.8945e-1 | 7/7 |
+| HF two-round | L8 1.843e-2 | L28 1.8635e-1 | 2.2661e-1 | 6/7 |
+
+The two-round curve is lower at most intermediate layers (L1 6.62e-3 vs 8.68e-3, L7 1.326e-2 vs 1.744e-2,
+L18 1.374e-1 vs 1.847e-1) but not at L0 (5.228e-3 vs 5.151e-3), L2-L4, L24, L27 and L28-L29; first exceed moves
+L7 -> L8 and the hidden maximum moves L18 -> L28, while the logits maximum and the position-6 argmax (native
+108 vs HF 107) get worse. This is **not** a monotone improvement and **not** a gate pass: the frozen 2^-6
+envelope still fails. Matching native-arithmetic CPU arms show the same shape: one-round L0 1.678e-3 / L7
+1.6292e-2 / max L18 1.8429e-1 / logits 1.5175e-1 / argmax 6/7, and two-round L0 **6.994e-4** (2.4x lower) / L7
+1.016e-2 / first exceed L8 / max L28 2.245e-1 / logits 2.1738e-1 / argmax 7/7. The L0 CPU improvement isolates
+the boundary: with the exact FP32 represented experts and native attention, the HF two-round act/product
+accounts for a large part of the L0 residual, but the native-vs-HF L0 error stays ~5.2e-3 because that
+reference arm uses the artifact bank rounded to BF16 (and HF eager BF16 attention/RoPE). So the boundary is a
+real contributor, not the whole cause; no quality or conformance claim follows.
+
+The paired replay now covers **all 30 layers x all 7 processed positions** on the captured native stages.
+Feeding the captured inputs to the local chain (exact A16 K64 expert projections, dense projections, canonical
+GeGLU, canonical RNE combine) reproduces the captured dense `dense_middle` and `expert_outputs` **bit for bit**
+(0 of 210 layer-positions differ) on the one-round run. On the two-round run, the independent actual-HF
+two-round reference matches the captured dense middle to at most 1.8e-8 relative (nonzero at only the 26 L0
+columns, from CUDA-vs-ATen `tanhf` in the `1+tanh` cancellation band) and the expert outputs to 1.6e-8 at one
+of 210 positions; the whole expert chain is otherwise bit-identical to the reference, which verifies the new
+kernel semantics against the independent reference rather than against itself. The local two-round delta on
+the same captured gates is 1.3e-3..6.2e-3 relative in the dense middle (max at L15) and 2.5e-3..4.7e-3 in the
+expert outputs (first at L0p0), i.e. a real per-layer perturbation that the stack amplifies. Isolated
+attention replay (native arithmetic) stays <=9.5e-4 with a 2.6e-5 mean; qkv <=2.0e-4. Two remaining measured
+local differences are the router head: with the same captured post-attention residual, HF routing changes the
+top-8 id order at 53/210 (one-round capture) and 55/210 (two-round) layer-positions, with router-weight
+relative differences up to 2.0e-2 (near-tie reordering; router logits differ <=9.8e-4), and the HF arm's
+BF16 expert-weight representation. These are the next single-cause candidates; the attention reproduction
+error measured here is against the native-arithmetic wrapper, not HF eager's BF16 cos/sin/weights.
+
+A harness defect found during this extension: native global layers (`layer_types == full_attention`, layers
+5/11/17/23/29) keep their attention output in the prope-permuted head order, while the HF wrapper's
+pre-`o_proj` tensor is unpermuted. The first replay pass compared them directly and reported spurious ~1.0
+attention/`o_proj` deltas at exactly those layers; the corrected replay unpermutes (inverse `prope_perm`) and
+reproduces `o_proj` to <=2e-5. The pre-fix JSONs are retained for chronology.
+
+**26B-only GeGLU disposition.** The two-round boundary is now implemented and verified against the actual HF
+expression, but it remains **diagnostic/experimental**: it improves the same-arithmetic L0/L7 residual and
+changes the hidden curve materially, yet the native-vs-HF gate still fails from L8 with a worse logits maximum
+and one argmax flip. It is not promoted to the resident 26B contract. The next step is a single-cause
+experiment on the remaining local differences (router near-tie reordering and/or the HF arm's BF16 expert
+representation), not a new tolerance.
 
 The original failure is preserved: first exceed at layer 7 (A), maximum at layer 18 (A), argmax 7/7. Later
 router near-ties flip once hidden differences grow (layer 18 routes differ in the retained run); that is a

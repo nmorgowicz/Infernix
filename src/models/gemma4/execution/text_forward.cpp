@@ -109,7 +109,7 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
                 const Gemma4RingStage* stage = nullptr,
                 gpu::BlockWorkspace* moe_workspace = nullptr,
                 const Gemma4StageObserver* trace = nullptr,
-                std::uint32_t layer_index = 0) {
+                std::uint32_t layer_index = 0, bool hf_two_round_geglu = false) {
     const int tokens = x.ne[1];
     const int hidden = weights.hidden;
     const int dim = weights.head_dim;
@@ -177,7 +177,9 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
         gpu::moe_block_forward(weights.moe->geometry, weights.moe->bank, weights.moe->block,
                                static_cast<const std::uint16_t*>(x.data),
                                static_cast<std::uint16_t*>(x.data), *moe_workspace,
-                               ops::canon::GateFunction::kGegluTanh, stream,
+                               hf_two_round_geglu ? ops::canon::GateFunction::kGegluTanhTwoRound
+                                                  : ops::canon::GateFunction::kGegluTanh,
+                               stream,
                                ops::gemma4_moe::Traversal::k64, gpu::DenseRoute::kRegistered,
                                tokens);
         if (trace != nullptr) {
@@ -225,7 +227,8 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
     const bool fused_down =
         !weights.down_ggml.active() && ops::linear_takes_a8_ready(weights.down, tokens, weights.down_policy);
     const DownA8 down_codes = fused_down ? prepare_down_a8(workspace, inter, tokens) : DownA8{};
-    ops::geglu(gate, up, activated, stream, down_codes.codes, down_codes.scales);
+    ops::geglu(gate, up, activated, stream, down_codes.codes, down_codes.scales,
+               hf_two_round_geglu ? ops::GegluVariant::kHfTwoRound : ops::GegluVariant::kTanh);
     if (fused_down) {
         project_down_ready(activated, weights.down, weights.down_policy, projected, down_codes,
                            gemm, workspace, stream);
@@ -246,14 +249,15 @@ void gemma4_layer(Tensor& x, const Gemma4LayerWeights& weights, const Tensor& po
                   const ops::Gemma4CacheView& cache, ops::Fp8RowCublasContext& gemm,
                   WorkspaceArena& workspace, cudaStream_t stream,
                   gpu::BlockWorkspace* moe_workspace,
-                  const Gemma4StageObserver* stage_observer, std::uint32_t layer_index) {
+                  const Gemma4StageObserver* stage_observer, std::uint32_t layer_index,
+                  bool hf_two_round_geglu) {
     auto scope = workspace.scope();
     auto hidden_n = workspace.alloc(DType::BF16, {weights.hidden, x.ne[1]});
     ops::rmsnorm(x, norm_weight(weights.input_norm, weights.hidden), weights.rms_eps, false,
                  hidden_n, stream);
     if (stage_observer != nullptr) { (*stage_observer)(layer_index, "input_norm", hidden_n); }
     layer_body(x, hidden_n, weights, nullptr, positions, cache, gemm, workspace, stream, false,
-               nullptr, moe_workspace, stage_observer, layer_index);
+               nullptr, moe_workspace, stage_observer, layer_index, hf_two_round_geglu);
 }
 
 void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& token_embedding,
@@ -262,7 +266,8 @@ void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& tok
                    ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
                    bool final_hidden, const Gemma4RingStage* stage,
                    gpu::BlockWorkspace* moe_workspace, const Gemma4LayerObserver* observer,
-                   const Gemma4StageObserver* stage_observer) {
+                   const Gemma4StageObserver* stage_observer,
+                   bool hf_two_round_geglu) {
     if (layers.size() != caches.size()) {
         throw std::invalid_argument("gemma4_layers: one cache per layer");
     }
@@ -281,7 +286,7 @@ void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& tok
         }
         layer_body(hidden, hidden_n, layers[layer], next, positions, caches[layer], gemm,
                    workspace, stream, last && !final_hidden, stage, moe_workspace, stage_observer,
-                   static_cast<std::uint32_t>(layer));
+                   static_cast<std::uint32_t>(layer), hf_two_round_geglu);
         if (layers[layer].moe && !last) {
             // The routed block writes the layer output directly, so the fused dense tail could not
             // pre-compute the next layer's input norm. Compute the same rmsnorm here.

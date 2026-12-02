@@ -84,9 +84,12 @@ void rmsnorm_f32_launch(const float* x, const std::uint16_t* gain, float eps, st
 void dense_launch(const std::uint16_t* weights, const std::uint16_t* x, std::uint16_t* out,
                   std::int32_t rows, std::int32_t k, std::int32_t columns, cudaStream_t stream);
 
-// Canonical GeGLU over `count` flattened BF16 elements (gate/up already computed).
+// GeGLU over `count` flattened BF16 elements (gate/up already computed), with the caller-selected
+// gate-function boundary (kGegluTanh is the canonical one-round form; kGegluTanhTwoRound the HF
+// diagnostic two-round form). kSwiglu has no dense analogue in this block and is rejected.
 void geglu_canon_launch(const std::uint16_t* gate, const std::uint16_t* up, std::uint16_t* out,
-                        std::int32_t count, cudaStream_t stream);
+                        std::int32_t count, canon::GateFunction gate_function,
+                        cudaStream_t stream);
 
 // mixed = BF16(h1 + h2) widened to binary32, the input of the final norm.
 void mix_launch(const std::uint16_t* h1, const std::uint16_t* h2, float* mixed,

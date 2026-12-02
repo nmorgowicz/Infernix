@@ -2260,6 +2260,11 @@ struct ScoreOptions {
     StageObserver stage_observer;
     // With stage_observer: pass every column (token-major flatten) instead of the capture column.
     bool stage_full_columns = false;
+    // Test/diagnostic only, 26B-A4B route only (any other model rejects it): evaluate both FFN
+    // GeGLU sites with the pinned HF two-round boundary (BF16 activation, then BF16 product)
+    // instead of the native canonical one-round boundary. Forces an eager prefill and is never set
+    // on a production path.
+    bool gemma4_hf_two_round_geglu = false;
 };
 
 inline constexpr std::uint32_t kMaximumScoreLogitPositions = 256;

@@ -34,6 +34,10 @@ __device__ __forceinline__ __nv_bfloat16 geglu_element(__nv_bfloat16 gate, __nv_
     if constexpr (Variant == GegluVariant::kCanonical) {
         return __ushort_as_bfloat16(canon::geglu_bf16(__bfloat16_as_ushort(gate),
                                                        __bfloat16_as_ushort(up)));
+    } else if constexpr (Variant == GegluVariant::kHfTwoRound) {
+        // BF16 activation, then BF16 product: the pinned HF Gemma4TextMLP/Experts boundary.
+        return __ushort_as_bfloat16(canon::gate_mul_bf16<canon::GateFunction::kGegluTanhTwoRound>(
+            __bfloat16_as_ushort(gate), __bfloat16_as_ushort(up)));
     } else {
         const float activated = geglu_gelu_tanh(__bfloat162float(gate));
         return __float2bfloat16_rn(activated * __bfloat162float(up));

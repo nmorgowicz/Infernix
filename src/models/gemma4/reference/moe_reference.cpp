@@ -162,6 +162,8 @@ std::uint16_t gate_mul(GateFunction gate, std::uint16_t gate_bf16, std::uint16_t
         return canon::gate_mul_bf16<GateFunction::kSwiglu>(gate_bf16, up_bf16);
     case GateFunction::kGegluTanh:
         return canon::gate_mul_bf16<GateFunction::kGegluTanh>(gate_bf16, up_bf16);
+    case GateFunction::kGegluTanhTwoRound:
+        return canon::gate_mul_bf16<GateFunction::kGegluTanhTwoRound>(gate_bf16, up_bf16);
     }
     fail("unknown gate function");
 }

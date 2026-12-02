@@ -164,6 +164,73 @@ int run_canonical_case(const char* label, std::int32_t rows, std::int32_t column
     return failures;
 }
 
+// The kHfTwoRound form is the pinned HF boundary: the ATen gelu_pytorch_tanh expression rounded
+// to BF16, then the BF16 product. It must differ from kCanonical where the stable sigmoid act and
+// the literal 1+tanh saturate/cancel differently, and it must reproduce the actual-HF bits at the
+// deterministic fixtures. The independent actual-module check lives in
+// tests/models/gemma4/test_gemma4_geglu_rounding.py.
+int run_hf_two_round_case() {
+    struct Fixture {
+        std::uint16_t gate;
+        std::uint16_t up;
+        std::uint16_t expected;
+    };
+    // -2.375 * 1.5: the two-round product is exactly BF16-representable (0xbcfc) while the native
+    // canonical one-round product is 0xbcfb, so the selector is observable and backend-stable
+    // (the activation is far from a BF16 rounding boundary). -6.0 * 1.5: the literal 1+tanh
+    // saturates to zero, so the HF two-round product is -0.0 (0x8000), while the stable canonical
+    // act keeps 0xaf0b. The -4.625 actual-HF one-ulp case is exercised by the Python module test.
+    const Fixture fixtures[] = {
+        {infernix::ops::canon::f32_to_bf16_rn(-2.375f),
+         infernix::ops::canon::f32_to_bf16_rn(1.5f), 0xbcfc},
+        {infernix::ops::canon::f32_to_bf16_rn(-6.0f),
+         infernix::ops::canon::f32_to_bf16_rn(1.5f), 0x8000},
+    };
+    constexpr std::int32_t kCount = 2;
+    std::vector<std::uint16_t> gate_bits, up_bits, expected;
+    for (const auto& fixture : fixtures) {
+        gate_bits.push_back(fixture.gate);
+        up_bits.push_back(fixture.up);
+        expected.push_back(fixture.expected);
+    }
+    GuardedDeviceBuffer device_gate(kCount * sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_up(kCount * sizeof(std::uint16_t));
+    GuardedDeviceBuffer device_out(kCount * sizeof(std::uint16_t));
+    GuardedDeviceBuffer canonical_out(kCount * sizeof(std::uint16_t));
+    device_gate.copy_from_host(gate_bits.data(), device_gate.bytes());
+    device_up.copy_from_host(up_bits.data(), device_up.bytes());
+    Tensor gate_tensor(device_gate.data(), DType::BF16, {kCount, 1});
+    Tensor up_tensor(device_up.data(), DType::BF16, {kCount, 1});
+    Tensor out_tensor(device_out.data(), DType::BF16, {kCount, 1});
+    Tensor canonical_tensor(canonical_out.data(), DType::BF16, {kCount, 1});
+    ops::geglu(gate_tensor, up_tensor, out_tensor, nullptr, nullptr, nullptr,
+               ops::GegluVariant::kHfTwoRound);
+    ops::geglu(gate_tensor, up_tensor, canonical_tensor, nullptr, nullptr, nullptr,
+               ops::GegluVariant::kCanonical);
+    cuda_synchronize();
+    int failures = verify_exact("geglu HF two-round fixtures",
+                                from_device<std::uint16_t>(device_out.data(), kCount), expected);
+    const auto produced = from_device<std::uint16_t>(device_out.data(), kCount);
+    const auto canonical = from_device<std::uint16_t>(canonical_out.data(), kCount);
+    if (produced[1] == canonical[1]) {
+        std::cout << "FAIL geglu HF two-round: the saturating fixture matched canonical\n";
+        ++failures;
+    }
+    // The shared expert gate helper must agree with the op's element arithmetic bit for bit.
+    for (std::int32_t i = 0; i < kCount; ++i) {
+        const auto helper = infernix::ops::canon::gate_mul_bf16<
+            infernix::ops::canon::GateFunction::kGegluTanhTwoRound>(gate_bits[i], up_bits[i]);
+        if (helper != produced[i]) {
+            std::cout << "FAIL geglu HF two-round: expert gate helper disagrees at " << i << "\n";
+            ++failures;
+        }
+    }
+    failures += device_gate.verify_guards("geglu hf gate");
+    failures += device_up.verify_guards("geglu hf up");
+    failures += device_out.verify_guards("geglu hf out");
+    return failures;
+}
+
 } // namespace
 
 int fp8_codes_match_quantize(std::int32_t rows, std::int32_t columns) {
@@ -235,6 +302,7 @@ INFERNIX_OP_TEST(geglu) {
     failures += run_canonical_case("geglu canonical [2112,2]", 2112, 2, 45u);
     failures += run_canonical_case("geglu canonical [21504,8]", 21504, 8, 46u);
     failures += run_strided_gate_up_case("geglu canonical strided [2112,2]", 2112, 2, 47u, true);
+    failures += run_hf_two_round_case();
     failures += fp8_codes_match_quantize(21504, 4);
     std::cout << (failures ? "FAIL" : "OK") << " geglu\n";
     return failures ? 1 : 0;

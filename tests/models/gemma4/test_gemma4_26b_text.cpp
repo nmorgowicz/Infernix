@@ -134,6 +134,12 @@ int main() {
         ScoreOptions score;
         score.top_k = 8;
         score.prompt_hidden_states = true;
+        const char* geglu = std::getenv("INFERNIX_GEMMA4_26B_GEGLU");
+        if (geglu != nullptr && std::strcmp(geglu, "two_round") == 0) {
+            score.gemma4_hf_two_round_geglu = true;
+        } else if (geglu != nullptr && *geglu != '\0' && std::strcmp(geglu, "one_round") != 0) {
+            throw std::runtime_error("INFERNIX_GEMMA4_26B_GEGLU must be one_round or two_round");
+        }
         for (std::uint32_t position = 0; position + 1 < tokens.size(); ++position) {
             score.logits_positions.push_back(position);
         }

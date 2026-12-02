@@ -81,11 +81,16 @@ __global__ void geglu_column_fp8_kernel(const __nv_bfloat16* __restrict__ gate,
 
 void geglu_launch(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_t stream,
                   std::uint8_t* fp8_codes, float* fp8_scales, ops::GegluVariant variant) {
-    const bool canonical = variant == ops::GegluVariant::kCanonical;
-    if (variant != ops::GegluVariant::kTanh && variant != ops::GegluVariant::kCanonical) {
+    if (variant != ops::GegluVariant::kTanh && variant != ops::GegluVariant::kCanonical &&
+        variant != ops::GegluVariant::kHfTwoRound) {
         throw std::invalid_argument("geglu: unknown evaluation variant");
     }
+    const bool canonical     = variant == ops::GegluVariant::kCanonical;
+    const bool hf_two_round  = variant == ops::GegluVariant::kHfTwoRound;
     if (fp8_codes != nullptr) {
+        if (hf_two_round) {
+            throw std::invalid_argument("geglu: the fp8 producer does not implement the HF two-round variant");
+        }
         const int rows = gate.ne[0];
         if (rows <= 0 || (rows % 256) != 0 || gate.ne[1] <= 0) {
             throw std::invalid_argument("geglu fp8: columns must be a positive multiple of 256");
@@ -109,7 +114,7 @@ void geglu_launch(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_
     const std::int64_t n = out.numel();
     constexpr int kBlock = 256;
     if (!gate.is_contiguous() || !up.is_contiguous()) {
-        if (!canonical && can_use_dim0_split_fast_path(gate, up, out)) {
+        if (variant == ops::GegluVariant::kTanh && can_use_dim0_split_fast_path(gate, up, out)) {
             const std::int64_t row_pairs          = gate.ne[0] / 2;
             constexpr std::int64_t kPairsPerBlock = kBlock * kGegluPairsPerThread;
             const int grid_x =
@@ -138,6 +143,12 @@ void geglu_launch(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_
                 static_cast<const __nv_bfloat16*>(up.data), static_cast<__nv_bfloat16*>(out.data), n,
                 gate.ne[0], gate.ne[1], gate.ne[2], gate.nb[0], gate.nb[1], gate.nb[2], gate.nb[3],
                 up.nb[0], up.nb[1], up.nb[2], up.nb[3]);
+        } else if (hf_two_round) {
+            geglu_strided_input_kernel<ops::GegluVariant::kHfTwoRound><<<scalar_grid, kBlock, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(gate.data),
+                static_cast<const __nv_bfloat16*>(up.data), static_cast<__nv_bfloat16*>(out.data), n,
+                gate.ne[0], gate.ne[1], gate.ne[2], gate.nb[0], gate.nb[1], gate.nb[2], gate.nb[3],
+                up.nb[0], up.nb[1], up.nb[2], up.nb[3]);
         } else {
             geglu_strided_input_kernel<ops::GegluVariant::kTanh><<<scalar_grid, kBlock, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(gate.data),
@@ -153,6 +164,10 @@ void geglu_launch(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_
         div_up(n, static_cast<std::int64_t>(kBlock)), std::numeric_limits<int>::max()));
     if (canonical) {
         geglu_kernel<ops::GegluVariant::kCanonical><<<grid, kBlock, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(gate.data), static_cast<const __nv_bfloat16*>(up.data),
+            static_cast<__nv_bfloat16*>(out.data), n);
+    } else if (hf_two_round) {
+        geglu_kernel<ops::GegluVariant::kHfTwoRound><<<grid, kBlock, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(gate.data), static_cast<const __nv_bfloat16*>(up.data),
             static_cast<__nv_bfloat16*>(out.data), n);
     } else {

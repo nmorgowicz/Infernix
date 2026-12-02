@@ -290,13 +290,14 @@ __global__ __launch_bounds__(kDenseThreads) void dense_kernel(
     out[static_cast<std::size_t>(column) * rows + row] = canon::f32_to_bf16_rn(accumulator);
 }
 
+template <GateFunction Gate>
 __global__ __launch_bounds__(kDenseThreads) void geglu_canon_kernel(
     const std::uint16_t* __restrict__ gate, const std::uint16_t* __restrict__ up,
     std::uint16_t* __restrict__ out, std::int32_t count) {
     const std::int32_t index =
         static_cast<std::int32_t>(blockIdx.x) * kDenseThreads + static_cast<std::int32_t>(threadIdx.x);
     if (index >= count) { return; }
-    out[index] = canon::gate_mul_bf16<GateFunction::kGegluTanh>(gate[index], up[index]);
+    out[index] = canon::gate_mul_bf16<Gate>(gate[index], up[index]);
 }
 
 __global__ __launch_bounds__(kDenseThreads) void mix_kernel(
@@ -443,13 +444,25 @@ void dense_launch(const std::uint16_t* weights, const std::uint16_t* x, std::uin
 }
 
 void geglu_canon_launch(const std::uint16_t* gate, const std::uint16_t* up, std::uint16_t* out,
-                        std::int32_t count, cudaStream_t stream) {
+                        std::int32_t count, canon::GateFunction gate_function,
+                        cudaStream_t stream) {
     if (gate == nullptr || up == nullptr || out == nullptr) {
         reject("geglu received a null device pointer");
     }
     if (count <= 0) { reject("geglu has an empty element count"); }
     const unsigned blocks = static_cast<unsigned>((count + kDenseThreads - 1) / kDenseThreads);
-    geglu_canon_kernel<<<blocks, kDenseThreads, 0, stream>>>(gate, up, out, count);
+    switch (gate_function) {
+    case canon::GateFunction::kGegluTanh:
+        geglu_canon_kernel<canon::GateFunction::kGegluTanh><<<blocks, kDenseThreads, 0, stream>>>(
+            gate, up, out, count);
+        break;
+    case canon::GateFunction::kGegluTanhTwoRound:
+        geglu_canon_kernel<canon::GateFunction::kGegluTanhTwoRound>
+            <<<blocks, kDenseThreads, 0, stream>>>(gate, up, out, count);
+        break;
+    default:
+        reject("the dense block's gate function is not GeGLU");
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

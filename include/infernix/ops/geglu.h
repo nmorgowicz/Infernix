@@ -12,13 +12,16 @@ namespace infernix::ops {
  *
  *  - `kTanh`: `0.5*z*(1 + tanh(sqrt(2/pi)*(z + 0.044715*z^3)))` (the long-standing default).
  *  - `kCanonical`: `z * sigmoid(2*sqrt(2/pi)*(z + 0.044715*z^3))`, the canonical_math.h
- *    `gelu_tanh_c`/`geglu_bf16` form the Gemma 4 26B routed experts and its pinned HF boundary
- *    use. Operands are promoted, the product is rounded to BF16 once.
+ *    `gelu_tanh_c`/`geglu_bf16` form and the resident 26B routed-expert/dense boundary. Operands
+ *    are promoted, the product is rounded to BF16 once.
+ *  - `kHfTwoRound`: the pinned HF `gelu_pytorch_tanh` expression (the ATen scalar kernel form)
+ *    rounded to BF16, then multiplied by `up` and rounded to BF16 again. This is the HF module's
+ *    actual boundary; the 26B diagnostic selects it explicitly and it is never a default.
  *
  * `kTanh` is the default, so no existing caller's bits change. Only an explicit selector uses
- * `kCanonical`.
+ * `kCanonical` or `kHfTwoRound`.
  */
-enum class GegluVariant { kTanh, kCanonical };
+enum class GegluVariant { kTanh, kCanonical, kHfTwoRound };
 
 /**
  * GeGLU with the tanh GELU approximation:

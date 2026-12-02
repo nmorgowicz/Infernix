@@ -160,6 +160,8 @@ void encode_into(std::span<const std::uint16_t> values, std::span<std::int32_t> 
         return canon::gate_mul_bf16<canon::GateFunction::kSwiglu>(gate_bf16, up_bf16);
     case canon::GateFunction::kGegluTanh:
         return canon::gate_mul_bf16<canon::GateFunction::kGegluTanh>(gate_bf16, up_bf16);
+    case canon::GateFunction::kGegluTanhTwoRound:
+        return canon::gate_mul_bf16<canon::GateFunction::kGegluTanhTwoRound>(gate_bf16, up_bf16);
     }
     reject("unknown gate function");
 }
