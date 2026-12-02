@@ -865,7 +865,8 @@ expert outputs (first at L0p0), i.e. a real per-layer perturbation that the stac
 attention replay (native arithmetic) stays <=9.5e-4 with a 2.6e-5 mean; qkv <=2.0e-4. Two remaining measured
 local differences are the router head: with the same captured post-attention residual, HF routing changes the
 top-8 id order at 53/210 (one-round capture) and 55/210 (two-round) layer-positions, with router-weight
-relative differences up to 2.0e-2 (near-tie reordering; router logits differ <=9.8e-4), and the HF arm's
+relative differences up to 2.04e-2 on the one-round capture (1.31e-2 on the two-round capture) with router
+logits <=2.26e-3 (near-tie reordering), and the HF arm's
 BF16 expert-weight representation. These are the next single-cause candidates; the attention reproduction
 error measured here is against the native-arithmetic wrapper, not HF eager's BF16 cos/sin/weights.
 
