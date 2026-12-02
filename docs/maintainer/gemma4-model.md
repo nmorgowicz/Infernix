@@ -1236,7 +1236,7 @@ counter, and the derived scatter estimate:
 |---|---:|---:|---:|---|---:|---:|---:|
 | keeper-dawn | 0 | 107 | 64 | output cap | 64 / 64 | 210,821,376 B | 13,107,200 B |
 | keeper-dawn | 1 | 245 | 64 | output cap | 192 / 192 | 213,442,816 B | 39,321,600 B |
-| keeper-dawn | 2 | 376 | 64 | output cap | 320 / 320 | 216,064,256 B | 65,536,000 B |
+| keeper-dawn | 2 | 376 | 64 | stop token (64th) | 320 / 320 | 216,064,256 B | 65,536,000 B |
 | kettle-order | 0 | 104 | 31 | stop token | 64 / 64 | 210,821,376 B | 13,107,200 B |
 | kettle-order | 1 | 192 | 31 | stop token | **64 / 64** (see below) | 210,821,376 B | 13,107,200 B |
 | kettle-order | 2 | 267 | 9 | stop token | 256 / 256 | 214,753,536 B | 52,428,800 B |
@@ -1247,8 +1247,9 @@ restore bytes. Full-vocabulary rows were **bit-identical** for A vs B and A vs C
 predicting positions of the six turns (the retained raw subset keeps four rows per request and also matches
 4/4). The cache-off lane D's greedy tokens were equal in all six turns, and in this aligned schedule its full
 rows were also observed bit-identical (`0` differing positions, max abs `0`) — an observation, not a
-preregistered gate. Content was non-empty on every request; thinking produced zero reasoning tokens; `keeper-dawn`
-hit the 64-token cap on all three turns and `kettle-order` stopped naturally (`stop_token`) on all three. That is
+preregistered gate. Content was non-empty on every request; thinking produced zero reasoning tokens; `keeper-dawn` generated 64
+tokens on all three turns (turn 2's 64th accepted token was the stop token) and `kettle-order` stopped naturally
+at `stop_token` on all three turns (31/31/9 tokens). That is
 non-emptiness/stop-policy health, not a quality judgment.
 
 **Prompt-end grid frontier (diagnosed, not relaxed).** `kettle-order` turn 1 has a 192-token prompt — a whole
