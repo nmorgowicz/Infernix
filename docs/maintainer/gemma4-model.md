@@ -912,16 +912,41 @@ tie and actual HF two-round GeGLU, compared to native one-round. Four single-fac
 angles, FP32 softmax/P*V, output BF16), `both`. The baseline HF hidden/logits arrays are byte-identical to the
 preserved stable-tie baseline; only report metadata differs. Local attention (30x7, same captured
 input_norm/positions, global layers unpermuted): baseline 2.912e-3 mean / 1.179e-2 max, `cos` 2.893e-3 /
-1.174e-2, `weights` 2.350e-3 / 1.191e-2, `both` 2.301e-3 / 1.183e-2; position 0 is 2.7e-6 in every arm, so
-there is no structural mask/head-order error. Cos/sin rounding is nearly irrelevant locally; the BF16 weight
+1.174e-2, `weights` 2.350e-3 / 1.191e-2, `both` 2.301e-3 / 1.183e-2; position 0 is 2.7e-6 in every arm, but a
+one-key query cannot exercise causality, so that is not evidence about the mask or head order (withdrawn
+below). Cos/sin rounding is nearly irrelevant locally; the BF16 weight
 cast explains ~19% of the mean and ~30% of the global-layer local error. Full-stack: baseline L6 / 0.2011 /
 0.2476 / 6-7; `cos` L7 / 0.2488 / 0.2306 / 6-7; `weights` L6 / 0.2254 / 0.2664 / 6-7; `both` L8 / 0.2096 /
 0.3790 / 4-7. No factor closes the gate or is monotone. The largest local difference under identical captured
 inputs remains sliding-layer attention at L0p6: 1.179e-2 at baseline and 1.183e-2 after both boundaries, while
 the GeGLU local delta is 5.7e-4..6.2e-3 and the router tie policy is fully explained. The attention boundary
-is not sufficient in these factor arms; no automatic next arm is run. The open question for parent review is
-whether that residual is a reference-instrument difference (HF source projections/qk-norm/reduction order) or
-a native attention bug; no production arithmetic change is prescribed.
+is not sufficient in these factor arms; no automatic next arm was run. **The open question is resolved: the
+L0p6 residual is the HF eager BF16 q.k score boundary, not a native attention defect.**
+`tests/models/gemma4/gemma4_26b_attention_isolation.py` stops restarting from `input_norm`: it uses the
+captured native `q_norm_rope` Q, rebuilds K from the captured raw `qkv_projection` K rows with the source
+k-norm and the native FP32-angle rotation, and rebuilds V from the captured raw V rows (position-0 attention
+equals V, and the rebuild is bit-identical there). The Q path validates the reconstruction (raw projection
+6.52e-6, native norm+FP32 RoPE 2.27e-5). On those same operands at L0p6: native FP32 attention vs the captured
+operator 2.44e-5; FP64 oracle 2.39e-5; installed HF `eager_attention_forward` 1.174e-2; an arm that only
+rounds the q.k result to BF16 1.183e-2; HF with q.k kept FP32 2.55e-3. The BF16 score therefore accounts for
+95% of the squared HF-vs-native difference (78% in amplitude), and the residual 2.55e-3 is the HF BF16
+softmax-weight/P*V cast that the `weights` factor already reduced. The HF BF16 cos/sin is a separate upstream
+boundary (q/k differ by 2.0e-3) but is second-order on the output (swapping the HF-rope K changes 1.176e-2 to
+1.174e-2).
+
+**Mask, GQA and position fixtures.** The installed BF16 `create_sliding_window_causal_mask` output equals a
+reference inclusive-causal mask at 7 tokens. With the correct mask the native FP32 arm reproduces all seven
+captured columns (max 2.44e-5); a no-self mask gives 0.667, a one-future mask 0.139 at p3, and a wrong
+q->KV map (h % 8) 1.320, so p0 alone is not used as evidence and the Q head h -> KV head h//2 mapping is
+positively exercised. The first non-zero position is p1 (p0 is exact); the first head above 1e-3 is head 0;
+the p6 per-head range is 3.0e-4..4.24e-2. Q head h reads KV head h//2 on both sides. The 1024 window is not
+binding at 7 tokens; `first=max(0,qpos+1-window)` is source-audited. Spot checks at L1p6, L7p3 and L18p6 pass
+the same checks (native-vs-capture 0.0..2.44e-5; the score-only arm reproduces 0.85..1.01 of the HF error).
+
+**Disposition.** No production arithmetic change and no full-stack rerun are justified: the 1.179e-2 is
+inside the frozen 2^-6 envelope, the gate failure is stack amplification, and unchanged code would
+re-measure the same reference boundary. HF-eager-BF16 conformance would be a new 26B-only opt-in semantic and
+needs a separate contract decision. The full audit, tables and evidence hashes are in the addendum §9.22.
 
 The original failure is preserved: first exceed at layer 7 (A), maximum at layer 18 (A), argmax 7/7. Router
 near-ties were the local router difference, but the stable-tie arm shows the policy is not sufficient in these
