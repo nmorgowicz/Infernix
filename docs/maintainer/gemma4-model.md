@@ -127,6 +127,37 @@ registered, so `registered_shape` and `gate_admitted` return false for both SwiG
 lives in [`src/ops/offloaded_sparse_moe/cpu/w4a4_expert.h`](../../src/ops/offloaded_sparse_moe/cpu/w4a4_expert.h)'s
 `gate_admitted`. Treat this as a storage/reader contract for later B3 work, never as a capability change.
 
+**CPU reference execution, still unwired (2026-12-02).**
+[`src/models/gemma4/reference/moe_reference.{h,cpp}`](../../src/models/gemma4/reference/moe_reference.h) is a
+test-only reference for one 26B MoE block over the same registered bank. It is compiled only into
+`infernix_gemma4_moe_reference_test`; no production library, binder, recipe, CLI, residency plan or kernel links
+it, so this fixes a numeric contract, not model enablement. The expert contract is the canonical A16 activation
+encoding (`a16_column_exponent`/`a16_value`), exact int64 sums per stored group (32/64), `fl32(P) * 2^(emax-147) *
+scale` with the stored FP16 group scale exactly widened, an ascending binary32 group fold and one final BF16
+rounding. The K64 contract, a split-integer path and a K128 tile path are bit-identical; physical padding groups,
+plane padding and the record tail are never read. GeGLU goes through `geglu_bf16`; a non-finite activation column
+yields canonical NaNs; a non-finite or negative logical scale fails closed. The router is its own named function
+over the raw post-attention residual (unweighted RMSNorm, `scale[H]`, `H^-1/2`, 128 FP32 logits, FP32 softmax over
+all 128, stable top-8 with lower-ID ties, renormalize, then `per_expert_scale[id]`; no shared expert, no E+1 row,
+no sigmoid gate). The block composes the dense GeGLU branch (`I=2112`), `post_ffn_norm_1`, experts on
+`pre_ffn_norm_2(r)` (a different norm from the dense branch), the ascending-slot combine, `post_ffn_norm_2`, the
+final `post_ffn_norm(h1+h2)` and `layer_scalar`.
+
+`infernix_gemma4_moe_reference_oracle_test` (NumPy FP64; skips without NumPy) writes a deterministic
+`[128,2816,704]` q4_g64 bank and BF16 tensors, evaluates the block in float64 with the declared BF16 storage
+boundaries, and requires exact router ids (including the zero-residual uniform top-8 and a negated-residual change
+of experts), router logits/softmax/normalized weights/scale-combined weights within 1e-5, expert outputs
+bit-identical at this fixture, and dense/norm/combine/block outputs within one BF16 ulp. SwiGLU differs from GeGLU
+on 21,822 of 22,528 expert elements and matches its own FP64 arm. The native suite covers lower-ID ties at slots
+7/8 and non-adjacent ties, NaN/Inf fail-closed routing, corrupt scales, padding mutation, wrong shapes and the
+three internal accumulation paths. MSVC 19.44.35207 Release in `build-local-main`: the native test passed; the
+NumPy interop was run with the tooling 3.13.10 venv. The nine CPU MoE suites, `gemma4_expert_bank_test` and
+`artifact_reader_test` pass unmodified. **Still absent:** loader/binder/recipe/CLI wiring, an `ExpertShape{2816,704}`
+registration, any `gate_admitted` change (it still refuses GeGLU), GPU execution/qualification and real-checkpoint
+conversion. `text_config`/`build_model` still raise `Gemma 4 MoE text is not in this adapter`, so 26B stays
+unloadable. GPU kernels must now meet this contract, including K64/K128 bit identity on the same represented
+weights and the A16 group-fold order.
+
 The tooling [initial-gates receipt][T-26-initial] owns the B0 payload/header hashes, revised E0–E7 status,
 bounded B1 scalar FP64/FP32 folding experiment, subsequent file ownership and Qwen nonregression gates.
 Its synthetic oracle does not execute production CUDA. Converter behavior tests cover fail-closed MoE,
