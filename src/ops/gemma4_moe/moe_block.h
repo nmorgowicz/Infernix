@@ -8,14 +8,18 @@
 // same canonical_math.h sequence the test-only CPU reference evaluates:
 //
 //   router: ss = fma_rn ascending; inv = div_rn(1, sqrt(div_rn(ss, H) + eps));
-//           q_h = mul_rn(mul_rn(mul_rn(r_h, inv), scale_h), H^-1/2);
-//           logit_e = fma_rn over ascending h; softmax over all E with canon::exp_c;
-//           stable top-8 (lower id wins an exact tie), renormalize, per-expert scale.
+//           n_h = bf16_rn(mul_rn(r_h, inv));                       (BF16 tensor boundary)
+//           q_h = bf16_rn(mul_rn(bf16_rn(mul_rn(n_h, scale_h)), H^-1/2));
+//           logit_e = bf16_rn(fma_rn over ascending h);             (BF16 projection output)
+//           softmax over all E with canon::exp_c; stable top-8 (lower id wins an exact tie);
+//           renormalize in binary32, then multiply the BF16 per-expert scale (no rounding).
 //   norms:  one thread folds ss over ascending h in binary32, then every element is
-//           bf16_rn(mul_rn(mul_rn(x, inv), gain)); the final norm consumes a binary32 h1+h2.
+//           bf16_rn(mul_rn(mul_rn(x, inv), gain)); the final norm consumes the BF16 h1+h2 sum.
 //   dense:  BF16 weights, one binary32 fma per ascending K step, one BF16 rounding per output.
 //   GeGLU:  canon::gate_mul_bf16<kGegluTanh> (the checkpoint's gelu_pytorch_tanh).
-//   combine: acc = fma_rn(w_slot, bf16(y_slot), acc) in ascending slot order, one BF16 store.
+//   combine: each expert's BF16 y is multiplied by its binary32 weight and rounded to BF16;
+//            those products are added into a BF16 accumulator in ascending expert-id order (the
+//            pinned HF Gemma4TextExperts loop's index_add_ order), one BF16 rounding per add.
 //
 // One thread per output row is the exact-serial diagnostic route used to pin and test the declared
 // native boundary: it reproduces the test-only CPU reference's ascending fold bit for bit. It is
@@ -65,7 +69,7 @@ void router_launch(const RouterWeights& weights, const std::uint16_t* residual,
                    std::int32_t columns, float eps, const RouterScratch& scratch,
                    cudaStream_t stream);
 
-// Unweighted RMSNorm at the block's BF16 boundary and the same norm over a binary32 h1+h2 input.
+// Unweighted RMSNorm at the block's BF16 boundary and the same norm over the BF16 h1+h2 add.
 void rmsnorm_bf16_launch(const std::uint16_t* x, const std::uint16_t* gain, float eps,
                          std::uint16_t* out, std::int32_t hidden, std::int32_t columns,
                          cudaStream_t stream);
@@ -80,21 +84,24 @@ void dense_launch(const std::uint16_t* weights, const std::uint16_t* x, std::uin
 void geglu_canon_launch(const std::uint16_t* gate, const std::uint16_t* up, std::uint16_t* out,
                         std::int32_t count, cudaStream_t stream);
 
-// mixed = binary32(bf16(h1) + bf16(h2)), the input of the final norm.
+// mixed = BF16(h1 + h2) widened to binary32, the input of the final norm.
 void mix_launch(const std::uint16_t* h1, const std::uint16_t* h2, float* mixed,
                 std::int32_t hidden, std::int32_t columns, cudaStream_t stream);
 
-// m[column][h] = bf16_rn(sum_slot fma_rn(w[column][slot], bf16(y[column][slot][h]), acc)) with the
-// slots ascending. outputs is [columns][slots][hidden], weights [columns][slots]. A finite input
-// whose accumulation overflows binary32 fails closed: column_error[column] is set and the value is
-// the canonical NaN, never a finite-looking inf.
-void combine_fma_launch(const std::uint16_t* outputs, std::uint64_t stride, const float* weights,
-                        std::int32_t slots, std::int32_t columns, std::int32_t* column_error,
-                        std::uint16_t* out, std::int32_t hidden, cudaStream_t stream);
+// m[column][h] follows the pinned HF expert loop: for each selected expert, term = BF16(w * y);
+// the terms are added into a BF16 accumulator in ascending expert-id order, rounding after every
+// add. outputs is [columns][slots][hidden] in router slot order, weights [columns][slots], ids
+// [columns][slots]. A finite input whose product or accumulation overflows binary32/BF16 fails
+// closed: column_error[column] is set and the value is the canonical NaN, never a finite inf.
+void combine_bf16_launch(const std::uint16_t* outputs, std::uint64_t stride, const float* weights,
+                         const std::uint32_t* ids, std::int32_t slots, std::int32_t columns,
+                         std::int32_t* column_error, std::uint16_t* out, std::int32_t hidden,
+                         cudaStream_t stream);
 
-// out = bf16((bf16(residual) + bf16(final_norm)) * layer_scalar), one binary32 add and multiply.
+// out = BF16(BF16(residual + final_norm) * layer_scalar), two BF16 tensor roundings with the
+// checkpoint's BF16 layer scalar (the pinned HF residual add precedes the scalar multiply).
 void final_scale_launch(const std::uint16_t* residual, const std::uint16_t* final_norm,
-                        float layer_scalar, std::uint16_t* out, std::int32_t hidden,
+                        std::uint16_t layer_scalar, std::uint16_t* out, std::int32_t hidden,
                         std::int32_t columns, cudaStream_t stream);
 
 } // namespace infernix::ops::gemma4_moe
