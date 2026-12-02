@@ -267,19 +267,10 @@ def test_the_layout_is_registered_but_26b_stays_unrunnable():
     assert "q4_g128_fp16" not in BANK_FORMATS
     # A group is 32/64 only: the padding boundary at I=704 is a whole group.
     assert all(row_split_geometry(fmt, (1, 704)).k_pad == 768 for fmt in BANK_FORMATS)
-    # The registered identity has no opener or 26B loader; the converter's refusal is separate.
-    with pytest.raises(ValueError, match="Gemma 4 MoE text is not in this adapter"):
-        from tools.convert.gemma4 import text_config
+    # The registered identity is the one the converter method and native loader consume.
+    from tools.convert.gemma4_experts import pack_gemma4_expert_bank
 
-        text_config(
-            {
-                "architectures": ["Gemma4ForConditionalGeneration"],
-                "text_config": {
-                    "hidden_activation": "gelu_pytorch_tanh",
-                    "enable_moe_block": True,
-                },
-            }
-        )
+    assert callable(pack_gemma4_expert_bank)
 
 
 def test_registry_geometry_equals_the_converter_contract():

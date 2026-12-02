@@ -722,3 +722,40 @@ These retain PR metadata, external rows and rejected leads; this native referenc
 [B-license]: https://github.com/jesdga95/basalt/blob/3535d7777525021d3be464ae3291c482ead95679/THIRD_PARTY_LICENSES
 [T-31]: https://github.com/nmorgowicz-org/llama-local-tooling/blob/0f8d057/docs/plans/20261130-basalt-gemma4-31b-source-review.md
 [T-26]: https://github.com/nmorgowicz-org/llama-local-tooling/blob/1f14c21/docs/plans/20261113-porting_gemma4-26b-a4b_to_infernix-addendum.md#8-revision-3-2026-11-30
+
+## Resident 26B-A4B text route (2026-12-02)
+
+The first real Google 26B-A4B text path is now implemented end to end; it is a bring-up route, not a quality
+qualification. `TextConfig`/`LayerWeights` carry the MoE fields, `config.cpp::text` admits `enable_moe_block`
+only for this route (explicit `attention_k_eq_v`, `top_k_experts == 8`, `hidden_size` and
+`moe_intermediate_size` divisible by 64, no MTP, no GGUF/KeyOnly/FP8/NVFP4 KV), the loader binds a
+`gemma4_expert_rs_k64_v1` q4_g64 bank plus the router projection/scale/per-expert scale and the three extra
+norms, `Parameters` prepares `gpu::BlockWeights` and the bank's device base, and `text_forward` calls
+`gpu::moe_block_forward` (production registered dense branch) on the post-attention residual. `Program` prices
+and owns one shared `BlockWorkspace` for the prompt chunk; narrower calls reuse it. The dense 31B schema and
+paths are unchanged when `enable_moe_block` is absent.
+
+Conversion is `tools/convert/gemma4_26b.py`: it streams the pinned checkpoint per expert through the existing
+packer (no whole-model or FP32 copy), stores BF16 attention/dense/router/norm/embedding/head tensors, and one
+q4_g64 RTN bank per layer. The produced artifact is 18,803,388,674 bytes, SHA-256
+`333828275827cb530b909a4c6e47d2c78cef8cb8dad41d482e6a2d0473638d5f`; all 30 banks (416,808,960 bytes each)
+pass `verify_gemma4_expert_bank`. Driven by `infernix` with `--greedy --max-new 8 --no-cuda-graph
+--logits-dtype bf16`, the prompt "The capital of France is" completes " **Paris**." identically on two runs;
+weights load in 6.1 s (17.5 GiB), prefill 1.2 s and eight decode tokens 225 ms on the RTX 5090.
+
+Teacher-forced evidence used the 8-token prefix `818 5279 529 7001 563 9079 236761 1030` and
+`score_tokens` (`INFERNIX_GEMMA4_26B_TEXT`; `infernix_gemma4_26b_text_test`). The actual installed
+transformers 5.15.1 `Gemma4TextDecoderLayer.forward` was run layer by layer with source BF16 dense/router/norm/
+attention tensors and the artifact's q4 bank dequantized to BF16; the engine's per-layer residual and logits
+were captured at the last processed input position. Argmax agreed at all 7 scored positions. The frozen
+relative-L2 envelope was 2^-6 (1.5625e-2): it **failed**. Layer 0 hidden error was 5.15e-3 (inside), and the
+error accumulated to 1.85e-1 by layer 29; logits relative L2 ranged 2.57e-2..1.894e-1. This is the first
+divergence record, not a relaxed gate: the HF arm can only use BF16 dequantized expert weights while the A16
+kernels consume the exact FP32 represented values, and the per-layer distance grows across 30 layers. The
+result does not qualify fidelity; the router/argmax route is stable on this prefix, but no quality, long-context
+or full-reference claim follows. Cache-on/cache-off equality remains a scheduler check, not numerical proof.
+
+Unsupported and unqualified: MTP/assistant, vision, host/streamed experts, FP8/KeyOnly/NVFP4 KV, prefix-cache
+numerical claims, all-30-layer reference conformance at the frozen envelope, long context, throughput and
+quality. `ExpertShape{2816,704}` and `gate_admitted` GeGLU in the offloaded NVFP4/Qwen routes are still absent;
+this route calls the dedicated GPU block and does not relabel those routes.

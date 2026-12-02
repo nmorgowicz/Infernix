@@ -453,3 +453,90 @@ def verify_expert_metadata(source, *, prefix: str = _TEXT_PREFIX) -> dict:
         "tensors_per_layer": len(expected),
         "tensor_bytes": total,
     }
+
+
+def pack_expert_bank_streaming(
+    contract: ExpertBankContract,
+    format: str,
+    read_expert,
+    *,
+    device: str | torch.device = "cpu",
+) -> bytes:
+    """Pack one bank from per-expert readers without materializing the checkpoint tensors.
+
+    ``read_expert(e)`` returns one expert's ``(gate, up, down)`` float32 matrices. Byte placement
+    and quantization are ``pack_expert_bank``'s; only the traversal is streaming. The caller
+    verifies the produced artifact natively (``verify_gemma4_expert_bank``); this function checks
+    the encoded part lengths and the logical shapes, so a truncated or misordered part cannot be
+    written silently.
+    """
+    payload = bytearray(contract.layer_bytes)
+    for expert in range(contract.experts):
+        gate, up, matrix = read_expert(expert)
+        expected = (
+            (gate, (contract.intermediate, contract.hidden)),
+            (up, (contract.intermediate, contract.hidden)),
+            (matrix, (contract.hidden, contract.intermediate)),
+        )
+        for values, shape in expected:
+            if tuple(values.shape) != shape:
+                raise ValueError(f"expert {expert}: source matrix {tuple(values.shape)} != {shape}")
+            if not bool(torch.isfinite(values).all()):
+                raise ValueError(f"expert {expert}: non-finite source value")
+        offset = contract.record_offset(expert)
+        for begin, values, shape in (
+            (contract.gate_offset, gate, (contract.intermediate, contract.hidden)),
+            (contract.up_offset, up, (contract.intermediate, contract.hidden)),
+            (contract.down_offset, matrix, (contract.hidden, contract.intermediate)),
+        ):
+            part = _encode_matrix(values, format, device)
+            if len(part) != _payload_bytes(format, shape):
+                raise ValueError(f"expert {expert}: encoded matrix size {len(part)}")
+            payload[offset + begin : offset + begin + len(part)] = part
+    return bytes(payload)
+
+
+def pack_gemma4_expert_bank(request):
+    """Recipe method: one ``gemma4_expert_rs_k64_v1`` object from a checkpoint's fused experts.
+
+    ``request.parameters`` carries ``model_dir`` (the checkpoint root); the layer index comes from
+    the target id (``text/layers/<i>/experts``). Source reads are per expert, so a 50 GB checkpoint
+    is never loaded whole and no FP32 model copy exists.
+    """
+    import re
+
+    from .sources.safetensors import SafetensorsSource
+
+    name = request.inputs[0].parameter
+    match = re.fullmatch(r"text/layers/(\d+)/experts", name)
+    if match is None:
+        raise ValueError(f"{name}: not a 26B expert-bank parameter")
+    layer = int(match.group(1))
+    contract = expert_bank_contract(request.target.format, request.target.shape)
+    source = SafetensorsSource(request.parameters["model_dir"])
+    names = expert_source_names(layer)
+    experts, hidden, intermediate = contract.experts, contract.hidden, contract.intermediate
+    gate_up_name, down_name = names["gate_up"], names["down"]
+
+    def read_expert(expert: int):
+        gu = source.read_flat(
+            gate_up_name,
+            expert * 2 * intermediate * hidden,
+            (expert + 1) * 2 * intermediate * hidden,
+        ).to(torch.float32).reshape(2 * intermediate, hidden)
+        down = source.read_flat(
+            down_name,
+            expert * hidden * intermediate,
+            (expert + 1) * hidden * intermediate,
+        ).to(torch.float32).reshape(hidden, intermediate)
+        return gu[:intermediate].contiguous(), gu[intermediate:].contiguous(), down
+
+    def produce(output):
+        output.write_bytes(
+            0,
+            pack_expert_bank_streaming(
+                contract, request.target.format, read_expert, device=request.device
+            ),
+        )
+
+    return request.job(produce=produce)

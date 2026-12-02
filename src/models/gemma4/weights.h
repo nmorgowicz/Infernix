@@ -52,6 +52,16 @@ struct GlobalAttentionWeights {
     WeightId query_norm, key_norm, output;
 };
 
+// 26B-A4B routed-expert side of a block. The bank is one gemma4_expert_rs_k64_v1 object
+// [experts, hidden, moe_intermediate]; the router tensors and the three extra norms are direct
+// BF16 objects, never bank bytes. The block's layer scalar is the checkpoint's BF16 [1] word.
+struct MoeLayerWeights {
+    WeightId expert_bank;
+    WeightId router_proj, router_scale, per_expert_scale;
+    WeightId post_ffn_norm_1, pre_ffn_norm_2, post_ffn_norm_2;
+    std::uint16_t layer_scalar_bf16 = 0x3C00; // BF16 1.0
+};
+
 struct LayerWeights {
     std::variant<SlidingAttentionWeights, GlobalAttentionWeights> attention;
     // gate and up are the consecutive row ranges of one stored parent.
@@ -60,6 +70,8 @@ struct LayerWeights {
     // FP32 [1], Host-resident; layer_scalar_value is its value.
     WeightId layer_scalar;
     float layer_scalar_value = 1.0F;
+    // Present only on the 26B-A4B route; absent on the dense 31B.
+    std::optional<MoeLayerWeights> moe;
 };
 
 struct TextWeights {

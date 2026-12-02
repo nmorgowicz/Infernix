@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <initializer_list>
 #include <iterator>
 #include <map>
@@ -130,6 +131,52 @@ public:
         pending.reference = binder.parameter(name, {1}, Residency::Host, QType::FP32);
         value             = binder.values(pending.reference.binding, QType::FP32).scalar_f32();
         if (!std::isfinite(value)) { throw ArtifactError(name + ": layer scalar must be finite"); }
+        return declare(std::move(name), std::move(pending));
+    }
+
+    // The 26B checkpoint stores layer_scalar as one BF16 word. It is consumed bit-exactly by the
+    // block's final multiply, so read the word rather than widening and re-rounding it.
+    WeightId bf16_scalar(std::string name, std::uint16_t& word) {
+        PendingWeight pending;
+        pending.reference = binder.parameter(name, {1}, Residency::Host, QType::BF16);
+        const auto values = binder.values(pending.reference.binding, QType::BF16);
+        if (values.elements != 1 || values.data.size() != sizeof(std::uint16_t)) {
+            throw ArtifactError(name + ": expected one BF16 word");
+        }
+        std::memcpy(&word, values.data.data(), sizeof(word));
+        if ((word & 0x7F80U) == 0x7F80U) { throw ArtifactError(name + ": layer scalar must be finite"); }
+        return declare(std::move(name), std::move(pending));
+    }
+
+    // One layer's gemma4_expert_rs_k64_v1 bank. The capability-specific 26B route admits only the
+    // tested q4_g64 format on an exact [128,hidden,moe_intermediate] object; the bank is Device-
+    // resident and is never reinterpreted as a dense matrix. Structural verification of the bytes is
+    // the converter's and the artifact test's job; this checks the registered geometry and format
+    // before any allocation or kernel launch.
+    WeightId expert_bank(std::string name, Shape shape, const TextConfig& config) {
+        if (shape.size() != 3) { throw ArtifactError(name + ": an expert bank is three-dimensional"); }
+        PendingWeight pending;
+        pending.reference = binder.parameter(name, shape, Residency::Device);
+        if (pending.reference.binding.parts.size() != 1 ||
+            pending.reference.binding.parts[0].begin != 0) {
+            throw ArtifactError(name + ": an expert bank binds one complete object");
+        }
+        const auto& part     = pending.reference.binding.parts[0];
+        const auto& geometry  = binder.reader().geometry(part.object);
+        if (geometry.layout != QuantLayout::Gemma4ExpertRsK64) {
+            throw ArtifactError(name + ": expert bank layout must be gemma4_expert_rs_k64_v1");
+        }
+        if (geometry.format != QType::Q4_G64_FP16) {
+            throw ArtifactError(name + ": the implemented 26B route admits only q4_g64_fp16 expert banks");
+        }
+        const auto bank = gemma4_expert_bank_geometry(geometry.format, geometry.shape);
+        if (bank.experts != shape[0] || bank.hidden != shape[1] || bank.intermediate != shape[2]) {
+            throw ArtifactError(name + ": expert bank record geometry differs from its logical shape");
+        }
+        if (bank.experts != config.num_experts || bank.hidden != config.hidden_size ||
+            bank.intermediate != config.moe_intermediate_size) {
+            throw ArtifactError(name + ": expert bank geometry differs from the text config");
+        }
         return declare(std::move(name), std::move(pending));
     }
 
@@ -266,7 +313,21 @@ TextWeights bind_text(Bindings& b, const TextConfig& c) {
         layer.post_attention_norm   = b.direct(p + "post_attention_norm", {h});
         layer.pre_feedforward_norm  = b.direct(p + "pre_feedforward_norm", {h});
         layer.post_feedforward_norm = b.direct(p + "post_feedforward_norm", {h});
-        layer.layer_scalar          = b.scalar(p + "layer_scalar", layer.layer_scalar_value);
+        if (c.enable_moe_block) {
+            MoeLayerWeights moe;
+            moe.expert_bank        = b.expert_bank(p + "experts", {c.num_experts, h, c.moe_intermediate_size}, c);
+            moe.router_proj        = b.direct(p + "router/proj", {c.num_experts, h});
+            moe.router_scale       = b.direct(p + "router/scale", {h});
+            moe.per_expert_scale   = b.direct(p + "router/per_expert_scale", {c.num_experts});
+            moe.post_ffn_norm_1    = b.direct(p + "post_feedforward_norm_1", {h});
+            moe.pre_ffn_norm_2     = b.direct(p + "pre_feedforward_norm_2", {h});
+            moe.post_ffn_norm_2    = b.direct(p + "post_feedforward_norm_2", {h});
+            moe.layer_scalar_bf16  = 0x3C00;
+            layer.layer_scalar     = b.bf16_scalar(p + "layer_scalar", moe.layer_scalar_bf16);
+            layer.moe              = moe;
+        } else {
+            layer.layer_scalar = b.scalar(p + "layer_scalar", layer.layer_scalar_value);
+        }
         out.layers.push_back(std::move(layer));
     }
     return out;
@@ -306,7 +367,7 @@ MtpWeights bind_mtp(Bindings& b, const AssistantConfig& c) {
         layer.post_attention_norm   = b.direct(p + "post_attention_norm", {h});
         layer.pre_feedforward_norm  = b.direct(p + "pre_feedforward_norm", {h});
         layer.post_feedforward_norm = b.direct(p + "post_feedforward_norm", {h});
-        layer.layer_scalar          = b.scalar(p + "layer_scalar", layer.layer_scalar_value);
+        layer.layer_scalar = b.scalar(p + "layer_scalar", layer.layer_scalar_value);
         out.layers.push_back(std::move(layer));
     }
     return out;

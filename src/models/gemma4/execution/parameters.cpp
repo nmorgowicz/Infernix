@@ -98,16 +98,40 @@ public:
     }
 
     const void* norm(WeightId id, int width) const {
+        return direct_bf16(id, {static_cast<std::uint64_t>(width)});
+    }
+
+    // A direct BF16 tensor read by the 26B block: a norm vector, the router projection/scale, the
+    // per-expert scale or one expert bank. Contiguous, exact BF16, whole logical value, Device-resident
+    // in a materialized model; geometry-only models get a null descriptor.
+    const void* direct_bf16(WeightId id, const std::vector<std::uint64_t>& shape) const {
         const auto& bound = model_.weight(id);
         const auto region = contiguous_weight_region(bound.view);
         const auto& g = region.parent->geometry;
         if (g.format != QType::BF16 || g.layout != QuantLayout::Contiguous ||
-            bound.view.shape != std::vector<std::uint64_t>{static_cast<std::uint64_t>(width)}) {
-            throw std::invalid_argument(bound.name + ": expected contiguous BF16 norm vector");
+            bound.view.shape != shape) {
+            throw std::invalid_argument(bound.name + ": expected a contiguous BF16 tensor of its logical shape");
         }
         if (!model_.weights_resident()) { return nullptr; }
-        if (!region.parent->device) { throw std::invalid_argument(bound.name + ": norm is not device-visible"); }
+        if (!region.parent->device) { throw std::invalid_argument(bound.name + ": BF16 tensor is not device-visible"); }
         return region.parent->device + region.begin * sizeof(std::uint16_t);
+    }
+
+    // The routed-expert bank's device base and registered record geometry.
+    const std::byte* expert_bank(WeightId id, Gemma4ExpertBankGeometry& geometry) const {
+        const auto& bound = model_.weight(id);
+        const auto region = contiguous_weight_region(bound.view);
+        const auto& g = region.parent->geometry;
+        if (g.layout != QuantLayout::Gemma4ExpertRsK64) {
+            throw std::invalid_argument(bound.name + ": expected a gemma4_expert_rs_k64_v1 bank");
+        }
+        geometry = gemma4_expert_bank_geometry(g.format, g.shape);
+        if (bound.view.shape != std::vector<std::uint64_t>{geometry.experts, geometry.hidden, geometry.intermediate}) {
+            throw std::invalid_argument(bound.name + ": expert bank logical shape differs from its record geometry");
+        }
+        if (!model_.weights_resident()) { return nullptr; }
+        if (!region.parent->device) { throw std::invalid_argument(bound.name + ": expert bank is not device-visible"); }
+        return reinterpret_cast<const std::byte*>(region.parent->device);
     }
 
 private:
@@ -302,6 +326,46 @@ ParameterGeometry Parameters::geometry(const Model& source) {
         layer.pre_ff_norm = prepare.norm(stored.pre_feedforward_norm, layer.hidden);
         layer.post_ff_norm = prepare.norm(stored.post_feedforward_norm, layer.hidden);
         layer.layer_scalar = stored.layer_scalar_value;
+        if (stored.moe) {
+            const auto& stored_moe = *stored.moe;
+            Gemma4MoeWeights moe;
+            moe.bank = prepare.expert_bank(stored_moe.expert_bank, moe.geometry);
+            moe.block.dense_gate = static_cast<const std::uint16_t*>(
+                prepare.direct_bf16(stored.gate, {static_cast<std::uint64_t>(layer.intermediate),
+                                                   static_cast<std::uint64_t>(layer.hidden)}));
+            moe.block.dense_up = static_cast<const std::uint16_t*>(
+                prepare.direct_bf16(stored.up, {static_cast<std::uint64_t>(layer.intermediate),
+                                                 static_cast<std::uint64_t>(layer.hidden)}));
+            moe.block.dense_down = static_cast<const std::uint16_t*>(
+                prepare.direct_bf16(stored.down, {static_cast<std::uint64_t>(layer.hidden),
+                                                   static_cast<std::uint64_t>(layer.intermediate)}));
+            moe.block.pre_ffn_norm = static_cast<const std::uint16_t*>(
+                prepare.norm(stored.pre_feedforward_norm, layer.hidden));
+            moe.block.post_ffn_norm_1 = static_cast<const std::uint16_t*>(
+                prepare.norm(stored_moe.post_ffn_norm_1, layer.hidden));
+            moe.block.pre_ffn_norm_2 = static_cast<const std::uint16_t*>(
+                prepare.norm(stored_moe.pre_ffn_norm_2, layer.hidden));
+            moe.block.post_ffn_norm_2 = static_cast<const std::uint16_t*>(
+                prepare.norm(stored_moe.post_ffn_norm_2, layer.hidden));
+            moe.block.post_ffn_norm = static_cast<const std::uint16_t*>(
+                prepare.norm(stored.post_feedforward_norm, layer.hidden));
+            moe.block.router.projection = static_cast<const std::uint16_t*>(
+                prepare.direct_bf16(stored_moe.router_proj,
+                                    {static_cast<std::uint64_t>(config.num_experts),
+                                     static_cast<std::uint64_t>(layer.hidden)}));
+            moe.block.router.scale = static_cast<const std::uint16_t*>(
+                prepare.direct_bf16(stored_moe.router_scale,
+                                    {static_cast<std::uint64_t>(layer.hidden)}));
+            moe.block.router.per_expert_scale = static_cast<const std::uint16_t*>(
+                prepare.direct_bf16(stored_moe.per_expert_scale,
+                                    {static_cast<std::uint64_t>(config.num_experts)}));
+            moe.block.router.hidden = layer.hidden;
+            moe.block.router.experts = static_cast<std::int32_t>(config.num_experts);
+            moe.block.dense_intermediate = static_cast<std::uint64_t>(layer.intermediate);
+            moe.block.eps = layer.rms_eps;
+            moe.block.layer_scalar = stored_moe.layer_scalar_bf16;
+            layer.moe = moe;
+        }
         for (const Weight* projection : {&layer.qkv, &layer.o_proj, &layer.gate_up, &layer.down}) {
             const auto bytes = ops::linear_a8_rows_bytes(*projection);
             if (bytes > std::numeric_limits<std::size_t>::max() - out.derived_device_bytes) {

@@ -5,16 +5,26 @@
 #include "infernix/ops/fp8_row_cublas.h"
 #include "infernix/ops/gemma4_cache.h"
 #include "infernix/ops/linear.h"
+#include "models/gemma4/execution/gpu_moe_block.h"
 #include "models/gemma4/execution/projection.h"
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
+#include <functional>
+#include <optional>
 #include <span>
 
 namespace infernix::models::gemma4 {
 
 // Contiguous BF16 matrix [rows, cols] stored with K fastest: index = k + cols * n.
 [[nodiscard]] Weight bf16_matrix(const void* data, int rows, int cols);
+
+struct Gemma4MoeWeights {
+    Gemma4ExpertBankGeometry geometry;
+    const std::byte* bank = nullptr;
+    gpu::BlockWeights block;
+};
 
 // One Gemma 4 text block. x is contiguous BF16 [hidden, T] and is updated in place.
 // qkv holds query rows, then key rows, then (sliding layers only) value rows;
@@ -53,11 +63,16 @@ struct Gemma4LayerWeights {
     float rope_theta = 10000.0f;
     float rms_eps = 1.0e-6f;
     bool global_layer = false;
+    // 26B-A4B only: the routed-expert block replaces the dense FFN tail of this layer. The device
+    // bank pointer, router/norm tensors and resolved bank geometry are fixed at load time; the
+    // caller-owned workspace is shared by every MoE layer of one Program.
+    std::optional<Gemma4MoeWeights> moe;
 };
 
 void gemma4_layer(Tensor& x, const Gemma4LayerWeights& weights, const Tensor& positions,
                   const ops::Gemma4CacheView& cache, ops::Fp8RowCublasContext& gemm,
-                  WorkspaceArena& workspace, cudaStream_t stream);
+                  WorkspaceArena& workspace, cudaStream_t stream,
+                  gpu::BlockWorkspace* moe_workspace = nullptr);
 
 // Complete arena capacity for every positive column count up to tokens, including native BF16
 // projection scratch, ready-A8 producer storage and the attention context-split bound. Geometry-only
@@ -87,6 +102,9 @@ struct Gemma4RingStage {
     int persistent_rows = 0;
 };
 
+// A test/diagnostic observer of one layer's output residual. Never set on a captured graph path.
+using Gemma4LayerObserver = std::function<void(std::uint32_t, const Tensor&)>;
+
 // Embed ids into hidden [hidden,T] and run every layer, appending K/V at positions. With
 // final_hidden == false the last layer only writes its K/V (projection, norm, rope and cache append):
 // its attention, output projection and FFN are skipped, and hidden is then not the model's final
@@ -97,7 +115,9 @@ void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& tok
                    std::span<const Gemma4LayerWeights> layers,
                    std::span<const Gemma4CacheLayer> caches, const Tensor& positions,
                    ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
-                   bool final_hidden = true, const Gemma4RingStage* stage = nullptr);
+                   bool final_hidden = true, const Gemma4RingStage* stage = nullptr,
+                   gpu::BlockWorkspace* moe_workspace = nullptr,
+                   const Gemma4LayerObserver* observer = nullptr);
 
 // Final norm, A16-only output head and logit softcap for hidden [hidden,C] into logits [vocab,C].
 // hidden is not modified. The Gemma FP8 vocabulary projection writes BF16 logits.
@@ -112,6 +132,7 @@ void gemma4_prefill(const Tensor& ids, Tensor& hidden, Tensor& logits,
                     const Weight& output_head, float softcap, float rms_eps,
                     std::span<const Gemma4LayerWeights> layers,
                     std::span<const Gemma4CacheLayer> caches, const Tensor& positions,
-                    ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream);
+                    ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
+                    gpu::BlockWorkspace* moe_workspace = nullptr);
 
 } // namespace infernix::models::gemma4

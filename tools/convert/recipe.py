@@ -321,7 +321,7 @@ class Recipe:
             first = sources[0].shape
             direct = isinstance(get_format(items[0][1].format), DirectFormat)
             if len(sources) == 1:
-                if direct or len(first) == 2:
+                if direct or len(first) == 2 or items[0][1].layout == "gemma4_expert_rs_k64_v1":
                     return first, sources
                 return (prod(first[:-1]), first[-1]) if first else (1, 1), sources
             if all(len(source.shape) == 1 for source in sources):

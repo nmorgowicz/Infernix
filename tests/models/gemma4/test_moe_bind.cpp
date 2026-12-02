@@ -296,41 +296,80 @@ void payload_refusals() {
 }
 
 void artifact_config_refusal() {
-    // plan_load parses the text config before it constructs Bindings; this is that refusal. The
-    // tiny artifact's text config sets enable_moe_block, so a production load never reaches the
-    // experiment-grade binder.
+    // plan_load parses the text config before it constructs Bindings. The former blanket MoE refusal
+    // is gone; the implemented route has a capability admission instead. A full tiny MoE config is
+    // admitted, and the unsupported combinations below are refused by name before allocation.
     Directory directory;
     auto& text = directory.components["text"];
-    text.config = {
-        {"architectures", {"Gemma4ForConditionalGeneration"}},
-        {"model_type", "gemma4"},
+    Json base = {
+        {"architectures", {"Gemma4ForCausalLM"}},
+        {"model_type", "gemma4_text"},
+        {"hidden_size", 128},
+        {"vocab_size", 256},
+        {"num_hidden_layers", 2},
+        {"max_position_embeddings", 1024},
+        {"intermediate_size", 192},
+        {"num_attention_heads", 4},
+        {"head_dim", 64},
+        {"global_head_dim", 128},
+        {"num_key_value_heads", 2},
+        {"num_global_key_value_heads", 1},
+        {"layer_types", {"sliding_attention", "full_attention"}},
+        {"sliding_window", 64},
+        {"rms_norm_eps", 1e-6},
+        {"final_logit_softcapping", 30.0},
+        {"tie_word_embeddings", true},
+        {"hidden_activation", "gelu_pytorch_tanh"},
+        {"attention_scale", 1.0},
+        {"embed_normalizer", 11.3137085},
+        {"rope_sliding_theta", 10000.0},
+        {"rope_global_theta", 1000000.0},
+        {"partial_rotary_factor", 0.25},
+        {"prope_pairs", 16},
+        {"prope_rotary_dim", 32},
+        {"prope_theta_eff", 31.6227766},
         {"enable_moe_block", true},
+        {"attention_k_eq_v", true},
+        {"num_experts", 8},
+        {"moe_intermediate_size", 64},
+        {"top_k_experts", 8},
     };
-    try {
-        (void)models::gemma4::parse_config(directory, models::LoadOptions{});
-        throw std::runtime_error("the native Gemma 4 config accepted MoE text");
-    } catch (const ArtifactError& error) {
-        const std::string message = error.what();
-        require(message.find("Gemma 4 MoE text is not in this adapter") != std::string::npos,
-                "the native config refusal does not use the converter's message");
-        require(message.find("Gemma4 config:") != std::string::npos,
-                "the native config refusal is not reported by parse_config");
-    }
-    {
-        auto& dense = directory.components["text"];
-        dense.config = {
-            {"architectures", {"Gemma4ForConditionalGeneration"}},
-            {"model_type", "gemma4"},
-        };
-        // The guard does not fire; the missing dense members are the next (unrelated) refusal.
+    text.config = base;
+    const auto admitted = models::gemma4::parse_config(directory, models::LoadOptions{});
+    require(admitted.text.enable_moe_block && admitted.text.attention_k_eq_v &&
+                admitted.text.num_experts == 8 && admitted.text.top_k_experts == 8,
+            "the implemented 26B text config was not admitted");
+
+    auto expect_refusal = [&](Json config, const char* needle) {
+        text.config = std::move(config);
         try {
             (void)models::gemma4::parse_config(directory, models::LoadOptions{});
-            throw std::runtime_error("an empty dense Gemma 4 config was accepted");
+            throw std::runtime_error(std::string("the config accepted a route without ") + needle);
         } catch (const ArtifactError& error) {
-            require(std::string(error.what()).find("Gemma 4 MoE text is not in this adapter") ==
-                        std::string::npos,
-                    "a config without enable_moe_block hit the MoE refusal");
+            const std::string message = std::string("the refusal does not name ") + needle + ": " + error.what();
+            require(std::string(error.what()).find(needle) != std::string::npos, message.c_str());
         }
+    };
+    auto without = [&](const char* field) {
+        auto config = base;
+        config.erase(field);
+        return config;
+    };
+    expect_refusal(without("attention_k_eq_v"), "attention_k_eq_v");
+    {
+        auto config = base;
+        config["attention_k_eq_v"] = false;
+        expect_refusal(config, "attention_k_eq_v");
+    }
+    {
+        auto config = base;
+        config["top_k_experts"] = 7;
+        expect_refusal(config, "top_k_experts");
+    }
+    {
+        auto config = base;
+        config["moe_intermediate_size"] = 63;
+        expect_refusal(config, "divisible by 64");
     }
 }
 

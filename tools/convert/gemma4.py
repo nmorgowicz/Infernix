@@ -99,8 +99,10 @@ def text_config(source: dict) -> dict:
         raise ValueError("Gemma 4 requires text_config")
     if raw.get("hidden_activation") != "gelu_pytorch_tanh":
         raise ValueError("Gemma 4 text MLP must be gelu_pytorch_tanh")
-    if raw.get("enable_moe_block"):
-        raise ValueError("Gemma 4 MoE text is not in this adapter")
+    moe = raw.get("enable_moe_block")
+    if moe not in (None, False, True):
+        raise ValueError("text.enable_moe_block must be a boolean")
+    moe = bool(moe)
     layers = raw.get("layer_types")
     count = _positive(raw.get("num_hidden_layers"), "text.num_hidden_layers")
     if (
@@ -170,6 +172,27 @@ def text_config(source: dict) -> dict:
         ),
         "global_k_norm_scalar": {},
     }
+    if moe:
+        num_experts = _positive(raw.get("num_experts"), "text.num_experts")
+        moe_intermediate = _positive(
+            raw.get("moe_intermediate_size"), "text.moe_intermediate_size"
+        )
+        top_k = _positive(raw.get("top_k_experts"), "text.top_k_experts")
+        if top_k != 8:
+            raise ValueError("26B MoE text requires top_k_experts == 8")
+        if num_experts < 8:
+            raise ValueError("26B MoE text requires at least eight experts")
+        if hidden % 64 or moe_intermediate % 64:
+            raise ValueError("26B MoE expert geometry requires hidden and moe_intermediate divisible by 64")
+        if raw.get("attention_k_eq_v") is not True:
+            raise ValueError("26B MoE text requires attention_k_eq_v")
+        result.update(
+            enable_moe_block=True,
+            attention_k_eq_v=True,
+            num_experts=num_experts,
+            moe_intermediate_size=moe_intermediate,
+            top_k_experts=top_k,
+        )
     if result["prope_theta_eff"] <= 0:
         raise ValueError("proportional RoPE theta must be positive")
     return result
@@ -431,6 +454,20 @@ class _Builder:
             )
         )
 
+    def add_source(self, name, source, *, direct="bf16", inputs=()):
+        """Register a logical parameter whose source is supplied directly (a fused expert bank)."""
+        self.model.add(
+            Parameter(
+                name,
+                tuple(source.shape),
+                source,
+                None,
+                tuple(inputs),
+                direct,
+                residency=name.split("/", 1)[0],
+            )
+        )
+
     def add_constant(self, name, values, *, direct="fp32"):
         data = values.detach().cpu().contiguous()
         source = array_source(data, name)
@@ -538,6 +575,41 @@ def _add_assistant(builder: _Builder, config: dict, perm: torch.Tensor) -> None:
             (hidden, intermediate),
             inputs=(stem + "mlp/product",),
         )
+        if config.get("enable_moe_block"):
+            experts = config["num_experts"]
+            moe_intermediate = config["moe_intermediate_size"]
+            bank_shape = (experts, hidden, moe_intermediate)
+
+            def _bank_unread(begin, end):
+                raise ValueError("the expert bank is packed by its conversion method, not read as a dense tensor")
+
+            builder.add_source(
+                stem + "experts",
+                LogicalSource(bank_shape, f"gemma4_expert_bank(layer={index})", _bank_unread),
+                direct="q4_g64_fp16",
+            )
+            builder.add(
+                stem + "router/proj",
+                src + "router.proj.weight",
+                (experts, hidden),
+            )
+            builder.add(stem + "router/scale", src + "router.scale", (hidden,))
+            builder.add(stem + "router/per_expert_scale", src + "router.per_expert_scale", (experts,))
+            builder.add(
+                stem + "post_feedforward_norm_1",
+                src + "post_feedforward_layernorm_1.weight",
+                (hidden,),
+            )
+            builder.add(
+                stem + "pre_feedforward_norm_2",
+                src + "pre_feedforward_layernorm_2.weight",
+                (hidden,),
+            )
+            builder.add(
+                stem + "post_feedforward_norm_2",
+                src + "post_feedforward_layernorm_2.weight",
+                (hidden,),
+            )
         for role, source_name in (
             ("input_norm", "input_layernorm"),
             ("post_attention_norm", "post_attention_layernorm"),
@@ -779,6 +851,41 @@ def build_model(
             (hidden, intermediate),
             inputs=(stem + "mlp/product",),
         )
+        if config.get("enable_moe_block"):
+            experts = config["num_experts"]
+            moe_intermediate = config["moe_intermediate_size"]
+            bank_shape = (experts, hidden, moe_intermediate)
+
+            def _bank_unread(begin, end):
+                raise ValueError("the expert bank is packed by its conversion method, not read as a dense tensor")
+
+            builder.add_source(
+                stem + "experts",
+                LogicalSource(bank_shape, f"gemma4_expert_bank(layer={index})", _bank_unread),
+                direct="q4_g64_fp16",
+            )
+            builder.add(
+                stem + "router/proj",
+                src + "router.proj.weight",
+                (experts, hidden),
+            )
+            builder.add(stem + "router/scale", src + "router.scale", (hidden,))
+            builder.add(stem + "router/per_expert_scale", src + "router.per_expert_scale", (experts,))
+            builder.add(
+                stem + "post_feedforward_norm_1",
+                src + "post_feedforward_layernorm_1.weight",
+                (hidden,),
+            )
+            builder.add(
+                stem + "pre_feedforward_norm_2",
+                src + "pre_feedforward_layernorm_2.weight",
+                (hidden,),
+            )
+            builder.add(
+                stem + "post_feedforward_norm_2",
+                src + "post_feedforward_layernorm_2.weight",
+                (hidden,),
+            )
         for role, source_name in (
             ("input_norm", "input_layernorm"),
             ("post_attention_norm", "post_attention_layernorm"),
@@ -787,7 +894,10 @@ def build_model(
         ):
             builder.add(stem + role, src + source_name + ".weight", (hidden,))
         builder.add(
-            stem + "layer_scalar", src + "layer_scalar", (1,), direct="fp32"
+            stem + "layer_scalar",
+            src + "layer_scalar",
+            (1,),
+            direct="bf16" if config.get("enable_moe_block") else "fp32",
         )
         qkv = [stem + "attention/query", stem + "attention/key"]
         if not global_layer:

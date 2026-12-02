@@ -28,6 +28,14 @@ struct TextConfig {
     std::uint32_t max_position_embeddings = 0;
     std::uint32_t intermediate_size       = 0;
     std::uint32_t num_attention_heads     = 0;
+    // 26B-A4B: the dense GeGLU branch above plus 128 routed experts of moe_intermediate_size,
+    // selected by the router's top-k. `attention_k_eq_v` is the checkpoint's declaration that a
+    // global layer stores no value projection; the native text path requires it for MoE.
+    bool enable_moe_block          = false;
+    bool attention_k_eq_v         = false;
+    std::uint32_t num_experts      = 0;
+    std::uint32_t moe_intermediate_size = 0;
+    std::uint32_t top_k_experts    = 0;
     // Sliding layers (rotated over the whole head) and global layers (rotated over prope_rotary_dim).
     std::uint32_t head_dim                   = 0;
     std::uint32_t global_head_dim            = 0;

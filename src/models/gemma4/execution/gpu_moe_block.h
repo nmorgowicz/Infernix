@@ -78,6 +78,12 @@ public:
     void prepare(const Gemma4ExpertBankGeometry& geometry, std::uint64_t dense_intermediate,
                  std::int32_t columns);
 
+    // Device bytes prepare() allocates for the same geometry and column count, including one guard
+    // pair per region. Program::plan_device prices the shared 26B workspace with this; no allocation.
+    [[nodiscard]] static std::uint64_t workspace_bytes(const Gemma4ExpertBankGeometry& geometry,
+                                                       std::uint64_t dense_intermediate,
+                                                       std::int32_t columns);
+
     [[nodiscard]] bool prepared() const noexcept { return prepared_; }
     [[nodiscard]] bool matches(const Gemma4ExpertBankGeometry& geometry,
                                std::uint64_t dense_intermediate, std::int32_t columns) const noexcept;
@@ -214,7 +220,7 @@ private:
     friend void moe_block_forward(const Gemma4ExpertBankGeometry&, const std::byte*,
                                   const BlockWeights&, const std::uint16_t*, std::uint16_t*,
                                   BlockWorkspace&, ops::canon::GateFunction, cudaStream_t,
-                                  ops::gemma4_moe::Traversal, DenseRoute);
+                                  ops::gemma4_moe::Traversal, DenseRoute, std::int32_t);
 };
 
 // Evaluate the complete block for `workspace.columns()` independent BF16 columns. `residual` and
@@ -222,11 +228,15 @@ private:
 // readback, no synchronization: the caller reads router ids/logits or outputs only after its own
 // stream ordering. Throws std::invalid_argument for a null pointer, an unprepared/mismatched
 // workspace, a router/geometry disagreement, or a non-finite eps/layer scalar.
+// `columns` selects the active column count (1..workspace.columns()); 0 means the workspace's
+// prepared capacity. One workspace prepared for the widest prompt chunk serves narrower prompt calls
+// and single-column decode without reallocation, so a captured graph can replay any width <= it.
 void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte* device_bank,
                        const BlockWeights& weights, const std::uint16_t* residual,
                        std::uint16_t* out, BlockWorkspace& workspace,
                        ops::canon::GateFunction expert_gate, cudaStream_t stream,
                        ops::gemma4_moe::Traversal traversal = ops::gemma4_moe::Traversal::k64,
-                       DenseRoute dense_route = DenseRoute::kRegistered);
+                       DenseRoute dense_route = DenseRoute::kRegistered,
+                       std::int32_t columns = 0);
 
 } // namespace infernix::models::gemma4::gpu

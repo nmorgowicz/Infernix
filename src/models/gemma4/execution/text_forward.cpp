@@ -9,6 +9,7 @@
 #include "infernix/ops/geglu.h"
 #include "infernix/ops/logit_softcap.h"
 #include "infernix/ops/rmsnorm.h"
+#include "models/gemma4/execution/gpu_moe_block.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -105,7 +106,8 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
                 const void* next_input_norm, const Tensor& positions,
                 const ops::Gemma4CacheView& cache, ops::Fp8RowCublasContext& gemm,
                 WorkspaceArena& workspace, cudaStream_t stream, bool kv_only,
-                const Gemma4RingStage* stage = nullptr) {
+                const Gemma4RingStage* stage = nullptr,
+                gpu::BlockWorkspace* moe_workspace = nullptr) {
     const int tokens = x.ne[1];
     const int hidden = weights.hidden;
     const int dim = weights.head_dim;
@@ -152,6 +154,23 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
                           workspace, stream);
     project(attn, weights.o_proj, weights.o_ggml, weights.o_policy, projected, gemm, workspace, stream,
             weights.q5_routes);
+    if (weights.moe) {
+        if (moe_workspace == nullptr || !moe_workspace->prepared()) {
+            throw std::invalid_argument("gemma4_layer: the 26B MoE block workspace is not prepared");
+        }
+        // The block starts from the post-attention residual, computes its own pre-FFN norms and
+        // returns the complete layer output (HF boundaries). The next layer's input norm is computed
+        // by gemma4_layers, because the block's tail writes the layer output directly.
+        ops::gemma4_residual_norm(projected, norm_weight(weights.post_attn_norm, hidden), 1.0f,
+                                  nullptr, weights.rms_eps, x, nullptr, stream);
+        gpu::moe_block_forward(weights.moe->geometry, weights.moe->bank, weights.moe->block,
+                               static_cast<const std::uint16_t*>(x.data),
+                               static_cast<std::uint16_t*>(x.data), *moe_workspace,
+                               ops::canon::GateFunction::kGegluTanh, stream,
+                               ops::gemma4_moe::Traversal::k64, gpu::DenseRoute::kRegistered,
+                               tokens);
+        return;
+    }
     const Tensor pre_ff_norm = norm_weight(weights.pre_ff_norm, hidden);
     ops::gemma4_residual_norm(projected, norm_weight(weights.post_attn_norm, hidden), 1.0f,
                               &pre_ff_norm, weights.rms_eps, x, &hidden_n, stream);
@@ -184,19 +203,22 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
 
 void gemma4_layer(Tensor& x, const Gemma4LayerWeights& weights, const Tensor& positions,
                   const ops::Gemma4CacheView& cache, ops::Fp8RowCublasContext& gemm,
-                  WorkspaceArena& workspace, cudaStream_t stream) {
+                  WorkspaceArena& workspace, cudaStream_t stream,
+                  gpu::BlockWorkspace* moe_workspace) {
     auto scope = workspace.scope();
     auto hidden_n = workspace.alloc(DType::BF16, {weights.hidden, x.ne[1]});
     ops::rmsnorm(x, norm_weight(weights.input_norm, weights.hidden), weights.rms_eps, false,
                  hidden_n, stream);
-    layer_body(x, hidden_n, weights, nullptr, positions, cache, gemm, workspace, stream, false);
+    layer_body(x, hidden_n, weights, nullptr, positions, cache, gemm, workspace, stream, false,
+               nullptr, moe_workspace);
 }
 
 void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& token_embedding,
                    std::span<const Gemma4LayerWeights> layers,
                    std::span<const Gemma4CacheLayer> caches, const Tensor& positions,
                    ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
-                   bool final_hidden, const Gemma4RingStage* stage) {
+                   bool final_hidden, const Gemma4RingStage* stage,
+                   gpu::BlockWorkspace* moe_workspace, const Gemma4LayerObserver* observer) {
     if (layers.size() != caches.size()) {
         throw std::invalid_argument("gemma4_layers: one cache per layer");
     }
@@ -211,7 +233,16 @@ void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& tok
         const bool last = layer + 1 == layers.size();
         const void* next = last ? nullptr : layers[layer + 1].input_norm;
         layer_body(hidden, hidden_n, layers[layer], next, positions, caches[layer], gemm,
-                   workspace, stream, last && !final_hidden, stage);
+                   workspace, stream, last && !final_hidden, stage, moe_workspace);
+        if (layers[layer].moe && !last) {
+            // The routed block writes the layer output directly, so the fused dense tail could not
+            // pre-compute the next layer's input norm. Compute the same rmsnorm here.
+            ops::rmsnorm(hidden, norm_weight(layers[layer + 1].input_norm, hidden.ne[0]),
+                         layers[layer + 1].rms_eps, false, hidden_n, stream);
+        } else if (layers[layer].moe) {
+            // Last layer: hidden_n is dead.
+        }
+        if (observer != nullptr) { (*observer)(static_cast<std::uint32_t>(layer), hidden); }
     }
 }
 
@@ -236,8 +267,10 @@ void gemma4_prefill(const Tensor& ids, Tensor& hidden, Tensor& logits,
                     const Weight& output_head, float softcap, float rms_eps,
                     std::span<const Gemma4LayerWeights> layers,
                     std::span<const Gemma4CacheLayer> caches, const Tensor& positions,
-                    ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream) {
-    gemma4_layers(ids, hidden, token_embedding, layers, caches, positions, gemm, workspace, stream);
+                    ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
+                    gpu::BlockWorkspace* moe_workspace) {
+    gemma4_layers(ids, hidden, token_embedding, layers, caches, positions, gemm, workspace, stream,
+                  true, nullptr, moe_workspace);
     gemma4_logits(hidden, logits, final_norm, output_head, softcap, rms_eps, gemm, workspace, stream);
 }
 

@@ -282,3 +282,13 @@ if(MSVC)
 endif()
 set_tests_properties(infernix_gemma4_gpu_moe_real_block_test
   PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 900)
+
+# The first end-to-end official Google 26B-A4B text artifact (INFERNIX_GEMMA4_26B_TEXT; skips 77
+# without it). Verifies all 30 gemma4_expert_rs_k64_v1 banks structurally, loads through the
+# production loader, and runs teacher-forced scoring on a bounded token prefix, writing exact BF16
+# logits and per-layer hidden states for the independent HF comparison.
+infernix_add_test(infernix_gemma4_26b_text_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma4_26b_text.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime infernix_artifact)
+set_tests_properties(infernix_gemma4_26b_text_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 900)

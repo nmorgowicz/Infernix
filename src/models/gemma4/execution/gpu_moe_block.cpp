@@ -98,6 +98,27 @@ bool BlockWorkspace::Region::guards_intact() const {
     return true;
 }
 
+std::uint64_t BlockWorkspace::workspace_bytes(const Gemma4ExpertBankGeometry& geometry,
+                                              std::uint64_t dense_intermediate,
+                                              std::int32_t columns) {
+    if (columns <= 0 || dense_intermediate == 0) { reject("the block plan has an empty extent"); }
+    validate_expert_bank_geometry(geometry);
+    const std::uint64_t c = static_cast<std::uint64_t>(columns);
+    const std::uint64_t slots = gpuops::kRouterTopK;
+    const std::uint64_t hidden_columns = c * geometry.hidden;
+    const std::uint64_t intermediate_columns = c * slots * geometry.intermediate;
+    const std::uint64_t dense_columns = c * dense_intermediate;
+    const std::uint64_t payload =
+        2 * hidden_columns + 2 * hidden_columns + 2 * dense_columns + 2 * dense_columns +
+        2 * dense_columns + 2 * hidden_columns + 2 * hidden_columns + 2 * hidden_columns +
+        2 * hidden_columns + 4 * hidden_columns + 2 * hidden_columns + 4 * hidden_columns +
+        4 * c * geometry.experts + 4 * c * slots + 4 * c * slots + 4 * c + 4 * hidden_columns +
+        4 * c + 4 * intermediate_columns + 4 * c * slots + 2 * intermediate_columns +
+        2 * hidden_columns * slots;
+    constexpr std::uint64_t kRegions = 22;
+    return payload + 2 * 256 * kRegions;
+}
+
 void BlockWorkspace::prepare(const Gemma4ExpertBankGeometry& geometry,
                              std::uint64_t dense_intermediate, std::int32_t columns) {
     if (columns <= 0) { reject("the block column count is not positive"); }
@@ -190,7 +211,7 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
                        const BlockWeights& weights, const std::uint16_t* residual,
                        std::uint16_t* out, BlockWorkspace& workspace,
                        ops::canon::GateFunction expert_gate, cudaStream_t stream,
-                       gpuops::Traversal traversal, DenseRoute dense_route) {
+                       gpuops::Traversal traversal, DenseRoute dense_route, std::int32_t columns) {
     if (device_bank == nullptr || residual == nullptr || out == nullptr) {
         reject("the block received a null device pointer");
     }
@@ -219,7 +240,10 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
         reject("the block layer scalar is not finite");
     }
 
-    const std::int32_t columns = workspace.columns();
+    if (columns == 0) { columns = workspace.columns(); }
+    if (columns <= 0 || columns > workspace.columns()) {
+        reject("the active column count exceeds the prepared block workspace");
+    }
     const std::int32_t slots   = workspace.slots_;
     const std::int32_t hidden  = static_cast<std::int32_t>(geometry.hidden);
     const std::int32_t dense_intermediate = static_cast<std::int32_t>(weights.dense_intermediate);

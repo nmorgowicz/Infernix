@@ -566,12 +566,13 @@ def test_vision_without_text_is_rejected(tmp_path):
             build_model(source, components=("vision",))
 
 
-def test_26b_config_is_not_admitted_as_a_dense_model():
+def test_26b_config_moe_route_is_admitted_only_with_explicit_k_equals_v():
     from tools.convert.gemma4 import text_config
 
     source = _config(hidden=2816, inter=2112, dim=256)
     source["text_config"].update(
         enable_moe_block=True,
+        attention_k_eq_v=True,
         num_experts=128,
         top_k_experts=8,
         moe_intermediate_size=704,
@@ -582,17 +583,14 @@ def test_26b_config_is_not_admitted_as_a_dense_model():
         num_hidden_layers=30,
         layer_types=(["sliding_attention"] * 5 + ["full_attention"]) * 5,
     )
-    with pytest.raises(ValueError, match="^Gemma 4 MoE text is not in this adapter$"):
+    config = text_config(source)
+    assert config["enable_moe_block"] is True
+    assert config["attention_k_eq_v"] is True
+    assert config["num_experts"] == 128
+
+    source["text_config"]["attention_k_eq_v"] = False
+    with pytest.raises(ValueError, match="attention_k_eq_v"):
         text_config(source)
-
-
-def test_moe_checkpoint_is_refused_before_dense_parameter_mapping(tmp_path):
-    with _checkpoint(tmp_path / "source") as source:
-        source.config["text_config"].update(
-            enable_moe_block=True, num_experts=128, top_k_experts=8, moe_intermediate_size=704
-        )
-        with pytest.raises(ValueError, match="^Gemma 4 MoE text is not in this adapter$"):
-            build_model(source)
 
 
 @pytest.mark.parametrize("ordered", [False, True])

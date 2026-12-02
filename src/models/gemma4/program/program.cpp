@@ -4,6 +4,7 @@
 #include "core/decode_graph.h"
 #include "core/startup.h"
 #include "core/vram_budget.h"
+#include "models/gemma4/execution/gpu_moe_block.h"
 #include "models/gemma4/execution/parameters.h"
 #include "models/gemma4/program/kv_layout.h"
 #include "infernix/types.h"
@@ -174,6 +175,18 @@ void validate_options(const Model& model, const ProgramOptions& o, std::uint32_t
         o.kv_capacity_tokens % kPage != 0)) {
         throw std::invalid_argument("Gemma4 KV capacity must be page aligned and bounded by max_context");
     }
+    if (c.enable_moe_block) {
+        // The implemented 26B route only: resident BF16 attention and explicit K+V KV storage. Any
+        // other cache format/placement is untested here and fails before allocation.
+        if (o.kv_cache != KvCacheStorage::BFloat16 || o.sliding_kv_cache != KvCacheStorage::BFloat16 ||
+            o.qk_mode != ops::Gemma4QkMode::BFloat16 ||
+            o.global_kv_storage != KvStorageModel::KeyEqualsValue) {
+            throw std::invalid_argument("26B MoE text supports BF16 attention KV with explicit K+V only");
+        }
+        if (o.draft_tokens != 0) {
+            throw std::invalid_argument("26B MoE text does not support speculative drafts");
+        }
+    }
 }
 } // namespace
 
@@ -230,6 +243,23 @@ ProgramDevicePlan Program::plan_device(const Model& model, const ProgramOptions&
             gemma4_logits_workspace_bytes(geometry.output_head, width) +
             ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(static_cast<std::int32_t>(public_tokens),
                 1, static_cast<std::int32_t>(options.draft_tokens), 1, 1, ops::kSamplingMaxTopK));
+    }
+    if (c.enable_moe_block) {
+        if (geometry.layers.empty() || !geometry.layers.front().moe) {
+            throw std::invalid_argument("26B MoE text has no bound expert bank geometry");
+        }
+        const auto& moe_geometry = geometry.layers.front().moe->geometry;
+        for (const auto& layer : geometry.layers) {
+            if (!layer.moe || layer.moe->geometry.experts != moe_geometry.experts ||
+                layer.moe->geometry.hidden != moe_geometry.hidden ||
+                layer.moe->geometry.intermediate != moe_geometry.intermediate ||
+                layer.intermediate != geometry.layers.front().intermediate) {
+                throw std::invalid_argument("26B MoE text requires one expert-bank geometry for every layer");
+            }
+        }
+        plan.moe_workspace = gpu::BlockWorkspace::workspace_bytes(
+            moe_geometry, static_cast<std::uint64_t>(geometry.layers.front().intermediate),
+            static_cast<std::int32_t>(options.prefill_chunk));
     }
     plan.workspace = aligned(plan.workspace + 4096);
     plan.prepared_row_scales = geometry.derived_device_bytes;
@@ -325,11 +355,15 @@ struct ProgramImpl {
     ops::SamplingConfig* sampling_device = nullptr;
     ops::SamplingConfig sampling_host;
     PinnedHostBuffer host_step{4 * sizeof(std::int32_t)};
+    std::unique_ptr<gpu::BlockWorkspace> moe_workspace;
     std::vector<std::int32_t> host_positions;
     std::vector<std::int32_t> host_counts;
     std::vector<std::int32_t> host_prompt_counts;
     std::vector<std::uint32_t> host_mask;
     std::vector<std::uint16_t> host_logits;
+    // ScoreOptions::prompt_hidden_states: every layer's BF16 output at capture_column of the call.
+    std::vector<std::uint16_t> hidden_capture;
+    std::int32_t capture_column = -1;
     std::vector<std::uint16_t> observed_logits;
     DecodeGraphDefinition decode_definition;
     DecodeGraphExecutable decode_graph;
@@ -531,6 +565,19 @@ struct ProgramImpl {
                 cache.rotary_dim = layer.rotary_dim;
             }
         }
+        if (c.enable_moe_block) {
+            moe_workspace = std::make_unique<gpu::BlockWorkspace>();
+            moe_workspace->prepare(p.layers.front().moe->geometry,
+                                   static_cast<std::uint64_t>(p.layers.front().intermediate),
+                                   static_cast<std::int32_t>(options.prefill_chunk));
+            const auto actual = gpu::BlockWorkspace::workspace_bytes(
+                p.layers.front().moe->geometry,
+                static_cast<std::uint64_t>(p.layers.front().intermediate),
+                static_cast<std::int32_t>(options.prefill_chunk));
+            if (actual != plan.moe_workspace) {
+                throw std::logic_error("Gemma4 MoE workspace pricing disagrees with its allocation");
+            }
+        }
         if (options.prefix_cache) { create_prefix_cache(); }
         if (p.derived_device_bytes() != plan.prepared_row_scales) {
             throw std::logic_error("Gemma4 Parameters and device plan disagree on prepared row scales");
@@ -654,13 +701,28 @@ struct ProgramImpl {
     }
     Tensor hidden_columns(int first, int n) const { return hidden.slice(1, first, n); }
     Tensor logits(int n) const { return head.slice(1, 0, n); }
-    void layers_body(std::uint32_t width, bool final_hidden = true) {
+    void layers_body(std::uint32_t width, bool final_hidden = true, bool force_eager = false) {
         workspace.reset();
         auto input = ids.slice(0, 0, static_cast<int>(width));
         auto pos = positions.slice(0, 0, static_cast<int>(width));
         auto out = hidden_columns(0, static_cast<int>(width));
+        Gemma4LayerObserver observer;
+        const Gemma4LayerObserver* observer_ptr = nullptr;
+        if (capture_column >= 0 && capture_column < static_cast<std::int32_t>(width) &&
+            hidden_capture.size() == parameters.layers.size() * static_cast<std::size_t>(config().hidden_size)) {
+            const auto hidden = config().hidden_size;
+            observer = [this, hidden](std::uint32_t layer, const Tensor& values) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    hidden_capture.data() + static_cast<std::size_t>(layer) * hidden,
+                    static_cast<const std::uint16_t*>(values.data) +
+                        static_cast<std::size_t>(capture_column) * hidden,
+                    hidden * sizeof(std::uint16_t), cudaMemcpyDeviceToHost, stream));
+            };
+            observer_ptr = &observer;
+        }
         gemma4_layers(input, out, parameters.embedding, parameters.layers, caches, pos,
-            gemm, workspace, stream, final_hidden, stage());
+            gemm, workspace, stream, final_hidden, stage(), moe_workspace.get(), observer_ptr);
+        (void)force_eager;
     }
     void head_body(int first, int n, int output_first = 0) {
         workspace.reset();
@@ -724,7 +786,7 @@ struct ProgramImpl {
         const Tensor verify_positions(slots + kRoundVerify, DType::I32, {width});
         auto columns = hidden_columns(0, width);
         gemma4_layers(verify_ids, columns, parameters.embedding, parameters.layers, caches, verify_positions, gemm,
-            workspace, stream);
+            workspace, stream, true, nullptr, moe_workspace.get());
         head_body(0, width);
         const auto vocab = static_cast<std::int32_t>(config().vocab_size);
         const Tensor targets(slots + kRoundTargets, DType::I32, {width, 1});
@@ -1345,7 +1407,8 @@ struct ProgramImpl {
     // the MTP carry). When nothing does, skip the last layer's tail after its K/V append;
     // hidden then holds no model state, so carry_column is left unset.
     void run_layers(std::span<const TokenId> tokens, std::uint32_t first,
-                    runtime::ExecutionTimingRecorder* timing = nullptr, bool final_hidden = true) {
+                    runtime::ExecutionTimingRecorder* timing = nullptr, bool final_hidden = true,
+                    bool force_eager = false) {
         if (tokens.empty() || tokens.size() > options.prefill_chunk || first != fed ||
             tokens.size() > capacity() - first) {
             throw std::logic_error("Gemma4 forward exceeds the valid frontier or capacity");
@@ -1358,10 +1421,10 @@ struct ProgramImpl {
         const bool skip_tail = !final_hidden;
         bool graphed = false;
         bool tail_skipped = false;
-        if (skip_tail && tokens.size() == options.prefill_chunk && partial_prefill_graph.executable.ready()) {
+        if (!force_eager && skip_tail && tokens.size() == options.prefill_chunk && partial_prefill_graph.executable.ready()) {
             partial_prefill_graph.executable.launch(stream); graphed = true; tail_skipped = true;
         }
-        for (std::size_t i = 0; i < kGraphWidths.size() && !graphed; ++i) {
+        for (std::size_t i = 0; i < kGraphWidths.size() && !graphed && !force_eager; ++i) {
             if (tokens.size() == kGraphWidths[i] && prefill_graphs[i].executable.ready()) {
                 prefill_graphs[i].executable.launch(stream); graphed = true; break;
             }
@@ -2191,6 +2254,11 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
     result.logits.reserve(options.logits_positions.size() * static_cast<std::size_t>(p.config().vocab_size));
     std::size_t selected = 0;
     p.occupied = true; p.fed = p.physical_written = 0;
+    const bool capture_hidden = options.prompt_hidden_states;
+    bool hidden_captured = false;
+    if (capture_hidden) {
+        p.hidden_capture.assign(static_cast<std::size_t>(p.config().num_hidden_layers) * p.config().hidden_size, 0);
+    }
     try {
         for (std::uint32_t cursor = 0; cursor < n - 1;) {
             auto width = std::min<std::uint32_t>(p.options.prefill_chunk, static_cast<std::uint32_t>(n - 1) - cursor);
@@ -2199,7 +2267,18 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
             }
             // Only a chunk with a predictor reads its final hidden state; an earlier one only feeds K/V.
             const bool predicts = std::max(cursor, first_target - 1) < cursor + width;
-            p.run_layers(std::span<const TokenId>(tokens).subspan(cursor, width), cursor, nullptr, predicts);
+            // The last input position scoring actually processes: tokens[n-1] is only a target, so
+            // the comparable residual is at n-2 (HF hidden_states[:, -2]).
+            const auto capture_position = static_cast<std::uint32_t>(n - 2);
+            const bool capture_now = capture_hidden && !hidden_captured && capture_position >= cursor &&
+                                     capture_position < cursor + width;
+            p.capture_column = capture_now ? static_cast<std::int32_t>(capture_position - cursor) : -1;
+            p.run_layers(std::span<const TokenId>(tokens).subspan(cursor, width), cursor, nullptr, predicts,
+                         capture_hidden);
+            if (capture_now) {
+                hidden_captured = true;
+                p.capture_column = -1;
+            }
             const auto first = std::max(cursor, first_target - 1);
             for (auto predictor = first; predictor < cursor + width;) {
                 const auto columns = std::min<std::uint32_t>(kScoreTile, cursor + width - predictor);
@@ -2229,6 +2308,14 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
                 predictor += columns;
             }
             cursor += width;
+        }
+        if (capture_hidden) {
+            p.synchronize();
+            result.hidden_state_layers = p.config().num_hidden_layers;
+            result.hidden_states.reserve(p.hidden_capture.size());
+            for (const auto bits : p.hidden_capture) {
+                result.hidden_states.push_back(std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16));
+            }
         }
         p.clear();
         return result;

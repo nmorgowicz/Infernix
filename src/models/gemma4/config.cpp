@@ -88,16 +88,21 @@ void require_prope(std::uint32_t rotary_dim, std::uint32_t global_head_dim, floa
 }
 
 TextConfig text(const Json& value) {
-    // The 26B-A4B expert bank, router and combine have no production loader/execution route. This
-    // refusal is the native half of the converter's "Gemma 4 MoE text is not in this adapter": it
-    // fires before Bindings/Binder below, so no experiment-grade MoE binding is ever attempted by
-    // plan_load. An artifact without enable_moe_block (the dense 31B) is unaffected.
+    // The dense 31B route has no MoE keys. The 26B-A4B route needs the expert bank, router dimensions
+    // and the explicit global K == V declaration; its capability admission is checked at the end of
+    // this function and the stored expert-bank format is checked when the bank binds.
+    bool moe = false, k_eq_v = false;
     if (value.contains("enable_moe_block")) {
-        const auto& moe = value.at("enable_moe_block");
-        if (!moe.is_boolean()) {
+        if (!value.at("enable_moe_block").is_boolean()) {
             throw ArtifactError("enable_moe_block must be a boolean");
         }
-        if (moe.get<bool>()) { throw ArtifactError("Gemma 4 MoE text is not in this adapter"); }
+        moe = value.at("enable_moe_block").get<bool>();
+    }
+    if (value.contains("attention_k_eq_v")) {
+        if (!value.at("attention_k_eq_v").is_boolean()) {
+            throw ArtifactError("attention_k_eq_v must be a boolean");
+        }
+        k_eq_v = value.at("attention_k_eq_v").get<bool>();
     }
     require_members(
         value,
@@ -108,7 +113,8 @@ TextConfig text(const Json& value) {
          "hidden_activation", "attention_scale", "embed_normalizer", "rope_sliding_theta",
          "rope_global_theta", "partial_rotary_factor", "prope_pairs", "prope_rotary_dim",
          "prope_theta_eff"},
-        {"global_k_norm_scalar", "global_output_order"}, "text config");
+        {"global_k_norm_scalar", "global_output_order", "enable_moe_block", "attention_k_eq_v",
+         "num_experts", "moe_intermediate_size", "top_k_experts"}, "text config");
     const auto& names = value.at("architectures");
     if (!names.is_array() || names.size() != 1) {
         throw ArtifactError("architectures must name one implementation");
@@ -146,6 +152,13 @@ TextConfig text(const Json& value) {
     out.prope_pairs                 = dimension(value, "prope_pairs");
     out.prope_rotary_dim            = dimension(value, "prope_rotary_dim");
     out.prope_theta_eff             = real(value, "prope_theta_eff");
+    out.enable_moe_block            = moe;
+    out.attention_k_eq_v            = k_eq_v;
+    if (moe) {
+        out.num_experts             = dimension(value, "num_experts");
+        out.moe_intermediate_size   = dimension(value, "moe_intermediate_size");
+        out.top_k_experts           = dimension(value, "top_k_experts");
+    }
     out.layer_types                 = layer_kinds(value.at("layer_types"), out.num_hidden_layers, "layer_types");
     require_attention_geometry(out.num_attention_heads, out.head_dim, out.global_head_dim,
                                out.num_key_value_heads, out.num_global_key_value_heads, "text config");
@@ -178,6 +191,24 @@ TextConfig text(const Json& value) {
     if (value.contains("global_output_order")) {
         if (value.at("global_output_order") != "source") { throw ArtifactError("global_output_order must be source"); }
         out.global_output_source_order = true;
+    }
+    // Capability admission for the one implemented 26B route: resident BF16 attention with explicit
+    // global K == V, BF16 dense/router/norm tensors, a q4_g64 gemma4_expert_rs_k64_v1 bank per layer,
+    // and text only. Everything not in this list fails here, before plan_load allocates anything.
+    if (out.enable_moe_block) {
+        if (!out.attention_k_eq_v) {
+            throw ArtifactError("26B MoE text requires attention_k_eq_v: global layers store no V projection");
+        }
+        if (out.global_output_source_order) {
+            throw ArtifactError("26B MoE text requires the converter's native global output permutation");
+        }
+        if (out.num_hidden_layers == 0) { throw ArtifactError("26B MoE text has no layers"); }
+        if (out.hidden_size % 64 != 0 || out.moe_intermediate_size % 64 != 0) {
+            throw ArtifactError("26B MoE expert geometry requires hidden_size and moe_intermediate_size divisible by 64");
+        }
+        if (out.num_experts < 8 || out.top_k_experts != 8) {
+            throw ArtifactError("26B MoE text requires at least 8 experts and top_k_experts == 8 (the routed dispatch's slot count)");
+        }
     }
     return out;
 }
@@ -273,6 +304,9 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         }
         Config out;
         out.text = text(directory.component("text").config);
+        if (out.text.enable_moe_block && options.mtp()) {
+            throw ArtifactError("26B MoE text does not support the MTP assistant");
+        }
         if (options.mtp()) {
             if (!directory.components.contains("mtp")) {
                 throw ArtifactError("the artifact has no MTP component");
