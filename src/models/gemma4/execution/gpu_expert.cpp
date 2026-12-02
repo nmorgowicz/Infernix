@@ -108,6 +108,11 @@ bool Workspace::matches(const Gemma4ExpertBankGeometry& geometry) const noexcept
            same_plan_fields(geometry.down, geometry_.down);
 }
 
+void validate_expert_bank_geometry(const Gemma4ExpertBankGeometry& geometry) {
+    require_fit(geometry);
+    gpuops::require_geometry(describe_geometry(geometry));
+}
+
 gpuops::Expert device_expert(const Gemma4ExpertBankGeometry& geometry, const std::byte* device_bank,
                              std::uint64_t expert) {
     if (device_bank == nullptr) { reject("the device bank pointer is null"); }

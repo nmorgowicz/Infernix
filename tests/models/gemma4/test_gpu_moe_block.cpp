@@ -1,0 +1,1602 @@
+// Device-routed Gemma 4 26B-A4B MoE block: GPU router -> device-ID expert dispatch -> dense GeGLU
+// branch -> combine -> block norms -> layer scalar.
+//
+// Implementation under test:
+//   src/ops/gemma4_moe/moe_block.{h,cu}            router, norms, dense BF16 linear, GeGLU, combine
+//   src/ops/gemma4_moe/rowsplit_a16_expert.{h,cu}  A16 expert projections + device-ID dispatch
+//   src/models/gemma4/execution/gpu_moe_block.{h,cpp}
+// Oracles:
+//   * the untouched test-only CPU reference (models/gemma4/reference/moe_reference.cpp), one
+//     independent implementation of the whole block;
+//   * the independent CPU host expert route (execution/host_expert.cpp) for dispatched experts;
+//   * a test-local naive FP64 block/router written from the same source contract, used as the
+//     independent numeric arm at tiny geometry.
+//
+// Preregistered gate (addendum §9.14, fixed before the first GPU execution):
+//   * independent columns 1/2/4/8/16 at real [128,2816,704] and 32 at tiny [128,128,192], every
+//     column with a DIFFERENT activation and its own routing ids (not a selected-slot count);
+//   * router ids exactly equal the CPU reference; logits and scale-combined weights within 1e-5
+//     absolute/relative of both the CPU reference and the FP64 arm;
+//   * every block tensor (dense gate/up/middle/down, h1, moe_out, h2, block out, expert outputs)
+//     BIT-IDENTICAL to the CPU reference; the FP64 arm within one BF16 ulp;
+//   * dispatched experts: block expert_outputs equal independent host-route and reference experts
+//     named by the DEVICE ids read back after the run; K64 == K128 over the same encoded planes;
+//   * three registered bank formats; exact ties (lower id wins), a deterministic near-tie family
+//     where an FP64 ranking flip is classified as route instability when the 8/9 boundary gap is
+//     below 1e-5 (never silently tolerated elsewhere);
+//   * down-padding groups and record tails mutated -> identical block output while the bank
+//     verifier refuses; corrupt ids/scales/residual/projection fail closed (error word + NaN);
+//   * workspace guard bytes intact; caller buffers guarded; no readback inside any operator.
+// No tolerance may be relaxed, and no reference/verifier change may be used to pass.
+
+#include "artifact/gemma4_expert_bank.h"
+#include "core/device.h"
+#include "models/gemma4/execution/gpu_expert.h"
+#include "models/gemma4/execution/gpu_moe_block.h"
+#include "models/gemma4/execution/host_expert.h"
+#include "models/gemma4/reference/moe_reference.h"
+#include "ops/common/canonical_math.h"
+#include "ops/gemma4_moe/moe_block.h"
+#include "ops/gemma4_moe/rowsplit_a16_expert.h"
+#include "ops/op_tester.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace infernix;
+using namespace infernix::models::gemma4;
+namespace canon = infernix::ops::canon;
+namespace gpuops = infernix::ops::gemma4_moe;
+using Shape = std::array<std::uint64_t, 3>;
+
+constexpr std::uint64_t kRealExperts      = 128;
+constexpr std::uint64_t kRealHidden       = 2816;
+constexpr std::uint64_t kRealIntermediate = 704;
+constexpr std::uint64_t kRealDense        = 2112;
+constexpr float kEps                      = 1e-6F;
+constexpr float kLayerScalar              = 0.5F;
+constexpr double kRouterTolerance          = 1e-5;
+constexpr double kTieBoundaryGap           = 1e-5;
+
+[[noreturn]] void fail(const std::string& detail) {
+    throw std::runtime_error("gemma4 gpu moe block test: " + detail);
+}
+
+void require(bool condition, const std::string& detail) {
+    if (!condition) { fail(detail); }
+}
+
+template <class Error, class Fn>
+std::string rejection(Fn&& fn, const std::string& message) {
+    try {
+        fn();
+    } catch (const Error& error) { return error.what(); }
+    fail(message);
+}
+
+std::uint16_t bf(float value) { return canon::f32_to_bf16_rn(value); }
+
+std::uint64_t align_up(std::uint64_t value, std::uint64_t alignment) {
+    return (value + alignment - 1) / alignment * alignment;
+}
+
+void store_u16_le(std::byte* data, std::uint16_t word) {
+    data[0] = std::byte(word & 0xFFU);
+    data[1] = std::byte((word >> 8) & 0xFFU);
+}
+
+std::uint16_t load_u16_le(const std::byte* data) {
+    return static_cast<std::uint16_t>(static_cast<unsigned>(data[0]) |
+                                      (static_cast<unsigned>(data[1]) << 8));
+}
+
+struct Lcg {
+    std::uint64_t state = 0x243F6A8885A308D3ULL;
+    std::uint64_t next() {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return state >> 11;
+    }
+    float uniform(float low, float high) {
+        return low + (high - low) * static_cast<float>(static_cast<double>(next()) /
+                                                       static_cast<double>(1ULL << 53));
+    }
+};
+
+constexpr std::array<std::uint16_t, 12> kScaleWords{
+    0x0001U, 0x0200U, 0x03FFU, 0x0400U, 0x0801U, 0x0C00U,
+    0x1000U, 0x1401U, 0x1800U, 0x1C00U, 0x2000U, 0x2800U,
+};
+
+RowSplitMatrixPlan make_plan(std::uint64_t n, std::uint64_t k, std::uint64_t group, unsigned bits) {
+    RowSplitMatrixPlan plan;
+    plan.n                    = n;
+    plan.k                    = k;
+    plan.padded_columns       = align_up(k, 128);
+    plan.groups_per_row       = plan.padded_columns / group;
+    plan.base_bytes_per_group = group * 4 / 8;
+    plan.high_bytes_per_group = bits == 5 ? group / 8 : 0;
+    plan.base_row_bytes       = plan.groups_per_row * plan.base_bytes_per_group;
+    plan.high_row_bytes       = plan.groups_per_row * plan.high_bytes_per_group;
+    plan.scale_row_bytes      = plan.groups_per_row * 2;
+    plan.base_bytes           = n * plan.base_row_bytes;
+    plan.high_offset          = align_up(plan.base_bytes, 256);
+    plan.high_bytes           = n * plan.high_row_bytes;
+    plan.scale_offset         = plan.high_offset + align_up(plan.high_bytes, 256);
+    plan.scale_bytes          = n * plan.scale_row_bytes;
+    plan.payload_bytes        = plan.scale_offset + plan.scale_bytes;
+    return plan;
+}
+
+std::vector<std::byte> build_bank(const Gemma4ExpertBankGeometry& geometry, std::uint32_t seed) {
+    std::vector<std::byte> bank(geometry.payload_bytes(), std::byte{0});
+    const auto fill = [&](std::uint64_t expert, const RowSplitMatrixPlan& plan,
+                          std::uint64_t offset, std::uint32_t kind) {
+        const std::uint64_t logical = plan.k / geometry.group_size;
+        std::byte* matrix = bank.data() + geometry.record_offset(expert) + offset;
+        for (std::uint64_t row = 0; row < plan.n; ++row) {
+            for (std::uint64_t group = 0; group < logical; ++group) {
+                std::byte* base =
+                    matrix + row * plan.base_row_bytes + group * plan.base_bytes_per_group;
+                for (std::uint64_t i = 0; i < plan.base_bytes_per_group; ++i) {
+                    const std::uint32_t mixed = static_cast<std::uint32_t>(
+                        seed * 2654435761U + static_cast<std::uint32_t>(expert) * 40503U +
+                        static_cast<std::uint32_t>(row) * 2246822519U +
+                        static_cast<std::uint32_t>(group) * 3266489917U + kind * 668265263U +
+                        static_cast<std::uint32_t>(i) * 374761393U);
+                    base[i] = std::byte((mixed >> 13) ^ (mixed * 31U));
+                }
+                if (plan.high_bytes_per_group != 0) {
+                    std::byte* high_base = matrix + plan.high_offset + row * plan.high_row_bytes +
+                                           group * plan.high_bytes_per_group;
+                    for (std::uint64_t i = 0; i < plan.high_bytes_per_group; ++i) {
+                        const std::uint32_t mixed = static_cast<std::uint32_t>(
+                            seed * 7919U + static_cast<std::uint32_t>(expert) * 104729U +
+                            static_cast<std::uint32_t>(row) * 1299709U +
+                            static_cast<std::uint32_t>(group) * 15485863U + kind * 32452843U +
+                            static_cast<std::uint32_t>(i) * 49979687U);
+                        high_base[i] = std::byte((mixed >> 11) ^ (mixed * 17U));
+                    }
+                }
+                const std::uint16_t scale =
+                    kScaleWords[(seed + expert * 9U + row * 7U + group * 5U + kind * 3U) %
+                                kScaleWords.size()];
+                store_u16_le(matrix + plan.scale_offset + row * plan.scale_row_bytes + group * 2,
+                             scale);
+            }
+        }
+    };
+    for (std::uint64_t expert = 0; expert < geometry.experts; ++expert) {
+        fill(expert, geometry.gate, 0, 1);
+        fill(expert, geometry.up, geometry.gate.payload_bytes, 2);
+        fill(expert, geometry.down, geometry.down_offset(), 3);
+    }
+    return bank;
+}
+
+std::vector<std::uint16_t> make_activation(std::uint64_t size, unsigned variant, std::uint32_t seed) {
+    Lcg lcg{0x9E3779B97F4A7C15ULL + static_cast<std::uint64_t>(seed) * 1442695040888963407ULL +
+            variant * 17U};
+    std::vector<std::uint16_t> x(size);
+    switch (variant % 5U) {
+    case 0:
+        for (auto& value : x) { value = bf(lcg.uniform(-2.0F, 2.0F)); }
+        break;
+    case 1:
+        for (auto& value : x) {
+            const unsigned exponent = 8U + static_cast<unsigned>(lcg.next() % 240U);
+            const unsigned mantissa = static_cast<unsigned>(lcg.next() % 128U);
+            value = static_cast<std::uint16_t>(((lcg.next() & 1U) << 15) | (exponent << 7) | mantissa);
+        }
+        break;
+    case 2:
+        for (auto& value : x) { value = bf(lcg.uniform(-0.001F, 0.001F)); }
+        break;
+    case 3:
+        for (auto& value : x) { value = bf(lcg.uniform(-1.0F, 1.0F)); }
+        x[seed % x.size()] = 0x7F80U;
+        break;
+    default:
+        for (std::size_t i = 0; i < x.size(); ++i) {
+            const float magnitude = (i & 1U) != 0 ? 60.0F + static_cast<float>(i % 7U)
+                                                  : 61.0F - static_cast<float>(i % 5U);
+            x[i] = bf((i & 2U) != 0 ? -magnitude : magnitude);
+        }
+        break;
+    }
+    return x;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Host tensors and the CPU reference arm
+
+struct HostTensors {
+    std::vector<std::uint16_t> dense_gate;
+    std::vector<std::uint16_t> dense_up;
+    std::vector<std::uint16_t> dense_down;
+    std::vector<std::uint16_t> pre_ffn_norm;
+    std::vector<std::uint16_t> post_ffn_norm_1;
+    std::vector<std::uint16_t> pre_ffn_norm_2;
+    std::vector<std::uint16_t> post_ffn_norm_2;
+    std::vector<std::uint16_t> post_ffn_norm;
+    std::vector<std::uint16_t> router_projection;
+    std::vector<std::uint16_t> router_scale;
+    std::vector<std::uint16_t> router_per_expert_scale;
+    std::uint64_t dense_intermediate = 0;
+    float eps                        = kEps;
+    float layer_scalar               = kLayerScalar;
+};
+
+HostTensors make_tensors(std::uint64_t hidden, std::uint64_t intermediate, std::uint64_t dense,
+                         std::uint64_t experts, std::uint32_t seed) {
+    Lcg lcg{0x0123456789ABCDEFULL + static_cast<std::uint64_t>(seed) * 6364136223846793005ULL};
+    HostTensors tensors;
+    tensors.dense_intermediate = dense;
+    tensors.dense_gate.resize(dense * hidden);
+    tensors.dense_up.resize(dense * hidden);
+    tensors.dense_down.resize(hidden * dense);
+    tensors.pre_ffn_norm.resize(hidden);
+    tensors.post_ffn_norm_1.resize(hidden);
+    tensors.pre_ffn_norm_2.resize(hidden);
+    tensors.post_ffn_norm_2.resize(hidden);
+    tensors.post_ffn_norm.resize(hidden);
+    tensors.router_projection.resize(experts * hidden);
+    tensors.router_scale.resize(hidden);
+    tensors.router_per_expert_scale.resize(experts);
+    for (auto& value : tensors.dense_gate) { value = bf(lcg.uniform(-0.05F, 0.05F)); }
+    for (auto& value : tensors.dense_up) { value = bf(lcg.uniform(-0.05F, 0.05F)); }
+    for (auto& value : tensors.dense_down) { value = bf(lcg.uniform(-0.06F, 0.06F)); }
+    for (auto& value : tensors.pre_ffn_norm) { value = bf(lcg.uniform(0.6F, 1.4F)); }
+    for (auto& value : tensors.post_ffn_norm_1) { value = bf(lcg.uniform(0.6F, 1.4F)); }
+    for (auto& value : tensors.pre_ffn_norm_2) { value = bf(lcg.uniform(0.6F, 1.4F)); }
+    for (auto& value : tensors.post_ffn_norm_2) { value = bf(lcg.uniform(0.6F, 1.4F)); }
+    for (auto& value : tensors.post_ffn_norm) { value = bf(lcg.uniform(0.6F, 1.4F)); }
+    for (auto& value : tensors.router_projection) { value = bf(lcg.uniform(-0.05F, 0.05F)); }
+    for (auto& value : tensors.router_scale) { value = bf(lcg.uniform(0.5F, 1.5F)); }
+    for (auto& value : tensors.router_per_expert_scale) { value = bf(lcg.uniform(0.5F, 2.0F)); }
+    (void)intermediate;
+    return tensors;
+}
+
+reference::MoeBlockWeights reference_weights(const Gemma4ExpertBankGeometry& geometry,
+                                             const std::vector<std::byte>& bank,
+                                             const HostTensors& tensors,
+                                             canon::GateFunction gate) {
+    reference::MoeBlockWeights weights;
+    weights.dense_gate = tensors.dense_gate;
+    weights.dense_up   = tensors.dense_up;
+    weights.dense_down = tensors.dense_down;
+    weights.pre_ffn_norm    = tensors.pre_ffn_norm;
+    weights.post_ffn_norm_1 = tensors.post_ffn_norm_1;
+    weights.pre_ffn_norm_2  = tensors.pre_ffn_norm_2;
+    weights.post_ffn_norm_2 = tensors.post_ffn_norm_2;
+    weights.post_ffn_norm   = tensors.post_ffn_norm;
+    weights.router_weights.projection = tensors.router_projection;
+    weights.router_weights.scale = tensors.router_scale;
+    weights.router_weights.per_expert_scale = tensors.router_per_expert_scale;
+    weights.geometry = geometry;
+    weights.bank = bank;
+    weights.dense_intermediate = tensors.dense_intermediate;
+    weights.eps = tensors.eps;
+    weights.layer_scalar = tensors.layer_scalar;
+    weights.gate = gate;
+    return weights;
+}
+
+struct ReferenceBlock {
+    reference::RouterResult router;
+    std::vector<std::uint16_t> dense_out;
+    std::vector<std::uint16_t> h1;
+    std::vector<std::uint16_t> moe_out;
+    std::vector<std::uint16_t> h2;
+    std::vector<std::uint16_t> out;
+    std::vector<std::vector<std::uint16_t>> expert_out;
+};
+
+ReferenceBlock run_reference(const Gemma4ExpertBankGeometry& geometry,
+                             const std::vector<std::byte>& bank, const HostTensors& tensors,
+                             std::span<const std::uint16_t> residual,
+                             canon::GateFunction gate = canon::GateFunction::kGegluTanh) {
+    const auto weights = reference_weights(geometry, bank, tensors, gate);
+    ReferenceBlock result;
+    std::vector<std::uint16_t> out(geometry.hidden);
+    reference::BlockTrace trace;
+    reference::moe_block_forward(weights, residual, out, &trace);
+    result.router    = std::move(trace.router);
+    result.dense_out = std::move(trace.dense_out);
+    result.h1        = std::move(trace.h1);
+    result.moe_out   = std::move(trace.moe_out);
+    result.h2        = std::move(trace.h2);
+    result.expert_out = std::move(trace.expert_out);
+    result.out       = std::move(out);
+    return result;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Device block runner
+
+template <class T>
+void upload(DeviceBuffer& buffer, const std::vector<T>& values) {
+    buffer = DeviceBuffer(values.size() * sizeof(T));
+    if (!values.empty()) { buffer.copy_from_host(values.data(), values.size() * sizeof(T)); }
+}
+
+class DeviceBlock {
+public:
+    DeviceBlock(const Gemma4ExpertBankGeometry& geometry, const std::vector<std::byte>& bank,
+                const HostTensors& tensors, std::int32_t columns)
+        : geometry_(geometry), tensors_(tensors), columns_(columns) {
+        workspace_.prepare(geometry, tensors.dense_intermediate, columns);
+        upload(bank_, bank);
+        upload(dense_gate_, tensors.dense_gate);
+        upload(dense_up_, tensors.dense_up);
+        upload(dense_down_, tensors.dense_down);
+        upload(pre_ffn_norm_, tensors.pre_ffn_norm);
+        upload(post_ffn_norm_1_, tensors.post_ffn_norm_1);
+        upload(pre_ffn_norm_2_, tensors.pre_ffn_norm_2);
+        upload(post_ffn_norm_2_, tensors.post_ffn_norm_2);
+        upload(post_ffn_norm_, tensors.post_ffn_norm);
+        upload(router_projection_, tensors.router_projection);
+        upload(router_scale_, tensors.router_scale);
+        upload(router_per_expert_scale_, tensors.router_per_expert_scale);
+        residual_ = std::make_unique<test::GuardedDeviceBuffer>(
+            static_cast<std::size_t>(columns) * geometry.hidden * 2);
+        out_ = std::make_unique<test::GuardedDeviceBuffer>(
+            static_cast<std::size_t>(columns) * geometry.hidden * 2);
+        weights_ = gpu::BlockWeights{};
+        weights_.dense_gate = static_cast<const std::uint16_t*>(dense_gate_.p);
+        weights_.dense_up   = static_cast<const std::uint16_t*>(dense_up_.p);
+        weights_.dense_down = static_cast<const std::uint16_t*>(dense_down_.p);
+        weights_.pre_ffn_norm = static_cast<const std::uint16_t*>(pre_ffn_norm_.p);
+        weights_.post_ffn_norm_1 = static_cast<const std::uint16_t*>(post_ffn_norm_1_.p);
+        weights_.pre_ffn_norm_2 = static_cast<const std::uint16_t*>(pre_ffn_norm_2_.p);
+        weights_.post_ffn_norm_2 = static_cast<const std::uint16_t*>(post_ffn_norm_2_.p);
+        weights_.post_ffn_norm = static_cast<const std::uint16_t*>(post_ffn_norm_.p);
+        weights_.router.projection = static_cast<const std::uint16_t*>(router_projection_.p);
+        weights_.router.scale = static_cast<const std::uint16_t*>(router_scale_.p);
+        weights_.router.per_expert_scale =
+            static_cast<const std::uint16_t*>(router_per_expert_scale_.p);
+        weights_.router.experts = static_cast<std::int32_t>(geometry.experts);
+        weights_.router.hidden  = static_cast<std::int32_t>(geometry.hidden);
+        weights_.dense_intermediate = tensors.dense_intermediate;
+        weights_.eps          = tensors.eps;
+        weights_.layer_scalar = tensors.layer_scalar;
+    }
+
+    void run(std::span<const std::uint16_t> residual,
+             gpuops::Traversal traversal = gpuops::Traversal::k64,
+             canon::GateFunction gate = canon::GateFunction::kGegluTanh) {
+        require(residual.size() == static_cast<std::size_t>(columns_) * geometry_.hidden,
+                "block runner residual width disagrees with the column count");
+        residual_->copy_from_host(residual.data(), residual.size() * 2);
+        gpu::moe_block_forward(geometry_, bank_ptr(), weights_, residual_ptr(), out_ptr(),
+                               workspace_, gate, stream_, traversal);
+        test::cuda_synchronize(stream_);
+    }
+
+    [[nodiscard]] std::vector<std::uint16_t> out() const {
+        return test::from_device<std::uint16_t>(out_->data(),
+                                                static_cast<std::size_t>(columns_) * geometry_.hidden);
+    }
+    [[nodiscard]] std::vector<std::uint16_t> residual() const {
+        return test::from_device<std::uint16_t>(
+            residual_->data(), static_cast<std::size_t>(columns_) * geometry_.hidden);
+    }
+    [[nodiscard]] std::vector<std::uint32_t> ids() const {
+        return test::from_device<std::uint32_t>(workspace_.router_ids(),
+                                                static_cast<std::size_t>(columns_) * 8);
+    }
+    [[nodiscard]] std::vector<float> router_weights() const {
+        return test::from_device<float>(workspace_.router_weights(),
+                                        static_cast<std::size_t>(columns_) * 8);
+    }
+    [[nodiscard]] std::vector<float> logits() const {
+        return test::from_device<float>(workspace_.router_logits(),
+                                        static_cast<std::size_t>(columns_) * geometry_.experts);
+    }
+    [[nodiscard]] std::vector<std::int32_t> errors() const {
+        return test::from_device<std::int32_t>(workspace_.router_error(),
+                                               static_cast<std::size_t>(columns_));
+    }
+    [[nodiscard]] std::vector<std::uint16_t> trace(const std::uint16_t* pointer) const {
+        return test::from_device<std::uint16_t>(
+            pointer, static_cast<std::size_t>(columns_) * geometry_.hidden);
+    }
+    [[nodiscard]] std::vector<std::uint16_t> trace_dense(const std::uint16_t* pointer) const {
+        return test::from_device<std::uint16_t>(
+            pointer, static_cast<std::size_t>(columns_) * tensors_.dense_intermediate);
+    }
+    [[nodiscard]] std::vector<std::uint16_t> expert_outputs() const {
+        return test::from_device<std::uint16_t>(
+            workspace_.expert_outputs(),
+            static_cast<std::size_t>(columns_) * 8 * geometry_.hidden);
+    }
+    [[nodiscard]] std::vector<std::uint16_t> expert_input() const {
+        return test::from_device<std::uint16_t>(
+            workspace_.expert_input(), static_cast<std::size_t>(columns_) * geometry_.hidden);
+    }
+
+    [[nodiscard]] const std::byte* bank_ptr() const {
+        return static_cast<const std::byte*>(bank_.p);
+    }
+    [[nodiscard]] const std::uint16_t* residual_ptr() const {
+        return static_cast<const std::uint16_t*>(residual_->data());
+    }
+    [[nodiscard]] std::uint16_t* out_ptr() const {
+        return static_cast<std::uint16_t*>(out_->data());
+    }
+    [[nodiscard]] gpu::BlockWorkspace& workspace() noexcept { return workspace_; }
+    [[nodiscard]] const gpu::BlockWorkspace& workspace() const noexcept { return workspace_; }
+    [[nodiscard]] const gpu::BlockWeights& weights() const noexcept { return weights_; }
+    [[nodiscard]] const HostTensors& tensors() const noexcept { return tensors_; }
+    [[nodiscard]] std::int32_t columns() const noexcept { return columns_; }
+    [[nodiscard]] const Gemma4ExpertBankGeometry& geometry() const noexcept { return geometry_; }
+
+    void reupload_bank(const std::vector<std::byte>& bank) {
+        test::cuda_synchronize(stream_);
+        bank_.copy_from_host(bank.data(), bank.size());
+    }
+
+    [[nodiscard]] int verify_guards(const std::string& label) const {
+        return residual_->verify_guards(label + " residual") +
+               out_->verify_guards(label + " out") +
+               (workspace_.guards_intact() ? 0 : 1);
+    }
+
+private:
+    Gemma4ExpertBankGeometry geometry_;
+    HostTensors tensors_;
+    std::int32_t columns_ = 0;
+    cudaStream_t stream_  = nullptr;
+    gpu::BlockWorkspace workspace_;
+    DeviceBuffer bank_;
+    DeviceBuffer dense_gate_, dense_up_, dense_down_;
+    DeviceBuffer pre_ffn_norm_, post_ffn_norm_1_, pre_ffn_norm_2_, post_ffn_norm_2_, post_ffn_norm_;
+    DeviceBuffer router_projection_, router_scale_, router_per_expert_scale_;
+    std::unique_ptr<test::GuardedDeviceBuffer> residual_;
+    std::unique_ptr<test::GuardedDeviceBuffer> out_;
+    gpu::BlockWeights weights_{};
+
+public:
+    void set_stream(cudaStream_t stream) { stream_ = stream; }
+};
+
+// ---------------------------------------------------------------------------------------------
+// Comparison
+
+void require_bits(std::span<const std::uint16_t> actual, std::span<const std::uint16_t> expected,
+                  const std::string& label) {
+    require(actual.size() == expected.size(), label + ": sizes differ");
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        if (actual[i] != expected[i]) {
+            char detail[256];
+            std::snprintf(detail, sizeof detail,
+                          "%s: first divergence at element %zu actual 0x%04X expected 0x%04X",
+                          label.c_str(), i, actual[i], expected[i]);
+            fail(detail);
+        }
+    }
+}
+
+double ulp_distance_bf16(std::uint16_t a, std::uint16_t b) {
+    const auto ordered = [](std::uint16_t word) {
+        const int magnitude = static_cast<int>(word & 0x7FFFU);
+        return (word & 0x8000U) != 0 ? -magnitude : magnitude;
+    };
+    return std::abs(static_cast<double>(ordered(a) - ordered(b)));
+}
+
+// One BF16 ulp of the FP64 arm: the spacing of the BF16 grid at the ideal magnitude.
+double bf16_ulp(double ideal) {
+    const double magnitude = std::abs(ideal);
+    if (magnitude == 0.0) { return std::ldexp(1.0, -133); }
+    int exponent = 0;
+    std::frexp(magnitude, &exponent); // magnitude in [0.5, 1) * 2^exponent
+    return std::ldexp(1.0, exponent - 8);
+}
+
+void require_within_bf16_ulps(std::span<const std::uint16_t> actual,
+                              std::span<const double> ideal, double allowed,
+                              const std::string& label) {
+    require(actual.size() == ideal.size(), label + ": sizes differ");
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        if (!std::isfinite(ideal[i])) {
+            require(actual[i] == 0x7FC0U, label + ": non-finite ideal is not canonical NaN");
+            continue;
+        }
+        const double difference = std::abs(static_cast<double>(canon::bf16_to_f32(actual[i])) -
+                                           ideal[i]);
+        const double limit = allowed * bf16_ulp(ideal[i]);
+        if (difference > limit) {
+            char detail[320];
+            std::snprintf(detail, sizeof detail,
+                          "%s: first FP64 divergence at element %zu actual 0x%04X (%.9g) "
+                          "ideal %.9g difference %.3g > %.3g",
+                          label.c_str(), i, actual[i], static_cast<double>(canon::bf16_to_f32(actual[i])),
+                          ideal[i], difference, limit);
+            fail(detail);
+        }
+    }
+}
+
+void require_close(std::span<const float> actual, std::span<const double> ideal, double tolerance,
+                   const std::string& label) {
+    require(actual.size() == ideal.size(), label + ": sizes differ");
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        const double limit = tolerance * std::max(1.0, std::abs(ideal[i]));
+        const double difference = std::abs(static_cast<double>(actual[i]) - ideal[i]);
+        if (!(difference <= limit)) {
+            char detail[320];
+            std::snprintf(detail, sizeof detail,
+                          "%s: first divergence at element %zu actual %.9g ideal %.9g "
+                          "difference %.3g > %.3g",
+                          label.c_str(), i, static_cast<double>(actual[i]), ideal[i], difference,
+                          limit);
+            fail(detail);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// FP64 independent arm
+
+struct Fp64Router {
+    std::vector<double> logits;
+    std::vector<double> weights;
+    std::vector<double> probabilities; // by expert id, normalized over all experts
+    std::array<std::uint32_t, 8> ids{};
+    std::array<double, 8> selected{};
+};
+
+// The gap that decides whether an FP32/FP64 route difference is a tie-scale instability rather
+// than a kernel error: if the selected SET differs, the 8/9 order statistic gap; if only the slot
+// ORDER differs, the largest probability separation between a swapped pair.
+double route_instability_gap(const Fp64Router& fp64,
+                             const std::array<std::uint32_t, 8>& reference_ids) {
+    std::array<std::uint32_t, 8> fp64_ids = fp64.ids;
+    auto sorted_fp64 = fp64_ids;
+    auto sorted_reference = reference_ids;
+    std::sort(sorted_fp64.begin(), sorted_fp64.end());
+    std::sort(sorted_reference.begin(), sorted_reference.end());
+    if (sorted_fp64 != sorted_reference) {
+        std::vector<double> ordered = fp64.probabilities;
+        std::sort(ordered.begin(), ordered.end(), std::greater<double>());
+        return ordered[7] - ordered[8];
+    }
+    double gap = 0.0;
+    for (std::size_t slot = 0; slot < 8; ++slot) {
+        if (fp64_ids[slot] != reference_ids[slot]) {
+            gap = std::max(gap,
+                           std::abs(fp64.probabilities[fp64_ids[slot]] -
+                                    fp64.probabilities[reference_ids[slot]]));
+        }
+    }
+    return gap;
+}
+
+double fp16_to_double(std::uint16_t word) { return static_cast<double>(canon::bf16_to_f32(word)); }
+double bf16_to_double(std::uint16_t word) { return static_cast<double>(canon::bf16_to_f32(word)); }
+
+Fp64Router fp64_router(const HostTensors& tensors, std::span<const std::uint16_t> residual,
+                       std::uint64_t hidden, std::uint64_t experts) {
+    double sum_squares = 0.0;
+    for (const std::uint16_t word : residual) {
+        const double value = bf16_to_double(word);
+        sum_squares += value * value;
+    }
+    const double inverse = 1.0 / std::sqrt(sum_squares / static_cast<double>(hidden) +
+                                           static_cast<double>(tensors.eps));
+    const double inverse_sqrt_hidden = 1.0 / std::sqrt(static_cast<double>(hidden));
+    std::vector<double> q(hidden);
+    for (std::uint64_t h = 0; h < hidden; ++h) {
+        q[h] = bf16_to_double(residual[h]) * inverse *
+               bf16_to_double(tensors.router_scale[h]) * inverse_sqrt_hidden;
+    }
+    Fp64Router result;
+    result.logits.resize(experts);
+    for (std::uint64_t e = 0; e < experts; ++e) {
+        double accumulator = 0.0;
+        for (std::uint64_t h = 0; h < hidden; ++h) {
+            accumulator += bf16_to_double(tensors.router_projection[e * hidden + h]) * q[h];
+        }
+        result.logits[e] = accumulator;
+    }
+    const double maximum = *std::max_element(result.logits.begin(), result.logits.end());
+    std::vector<double> probability(experts);
+    double total = 0.0;
+    for (std::uint64_t e = 0; e < experts; ++e) {
+        probability[e] = std::exp(result.logits[e] - maximum);
+        total += probability[e];
+    }
+    result.probabilities.resize(experts);
+    for (std::uint64_t e = 0; e < experts; ++e) {
+        result.probabilities[e] = probability[e] / total;
+    }
+    std::vector<bool> used(experts, false);
+    std::array<double, 8> selected{};
+    for (std::size_t slot = 0; slot < 8; ++slot) {
+        std::uint64_t best = experts;
+        double best_value = -std::numeric_limits<double>::infinity();
+        for (std::uint64_t e = 0; e < experts; ++e) {
+            if (!used[e] && probability[e] > best_value) {
+                best_value = probability[e];
+                best = e;
+            }
+        }
+        used[best] = true;
+        result.ids[slot] = static_cast<std::uint32_t>(best);
+        selected[slot] = best_value;
+    }
+    double selected_total = 0.0;
+    for (const double value : selected) { selected_total += value; }
+    result.weights.resize(8);
+    for (std::size_t slot = 0; slot < 8; ++slot) {
+        result.selected[slot] = selected[slot];
+        result.weights[slot] = selected[slot] / selected_total *
+                               bf16_to_double(tensors.router_per_expert_scale[result.ids[slot]]);
+    }
+    return result;
+}
+
+struct Fp64Trace {
+    Fp64Router router;
+    std::vector<double> dense_out;
+    std::vector<double> h1;
+    std::vector<double> moe_out;
+    std::vector<double> h2;
+    std::vector<double> out;
+    std::vector<std::vector<double>> expert_out;
+};
+
+int fp64_signed_code(const RowSplitMatrixPlan& plan, const std::byte* matrix, std::uint64_t row,
+                     std::uint64_t group, std::uint64_t lane, unsigned bits) {
+    const std::byte* base =
+        matrix + row * plan.base_row_bytes + group * plan.base_bytes_per_group;
+    const std::uint8_t byte = static_cast<std::uint8_t>(base[lane / 2]);
+    unsigned code = (lane & 1U) != 0 ? (byte >> 4) : (byte & 0x0FU);
+    if (bits == 5) {
+        const std::byte* high =
+            matrix + plan.high_offset + row * plan.high_row_bytes + group * plan.high_bytes_per_group;
+        code |= (static_cast<std::uint8_t>(high[lane / 8]) >> (lane % 8) & 1U) << 4;
+        return (code & 0x10U) != 0 ? static_cast<int>(code) - 32 : static_cast<int>(code);
+    }
+    return (code & 0x08U) != 0 ? static_cast<int>(code) - 16 : static_cast<int>(code);
+}
+
+double fp64_group_scale(const RowSplitMatrixPlan& plan, const std::byte* matrix, std::uint64_t row,
+                        std::uint64_t group) {
+    const std::uint16_t word =
+        load_u16_le(matrix + plan.scale_offset + row * plan.scale_row_bytes + group * 2);
+    // Exact FP16 -> double for the finite nonnegative stored scale.
+    const std::uint32_t exponent = (word >> 10) & 0x1FU;
+    std::uint32_t mantissa = word & 0x3FFU;
+    if (exponent == 0) { return std::ldexp(static_cast<double>(mantissa), -24); }
+    return std::ldexp(1.0 + static_cast<double>(mantissa) / 1024.0,
+                      static_cast<int>(exponent) - 15);
+}
+
+std::vector<std::uint16_t> fp64_expert(const Gemma4ExpertBankGeometry& geometry,
+                                       const std::vector<std::byte>& bank, std::uint64_t expert,
+                                       std::span<const std::uint16_t> x) {
+    const std::size_t hidden = geometry.hidden;
+    const std::size_t intermediate = geometry.intermediate;
+    const std::byte* record = bank.data() + geometry.record_offset(expert);
+    const std::byte* gate = record;
+    const std::byte* up = record + geometry.gate.payload_bytes;
+    const std::byte* down = record + geometry.down_offset();
+
+    std::vector<std::int32_t> encoded(hidden, 0);
+    int emax = 0;
+    for (const std::uint16_t word : x) {
+        const unsigned magnitude = word & 0x7FFFU;
+        emax = static_cast<int>(std::max<unsigned>(static_cast<unsigned>(emax), magnitude >> 7));
+    }
+    if (emax == 0) { emax = 1; }
+    for (std::size_t h = 0; h < hidden; ++h) { encoded[h] = canon::a16_value(x[h], emax); }
+
+    const auto project = [&](const RowSplitMatrixPlan& plan, const std::byte* matrix,
+                             std::vector<double>& out) {
+        out.resize(plan.n);
+        for (std::uint64_t row = 0; row < plan.n; ++row) {
+            double accumulator = 0.0;
+            const std::uint64_t groups = plan.k / geometry.group_size;
+            for (std::uint64_t group = 0; group < groups; ++group) {
+                std::int64_t sum = 0;
+                for (std::uint64_t lane = 0; lane < geometry.group_size; ++lane) {
+                    sum += static_cast<std::int64_t>(fp64_signed_code(
+                               plan, matrix, row, group, lane, static_cast<unsigned>(geometry.bits))) *
+                           encoded[group * geometry.group_size + lane];
+                }
+                const double scale = fp64_group_scale(plan, matrix, row, group);
+                accumulator += std::ldexp(static_cast<double>(sum), emax - 147) * scale;
+            }
+            out[row] = canon::f32_to_bf16_rn(static_cast<float>(accumulator));
+        }
+    };
+    std::vector<double> gate_values;
+    std::vector<double> up_values;
+    project(geometry.gate, gate, gate_values);
+    project(geometry.up, up, up_values);
+    std::vector<std::int32_t> middle_encoded(intermediate, 0);
+    std::vector<std::uint16_t> middle(intermediate);
+    double middle_max = 0.0;
+    for (std::size_t i = 0; i < intermediate; ++i) {
+        const double g = bf16_to_double(static_cast<std::uint16_t>(gate_values[i]));
+        const double u = bf16_to_double(static_cast<std::uint16_t>(up_values[i]));
+        const double c = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+        const double gelu = 0.5 * g * (1.0 + std::tanh(c));
+        middle[i] = canon::f32_to_bf16_rn(static_cast<float>(gelu * u));
+    }
+    int middle_emax = 0;
+    for (const std::uint16_t word : middle) {
+        middle_emax = static_cast<int>(std::max<unsigned>(
+            static_cast<unsigned>(middle_emax), (word & 0x7FFFU) >> 7));
+    }
+    if (middle_emax == 0) { middle_emax = 1; }
+    for (std::size_t i = 0; i < intermediate; ++i) {
+        middle_encoded[i] = canon::a16_value(middle[i], middle_emax);
+    }
+    std::vector<std::uint16_t> y(hidden);
+    {
+        std::vector<double> down_values;
+        // Down consumes the middle encoding, not the BF16 middle; project it with the same group
+        // fold over the middle integer column.
+        down_values.resize(hidden);
+        for (std::uint64_t row = 0; row < hidden; ++row) {
+            double accumulator = 0.0;
+            const std::uint64_t groups = geometry.down.k / geometry.group_size;
+            for (std::uint64_t group = 0; group < groups; ++group) {
+                std::int64_t sum = 0;
+                for (std::uint64_t lane = 0; lane < geometry.group_size; ++lane) {
+                    sum += static_cast<std::int64_t>(fp64_signed_code(
+                               geometry.down, down, row, group, lane,
+                               static_cast<unsigned>(geometry.bits))) *
+                           middle_encoded[group * geometry.group_size + lane];
+                }
+                const double scale = fp64_group_scale(geometry.down, down, row, group);
+                accumulator +=
+                    std::ldexp(static_cast<double>(sum), middle_emax - 147) * scale;
+            }
+            y[row] = canon::f32_to_bf16_rn(static_cast<float>(accumulator));
+        }
+    }
+    return y;
+}
+
+std::vector<std::uint16_t> fp64_rmsnorm(std::span<const std::uint16_t> x,
+                                        std::span<const std::uint16_t> gain, float eps) {
+    double sum_squares = 0.0;
+    for (const std::uint16_t word : x) {
+        const double value = bf16_to_double(word);
+        sum_squares += value * value;
+    }
+    const double inverse = 1.0 / std::sqrt(sum_squares / static_cast<double>(x.size()) +
+                                           static_cast<double>(eps));
+    std::vector<std::uint16_t> out(x.size());
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        out[i] = canon::f32_to_bf16_rn(
+            static_cast<float>(bf16_to_double(x[i]) * inverse * bf16_to_double(gain[i])));
+    }
+    return out;
+}
+
+std::vector<std::uint16_t> fp64_dense(std::span<const std::uint16_t> weights,
+                                      std::span<const std::uint16_t> x, std::uint64_t rows,
+                                      std::uint64_t k) {
+    std::vector<std::uint16_t> out(rows);
+    for (std::uint64_t row = 0; row < rows; ++row) {
+        double accumulator = 0.0;
+        for (std::uint64_t j = 0; j < k; ++j) {
+            accumulator += bf16_to_double(weights[row * k + j]) * bf16_to_double(x[j]);
+        }
+        out[row] = canon::f32_to_bf16_rn(static_cast<float>(accumulator));
+    }
+    return out;
+}
+
+Fp64Trace fp64_block(const Gemma4ExpertBankGeometry& geometry,
+                     const std::vector<std::byte>& bank, const HostTensors& tensors,
+                     std::span<const std::uint16_t> residual) {
+    const std::size_t hidden = geometry.hidden;
+    const std::size_t dense = tensors.dense_intermediate;
+    Fp64Trace trace;
+    trace.router = fp64_router(tensors, residual, hidden, geometry.experts);
+
+    const auto pre = fp64_rmsnorm(residual, tensors.pre_ffn_norm, tensors.eps);
+    const auto gate_values = fp64_dense(tensors.dense_gate, pre, dense, hidden);
+    const auto up_values = fp64_dense(tensors.dense_up, pre, dense, hidden);
+    std::vector<std::uint16_t> middle(dense);
+    for (std::size_t i = 0; i < dense; ++i) {
+        const double g = bf16_to_double(gate_values[i]);
+        const double u = bf16_to_double(up_values[i]);
+        const double c = 0.7978845608028654 * (g + 0.044715 * g * g * g);
+        middle[i] = canon::f32_to_bf16_rn(static_cast<float>(0.5 * g * (1.0 + std::tanh(c)) * u));
+    }
+    const auto dense_out = fp64_dense(tensors.dense_down, middle, hidden, dense);
+    trace.dense_out.resize(hidden);
+    for (std::size_t i = 0; i < hidden; ++i) { trace.dense_out[i] = bf16_to_double(dense_out[i]); }
+    const auto h1 = fp64_rmsnorm(dense_out, tensors.post_ffn_norm_1, tensors.eps);
+    trace.h1.resize(hidden);
+    for (std::size_t i = 0; i < hidden; ++i) { trace.h1[i] = bf16_to_double(h1[i]); }
+
+    const auto expert_input = fp64_rmsnorm(residual, tensors.pre_ffn_norm_2, tensors.eps);
+    trace.expert_out.resize(8);
+    std::vector<double> moe(hidden, 0.0);
+    for (std::size_t slot = 0; slot < 8; ++slot) {
+        const auto y = fp64_expert(geometry, bank, trace.router.ids[slot], expert_input);
+        trace.expert_out[slot].resize(hidden);
+        for (std::size_t i = 0; i < hidden; ++i) {
+            trace.expert_out[slot][i] = bf16_to_double(y[i]);
+            moe[i] += trace.router.weights[slot] * bf16_to_double(y[i]);
+        }
+    }
+    std::vector<std::uint16_t> moe_out(hidden);
+    trace.moe_out.resize(hidden);
+    for (std::size_t i = 0; i < hidden; ++i) {
+        moe_out[i] = canon::f32_to_bf16_rn(static_cast<float>(moe[i]));
+        trace.moe_out[i] = bf16_to_double(moe_out[i]);
+    }
+    const auto h2 = fp64_rmsnorm(moe_out, tensors.post_ffn_norm_2, tensors.eps);
+    trace.h2.resize(hidden);
+    for (std::size_t i = 0; i < hidden; ++i) { trace.h2[i] = bf16_to_double(h2[i]); }
+
+    std::vector<double> mixed(hidden);
+    for (std::size_t i = 0; i < hidden; ++i) {
+        mixed[i] = bf16_to_double(h1[i]) + bf16_to_double(h2[i]);
+    }
+    const auto final_norm = [&] {
+        double sum_squares = 0.0;
+        for (const double value : mixed) { sum_squares += value * value; }
+        const double inverse = 1.0 / std::sqrt(sum_squares / static_cast<double>(hidden) +
+                                               static_cast<double>(tensors.eps));
+        std::vector<std::uint16_t> out(hidden);
+        for (std::size_t i = 0; i < hidden; ++i) {
+            out[i] = canon::f32_to_bf16_rn(static_cast<float>(
+                mixed[i] * inverse * bf16_to_double(tensors.post_ffn_norm[i])));
+        }
+        return out;
+    }();
+    trace.out.resize(hidden);
+    for (std::size_t i = 0; i < hidden; ++i) {
+        const double value = (bf16_to_double(residual[i]) + bf16_to_double(final_norm[i])) *
+                             static_cast<double>(tensors.layer_scalar);
+        trace.out[i] = static_cast<double>(canon::bf16_to_f32(
+            canon::f32_to_bf16_rn(static_cast<float>(value))));
+    }
+    return trace;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared assertions
+
+std::vector<std::uint16_t> make_columns(std::uint64_t hidden, std::int32_t columns,
+                                        std::uint32_t seed, unsigned variant = 0,
+                                        bool alternate = true) {
+    std::vector<std::uint16_t> result(static_cast<std::size_t>(columns) * hidden);
+    for (std::int32_t column = 0; column < columns; ++column) {
+        const unsigned column_variant =
+            alternate ? variant + 2U * static_cast<unsigned>(column % 2U) : variant;
+        auto values = make_activation(hidden, column_variant,
+                                      seed + 977U * static_cast<std::uint32_t>(column));
+        // A column-dependent scale makes the activations distinct even when the RNG stream aligns.
+        const float scale = 0.75F + 0.15F * static_cast<float>(column);
+        for (auto& word : values) { word = bf(canon::bf16_to_f32(word) * scale); }
+        std::copy(values.begin(), values.end(),
+                  result.begin() + static_cast<std::ptrdiff_t>(column) * hidden);
+    }
+    return result;
+}
+
+void require_router_matches_reference(const DeviceBlock& block, const ReferenceBlock& reference,
+                                      std::int32_t columns, std::uint64_t experts,
+                                      const std::string& label) {
+    const auto ids = block.ids();
+    const auto weights = block.router_weights();
+    const auto logits = block.logits();
+    const auto errors = block.errors();
+    for (std::int32_t column = 0; column < columns; ++column) {
+        require(errors[static_cast<std::size_t>(column)] == 0,
+                label + ": column " + std::to_string(column) + " reported a router error");
+        char id_detail[256];
+        for (std::size_t slot = 0; slot < 8; ++slot) {
+            const std::uint32_t actual = ids[static_cast<std::size_t>(column) * 8 + slot];
+            const std::uint32_t expected = reference.router.ids[slot];
+            if (actual != expected) {
+                std::snprintf(id_detail, sizeof id_detail,
+                              "%s: column %d slot %zu id %u != reference %u", label.c_str(),
+                              column, slot, actual, expected);
+                fail(id_detail);
+            }
+        }
+        std::vector<double> reference_logits(reference.router.logits.begin(),
+                                             reference.router.logits.end());
+        require_close(std::span<const float>(logits.data() + column * experts, experts),
+                      reference_logits, kRouterTolerance, label + " logits");
+        std::vector<double> reference_weights(reference.router.weights.begin(),
+                                              reference.router.weights.end());
+        require_close(std::span<const float>(weights.data() + column * 8, 8), reference_weights,
+                      kRouterTolerance, label + " weights");
+    }
+}
+
+void compare_block_traces(const DeviceBlock& block, const ReferenceBlock& reference,
+                          std::int32_t columns, const std::string& label) {
+    const std::uint64_t hidden = block.geometry().hidden;
+    for (std::int32_t column = 0; column < columns; ++column) {
+        const std::string suffix = label + " column " + std::to_string(column);
+        const auto slice = [&](const std::vector<std::uint16_t>& values, std::uint64_t width) {
+            return std::span<const std::uint16_t>(
+                values.data() + static_cast<std::size_t>(column) * width,
+                static_cast<std::size_t>(width));
+        };
+        require_bits(slice(block.trace(block.workspace().dense_out()), hidden), reference.dense_out,
+                     suffix + " dense_out");
+        require_bits(slice(block.trace(block.workspace().h1()), hidden), reference.h1,
+                     suffix + " h1");
+        require_bits(slice(block.trace(block.workspace().moe_out()), hidden), reference.moe_out,
+                     suffix + " moe_out");
+        require_bits(slice(block.trace(block.workspace().h2()), hidden), reference.h2,
+                     suffix + " h2");
+        require_bits(slice(block.out(), hidden), reference.out, suffix + " block out");
+        for (std::size_t slot = 0; slot < 8; ++slot) {
+            const auto expert_outputs = block.expert_outputs();
+            const std::size_t offset =
+                (static_cast<std::size_t>(column) * 8 + slot) * hidden;
+            require_bits(std::span<const std::uint16_t>(expert_outputs.data() + offset, hidden),
+                         reference.expert_out[slot], suffix + " expert slot " +
+                             std::to_string(slot));
+        }
+    }
+}
+
+void require_no_errors(const DeviceBlock& block, const std::string& label) {
+    for (const std::int32_t error : block.errors()) {
+        require(error == 0, label + ": an unexpected router error was raised");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cases
+
+void tiny_block_with_fp64(const QType format, const char* name, cudaStream_t stream) {
+    const auto geometry = gemma4_expert_bank_geometry(format, Shape{128, 128, 192});
+    const auto bank = build_bank(geometry, 31U);
+    (void)artifact::verify_gemma4_expert_bank(geometry, bank);
+    const auto tensors = make_tensors(geometry.hidden, geometry.intermediate, 96, geometry.experts, 5U);
+
+    for (const std::int32_t columns : {1, 2, 4}) {
+        DeviceBlock block(geometry, bank, tensors, columns);
+        block.set_stream(stream);
+        const auto residual = make_columns(geometry.hidden, columns, 100U + columns, 0U, false);
+        block.run(residual);
+
+        for (std::int32_t column = 0; column < columns; ++column) {
+            std::vector<std::uint16_t> column_residual(
+                residual.begin() + static_cast<std::ptrdiff_t>(column) * geometry.hidden,
+                residual.begin() + static_cast<std::ptrdiff_t>(column + 1) * geometry.hidden);
+            const auto reference = run_reference(geometry, bank, tensors, column_residual);
+            const char* width_label = name;
+            (void)width_label;
+            const std::string label = std::string(name) + " tiny columns " +
+                                      std::to_string(columns) + " column " +
+                                      std::to_string(column);
+            // One-column reference values are compared per column below.
+            const auto fp64 = fp64_block(geometry, bank, tensors, column_residual);
+            const auto slice = [&](const std::vector<std::uint16_t>& values, std::uint64_t width) {
+                return std::span<const std::uint16_t>(
+                    values.data() + static_cast<std::size_t>(column) * width,
+                    static_cast<std::size_t>(width));
+            };
+            require_bits(slice(block.out(), geometry.hidden), reference.out, label + " out");
+            require_bits(slice(block.trace(block.workspace().dense_out()), geometry.hidden),
+                         reference.dense_out, label + " dense_out");
+            require_bits(slice(block.trace(block.workspace().h1()), geometry.hidden), reference.h1,
+                         label + " h1");
+            require_bits(slice(block.trace(block.workspace().moe_out()), geometry.hidden),
+                         reference.moe_out, label + " moe_out");
+            require_bits(slice(block.trace(block.workspace().h2()), geometry.hidden), reference.h2,
+                         label + " h2");
+            const auto ids = block.ids();
+            const auto weights = block.router_weights();
+            const auto logits = block.logits();
+            bool fp64_ids_equal = true;
+            for (std::size_t slot = 0; slot < 8; ++slot) {
+                require(ids[static_cast<std::size_t>(column) * 8 + slot] ==
+                            reference.router.ids[slot],
+                        label + " router id differs from the CPU reference");
+                fp64_ids_equal = fp64_ids_equal &&
+                                 ids[static_cast<std::size_t>(column) * 8 + slot] ==
+                                     fp64.router.ids[slot];
+            }
+            if (!fp64_ids_equal) {
+                const double gap = route_instability_gap(fp64.router, reference.router.ids);
+                std::cout << "FP64-ROUTE-DIAG " << label << " gap=" << gap << " ref=";
+                for (const std::uint32_t id : reference.router.ids) { std::cout << id << ","; }
+                std::cout << " fp64=";
+                for (const std::uint32_t id : fp64.router.ids) { std::cout << id << ","; }
+                std::cout << "\n";
+                require(gap < kTieBoundaryGap,
+                        label + ": FP64 and FP32 routes differ with a decision gap above the "
+                                "preregistered 1e-5, so this is not route instability");
+                std::cout << "ROUTE-INSTABILITY " << label << ": FP64 ranks differently at gap "
+                          << gap << " < " << kTieBoundaryGap
+                          << "; GPU ids equal the FP32 reference (not a kernel error)\n";
+            }
+            require_close(std::span<const float>(logits.data() + column * geometry.experts,
+                                                 geometry.experts),
+                          fp64.router.logits, kRouterTolerance, label + " FP64 logits");
+            require_close(std::span<const float>(weights.data() + column * 8, 8),
+                          fp64.router.weights, kRouterTolerance, label + " FP64 weights");
+
+            require_within_bf16_ulps(slice(block.out(), geometry.hidden), fp64.out, 1.0,
+                                     label + " FP64 out");
+            require_within_bf16_ulps(slice(block.trace(block.workspace().h1()), geometry.hidden),
+                                     fp64.h1, 1.0, label + " FP64 h1");
+            require_within_bf16_ulps(slice(block.trace(block.workspace().moe_out()),
+                                           geometry.hidden),
+                                     fp64.moe_out, 1.0, label + " FP64 moe_out");
+            require_within_bf16_ulps(slice(block.trace(block.workspace().h2()), geometry.hidden),
+                                     fp64.h2, 1.0, label + " FP64 h2");
+        }
+        require(block.verify_guards(std::string(name) + " tiny") == 0,
+                std::string(name) + ": a tiny device guard was overwritten");
+        require_no_errors(block, std::string(name) + " tiny");
+    }
+    std::cout << "tiny " << name << ": columns 1/2/4 GPU=reference, FP64 within 1 BF16 ulp; guards ok\n";
+}
+
+void real_block(const QType format, const char* name, std::uint32_t seed, cudaStream_t stream) {
+    const auto geometry = gemma4_expert_bank_geometry(
+        format, Shape{kRealExperts, kRealHidden, kRealIntermediate});
+    const auto bank = build_bank(geometry, seed);
+    const auto receipt = artifact::verify_gemma4_expert_bank(geometry, bank);
+    require(receipt.padding_groups > 0, std::string(name) + ": real bank has no padding groups");
+    const auto tensors = make_tensors(geometry.hidden, geometry.intermediate, kRealDense,
+                                      geometry.experts, seed + 3U);
+
+    DeviceBlock block(geometry, bank, tensors, 1);
+    block.set_stream(stream);
+    const auto residual = make_columns(geometry.hidden, 1, seed + 41U);
+    block.run(residual);
+    require_no_errors(block, std::string(name) + " real");
+    const auto reference = run_reference(geometry, bank, tensors, residual);
+    require_router_matches_reference(block, reference, 1, geometry.experts,
+                                     std::string(name) + " real");
+    compare_block_traces(block, reference, 1, std::string(name) + " real");
+
+    // FP64 router arm (the full FP64 block at this geometry is covered at tiny geometry; the CPU
+    // reference above is the independent implementation at the real shape).
+    const auto fp64_route = fp64_router(tensors, residual, geometry.hidden, geometry.experts);
+    const auto logits = block.logits();
+    const auto weights = block.router_weights();
+    require_close(std::span<const float>(logits.data(), geometry.experts), fp64_route.logits,
+                  kRouterTolerance, std::string(name) + " FP64 router logits");
+    require_close(std::span<const float>(weights.data(), 8), fp64_route.weights,
+                  kRouterTolerance, std::string(name) + " FP64 router weights");
+    const auto ids = block.ids();
+    for (std::size_t slot = 0; slot < 8; ++slot) {
+        require(ids[slot] == reference.router.ids[slot],
+                std::string(name) + ": real router id differs from the reference");
+    }
+
+    // Dispatch evidence: the DEVICE ids name exactly the experts whose independent outputs the
+    // block stored, and the independent host route agrees with each.
+    const auto expert_input = block.expert_input();
+    const auto expert_outputs = block.expert_outputs();
+    for (std::size_t slot = 0; slot < 8; ++slot) {
+        const std::uint32_t id = ids[slot];
+        const std::span<const std::uint16_t> input(expert_input.data(), geometry.hidden);
+        std::vector<std::uint16_t> host_y(geometry.hidden);
+        const auto binding = artifact::gemma4_expert_planes(geometry, bank, id);
+        host::Workspace host_workspace;
+        host_workspace.prepare(binding, false);
+        host::expert_forward(binding, canon::GateFunction::kGegluTanh, input, host_y,
+                             host_workspace);
+        const std::span<const std::uint16_t> block_y(expert_outputs.data() + slot * geometry.hidden,
+                                                     geometry.hidden);
+        require_bits(block_y, host_y,
+                     std::string(name) + " dispatched slot " + std::to_string(slot) +
+                         " host route");
+        std::vector<std::uint16_t> reference_y(geometry.hidden);
+        reference::expert_forward(geometry, bank, id, input, reference_y,
+                                  canon::GateFunction::kGegluTanh);
+        require_bits(block_y, reference_y,
+                     std::string(name) + " dispatched slot " + std::to_string(slot) +
+                         " reference expert");
+    }
+
+    // K128 is the same encoded planes walked with 128-element tiles: the block must not change.
+    block.run(residual, gpuops::Traversal::k128);
+    const auto k128_out = block.out();
+    const auto k128_h1 = block.trace(block.workspace().h1());
+    block.run(residual, gpuops::Traversal::k64);
+    require_bits(k128_out, block.out(), std::string(name) + " k128 block out");
+    require_bits(k128_h1, block.trace(block.workspace().h1()), std::string(name) + " k128 h1");
+
+    // Down-padding groups and record tails are never read.
+    auto mutated = bank;
+    for (std::uint64_t expert = 0; expert < geometry.experts; ++expert) {
+        const auto& plan = geometry.down;
+        const std::uint64_t logical = plan.k / geometry.group_size;
+        std::byte* down = mutated.data() + geometry.record_offset(expert) + geometry.down_offset();
+        for (std::uint64_t group = logical; group < plan.groups_per_row; ++group) {
+            std::byte* base = down + group * plan.base_bytes_per_group;
+            for (std::uint64_t i = 0; i < plan.base_bytes_per_group; ++i) { base[i] = std::byte{0xFF}; }
+            if (plan.high_bytes_per_group != 0) {
+                std::byte* high = down + plan.high_offset + group * plan.high_bytes_per_group;
+                for (std::uint64_t i = 0; i < plan.high_bytes_per_group; ++i) {
+                    high[i] = std::byte{0x5A};
+                }
+            }
+            store_u16_le(down + plan.scale_offset + group * 2, 0x7BFFU);
+        }
+        std::byte* tail = mutated.data() + geometry.record_offset(expert) + geometry.record_bytes;
+        for (std::uint64_t i = 0; i < geometry.record_stride - geometry.record_bytes; ++i) {
+            tail[i] = std::byte{0xA7};
+        }
+    }
+    (void)rejection<std::invalid_argument>(
+        [&] { (void)artifact::verify_gemma4_expert_bank(geometry, mutated); },
+        std::string(name) + ": the bank verifier accepted mutated padding");
+    block.reupload_bank(mutated);
+    block.run(residual);
+    require_bits(block.out(), reference.out, std::string(name) + " padding-mutated block out");
+    block.reupload_bank(bank);
+
+    require(block.verify_guards(std::string(name) + " real") == 0,
+            std::string(name) + ": a real-geometry device guard was overwritten");
+    std::cout << name << ": real [128,2816,704] block GPU=reference bit-exact, dispatch ids "
+                 "verified, k128 equal, padding independent, guards ok\n";
+}
+
+void real_columns(cudaStream_t stream) {
+    const auto geometry =
+        gemma4_expert_bank_geometry(QType::Q4_G64_FP16, Shape{kRealExperts, kRealHidden,
+                                                              kRealIntermediate});
+    const auto bank = build_bank(geometry, 503U);
+    (void)artifact::verify_gemma4_expert_bank(geometry, bank);
+    const auto tensors =
+        make_tensors(geometry.hidden, geometry.intermediate, kRealDense, geometry.experts, 71U);
+
+    for (const std::int32_t columns : {2, 4, 8, 16}) {
+        DeviceBlock block(geometry, bank, tensors, columns);
+        block.set_stream(stream);
+        const auto residual = make_columns(geometry.hidden, columns, 300U + columns);
+        block.run(residual);
+        require_no_errors(block, "real columns " + std::to_string(columns));
+        const auto ids = block.ids();
+        const auto weights = block.router_weights();
+        const auto expert_input = block.expert_input();
+        const auto out = block.out();
+
+        bool different_routes = false;
+        for (std::int32_t left = 0; left < columns && !different_routes; ++left) {
+            for (std::int32_t right = left + 1; right < columns && !different_routes; ++right) {
+                different_routes =
+                    !std::equal(ids.begin() + left * 8, ids.begin() + left * 8 + 8,
+                                ids.begin() + right * 8);
+            }
+        }
+        require(different_routes,
+                "real columns " + std::to_string(columns) +
+                    ": every column routed identically; the fixture is not exercising distinct ids");
+        bool different_activations = false;
+        for (std::int32_t column = 1; column < columns && !different_activations; ++column) {
+            different_activations =
+                !std::equal(expert_input.begin(), expert_input.begin() + geometry.hidden,
+                            expert_input.begin() + static_cast<std::ptrdiff_t>(column) * geometry.hidden);
+        }
+        require(different_activations,
+                "real columns " + std::to_string(columns) +
+                    ": expert inputs are not independent per column");
+
+        for (std::int32_t column = 0; column < columns; ++column) {
+            std::vector<std::uint16_t> column_residual(
+                residual.begin() + static_cast<std::ptrdiff_t>(column) * geometry.hidden,
+                residual.begin() + static_cast<std::ptrdiff_t>(column + 1) * geometry.hidden);
+            const auto reference = run_reference(geometry, bank, tensors, column_residual);
+            std::vector<double> logits(reference.router.logits.begin(),
+                                       reference.router.logits.end());
+            std::vector<double> reference_weights(reference.router.weights.begin(),
+                                                  reference.router.weights.end());
+            const std::string label = "real columns " + std::to_string(columns) + " column " +
+                                      std::to_string(column);
+            for (std::size_t slot = 0; slot < 8; ++slot) {
+                require(ids[static_cast<std::size_t>(column) * 8 + slot] ==
+                            reference.router.ids[slot],
+                        label + " router id differs from the reference");
+            }
+            require_close(std::span<const float>(block.logits().data() + column * geometry.experts,
+                                                 geometry.experts),
+                          logits, kRouterTolerance, label + " logits");
+            require_close(std::span<const float>(weights.data() + column * 8, 8),
+                          reference_weights, kRouterTolerance, label + " weights");
+            const auto slice = [&](const std::vector<std::uint16_t>& values) {
+                return std::span<const std::uint16_t>(
+                    values.data() + static_cast<std::size_t>(column) * geometry.hidden,
+                    geometry.hidden);
+            };
+            require_bits(slice(out), reference.out, label + " block out");
+            require_bits(slice(block.trace(block.workspace().moe_out())), reference.moe_out,
+                         label + " moe_out");
+            require_bits(slice(block.trace(block.workspace().h1())), reference.h1,
+                         label + " h1");
+        }
+        require(block.verify_guards("real columns " + std::to_string(columns)) == 0,
+                "real columns: a device guard was overwritten");
+        std::cout << "real columns " << columns
+                  << ": independent activations/ids per column, GPU=reference bit-exact; guards ok\n";
+    }
+}
+
+void wide_tiny_columns(cudaStream_t stream) {
+    const auto geometry = gemma4_expert_bank_geometry(QType::Q5_G64_FP16, Shape{128, 128, 192});
+    const auto bank = build_bank(geometry, 61U);
+    (void)artifact::verify_gemma4_expert_bank(geometry, bank);
+    const auto tensors = make_tensors(geometry.hidden, geometry.intermediate, 96, geometry.experts, 9U);
+    for (const std::int32_t columns : {17, 32}) {
+        DeviceBlock block(geometry, bank, tensors, columns);
+        block.set_stream(stream);
+        const auto residual = make_columns(geometry.hidden, columns, 77U + columns);
+        block.run(residual);
+        require_no_errors(block, "tiny wide columns");
+        const auto ids = block.ids();
+        bool different = false;
+        for (std::int32_t column = 1; column < columns && !different; ++column) {
+            different = !std::equal(ids.begin(), ids.begin() + 8,
+                                    ids.begin() + static_cast<std::ptrdiff_t>(column) * 8);
+        }
+        require(different, "tiny wide columns: all columns routed identically");
+        for (std::int32_t column = 0; column < columns; ++column) {
+            std::vector<std::uint16_t> column_residual(
+                residual.begin() + static_cast<std::ptrdiff_t>(column) * geometry.hidden,
+                residual.begin() + static_cast<std::ptrdiff_t>(column + 1) * geometry.hidden);
+            const auto reference = run_reference(geometry, bank, tensors, column_residual);
+            const auto out_now = block.out();
+            const std::span<const std::uint16_t> slice(
+                out_now.data() + static_cast<std::size_t>(column) * geometry.hidden,
+                geometry.hidden);
+            require_bits(slice, reference.out,
+                         "tiny wide column " + std::to_string(column) + " out");
+            require(ids[static_cast<std::size_t>(column) * 8] == reference.router.ids[0],
+                    "tiny wide column " + std::to_string(column) + " id");
+        }
+        require(block.verify_guards("tiny wide") == 0,
+                "tiny wide: a device guard was overwritten");
+        std::cout << "tiny wide: " << columns
+                  << " independent columns with distinct routes, GPU=reference bit-exact; guards ok\n";
+    }
+}
+
+void tie_and_near_tie_cases(cudaStream_t stream) {
+    const std::uint64_t hidden = 256;
+    const std::uint64_t experts = 128;
+    auto tensors = make_tensors(hidden, 64, 64, experts, 13U);
+
+    struct RouterHarness {
+        test::GuardedDeviceBuffer projection{experts * hidden * 2};
+        test::GuardedDeviceBuffer scale{hidden * 2};
+        test::GuardedDeviceBuffer per_expert{experts * 2};
+        test::GuardedDeviceBuffer residual{hidden * 2};
+        test::GuardedDeviceBuffer normalized{hidden * 4};
+        test::GuardedDeviceBuffer logits{experts * 4};
+        test::GuardedDeviceBuffer ids{8 * 4};
+        test::GuardedDeviceBuffer weights{8 * 4};
+        test::GuardedDeviceBuffer error{4};
+    } harness;
+
+    const auto run_router = [&](const std::vector<std::uint16_t>& residual_host)
+        -> std::pair<std::vector<std::uint32_t>, std::vector<float>> {
+        harness.projection.copy_from_host(tensors.router_projection.data(),
+                                          tensors.router_projection.size() * 2);
+        harness.scale.copy_from_host(tensors.router_scale.data(), tensors.router_scale.size() * 2);
+        harness.per_expert.copy_from_host(tensors.router_per_expert_scale.data(),
+                                          tensors.router_per_expert_scale.size() * 2);
+        harness.residual.copy_from_host(residual_host.data(), residual_host.size() * 2);
+        harness.error.fill(0);
+        gpuops::RouterWeights weights;
+        weights.projection = static_cast<const std::uint16_t*>(harness.projection.data());
+        weights.scale = static_cast<const std::uint16_t*>(harness.scale.data());
+        weights.per_expert_scale = static_cast<const std::uint16_t*>(harness.per_expert.data());
+        weights.experts = static_cast<std::int32_t>(experts);
+        weights.hidden = static_cast<std::int32_t>(hidden);
+        gpuops::RouterScratch scratch;
+        scratch.normalized = static_cast<float*>(harness.normalized.data());
+        scratch.logits = static_cast<float*>(harness.logits.data());
+        scratch.ids = static_cast<std::uint32_t*>(harness.ids.data());
+        scratch.weights = static_cast<float*>(harness.weights.data());
+        scratch.error = static_cast<std::int32_t*>(harness.error.data());
+        gpuops::router_launch(weights, static_cast<const std::uint16_t*>(harness.residual.data()), 1,
+                              tensors.eps, scratch, stream);
+        test::cuda_synchronize(stream);
+        require(test::from_device<std::int32_t>(harness.error.data(), 1)[0] == 0,
+                "tie fixture raised a router error");
+        return {test::from_device<std::uint32_t>(harness.ids.data(), 8),
+                test::from_device<float>(harness.weights.data(), 8)};
+    };
+
+    // Exact tie: the zero residual makes every logit exactly zero.
+    std::vector<std::uint16_t> zero(hidden, bf(0.0F));
+    const auto [zero_ids, zero_weights] = run_router(zero);
+    const auto zero_reference =
+        reference::router({tensors.router_projection, tensors.router_scale,
+                           tensors.router_per_expert_scale},
+                          zero, tensors.eps);
+    for (std::size_t slot = 0; slot < 8; ++slot) {
+        require(zero_ids[slot] == slot, "zero-residual tie did not select ids 0..7");
+        require(zero_ids[slot] == zero_reference.ids[slot],
+                "zero-residual tie disagrees with the reference");
+        require(std::abs(zero_weights[slot] - zero_reference.weights[slot]) <= 1e-6F,
+                "zero-residual tie weight disagrees with the reference");
+    }
+    const auto zero_fp64 = fp64_router(tensors, zero, hidden, experts);
+    for (std::size_t slot = 0; slot < 8; ++slot) {
+        require(zero_ids[slot] == zero_fp64.ids[slot],
+                "zero-residual tie disagrees with the FP64 arm");
+    }
+
+    // Negated residual changes the selected set in the reference; the GPU follows bit for bit.
+    auto negated = make_activation(hidden, 0, 33U);
+    for (auto& word : negated) { word ^= 0x8000U; }
+    const auto [negated_ids, negated_weights] = run_router(negated);
+    const auto negated_reference =
+        reference::router({tensors.router_projection, tensors.router_scale,
+                           tensors.router_per_expert_scale},
+                          negated, tensors.eps);
+    bool changed = false;
+    for (std::size_t slot = 0; slot < 8; ++slot) {
+        require(negated_ids[slot] == negated_reference.ids[slot],
+                "negated-residual route disagrees with the reference");
+        require(std::abs(negated_weights[slot] - negated_reference.weights[slot]) <= 1e-6F,
+                "negated-residual weight disagrees with the reference");
+        changed = changed || negated_ids[slot] != zero_ids[slot];
+    }
+    require(changed, "negated residual did not change the routed set");
+
+    // Near-tie family: seven high rows (base + 1 ulp), rows 7 and 8 at the base, and every other
+    // row one ulp below. Rows 7 and 8 differ ONLY at one coordinate whose activation is tiny, so
+    // their FP32 dot products round to the same float (id 7 wins the lower-id tie) while the FP64
+    // arm separates them (row 8 first). The decision gap is therefore far below 1e-5 and the GPU
+    // must still follow the FP32 reference bit for bit.
+    constexpr std::size_t kTinyCoordinate = 5;
+    std::vector<std::uint16_t> near_projection(experts * hidden);
+    for (std::size_t h = 0; h < hidden; ++h) {
+        const std::uint16_t base = bf(0.05F);
+        for (std::size_t e = 0; e < experts; ++e) {
+            std::uint16_t word = base;
+            if (e < 7) {
+                word = static_cast<std::uint16_t>(base + 1);
+            } else if (e >= 9) {
+                word = static_cast<std::uint16_t>(base - 1);
+            }
+            if (e == 8 && h == kTinyCoordinate) {
+                word = static_cast<std::uint16_t>(base + 1);
+            }
+            near_projection[e * hidden + h] = word;
+        }
+    }
+    tensors.router_projection = near_projection; // run_router uploads the current tensors
+    // A strictly positive residual makes every q_h positive, so the +1-ulp rows rank above the
+    // base rows and the base rows above the -1-ulp rows regardless of the dataset sign.
+    std::vector<std::uint16_t> near_residual(hidden, bf(1.5F));
+    near_residual[kTinyCoordinate] = bf(1e-6F);
+    const auto [near_ids, near_weights] = run_router(near_residual);
+    const auto near_reference =
+        reference::router({tensors.router_projection, tensors.router_scale,
+                           tensors.router_per_expert_scale},
+                          near_residual, tensors.eps);
+    const auto near_fp64 = fp64_router(tensors, near_residual, hidden, experts);
+    bool reference_matches_fp64 = true;
+    for (std::size_t slot = 0; slot < 8; ++slot) {
+        require(near_ids[slot] == near_reference.ids[slot],
+                "near-tie route disagrees with the FP32 reference");
+        require(std::abs(near_weights[slot] - near_reference.weights[slot]) <= 1e-6F,
+                "near-tie weight disagrees with the FP32 reference");
+        reference_matches_fp64 = reference_matches_fp64 &&
+                                 near_reference.ids[slot] == near_fp64.ids[slot];
+    }
+    // The 8/9 boundary gap in the FP64 arm.
+    std::vector<double> all_probabilities = near_fp64.probabilities;
+    std::sort(all_probabilities.begin(), all_probabilities.end(), std::greater<double>());
+    const double boundary_gap = all_probabilities[7] - all_probabilities[8];
+    if (reference_matches_fp64) {
+        std::cout << "ties: zero-residual exact top-8 and negated route verified; near-tie FP32 "
+                     "route stable in the FP64 arm (boundary gap "
+                  << boundary_gap << ")\n";
+    } else {
+        require(boundary_gap < kTieBoundaryGap,
+                "near-tie: FP64 and FP32 routes differ with an 8/9 boundary gap above the "
+                "preregistered 1e-5, so this is not route instability");
+        std::cout << "ties: ROUTE-INSTABILITY record: GPU ids equal the FP32 reference bit for "
+                     "bit, FP64 ranks differently, 8/9 boundary gap "
+                  << boundary_gap << " < " << kTieBoundaryGap << " (not a kernel error)\n";
+    }
+    require(harness.error.verify_guards("ties error") == 0 &&
+                harness.ids.verify_guards("ties ids") == 0,
+            "ties: a router guard was overwritten");
+}
+
+std::uint64_t hidden_index() { return 5; }
+
+void refusals_and_corruption(cudaStream_t stream) {
+    const auto geometry = gemma4_expert_bank_geometry(
+        QType::Q4_G64_FP16, Shape{8, 128, 192});
+    const auto bank = build_bank(geometry, 7U);
+    (void)artifact::verify_gemma4_expert_bank(geometry, bank);
+    const auto tensors = make_tensors(geometry.hidden, geometry.intermediate, 96, geometry.experts, 2U);
+
+    gpu::BlockWorkspace unprepared;
+    require(!unprepared.prepared(), "a default block workspace claims to be prepared");
+    (void)rejection<std::invalid_argument>(
+        [&] { unprepared.prepare(geometry, 96, 0); }, "zero column count accepted");
+    (void)rejection<std::invalid_argument>(
+        [&] { unprepared.prepare(geometry, 0, 1); }, "zero dense width accepted");
+    auto broken_geometry = geometry;
+    broken_geometry.gate.k += 1;
+    (void)rejection<std::invalid_argument>(
+        [&] { unprepared.prepare(broken_geometry, 96, 1); }, "broken plan accepted");
+    unprepared.prepare(geometry, 96, 1);
+    unprepared.prepare(geometry, 96, 1);
+
+    DeviceBlock block(geometry, bank, tensors, 1);
+    block.set_stream(stream);
+    const auto residual = make_columns(geometry.hidden, 1, 19U);
+    block.run(residual);
+
+    auto weights = block.weights();
+    const auto forward = [&](const gpu::BlockWeights& given, const std::uint16_t* residual_ptr,
+                             std::uint16_t* out_ptr) {
+        gpu::moe_block_forward(geometry, block.bank_ptr(), given, residual_ptr, out_ptr,
+                               block.workspace(), canon::GateFunction::kGegluTanh, stream);
+    };
+    (void)rejection<std::invalid_argument>(
+        [&] { forward(weights, nullptr, block.out_ptr()); }, "null residual accepted");
+    (void)rejection<std::invalid_argument>(
+        [&] { forward(weights, block.residual_ptr(), nullptr); }, "null output accepted");
+    (void)rejection<std::invalid_argument>(
+        [&] {
+            gpu::moe_block_forward(geometry, nullptr, weights, block.residual_ptr(),
+                                   block.out_ptr(), block.workspace(),
+                                   canon::GateFunction::kGegluTanh, stream);
+        },
+        "null bank accepted");
+    auto bad_weights = weights;
+    bad_weights.eps = 0.0F;
+    (void)rejection<std::invalid_argument>(
+        [&] { forward(bad_weights, block.residual_ptr(), block.out_ptr()); },
+        "zero eps accepted");
+    bad_weights = weights;
+    bad_weights.layer_scalar = std::numeric_limits<float>::infinity();
+    (void)rejection<std::invalid_argument>(
+        [&] { forward(bad_weights, block.residual_ptr(), block.out_ptr()); },
+        "non-finite layer scalar accepted");
+    bad_weights = weights;
+    bad_weights.router.experts += 1;
+    (void)rejection<std::invalid_argument>(
+        [&] { forward(bad_weights, block.residual_ptr(), block.out_ptr()); },
+        "router/bank expert disagreement accepted");
+
+    // Corrupt device id: outside the bank must set the column error and yield canonical NaN
+    // expert outputs, never an out-of-bank read.
+    auto ids = block.ids();
+    ids.assign(8, static_cast<std::uint32_t>(geometry.experts));
+    auto* ids_device = const_cast<std::uint32_t*>(block.workspace().router_ids());
+    test::cuda_synchronize(stream);
+    test::cuda_check(cudaMemcpy(ids_device, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice),
+               "write corrupt ids");
+    test::cuda_synchronize(nullptr);
+    const auto scratch = block.workspace().dispatch_scratch();
+    const gpuops::Expert expert0 = gpu::device_expert(geometry, block.bank_ptr(), 0);
+    std::int32_t zero_error = 0;
+    test::GuardedDeviceBuffer error_device(sizeof(std::int32_t));
+    error_device.copy_from_host(&zero_error, sizeof zero_error);
+    gpuops::dispatch_launch(expert0, geometry.record_stride,
+                            static_cast<std::uint32_t>(geometry.experts), ids_device,
+                            static_cast<std::int32_t*>(error_device.data()),
+                            block.workspace().expert_input(), 1, 8, scratch,
+                            canon::GateFunction::kGegluTanh, gpuops::Traversal::k64, stream);
+    test::cuda_synchronize(stream);
+    require(test::from_device<std::int32_t>(error_device.data(), 1)[0] == 1,
+            "an out-of-range device id did not set the column error");
+    const auto corrupt_outputs = block.expert_outputs();
+    for (const std::uint16_t word : corrupt_outputs) {
+        require(word == 0x7FC0U, "an out-of-range device id did not produce canonical NaN");
+    }
+    (void)rejection<std::invalid_argument>(
+        [&] {
+            gpuops::dispatch_launch(expert0, 0, static_cast<std::uint32_t>(geometry.experts),
+                                    ids_device,
+                                    static_cast<std::int32_t*>(error_device.data()),
+                                    block.workspace().expert_input(), 1, 8, scratch,
+                                    canon::GateFunction::kGegluTanh, gpuops::Traversal::k64,
+                                    stream);
+        },
+        "a zero record stride was accepted");
+
+    // Non-finite residual fails closed: router error flag, canonical NaN output, no finite route.
+    auto inf_residual = residual;
+    inf_residual[hidden_index()] = 0x7F80U;
+    block.run(inf_residual);
+    require(block.errors()[0] == 1, "a non-finite residual did not raise the router error");
+    for (const std::uint16_t word : block.out()) {
+        require(word == 0x7FC0U, "a non-finite residual did not produce a canonical NaN block");
+    }
+    auto nan_residual = residual;
+    nan_residual[0] = 0x7FC0U;
+    block.run(nan_residual);
+    require(block.errors()[0] == 1, "a NaN residual did not raise the router error");
+
+    // Corrupt router per-expert scale fails closed in the device kernel.
+    {
+        auto bad_scale = tensors.router_per_expert_scale;
+        bad_scale[0] = 0x7F80U;
+        DeviceBlock corrupted(geometry, bank, [&] {
+            auto copy = tensors;
+            copy.router_per_expert_scale = bad_scale;
+            return copy;
+        }(), 1);
+        corrupted.set_stream(stream);
+        corrupted.run(residual);
+        require(corrupted.errors()[0] == 1,
+                "a non-finite per-expert scale did not raise the router error");
+    }
+    // A non-finite projection word reaches the logits as non-finite and fails closed.
+    {
+        auto bad_projection = tensors.router_projection;
+        bad_projection[3] = 0x7F80U;
+        auto copy = tensors;
+        copy.router_projection = bad_projection;
+        DeviceBlock corrupted(geometry, bank, copy, 1);
+        corrupted.set_stream(stream);
+        corrupted.run(residual);
+        require(corrupted.errors()[0] == 1,
+                "a non-finite router projection did not raise the router error");
+    }
+
+    require(block.verify_guards("refusals") == 0, "refusals: a device guard was overwritten");
+    std::cout << "refusals: workspace/forward args, corrupt id/stride, non-finite residual, "
+                 "scale and projection fail closed; guards ok\n";
+}
+
+} // namespace
+
+int main() {
+    if (test::cuda_unavailable()) {
+        std::cout << "gemma4 gpu moe block: no CUDA device, skipped\n";
+        return 77;
+    }
+    try {
+        DeviceContext context;
+        const cudaStream_t stream = context.stream;
+        refusals_and_corruption(stream);
+        tie_and_near_tie_cases(stream);
+        tiny_block_with_fp64(QType::Q4_G32_FP16, "q4_g32", stream);
+        tiny_block_with_fp64(QType::Q4_G64_FP16, "q4_g64", stream);
+        tiny_block_with_fp64(QType::Q5_G64_FP16, "q5_g64", stream);
+        wide_tiny_columns(stream);
+        real_block(QType::Q4_G32_FP16, "q4_g32", 601U, stream);
+        real_block(QType::Q4_G64_FP16, "q4_g64", 607U, stream);
+        real_block(QType::Q5_G64_FP16, "q5_g64", 613U, stream);
+        real_columns(stream);
+        std::cout << "gemma4 gpu moe block: all checks passed\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "gemma4 gpu moe block: " << error.what() << "\n";
+        return 1;
+    }
+}

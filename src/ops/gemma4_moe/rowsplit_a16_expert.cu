@@ -220,6 +220,123 @@ __global__ __launch_bounds__(kCombineThreads) void combine_kernel(
     out[h] = canon::f32_to_bf16_rn(acc);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Device-ID dispatch kernels. Each CTA is (row tile, (column, slot)). The selected expert id and
+// the column error flag are read from device memory; the expert's plane pointers are formed by
+// adding id * record_stride to expert 0's matrix pointers, exactly the fixed-stride record layout
+// the binder verified. An out-of-range id sets the column's error flag and writes the canonical
+// NaN; it never forms an address outside the bank.
+
+__global__ __launch_bounds__(kEncodeThreads) void encode_a16_slots_kernel(
+    const std::uint16_t* __restrict__ values, std::int32_t count, std::int32_t* __restrict__ encoded,
+    std::int32_t* __restrict__ exponent_out) {
+    __shared__ unsigned warp_keys[kEncodeThreads / 32];
+    __shared__ int column_exponent;
+    const int slot = static_cast<int>(blockIdx.x);
+    const std::uint16_t* column = values + static_cast<std::size_t>(slot) * count;
+    const int tid = static_cast<int>(threadIdx.x);
+    unsigned key  = 0;
+    for (int i = tid; i < count; i += kEncodeThreads) {
+        const unsigned magnitude = column[i] & 0x7FFFU;
+        key                      = magnitude > key ? magnitude : key;
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const unsigned other = __shfl_down_sync(kFullWarp, key, offset);
+        key                  = other > key ? other : key;
+    }
+    if ((tid & 31) == 0) { warp_keys[tid >> 5] = key; }
+    __syncthreads();
+    if (tid == 0) {
+        unsigned largest = 0;
+        for (int warp = 0; warp < kEncodeThreads / 32; ++warp) {
+            largest = warp_keys[warp] > largest ? warp_keys[warp] : largest;
+        }
+        const int emax = largest >= 0x7F80U
+                             ? canon::kA16NonFinite
+                             : (largest >> 7) == 0 ? 1 : static_cast<int>(largest >> 7);
+        column_exponent = emax;
+        exponent_out[slot] = emax;
+    }
+    __syncthreads();
+    const int emax = column_exponent;
+    std::int32_t* destination = encoded + static_cast<std::size_t>(slot) * count;
+    for (int i = tid; i < count; i += kEncodeThreads) {
+        destination[i] = emax == canon::kA16NonFinite ? 0 : canon::a16_value(column[i], emax);
+    }
+}
+
+__device__ __forceinline__ Expert shift_expert(const Expert& expert, std::size_t shift) {
+    Expert shifted = expert;
+    shifted.gate.codes = expert.gate.codes + shift;
+    shifted.gate.scales = expert.gate.scales + shift;
+    if (expert.gate.high != nullptr) { shifted.gate.high = expert.gate.high + shift; }
+    shifted.up.codes = expert.up.codes + shift;
+    shifted.up.scales = expert.up.scales + shift;
+    if (expert.up.high != nullptr) { shifted.up.high = expert.up.high + shift; }
+    shifted.down.codes = expert.down.codes + shift;
+    shifted.down.scales = expert.down.scales + shift;
+    if (expert.down.high != nullptr) { shifted.down.high = expert.down.high + shift; }
+    return shifted;
+}
+
+template <int G, int Bits, GateFunction Gate, Traversal Tr>
+__global__ __launch_bounds__(kThreads) void dispatch_gate_up_kernel(
+    Expert expert0, std::uint64_t record_stride, std::uint32_t experts,
+    const std::uint32_t* __restrict__ ids, std::int32_t* __restrict__ column_error,
+    std::int32_t slots, const std::int32_t* __restrict__ x_encoded,
+    const std::int32_t* __restrict__ x_exponent, std::uint16_t* __restrict__ middle) {
+    const int pair = static_cast<int>(blockIdx.y);
+    const int column = pair / slots;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int row  = static_cast<int>(blockIdx.x) * kRowsPerBlock + warp;
+    if (row >= expert0.gate.rows) { return; }
+    std::uint16_t* destination =
+        middle + static_cast<std::size_t>(pair) * expert0.gate.rows;
+    const std::uint32_t id = __ldg(ids + pair);
+    if (__ldg(column_error + column) != 0) {
+        destination[row] = 0x7FC0U;
+        return;
+    }
+    if (id >= experts) {
+        if (threadIdx.x == 0) { atomicExch(column_error + column, 1); }
+        destination[row] = 0x7FC0U;
+        return;
+    }
+    const Expert expert = shift_expert(expert0, static_cast<std::size_t>(id) * record_stride);
+    const int emax = __ldg(x_exponent + column);
+    const std::int32_t* encoded =
+        x_encoded + static_cast<std::size_t>(column) * expert.gate.k;
+    const std::uint16_t gate_value = project_row<G, Bits, Tr>(expert.gate, row, encoded, emax);
+    const std::uint16_t up_value   = project_row<G, Bits, Tr>(expert.up, row, encoded, emax);
+    destination[row] = canon::gate_mul_bf16<Gate>(gate_value, up_value);
+}
+
+template <int G, int Bits, Traversal Tr>
+__global__ __launch_bounds__(kThreads) void dispatch_down_kernel(
+    Expert expert0, std::uint64_t record_stride, std::uint32_t experts,
+    const std::uint32_t* __restrict__ ids, std::int32_t* __restrict__ column_error,
+    std::int32_t slots, const std::int32_t* __restrict__ middle_encoded,
+    const std::int32_t* __restrict__ middle_exponent, std::uint16_t* __restrict__ outputs) {
+    const int pair = static_cast<int>(blockIdx.y);
+    const int column = pair / slots;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int row  = static_cast<int>(blockIdx.x) * kRowsPerBlock + warp;
+    if (row >= expert0.down.rows) { return; }
+    std::uint16_t* destination =
+        outputs + static_cast<std::size_t>(pair) * expert0.down.rows;
+    const std::uint32_t id = __ldg(ids + pair);
+    if (__ldg(column_error + column) != 0 || id >= experts) {
+        if (id >= experts && threadIdx.x == 0) { atomicExch(column_error + column, 1); }
+        destination[row] = 0x7FC0U;
+        return;
+    }
+    const Expert expert = shift_expert(expert0, static_cast<std::size_t>(id) * record_stride);
+    const std::int32_t* encoded =
+        middle_encoded + static_cast<std::size_t>(pair) * expert.down.k;
+    destination[row] =
+        project_row<G, Bits, Tr>(expert.down, row, encoded, __ldg(middle_exponent + pair));
+}
+
 void require_plan(const RowSplitMatrix& matrix, const std::string& name, bool require_pointers) {
     if (matrix.rows <= 0 || matrix.k <= 0) { reject(name + ": zero dimension"); }
     if (matrix.group_size != 32 && matrix.group_size != 64) {
@@ -430,6 +547,105 @@ void combine_launch(const std::uint16_t* outputs, std::uint64_t stride, const fl
     combine_kernel<<<blocks, kCombineThreads, 0, stream>>>(outputs, stride, weights, count, out,
                                                            hidden);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void encode_a16_slots_launch(const std::uint16_t* values, std::int32_t count, std::int32_t slots,
+                             std::int32_t* encoded, std::int32_t* exponent, cudaStream_t stream) {
+    if (values == nullptr || encoded == nullptr || exponent == nullptr) {
+        reject("slot A16 encoding received a null device pointer");
+    }
+    if (count <= 0 || slots <= 0) { reject("slot A16 encoding received an empty column or slot set"); }
+    encode_a16_slots_kernel<<<static_cast<unsigned>(slots), kEncodeThreads, 0, stream>>>(
+        values, count, encoded, exponent);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void require_dispatch(const Expert& expert0, std::uint64_t record_stride, std::uint32_t experts,
+                      std::int32_t columns, std::int32_t slots) {
+    require_geometry(expert0);
+    if (record_stride == 0) { reject("dispatch record stride is zero"); }
+    if (experts == 0) { reject("dispatch bank has no experts"); }
+    if (columns <= 0 || slots <= 0) { reject("dispatch has an empty column or slot axis"); }
+    if (expert0.gate.codes == nullptr || expert0.gate.scales == nullptr ||
+        expert0.up.codes == nullptr || expert0.up.scales == nullptr ||
+        expert0.down.codes == nullptr || expert0.down.scales == nullptr) {
+        reject("dispatch expert 0 has a missing device plane pointer");
+    }
+}
+
+namespace {
+
+template <int G, int Bits, GateFunction Gate, Traversal Tr>
+void dispatch_pair(const Expert& expert0, std::uint64_t record_stride, std::uint32_t experts,
+                   const std::uint32_t* ids, std::int32_t* column_error,
+                   const std::uint16_t* expert_input, std::int32_t columns, std::int32_t slots,
+                   const DispatchScratch& scratch, cudaStream_t stream) {
+    encode_a16_slots_launch(expert_input, expert0.gate.k, columns, scratch.x_encoded,
+                            scratch.x_exponent, stream);
+    const unsigned gate_blocks =
+        static_cast<unsigned>((expert0.gate.rows + kRowsPerBlock - 1) / kRowsPerBlock);
+    dispatch_gate_up_kernel<G, Bits, Gate, Tr>
+        <<<dim3(gate_blocks, static_cast<unsigned>(columns * slots)), kThreads, 0, stream>>>(
+            expert0, record_stride, experts, ids, column_error, slots, scratch.x_encoded,
+            scratch.x_exponent, scratch.middle);
+    CUDA_CHECK(cudaGetLastError());
+    encode_a16_slots_launch(scratch.middle, expert0.gate.rows, columns * slots,
+                            scratch.middle_encoded, scratch.middle_exponent, stream);
+    const unsigned down_blocks =
+        static_cast<unsigned>((expert0.down.rows + kRowsPerBlock - 1) / kRowsPerBlock);
+    dispatch_down_kernel<G, Bits, Tr>
+        <<<dim3(down_blocks, static_cast<unsigned>(columns * slots)), kThreads, 0, stream>>>(
+            expert0, record_stride, experts, ids, column_error, slots, scratch.middle_encoded,
+            scratch.middle_exponent, scratch.expert_outputs);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <Traversal Tr>
+void dispatch_gate(const Expert& expert0, std::uint64_t record_stride, std::uint32_t experts,
+                   const std::uint32_t* ids, std::int32_t* column_error,
+                   const std::uint16_t* expert_input, std::int32_t columns, std::int32_t slots,
+                   const DispatchScratch& scratch, GateFunction gate, cudaStream_t stream) {
+    const auto launch = [&]<GateFunction Gate>() {
+        if (expert0.gate.group_size == 64 && expert0.gate.bits == 4) {
+            dispatch_pair<64, 4, Gate, Tr>(expert0, record_stride, experts, ids, column_error,
+                                           expert_input, columns, slots, scratch, stream);
+        } else if (expert0.gate.group_size == 64) {
+            dispatch_pair<64, 5, Gate, Tr>(expert0, record_stride, experts, ids, column_error,
+                                           expert_input, columns, slots, scratch, stream);
+        } else if (expert0.gate.bits == 4) {
+            dispatch_pair<32, 4, Gate, Tr>(expert0, record_stride, experts, ids, column_error,
+                                           expert_input, columns, slots, scratch, stream);
+        } else {
+            dispatch_pair<32, 5, Gate, Tr>(expert0, record_stride, experts, ids, column_error,
+                                           expert_input, columns, slots, scratch, stream);
+        }
+    };
+    if (gate == GateFunction::kGegluTanh) { launch.template operator()<GateFunction::kGegluTanh>(); }
+    else { launch.template operator()<GateFunction::kSwiglu>(); }
+}
+
+} // namespace
+
+void dispatch_launch(const Expert& expert0, std::uint64_t record_stride, std::uint32_t experts,
+                     const std::uint32_t* ids, std::int32_t* column_error,
+                     const std::uint16_t* expert_input, std::int32_t columns, std::int32_t slots,
+                     const DispatchScratch& scratch, GateFunction gate, Traversal traversal,
+                     cudaStream_t stream) {
+    if (ids == nullptr || column_error == nullptr || expert_input == nullptr) {
+        reject("dispatch received a null device routing pointer");
+    }
+    if (scratch.x_encoded == nullptr || scratch.x_exponent == nullptr ||
+        scratch.middle_encoded == nullptr || scratch.middle_exponent == nullptr ||
+        scratch.middle == nullptr || scratch.expert_outputs == nullptr) {
+        reject("dispatch received a missing device scratch pointer");
+    }
+    require_dispatch(expert0, record_stride, experts, columns, slots);
+    const auto run = [&]<Traversal Tr>() {
+        dispatch_gate<Tr>(expert0, record_stride, experts, ids, column_error, expert_input, columns,
+                          slots, scratch, gate, stream);
+    };
+    if (traversal == Traversal::k64) { run.template operator()<Traversal::k64>(); }
+    else { run.template operator()<Traversal::k128>(); }
 }
 
 } // namespace infernix::ops::gemma4_moe

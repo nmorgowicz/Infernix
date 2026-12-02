@@ -278,18 +278,56 @@ throughput or serving claim). The whole GPU qualification took 10.0 s, under the
 verified only on synthetic fixture banks. Their behavior on Google/Dark Craving weight distributions is
 untested use, not a missing implementation; no loader, recipe or Program calls them.
 
-**Not implemented.** GPU router (RMSNorm, logits, softmax, top-8, per-expert scale), GPU norms/dense GeGLU
-branch/block glue, a `Program`/residency path, loader/recipe/CLI wiring, `ExpertShape{2816,704}`,
-`gate_admitted` GeGLU admission, real-checkpoint conversion and the resident 26B text path. 26B stays
-unloadable: `config.cpp::text` still refuses `enable_moe_block: true`, no expert shape is registered, GeGLU is
-still refused, and nothing in production calls the binder, host route or this operator.
+**Device-routed MoE block slice, still unwired (2026-12-02).**
+[`src/ops/gemma4_moe/moe_block.{h,cu}`](../../src/ops/gemma4_moe/moe_block.h) adds the device router, the
+block norms, the dense BF16 GeGLU branch and the ascending-slot `fma_rn` combine;
+[`rowsplit_a16_expert.{h,cu}`](../../src/ops/gemma4_moe/rowsplit_a16_expert.h) adds device-ID expert
+dispatch with a real independent-column axis; and
+[`src/models/gemma4/execution/gpu_moe_block.{h,cpp}`](../../src/models/gemma4/execution/gpu_moe_block.h) is
+the callable block entry point with a prepared, guarded `BlockWorkspace`. This is still unwired: no loader,
+recipe, CLI, Program, registry or admission calls it.
 
-**Proposed next integration slice.** GPU router over the same residual, producing the selected ids and combine
-weights on device, plus a **device-ID dispatch kernel** (or an explicitly documented, synchronized readback) so
-the expert pipeline does not hide or relabel a host-ID step. Then a minimal resident-block call site (router ->
-device-dispatched expert pipeline -> existing combine) behind a capability-specific admission that remains off
-until the real converted pack passes the block oracle and a bounded real-model smoke. The pack must first be
-opened through the binder on real weights.
+The router consumes the raw post-attention residual and reproduces the contract above: unweighted RMSNorm,
+`scale[H]`, `H^-1/2`, [E] FP32 logits, FP32 softmax over all experts, stable top-8 with lower-ID ties,
+renormalize, then `per_expert_scale[id]`. It writes ids, weights and logits to device memory; the dispatch
+kernels read those ids directly, form each expert's record pointers on device and guard the id range, so the
+operator performs no device->host copy, no stream synchronization and no host per-selected-expert launch loop.
+`columns` is the independent token/verify-column axis: every column has its own activation and route. The
+block composes the dense GeGLU branch (`I=2112`) from its own pre-FFN norm, the experts from the different
+`pre_ffn_norm_2`, `post_ffn_norm_1`/`_2`, the ascending-slot combine, the binary32 `h1+h2`, the final
+`post_ffn_norm` and `layer_scalar`. A non-finite residual, projection result or per-expert scale sets a device
+error word and makes the column's outputs canonical NaN instead of routing silently.
+
+Reuse is limited to `ops/common/canonical_math.h` and the expert's IMAD.WIDE primitive. The existing dense
+`linear`/GeGLU ops are not reused for this block: they register neither `[2112,2816]` nor `[2816,2112]`, their
+GeGLU is `tanhf`-based rather than the checkpoint path's `canon::gate_mul_bf16<kGegluTanh>`, and their
+reduction order is not the reference's ascending fold. The router's logit fold and the norms' sum-of-squares
+are one-thread ascending FP32 folds for that reason; these are single-token/verify operators, not a throughput
+route.
+
+`infernix_gemma4_gpu_moe_block_test` is the synthetic qualification (tooling gate and hashes: addendum §9.14).
+It requires GPU bit identity with the untouched CPU reference for every block tensor (dense output, h1,
+moe_out, h2, block out and each routed expert output), exact router ids, router logits/weights within 1e-5 of
+both the CPU reference and an independent FP64 arm, the device ids naming exactly the dispatched experts
+(compared with the independent host route), K64 == K128, padding groups/tails never read, workspace guard
+bytes intact, and fail-closed corrupt inputs. Real `[128,2816,704]` q4_g32/q4_g64/q5_g64, tiny
+`[128,128,192]` with a full FP64 block within one BF16 ulp, independent columns 1/2/4/8/16/17/32 with distinct
+activations and routes, exact lower-ID ties, a near-tie case where FP64 reorders at a 5.33e-14 decision gap
+(classified as route instability, not kernel error), and the per-format dispatch/padding/guards checks passed
+in a 13.03 s bounded run. These are synthetic fixture measurements, not a throughput, serving, real-weight or
+quality claim.
+
+**Not implemented.** A `Program`/residency path, loader/recipe/CLI wiring, `ExpertShape{2816,704}`,
+`gate_admitted` GeGLU admission, real-checkpoint conversion and the resident 26B text path. The block has not
+run on real Google/Dark Craving weights. 26B stays unloadable: `config.cpp::text` still refuses
+`enable_moe_block: true`, no expert shape is registered, GeGLU is still refused, and nothing in production
+calls the binder, host route, GPU expert operator or this block.
+
+**Next integration slice.** Open the real converted pack through the binder on real weights, then add the
+capability-specific resident call site: `gpu::moe_block_forward` behind an admission that remains off until
+the real pack passes the block oracle and a bounded real-model smoke. The dense weights, five norms and
+router tensors must come from the production loader; the block entry point and its prepared workspace are
+already the intended seam.
 
 The tooling [initial-gates receipt][T-26-initial] owns the B0 payload/header hashes, revised E0–E7 status,
 bounded B1 scalar FP64/FP32 folding experiment, subsequent file ownership and Qwen nonregression gates.

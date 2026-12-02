@@ -20,3 +20,11 @@ target_sources(infernix_model_runtime PRIVATE
 target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/execution/gpu_expert.cpp"
 )
+
+# One device-routed 26B MoE block: GPU router ids consumed by the device-ID expert dispatch, the
+# dense GeGLU branch, the block's norms/combine/final scalar and the caller-owned block workspace
+# (docs/maintainer/gemma4-model.md, addendum §9.14). Compiled into the runtime, still uncalled by
+# production; the 26B refusal and every admission gate are unchanged.
+target_sources(infernix_model_runtime PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/execution/gpu_moe_block.cpp"
+)

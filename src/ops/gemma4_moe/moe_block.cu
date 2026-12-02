@@ -1,0 +1,410 @@
+// Device router, norms, dense branch and block glue of one Gemma 4 26B-A4B MoE block
+// (contract: docs/maintainer/gemma4-model.md; test support: addendum §9.14). The expert operator
+// itself lives in rowsplit_a16_expert.cu. Everything here is canonical_math.h arithmetic so the
+// bits equal the test-only CPU reference and are identical on every launch.
+#include "ops/gemma4_moe/moe_block.h"
+
+#include "core/device.h"
+
+#include <cuda_bf16.h>
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+namespace infernix::ops::gemma4_moe {
+namespace {
+
+constexpr int kBlockThreads = 256;
+constexpr int kDenseThreads = 256;
+
+[[noreturn]] void reject(const std::string& detail) {
+    throw std::invalid_argument("gemma4 moe block: " + detail);
+}
+
+__device__ __forceinline__ bool bf16_finite(std::uint16_t word) {
+    return (word & 0x7F80U) != 0x7F80U;
+}
+
+__device__ __forceinline__ bool f32_finite(float value) {
+    return (canon::f32_bits(value) & 0x7F800000U) != 0x7F800000U;
+}
+
+__device__ __forceinline__ float sqrt_rn(float value) {
+    return __fsqrt_rn(value);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Router: one CTA per independent column. The router's ascending binary32 fold is a contract, so
+// the norm fold, every dot product and the softmax total are folded by one thread in ascending
+// order; the remaining threads only fill element-wise results that do not reduce.
+
+__global__ __launch_bounds__(kBlockThreads) void router_kernel(
+    const std::uint16_t* __restrict__ residual, const std::uint16_t* __restrict__ projection,
+    const std::uint16_t* __restrict__ scale, const std::uint16_t* __restrict__ per_expert_scale,
+    float eps, float inverse_sqrt_hidden, std::int32_t hidden, std::int32_t experts,
+    float* __restrict__ normalized, float* __restrict__ logits, std::uint32_t* __restrict__ ids,
+    float* __restrict__ weights, std::int32_t* __restrict__ error) {
+    const int column = static_cast<int>(blockIdx.x);
+    const int tid    = static_cast<int>(threadIdx.x);
+    const std::uint16_t* r = residual + static_cast<std::size_t>(column) * hidden;
+    float* q = normalized + static_cast<std::size_t>(column) * hidden;
+    float* l = logits + static_cast<std::size_t>(column) * experts;
+    std::uint32_t* selected = ids + static_cast<std::size_t>(column) * kRouterTopK;
+    float* selected_weights = weights + static_cast<std::size_t>(column) * kRouterTopK;
+
+    __shared__ int column_bad;
+    __shared__ float column_inverse;
+    if (tid == 0) {
+        int bad = 0;
+        for (std::int32_t h = 0; h < hidden && bad == 0; ++h) {
+            if (!bf16_finite(r[h])) { bad = 1; }
+        }
+        for (std::int32_t h = 0; h < hidden && bad == 0; ++h) {
+            if (!bf16_finite(scale[h])) { bad = 1; }
+        }
+        for (std::int32_t e = 0; e < experts && bad == 0; ++e) {
+            if (!bf16_finite(per_expert_scale[e])) { bad = 1; }
+        }
+        if (!(eps > 0.0F) || !f32_finite(eps)) { bad = 1; }
+        column_bad = bad;
+        error[column] = bad;
+        if (bad != 0) {
+            column_inverse = 0.0F;
+            for (std::int32_t s = 0; s < kRouterTopK; ++s) { selected[s] = 0; selected_weights[s] = 0.0F; }
+        } else {
+            float sum_squares = 0.0F;
+            for (std::int32_t h = 0; h < hidden; ++h) {
+                const float value = canon::bf16_to_f32(r[h]);
+                sum_squares = canon::fma_rn(value, value, sum_squares);
+            }
+            const float mean = canon::div_rn(sum_squares, static_cast<float>(hidden));
+            const float denominator = sqrt_rn(canon::add_rn(mean, eps));
+            column_inverse = canon::div_rn(1.0F, denominator);
+        }
+    }
+    __syncthreads();
+    if (column_bad != 0) {
+        for (std::int32_t h = tid; h < hidden; h += kBlockThreads) { q[h] = 0.0F; }
+        for (std::int32_t e = tid; e < experts; e += kBlockThreads) { l[e] = 0.0F; }
+        return;
+    }
+
+    const float inverse = column_inverse;
+    for (std::int32_t h = tid; h < hidden; h += kBlockThreads) {
+        const float value = canon::mul_rn(canon::bf16_to_f32(r[h]), inverse);
+        q[h] = canon::mul_rn(
+            canon::mul_rn(value, canon::bf16_to_f32(scale[h])), inverse_sqrt_hidden);
+    }
+    __syncthreads();
+    for (std::int32_t e = tid; e < experts; e += kBlockThreads) {
+        const std::uint16_t* row = projection + static_cast<std::size_t>(e) * hidden;
+        float accumulator = 0.0F;
+        for (std::int32_t h = 0; h < hidden; ++h) {
+            accumulator = canon::fma_rn(canon::bf16_to_f32(row[h]), q[h], accumulator);
+        }
+        l[e] = accumulator;
+    }
+    __syncthreads();
+    if (tid != 0) { return; }
+
+    for (std::int32_t e = 0; e < experts; ++e) {
+        if (!f32_finite(l[e])) {
+            error[column] = 1;
+            for (std::int32_t s = 0; s < kRouterTopK; ++s) { selected[s] = 0; selected_weights[s] = 0.0F; }
+            return;
+        }
+    }
+
+    float maximum = -INFINITY;
+    for (std::int32_t e = 0; e < experts; ++e) {
+        maximum = l[e] > maximum ? l[e] : maximum;
+    }
+    // Reference fold: probabilities are exp_c(logit - max), accumulated in ascending e, then each
+    // is divided by that total. The total is recomputed here in the same order for the store.
+    float total = 0.0F;
+    for (std::int32_t e = 0; e < experts; ++e) {
+        total = canon::add_rn(total, canon::exp_c(canon::add_rn(l[e], -maximum)));
+    }
+    if (!f32_finite(total) || !(total > 0.0F)) {
+        error[column] = 1;
+        for (std::int32_t s = 0; s < kRouterTopK; ++s) { selected[s] = 0; selected_weights[s] = 0.0F; }
+        return;
+    }
+
+    float selected_probability[kRouterTopK];
+    for (std::int32_t slot = 0; slot < kRouterTopK; ++slot) {
+        std::int32_t best = -1;
+        float best_probability = -INFINITY;
+        for (std::int32_t e = 0; e < experts; ++e) {
+            bool used = false;
+            for (std::int32_t previous = 0; previous < slot; ++previous) {
+                used = used || static_cast<std::int32_t>(selected[previous]) == e;
+            }
+            if (used) { continue; }
+            const float probability =
+                canon::div_rn(canon::exp_c(canon::add_rn(l[e], -maximum)), total);
+            if (probability > best_probability) {
+                best_probability = probability;
+                best = e;
+            }
+        }
+        if (best < 0) {
+            error[column] = 1;
+            for (std::int32_t s = 0; s < kRouterTopK; ++s) { selected[s] = 0; selected_weights[s] = 0.0F; }
+            return;
+        }
+        selected[slot] = static_cast<std::uint32_t>(best);
+        selected_probability[slot] = best_probability;
+    }
+
+    float selected_total = 0.0F;
+    for (std::int32_t slot = 0; slot < kRouterTopK; ++slot) {
+        selected_total = canon::add_rn(selected_total, selected_probability[slot]);
+    }
+    if (!f32_finite(selected_total) || !(selected_total > 0.0F)) {
+        error[column] = 1;
+        for (std::int32_t s = 0; s < kRouterTopK; ++s) { selected[s] = 0; selected_weights[s] = 0.0F; }
+        return;
+    }
+    for (std::int32_t slot = 0; slot < kRouterTopK; ++slot) {
+        const float normalized_weight = canon::div_rn(selected_probability[slot], selected_total);
+        selected_weights[slot] = canon::mul_rn(
+            normalized_weight, canon::bf16_to_f32(per_expert_scale[selected[slot]]));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Norms. One CTA per column; the sum of squares is the reference's ascending fma fold.
+
+template <class Value>
+__device__ __forceinline__ float element_value(Value value);
+template <>
+__device__ __forceinline__ float element_value<std::uint16_t>(std::uint16_t value) {
+    return canon::bf16_to_f32(value);
+}
+template <>
+__device__ __forceinline__ float element_value<float>(float value) {
+    return value;
+}
+
+template <class Value>
+__global__ __launch_bounds__(kBlockThreads) void rmsnorm_columns_kernel(
+    const Value* __restrict__ x, const std::uint16_t* __restrict__ gain, float eps,
+    std::uint16_t* __restrict__ out, std::int32_t hidden) {
+    const int column = static_cast<int>(blockIdx.x);
+    const int tid    = static_cast<int>(threadIdx.x);
+    const Value* source = x + static_cast<std::size_t>(column) * hidden;
+    std::uint16_t* destination = out + static_cast<std::size_t>(column) * hidden;
+    __shared__ float inverse;
+    if (tid == 0) {
+        float sum_squares = 0.0F;
+        for (std::int32_t h = 0; h < hidden; ++h) {
+            const float value = element_value<Value>(source[h]);
+            sum_squares = canon::fma_rn(value, value, sum_squares);
+        }
+        const float mean = canon::div_rn(sum_squares, static_cast<float>(hidden));
+        const float denominator = sqrt_rn(canon::add_rn(mean, eps));
+        inverse = canon::div_rn(1.0F, denominator);
+    }
+    __syncthreads();
+    const float inv = inverse;
+    for (std::int32_t h = tid; h < hidden; h += kBlockThreads) {
+        const float value = canon::mul_rn(element_value<Value>(source[h]), inv);
+        destination[h] = canon::f32_to_bf16_rn(
+            canon::mul_rn(value, canon::bf16_to_f32(gain[h])));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dense BF16 branch: one thread per output element, ascending K fma.
+
+__global__ __launch_bounds__(kDenseThreads) void dense_kernel(
+    const std::uint16_t* __restrict__ weights, const std::uint16_t* __restrict__ x,
+    std::uint16_t* __restrict__ out, std::int32_t rows, std::int32_t k, std::int32_t columns) {
+    const std::int64_t index =
+        static_cast<std::int64_t>(blockIdx.x) * kDenseThreads + threadIdx.x;
+    const std::int64_t total = static_cast<std::int64_t>(rows) * columns;
+    if (index >= total) { return; }
+    const std::int32_t row = static_cast<std::int32_t>(index % rows);
+    const std::int32_t column = static_cast<std::int32_t>(index / rows);
+    const std::uint16_t* w = weights + static_cast<std::size_t>(row) * k;
+    const std::uint16_t* input = x + static_cast<std::size_t>(column) * k;
+    float accumulator = 0.0F;
+    for (std::int32_t j = 0; j < k; ++j) {
+        accumulator = canon::fma_rn(canon::bf16_to_f32(w[j]), canon::bf16_to_f32(input[j]),
+                                    accumulator);
+    }
+    out[static_cast<std::size_t>(column) * rows + row] = canon::f32_to_bf16_rn(accumulator);
+}
+
+__global__ __launch_bounds__(kDenseThreads) void geglu_canon_kernel(
+    const std::uint16_t* __restrict__ gate, const std::uint16_t* __restrict__ up,
+    std::uint16_t* __restrict__ out, std::int32_t count) {
+    const std::int32_t index =
+        static_cast<std::int32_t>(blockIdx.x) * kDenseThreads + static_cast<std::int32_t>(threadIdx.x);
+    if (index >= count) { return; }
+    out[index] = canon::gate_mul_bf16<GateFunction::kGegluTanh>(gate[index], up[index]);
+}
+
+__global__ __launch_bounds__(kDenseThreads) void mix_kernel(
+    const std::uint16_t* __restrict__ h1, const std::uint16_t* __restrict__ h2,
+    float* __restrict__ mixed, std::int32_t count) {
+    const std::int32_t index =
+        static_cast<std::int32_t>(blockIdx.x) * kDenseThreads + static_cast<std::int32_t>(threadIdx.x);
+    if (index >= count) { return; }
+    mixed[index] = canon::add_rn(canon::bf16_to_f32(h1[index]), canon::bf16_to_f32(h2[index]));
+}
+
+__global__ __launch_bounds__(kDenseThreads) void combine_fma_kernel(
+    const std::uint16_t* __restrict__ outputs, std::uint64_t stride,
+    const float* __restrict__ weights, std::int32_t slots, std::uint16_t* __restrict__ out,
+    std::int32_t hidden) {
+    const std::int64_t index =
+        static_cast<std::int64_t>(blockIdx.x) * kDenseThreads + threadIdx.x;
+    if (index >= hidden) { return; }
+    const std::int32_t column = static_cast<std::int32_t>(blockIdx.y);
+    const std::int32_t h = static_cast<std::int32_t>(index);
+    float accumulator = 0.0F;
+    for (std::int32_t slot = 0; slot < slots; ++slot) {
+        const std::uint16_t value =
+            __ldg(outputs + static_cast<std::uint64_t>(column * slots + slot) * stride + h);
+        accumulator = canon::fma_rn(__ldg(weights + column * slots + slot),
+                                    canon::bf16_to_f32(value), accumulator);
+    }
+    out[static_cast<std::size_t>(column) * hidden + h] = canon::f32_to_bf16_rn(accumulator);
+}
+
+__global__ __launch_bounds__(kDenseThreads) void final_scale_kernel(
+    const std::uint16_t* __restrict__ residual, const std::uint16_t* __restrict__ final_norm,
+    float layer_scalar, std::uint16_t* __restrict__ out, std::int32_t count) {
+    const std::int32_t index =
+        static_cast<std::int32_t>(blockIdx.x) * kDenseThreads + static_cast<std::int32_t>(threadIdx.x);
+    if (index >= count) { return; }
+    out[index] = canon::f32_to_bf16_rn(canon::mul_rn(
+        canon::add_rn(canon::bf16_to_f32(residual[index]),
+                      canon::bf16_to_f32(final_norm[index])),
+        layer_scalar));
+}
+
+} // namespace
+
+void router_launch(const RouterWeights& weights, const std::uint16_t* residual,
+                   std::int32_t columns, float eps, const RouterScratch& scratch,
+                   cudaStream_t stream) {
+    if (residual == nullptr || weights.projection == nullptr || weights.scale == nullptr ||
+        weights.per_expert_scale == nullptr || scratch.normalized == nullptr ||
+        scratch.logits == nullptr || scratch.ids == nullptr || scratch.weights == nullptr ||
+        scratch.error == nullptr) {
+        reject("router received a null device pointer");
+    }
+    if (columns <= 0) { reject("router has no columns"); }
+    if (weights.hidden <= 0 || weights.experts < kRouterTopK) {
+        reject("router dimensions are empty or admit fewer than eight experts");
+    }
+    if (!(eps > 0.0F) || !std::isfinite(eps)) { reject("router eps is not positive finite"); }
+    const float inverse_sqrt_hidden =
+        static_cast<float>(1.0 / std::sqrt(static_cast<double>(weights.hidden)));
+    router_kernel<<<static_cast<unsigned>(columns), kBlockThreads, 0, stream>>>(
+        residual, weights.projection, weights.scale, weights.per_expert_scale, eps,
+        inverse_sqrt_hidden, weights.hidden, weights.experts, scratch.normalized, scratch.logits,
+        scratch.ids, scratch.weights, scratch.error);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void rmsnorm_bf16_launch(const std::uint16_t* x, const std::uint16_t* gain, float eps,
+                         std::uint16_t* out, std::int32_t hidden, std::int32_t columns,
+                         cudaStream_t stream) {
+    if (x == nullptr || gain == nullptr || out == nullptr) {
+        reject("rmsnorm received a null device pointer");
+    }
+    if (hidden <= 0 || columns <= 0) { reject("rmsnorm has an empty dimension"); }
+    if (!(eps > 0.0F) || !std::isfinite(eps)) { reject("rmsnorm eps is not positive finite"); }
+    rmsnorm_columns_kernel<std::uint16_t>
+        <<<static_cast<unsigned>(columns), kBlockThreads, 0, stream>>>(x, gain, eps, out, hidden);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void rmsnorm_f32_launch(const float* x, const std::uint16_t* gain, float eps, std::uint16_t* out,
+                        std::int32_t hidden, std::int32_t columns, cudaStream_t stream) {
+    if (x == nullptr || gain == nullptr || out == nullptr) {
+        reject("rmsnorm_f32 received a null device pointer");
+    }
+    if (hidden <= 0 || columns <= 0) { reject("rmsnorm_f32 has an empty dimension"); }
+    if (!(eps > 0.0F) || !std::isfinite(eps)) { reject("rmsnorm_f32 eps is not positive finite"); }
+    rmsnorm_columns_kernel<float>
+        <<<static_cast<unsigned>(columns), kBlockThreads, 0, stream>>>(x, gain, eps, out, hidden);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dense_launch(const std::uint16_t* weights, const std::uint16_t* x, std::uint16_t* out,
+                  std::int32_t rows, std::int32_t k, std::int32_t columns, cudaStream_t stream) {
+    if (weights == nullptr || x == nullptr || out == nullptr) {
+        reject("dense linear received a null device pointer");
+    }
+    if (rows <= 0 || k <= 0 || columns <= 0) { reject("dense linear has an empty dimension"); }
+    const std::int64_t total = static_cast<std::int64_t>(rows) * columns;
+    const unsigned blocks =
+        static_cast<unsigned>((total + kDenseThreads - 1) / kDenseThreads);
+    dense_kernel<<<blocks, kDenseThreads, 0, stream>>>(weights, x, out, rows, k, columns);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void geglu_canon_launch(const std::uint16_t* gate, const std::uint16_t* up, std::uint16_t* out,
+                        std::int32_t count, cudaStream_t stream) {
+    if (gate == nullptr || up == nullptr || out == nullptr) {
+        reject("geglu received a null device pointer");
+    }
+    if (count <= 0) { reject("geglu has an empty element count"); }
+    const unsigned blocks = static_cast<unsigned>((count + kDenseThreads - 1) / kDenseThreads);
+    geglu_canon_kernel<<<blocks, kDenseThreads, 0, stream>>>(gate, up, out, count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void mix_launch(const std::uint16_t* h1, const std::uint16_t* h2, float* mixed,
+                std::int32_t hidden, std::int32_t columns, cudaStream_t stream) {
+    if (h1 == nullptr || h2 == nullptr || mixed == nullptr) {
+        reject("mix received a null device pointer");
+    }
+    if (hidden <= 0 || columns <= 0) { reject("mix has an empty dimension"); }
+    const std::int64_t total = static_cast<std::int64_t>(hidden) * columns;
+    const unsigned blocks = static_cast<unsigned>((total + kDenseThreads - 1) / kDenseThreads);
+    mix_kernel<<<blocks, kDenseThreads, 0, stream>>>(h1, h2, mixed,
+                                                    static_cast<std::int32_t>(total));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void combine_fma_launch(const std::uint16_t* outputs, std::uint64_t stride, const float* weights,
+                        std::int32_t slots, std::int32_t columns, std::uint16_t* out,
+                        std::int32_t hidden, cudaStream_t stream) {
+    if (outputs == nullptr || weights == nullptr || out == nullptr) {
+        reject("combine_fma received a null device pointer");
+    }
+    if (slots <= 0 || columns <= 0 || hidden <= 0 || stride < static_cast<std::uint64_t>(hidden)) {
+        reject("combine_fma received an empty or inconsistent shape");
+    }
+    const unsigned blocks = static_cast<unsigned>((hidden + kDenseThreads - 1) / kDenseThreads);
+    combine_fma_kernel<<<dim3(blocks, static_cast<unsigned>(columns)), kDenseThreads, 0, stream>>>(
+        outputs, stride, weights, slots, out, hidden);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void final_scale_launch(const std::uint16_t* residual, const std::uint16_t* final_norm,
+                        float layer_scalar, std::uint16_t* out, std::int32_t hidden,
+                        std::int32_t columns, cudaStream_t stream) {
+    if (residual == nullptr || final_norm == nullptr || out == nullptr) {
+        reject("final scale received a null device pointer");
+    }
+    if (hidden <= 0 || columns <= 0) { reject("final scale has an empty dimension"); }
+    if (!std::isfinite(layer_scalar)) { reject("final scale scalar is not finite"); }
+    const std::int64_t total = static_cast<std::int64_t>(hidden) * columns;
+    const unsigned blocks = static_cast<unsigned>((total + kDenseThreads - 1) / kDenseThreads);
+    final_scale_kernel<<<blocks, kDenseThreads, 0, stream>>>(
+        residual, final_norm, layer_scalar, out, static_cast<std::int32_t>(total));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace infernix::ops::gemma4_moe

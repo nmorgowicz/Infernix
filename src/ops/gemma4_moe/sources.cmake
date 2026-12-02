@@ -3,4 +3,5 @@
 # The kernels are self-contained: only canonical_math.h and the IMAD.WIDE instruction are shared.
 target_sources(infernix_gemma4_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/rowsplit_a16_expert.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/moe_block.cu"
 )

@@ -82,6 +82,10 @@ private:
     DeviceBuffer up_values_;
 };
 
+// Validate one bank geometry's plan arithmetic and [I,H]/[H,I] relation without a bank/workspace.
+// Throws std::invalid_argument naming the disagreeing field/rule.
+void validate_expert_bank_geometry(const Gemma4ExpertBankGeometry& geometry);
+
 // The three device plane views of one expert over an uploaded bank. `device_bank` must span
 // geometry.payload_bytes() and must be the verified bank's bytes. Throws std::invalid_argument for
 // an index outside [0, experts) or a null bank.

@@ -1,0 +1,220 @@
+#pragma once
+
+// Callable entry point of ONE device-routed Gemma 4 26B-A4B MoE block over a bound
+// gemma4_expert_rs_k64_v1 bank: router -> dense GeGLU branch -> routed experts -> combine ->
+// norms -> layer scalar. It composes the existing native primitives:
+//
+//   ops/gemma4_moe/moe_block.h            router, norms, dense BF16 linear, GeGLU, combine
+//   ops/gemma4_moe/rowsplit_a16_expert.h  device-ID expert dispatch over the bank planes
+//
+// The router keeps its selected ids and combine weights in device memory and the dispatch kernels
+// consume them directly: this path performs no device->host copy and no stream synchronization, and
+// there is no host per-selected-expert launch loop. `columns` is the independent token/verify-column
+// axis; each column has its own activation, its own top-8 ids and its own combine weights. The
+// caller-owned BlockWorkspace is prepared once and reused; every launch only enqueues kernels.
+//
+// Reachability is deliberately unchanged. This module is compiled into infernix_model_runtime; no
+// production loader, config, recipe, CLI, residency plan or Program calls it. `config.cpp::text`
+// still refuses `enable_moe_block: true`, no ExpertShape{2816,704} is registered, `gate_admitted`
+// still admits only SwiGLU, the binder is uncalled by production and 26B stays unloadable. The bank
+// must already have passed artifact::verify_gemma4_expert_bank; the device kernels read only the
+// registered logical groups and never padding groups or the record tail.
+
+#include "artifact/gemma4_expert_bank.h"
+#include "core/arena.h"
+#include "ops/gemma4_moe/moe_block.h"
+#include "ops/gemma4_moe/rowsplit_a16_expert.h"
+
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace infernix::models::gemma4::gpu {
+
+// Device tensors of one block. The dense branch is BF16 weights with binary32 accumulation; the
+// router projection/scale/per-expert scale are the binder's direct BF16 objects.
+struct BlockWeights {
+    const std::uint16_t* dense_gate = nullptr; // [dense_intermediate, hidden]
+    const std::uint16_t* dense_up   = nullptr; // [dense_intermediate, hidden]
+    const std::uint16_t* dense_down = nullptr; // [hidden, dense_intermediate]
+
+    const std::uint16_t* pre_ffn_norm    = nullptr; // [hidden]
+    const std::uint16_t* post_ffn_norm_1 = nullptr; // [hidden]
+    const std::uint16_t* pre_ffn_norm_2  = nullptr; // [hidden]
+    const std::uint16_t* post_ffn_norm_2 = nullptr; // [hidden]
+    const std::uint16_t* post_ffn_norm   = nullptr; // [hidden]
+
+    ops::gemma4_moe::RouterWeights router{};
+    std::uint64_t dense_intermediate = 0;
+    float eps          = 0.0F;
+    float layer_scalar = 0.0F;
+};
+
+// Caller-owned device scratch for one bank geometry and one column count. prepare() validates and
+// allocates once; every device region carries guard bytes that guards_intact() verifies.
+class BlockWorkspace {
+private:
+    class Region;
+
+public:
+    BlockWorkspace() = default;
+    BlockWorkspace(const BlockWorkspace&)            = delete;
+    BlockWorkspace& operator=(const BlockWorkspace&) = delete;
+    BlockWorkspace(BlockWorkspace&&) noexcept            = default;
+    BlockWorkspace& operator=(BlockWorkspace&&) noexcept = default;
+
+    void prepare(const Gemma4ExpertBankGeometry& geometry, std::uint64_t dense_intermediate,
+                 std::int32_t columns);
+
+    [[nodiscard]] bool prepared() const noexcept { return prepared_; }
+    [[nodiscard]] bool matches(const Gemma4ExpertBankGeometry& geometry,
+                               std::uint64_t dense_intermediate, std::int32_t columns) const noexcept;
+    [[nodiscard]] std::uint64_t hidden() const noexcept { return hidden_; }
+    [[nodiscard]] std::uint64_t intermediate() const noexcept { return intermediate_; }
+    [[nodiscard]] std::uint64_t dense_intermediate() const noexcept { return dense_intermediate_; }
+    [[nodiscard]] std::int32_t columns() const noexcept { return columns_; }
+
+    [[nodiscard]] const ops::gemma4_moe::RouterScratch& router_scratch() const noexcept {
+        return router_scratch_;
+    }
+    [[nodiscard]] const ops::gemma4_moe::DispatchScratch& dispatch_scratch() const noexcept {
+        return dispatch_scratch_;
+    }
+
+    // Non-owning device views used by the block and by its tests. All are overwritten in place by
+    // the next forward; none may be retained across a call.
+    [[nodiscard]] const std::uint16_t* pre_norm() const noexcept { return view<std::uint16_t>(pre_norm_); }
+    [[nodiscard]] const std::uint16_t* expert_input() const noexcept { return view<std::uint16_t>(expert_input_); }
+    [[nodiscard]] const std::uint16_t* dense_gate_values() const noexcept {
+        return view<std::uint16_t>(dense_gate_values_);
+    }
+    [[nodiscard]] const std::uint16_t* dense_up_values() const noexcept {
+        return view<std::uint16_t>(dense_up_values_);
+    }
+    [[nodiscard]] const std::uint16_t* dense_middle() const noexcept { return view<std::uint16_t>(dense_middle_); }
+    [[nodiscard]] const std::uint16_t* dense_out() const noexcept { return view<std::uint16_t>(dense_out_); }
+    [[nodiscard]] const std::uint16_t* h1() const noexcept { return view<std::uint16_t>(h1_); }
+    [[nodiscard]] const std::uint16_t* moe_out() const noexcept { return view<std::uint16_t>(moe_out_); }
+    [[nodiscard]] const std::uint16_t* h2() const noexcept { return view<std::uint16_t>(h2_); }
+    [[nodiscard]] const float* mixed() const noexcept { return view<float>(mixed_); }
+    [[nodiscard]] const std::uint16_t* final_norm() const noexcept { return view<std::uint16_t>(final_norm_); }
+    [[nodiscard]] const float* router_normalized() const noexcept {
+        return view<float>(router_normalized_);
+    }
+    [[nodiscard]] const float* router_logits() const noexcept { return view<float>(router_logits_); }
+    [[nodiscard]] const std::uint32_t* router_ids() const noexcept { return view<std::uint32_t>(router_ids_); }
+    [[nodiscard]] const float* router_weights() const noexcept { return view<float>(router_weights_); }
+    [[nodiscard]] const std::int32_t* router_error() const noexcept { return view<std::int32_t>(router_error_); }
+    [[nodiscard]] const std::uint16_t* expert_outputs() const noexcept {
+        return dispatch_scratch_.expert_outputs;
+    }
+
+    // True when no device guard byte changed. Device-to-host check; intended for tests/diagnostics.
+    [[nodiscard]] bool guards_intact() const;
+
+private:
+    template <class T>
+    [[nodiscard]] static const T* view(const Region& region) noexcept {
+        return static_cast<const T*>(region.payload());
+    }
+
+    // One guarded device allocation: [guard][payload][guard].
+    class Region {
+    public:
+        Region() = default;
+        Region(const Region&)            = delete;
+        Region& operator=(const Region&) = delete;
+        Region(Region&&) noexcept            = default;
+        Region& operator=(Region&&) noexcept = default;
+
+        void allocate(std::size_t payload_bytes);
+        [[nodiscard]] void* payload() noexcept;
+        [[nodiscard]] const void* payload() const noexcept;
+        [[nodiscard]] bool guards_intact() const;
+
+    private:
+        static constexpr std::size_t kGuard = 256;
+        DeviceBuffer storage_;
+        std::size_t payload_bytes_ = 0;
+    };
+
+    [[nodiscard]] static std::uint16_t* bf16(Region& region) noexcept {
+        return static_cast<std::uint16_t*>(region.payload());
+    }
+    [[nodiscard]] static float* f32(Region& region) noexcept {
+        return static_cast<float*>(region.payload());
+    }
+    [[nodiscard]] static std::int32_t* i32(Region& region) noexcept {
+        return static_cast<std::int32_t*>(region.payload());
+    }
+    [[nodiscard]] static std::uint32_t* u32(Region& region) noexcept {
+        return static_cast<std::uint32_t*>(region.payload());
+    }
+
+    bool prepared_                 = false;
+    Gemma4ExpertBankGeometry geometry_{};
+    std::uint64_t hidden_          = 0;
+    std::uint64_t intermediate_    = 0;
+    std::uint64_t dense_intermediate_ = 0;
+    std::int32_t columns_          = 0;
+    std::int32_t slots_            = 0;
+
+    Region pre_norm_;
+    Region expert_input_;
+    Region dense_gate_values_;
+    Region dense_up_values_;
+    Region dense_middle_;
+    Region dense_out_;
+    Region h1_;
+    Region moe_out_;
+    Region h2_;
+    Region mixed_;
+    Region final_norm_;
+    Region router_normalized_;
+    Region router_logits_;
+    Region router_ids_;
+    Region router_weights_;
+    Region router_error_;
+    Region x_encoded_;
+    Region x_exponent_;
+    Region middle_encoded_;
+    Region middle_exponent_;
+    Region middle_;
+    Region expert_outputs_;
+
+    ops::gemma4_moe::RouterScratch router_scratch_{};
+    ops::gemma4_moe::DispatchScratch dispatch_scratch_{};
+
+    [[nodiscard]] std::uint16_t* pre_norm_view() noexcept { return bf16(pre_norm_); }
+    [[nodiscard]] std::uint16_t* expert_input_view() noexcept { return bf16(expert_input_); }
+    [[nodiscard]] std::uint16_t* dense_gate_values_view() noexcept {
+        return bf16(dense_gate_values_);
+    }
+    [[nodiscard]] std::uint16_t* dense_up_values_view() noexcept { return bf16(dense_up_values_); }
+    [[nodiscard]] std::uint16_t* dense_middle_view() noexcept { return bf16(dense_middle_); }
+    [[nodiscard]] std::uint16_t* dense_out_view() noexcept { return bf16(dense_out_); }
+    [[nodiscard]] std::uint16_t* h1_view() noexcept { return bf16(h1_); }
+    [[nodiscard]] std::uint16_t* moe_out_view() noexcept { return bf16(moe_out_); }
+    [[nodiscard]] std::uint16_t* h2_view() noexcept { return bf16(h2_); }
+    [[nodiscard]] float* mixed_view() noexcept { return f32(mixed_); }
+    [[nodiscard]] std::uint16_t* final_norm_view() noexcept { return bf16(final_norm_); }
+
+    friend void moe_block_forward(const Gemma4ExpertBankGeometry&, const std::byte*,
+                                  const BlockWeights&, const std::uint16_t*, std::uint16_t*,
+                                  BlockWorkspace&, ops::canon::GateFunction, cudaStream_t,
+                                  ops::gemma4_moe::Traversal);
+};
+
+// Evaluate the complete block for `workspace.columns()` independent BF16 columns. `residual` and
+// `out` are device BF16 [columns][hidden]; `device_bank` spans geometry.payload_bytes(). No
+// readback, no synchronization: the caller reads router ids/logits or outputs only after its own
+// stream ordering. Throws std::invalid_argument for a null pointer, an unprepared/mismatched
+// workspace, a router/geometry disagreement, or a non-finite eps/layer scalar.
+void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte* device_bank,
+                       const BlockWeights& weights, const std::uint16_t* residual,
+                       std::uint16_t* out, BlockWorkspace& workspace,
+                       ops::canon::GateFunction expert_gate, cudaStream_t stream,
+                       ops::gemma4_moe::Traversal traversal = ops::gemma4_moe::Traversal::k64);
+
+} // namespace infernix::models::gemma4::gpu

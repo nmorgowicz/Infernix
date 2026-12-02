@@ -1,0 +1,92 @@
+#pragma once
+
+// Device primitives of one Gemma 4 26B-A4B MoE block, over a bound gemma4_expert_rs_k64_v1 bank:
+// the router, the dense GeGLU branch, the block's RMS norms, the routed combine and the final
+// add/scale. These are the pieces the expert operator (rowsplit_a16_expert.h) does not own.
+//
+// The arithmetic is pinned by docs/maintainer/gemma4-model.md and addendum §9.10/§9.14 and is the
+// same canonical_math.h sequence the test-only CPU reference evaluates:
+//
+//   router: ss = fma_rn ascending; inv = div_rn(1, sqrt(div_rn(ss, H) + eps));
+//           q_h = mul_rn(mul_rn(mul_rn(r_h, inv), scale_h), H^-1/2);
+//           logit_e = fma_rn over ascending h; softmax over all E with canon::exp_c;
+//           stable top-8 (lower id wins an exact tie), renormalize, per-expert scale.
+//   norms:  one thread folds ss over ascending h in binary32, then every element is
+//           bf16_rn(mul_rn(mul_rn(x, inv), gain)); the final norm consumes a binary32 h1+h2.
+//   dense:  BF16 weights, one binary32 fma per ascending K step, one BF16 rounding per output.
+//   GeGLU:  canon::gate_mul_bf16<kGegluTanh> (the checkpoint's gelu_pytorch_tanh).
+//   combine: acc = fma_rn(w_slot, bf16(y_slot), acc) in ascending slot order, one BF16 store.
+//
+// One thread per output row is deliberate: the reference's ascending fold is part of the contract,
+// so a parallel tree reduction would change the bits. These are single-token/verify-column
+// operators, not a throughput route; no performance claim attaches to them.
+//
+// There is no host-device copy and no stream synchronization in any launcher here. A router error
+// (non-finite residual, scale, projection result or per-expert scale) is reported through the
+// caller's device `error` word, and the experts/dispatch path turns that column into canonical NaN
+// instead of routing it silently.
+
+#include "ops/gemma4_moe/rowsplit_a16_expert.h"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace infernix::ops::gemma4_moe {
+
+inline constexpr std::int32_t kRouterTopK = 8;
+
+// Router tensors of one layer (the binder's direct BF16 objects, never bank bytes).
+struct RouterWeights {
+    const std::uint16_t* projection      = nullptr; // [experts, hidden] BF16 row major
+    const std::uint16_t* scale           = nullptr; // [hidden] BF16
+    const std::uint16_t* per_expert_scale = nullptr; // [experts] BF16
+    std::int32_t experts                = 0;
+    std::int32_t hidden                 = 0;
+};
+
+// Caller-owned device scratch. Layouts are column-major in the independent-column axis.
+struct RouterScratch {
+    float* normalized  = nullptr; // [columns][hidden]
+    float* logits      = nullptr; // [columns][experts]
+    std::uint32_t* ids  = nullptr; // [columns][8]
+    float* weights      = nullptr; // [columns][8]
+    std::int32_t* error = nullptr; // [columns], 1 on a fail-closed router input
+};
+
+// residual is device BF16 [columns][hidden]. No readback: ids/weights stay on device for dispatch.
+void router_launch(const RouterWeights& weights, const std::uint16_t* residual,
+                   std::int32_t columns, float eps, const RouterScratch& scratch,
+                   cudaStream_t stream);
+
+// Unweighted RMSNorm at the block's BF16 boundary and the same norm over a binary32 h1+h2 input.
+void rmsnorm_bf16_launch(const std::uint16_t* x, const std::uint16_t* gain, float eps,
+                         std::uint16_t* out, std::int32_t hidden, std::int32_t columns,
+                         cudaStream_t stream);
+void rmsnorm_f32_launch(const float* x, const std::uint16_t* gain, float eps, std::uint16_t* out,
+                        std::int32_t hidden, std::int32_t columns, cudaStream_t stream);
+
+// out[column][row] = plain BF16-weight linear over ascending K, one BF16 rounding per element.
+void dense_launch(const std::uint16_t* weights, const std::uint16_t* x, std::uint16_t* out,
+                  std::int32_t rows, std::int32_t k, std::int32_t columns, cudaStream_t stream);
+
+// Canonical GeGLU over `count` flattened BF16 elements (gate/up already computed).
+void geglu_canon_launch(const std::uint16_t* gate, const std::uint16_t* up, std::uint16_t* out,
+                        std::int32_t count, cudaStream_t stream);
+
+// mixed = binary32(bf16(h1) + bf16(h2)), the input of the final norm.
+void mix_launch(const std::uint16_t* h1, const std::uint16_t* h2, float* mixed,
+                std::int32_t hidden, std::int32_t columns, cudaStream_t stream);
+
+// m[column][h] = bf16_rn(sum_slot fma_rn(w[column][slot], bf16(y[column][slot][h]), acc)) with the
+// slots ascending. outputs is [columns][slots][hidden], weights [columns][slots].
+void combine_fma_launch(const std::uint16_t* outputs, std::uint64_t stride, const float* weights,
+                        std::int32_t slots, std::int32_t columns, std::uint16_t* out,
+                        std::int32_t hidden, cudaStream_t stream);
+
+// out = bf16((bf16(residual) + bf16(final_norm)) * layer_scalar), one binary32 add and multiply.
+void final_scale_launch(const std::uint16_t* residual, const std::uint16_t* final_norm,
+                        float layer_scalar, std::uint16_t* out, std::int32_t hidden,
+                        std::int32_t columns, cudaStream_t stream);
+
+} // namespace infernix::ops::gemma4_moe

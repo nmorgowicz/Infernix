@@ -118,4 +118,46 @@ void combine_launch(const std::uint16_t* outputs, std::uint64_t stride, const fl
                     std::int32_t count, std::uint16_t* out, std::int32_t hidden,
                     cudaStream_t stream);
 
+// ---------------------------------------------------------------------------------------------
+// Device-ID dispatch over a bound bank, with a real independent-column axis
+//
+// The router leaves its selected ids and combine weights in DEVICE memory; these launches consume
+// them directly, so no device->host copy or host synchronization is needed to choose the launched
+// experts, and there is no host per-selected-expert launch loop. `columns` is the number of
+// independent activation columns (token/verify columns), each with its own routing ids; every
+// (column, slot) pair owns its own encoded intermediate and BF16 expert output.
+//
+// `expert0` is the plan of expert 0 with its three plane pointers at that expert's record; every
+// other expert's planes are found by adding id * record_stride to each matrix pointer (the record
+// layout is fixed-stride). `ids` is device [columns][slots], `column_error` device [columns]; a
+// nonzero column error, or an id outside [0, experts), makes that column's expert outputs the
+// canonical NaN instead of reading outside the bank.
+//
+// The activation encode, gate/up projection, middle encode, down projection and the caller's
+// combine are separate kernel launches; the whole path allocates and copies nothing.
+struct DispatchScratch {
+    std::int32_t* x_encoded       = nullptr; // [columns][hidden]
+    std::int32_t* x_exponent      = nullptr; // [columns]
+    std::int32_t* middle_encoded  = nullptr; // [columns][slots][intermediate]
+    std::int32_t* middle_exponent = nullptr; // [columns][slots]
+    std::uint16_t* middle         = nullptr; // [columns][slots][intermediate]
+    std::uint16_t* expert_outputs = nullptr; // [columns][slots][hidden]
+};
+
+void require_dispatch(const Expert& expert0, std::uint64_t record_stride, std::uint32_t experts,
+                      std::int32_t columns, std::int32_t slots);
+
+// Encode one BF16 column per (column, slot) pair into caller-owned device storage: the gate/up
+// projection uses the column's activation encoding, the down projection the slot's middle.
+void encode_a16_slots_launch(const std::uint16_t* values, std::int32_t count, std::int32_t slots,
+                             std::int32_t* encoded, std::int32_t* exponent, cudaStream_t stream);
+
+// Writes each (column, slot) expert's final BF16 output into `scratch.expert_outputs`. Caller then
+// combines; see combine_fma_launch in ops/gemma4_moe/moe_block.h for the block's combine order.
+void dispatch_launch(const Expert& expert0, std::uint64_t record_stride, std::uint32_t experts,
+                     const std::uint32_t* ids, std::int32_t* column_error,
+                     const std::uint16_t* expert_input, std::int32_t columns, std::int32_t slots,
+                     const DispatchScratch& scratch, GateFunction gate, Traversal traversal,
+                     cudaStream_t stream);
+
 } // namespace infernix::ops::gemma4_moe
