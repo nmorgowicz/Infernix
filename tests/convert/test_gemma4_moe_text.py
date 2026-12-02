@@ -281,7 +281,7 @@ def test_26b_mtp_bf16_opt_out_restores_the_old_layout():
         if name.startswith("mtp/"):
             assert _selection(recipe, name).format == "bf16"
     # The layers and the head are independent, exactly as on the 31B route.
-    mixed = build_recipe(_mtp_recipe_model(), None, mtp_weights="bf16")
+    mixed = build_recipe(_mtp_recipe_model(), None, mtp_weights="bf16", mtp_head="fp8")
     for name in mixed.selections:
         if name.startswith("mtp/layers/"):
             assert _selection(mixed, name).format == "bf16"
@@ -334,7 +334,8 @@ def test_26b_mtp_flags_need_the_assistant_and_names_are_stable():
     assert MTP_WEIGHTS == ("bf16", "fp8", "q4_g32")
     assert MTP_HEADS == ("bf16", "fp8", "q4_g32")
     assert resolve_mtp_encoding(True) == ("fp8", "fp8")
-    assert resolve_mtp_encoding(True, "bf16") == ("bf16", "fp8")
+    assert resolve_mtp_encoding(True, "bf16") == ("bf16", "bf16")
+    assert resolve_mtp_encoding(True, "bf16", "fp8") == ("bf16", "fp8")
     with pytest.raises(ValueError, match="needs the mtp component"):
         resolve_mtp_encoding(False, "fp8")
     with pytest.raises(ValueError, match="needs the mtp component"):
@@ -379,7 +380,7 @@ def test_26b_provenance_defaults_are_unchanged():
 
     default = parse_args(["checkpoint", "output.ninfer"])
     assert default.mtp_weights is None
-    assert default.mtp_head == "fp8"
+    assert default.mtp_head is None
     assert default.source == "google/gemma-4-26B-A4B-it"
     assert default.revision == "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
     assert default.license == "Apache-2.0"

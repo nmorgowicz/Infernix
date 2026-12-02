@@ -632,9 +632,10 @@ host-tier combination and keeps the 26B BF16 K+V/QK cache restriction. `tools/co
 --mtp-assistant DIR` embeds the plain four-layer assistant as the `mtp` component, preserving the text
 expert banks and the provenance receipt; the assistant's per-kind sources are `[28,28,28,29]`. Its layer
 projections and its own vocabulary head are stored like the 31B assistant: FP8 per-row by default
-(`--mtp-weights fp8`, `--mtp-head fp8`), `bf16` as the test-only opt-out (with `--mtp-head bf16` for the old
-all-BF16 layout) and native `q4_g32` as an opt-in; the flags are independent, the outer projection and the
-norms stay BF16, and the resolved choices are written to the artifact name, provenance and receipt. The draft
+(`--mtp-weights fp8`, `--mtp-head fp8`), `bf16` as the test-only opt-out and native `q4_g32` as an opt-in.
+`--mtp-weights bf16` alone restores the old all-BF16 assistant; an explicit `--mtp-head` overrides the head,
+so the flags stay independent when both are given. The outer projection and the norms stay BF16, and the
+resolved choices are written to the artifact name, provenance and receipt. The draft
 position is the last fed absolute index for every step of a round, and the carry is the target final-normed
 hidden. Initial route: resident experts only, BF16 K+V and BF16 QK, d1. Not yet a qualified feature until a
 fresh artifact and the bounded real evidence below pass; no 31B acceptance, cost or quality number transfers.

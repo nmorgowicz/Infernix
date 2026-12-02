@@ -69,26 +69,28 @@ def assistant_identity(path: Path) -> dict:
 
 
 def resolve_mtp_encoding(
-    has_assistant: bool, mtp_weights: str | None = None, mtp_head: str = "fp8"
+    has_assistant: bool, mtp_weights: str | None = None, mtp_head: str | None = None
 ) -> tuple[str, str]:
-    """The assistant storage actually written: `(layer weights, head)`, following the 31B flags.
+    """The assistant storage actually written: `(layer weights, head)`.
 
-    With the assistant present the layers default to FP8 and the head follows ``--mtp-head`` (FP8 by
-    default); the two choices are independent, as on the 31B route. Without the assistant both flags
-    are refused: a text-only artifact has no MTP component to encode.
+    With the assistant present the layers default to FP8 and the head to FP8. `--mtp-weights bf16`
+    without `--mtp-head` restores the old all-BF16 assistant; `--mtp-head` alone overrides the head,
+    so the two flags remain independent when both are given (the 31B semantics). Without the
+    assistant both flags are refused: a text-only artifact has no MTP component to encode.
     """
     if not has_assistant:
         if mtp_weights is not None:
             raise ValueError("--mtp-weights needs the mtp component; pass --mtp-assistant")
-        if mtp_head != "fp8":
+        if mtp_head not in (None, "fp8"):
             raise ValueError("--mtp-head needs the mtp component; pass --mtp-assistant")
         return "bf16", "bf16"
     weights = mtp_weights or "fp8"
     if weights not in MTP_WEIGHTS:
         raise ValueError(f"--mtp-weights must be one of {MTP_WEIGHTS}, got {weights!r}")
-    if mtp_head not in MTP_HEADS:
-        raise ValueError(f"--mtp-head must be one of {MTP_HEADS}, got {mtp_head!r}")
-    return weights, mtp_head
+    head = mtp_head or ("bf16" if weights == "bf16" else "fp8")
+    if head not in MTP_HEADS:
+        raise ValueError(f"--mtp-head must be one of {MTP_HEADS}, got {head!r}")
+    return weights, head
 
 
 def artifact_name(has_assistant: bool, mtp_weights: str, mtp_head: str) -> str:
@@ -107,7 +109,7 @@ def build_recipe(
     *,
     format: str = "q4_g64_fp16",
     mtp_weights: str | None = None,
-    mtp_head: str = "fp8",
+    mtp_head: str | None = None,
 ) -> Recipe:
     recipe = Recipe(model)
     config = model.config
@@ -170,11 +172,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--mtp-head",
         choices=MTP_HEADS,
-        default="fp8",
+        default=None,
         help="storage of the MTP assistant's own 262,144 x 1,024 vocabulary head: fp8 (FP8 per-row; "
-        "the default), bf16 (the old layout; with --mtp-weights bf16 this reproduces the all-BF16 "
-        "assistant) or q4_g32 (native q4_g32_fp16). Needs the assistant. Draft quality, not target "
-        "output, is at risk",
+        "the default), bf16 (the old layout; the default with --mtp-weights bf16) or q4_g32 (native "
+        "q4_g32_fp16). Needs the assistant. Draft quality, not target output, is at risk",
     )
     parser.add_argument(
         "--assistant-source",
@@ -209,7 +210,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.mtp_assistant is None:
         if args.mtp_weights is not None:
             parser.error("--mtp-weights needs --mtp-assistant")
-        if args.mtp_head != "fp8":
+        if args.mtp_head not in (None, "fp8"):
             parser.error("--mtp-head needs --mtp-assistant")
     if args.mtp_assistant is not None:
         for name in ("config.json",):
