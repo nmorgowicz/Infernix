@@ -458,15 +458,20 @@ GPU expert operator or this block.
   global D512 with 4 KV heads, tied 262,144 vocabulary, GeGLU, vocab softcap 30 and the same proportional
   RoPE as 31B.
 * `src/models/gemma4/weights.h::LayerWeights` is dense: `gate/up/down` plus four norms and a scalar, with
-  gate/up fused into one stored parent. A 26B layer needs separate dense gate/up/down, five named norms
-  (`pre_ffn_norm`, `post_ffn_norm_1`, `pre_ffn_norm_2`, `post_ffn_norm_2`, `post_ffn_norm`), router
-  `proj/scale/per_expert_scale`, a bank `WeightId` with its `Gemma4ExpertBankGeometry`, and the layer scalar.
-  `src/models/gemma4/load.cpp::LayerBinder` binds the dense schema and fuses gate/up; the MoE schema and the
-  production call site for `Gemma4MoeLayerBinding` do not exist.
+  gate/up fused into one stored parent. A 26B **layer has seven RMSNorms**: the attention side's
+  `input_layernorm` and `post_attention_layernorm` (already bound by the dense schema) plus the block's five
+  (`pre_feedforward_layernorm`, `post_feedforward_layernorm_1`, `pre_feedforward_layernorm_2`,
+  `post_feedforward_layernorm_2`, `post_feedforward_layernorm`); the block owns the last five. A 26B layer
+  also needs separate dense gate/up/down, router `proj/scale/per_expert_scale`, a bank `WeightId` with its
+  `Gemma4ExpertBankGeometry`, and the layer scalar. `src/models/gemma4/load.cpp::LayerBinder` binds the dense
+  schema and fuses gate/up; the MoE schema and the production call site for `Gemma4MoeLayerBinding` do not
+  exist.
 * `src/models/gemma4/execution/parameters.{h,cpp}` prepares dense `Weight`s and `Gemma4LayerWeights` per
   layer. It needs per-layer `BlockWeights` and a resident bank (`DeviceBuffer`; 416,808,960 B/layer, about
   12.5 GB for 30 layers), plus a `BlockWorkspace` per layer/column schedule. Total resident text estimate
-  `[INFERENCE]`: about 15.5 GB of BF16/banked weights plus KV on the 32 GB card.
+  `[INFERENCE]`: about 15.5 GB of BF16/banked weights plus KV on the 32 GB card. The tied BF16
+  embedding/head is 262,144 x 2,816 x 2 B = 1,476,395,008 B (1.48 GB decimal, 1.375 GiB); keeping it BF16
+  is the right default and needs no extra quantization for the first text slice.
 * `src/models/gemma4/execution/text_forward.cpp::layer_body` computes the dense `gate_up` GeGLU and down
   proj after `gemma4_residual_norm`. A 26B branch must call `gpu::moe_block_forward` with the prepared weights
   and workspace; the block owns its own five norms, so the branch must feed it the raw post-attention
@@ -491,12 +496,18 @@ norm, and all 30 layers: five norms, dense matrices, router `proj/scale/per_expe
 complete q4_g64 bank per layer (128 experts; the layer-0 trace bank is the packing precedent); keep the
 converter's determinism/verification. Then wire the production `plan_load` to the MoE layer schema and bank
 binder, prepare the resident `Parameters`, and make `text_forward` call `gpu::moe_block_forward`. Acceptance
-is a real greedy continuation of a short fixed prompt through the full 30-layer text path, with (a) layer 0's
-block compared stage by stage to the retained `case0/case1` fixtures (bit-exact experts/router/norms, dense
-within the theorem bound above), (b) token ids deterministic across two runs and cache-off/cache-on agreement,
-and (c) the config refusal removed only in that same change behind a capability admission that is off by
-default. No 26B conversion, loader, Program, admission or generation exists yet, so `config.cpp::text` keeps
-refusing `enable_moe_block: true` today.
+is a real greedy continuation of a short fixed prompt through the full 30-layer text path, with (a) at
+**actual attention-produced residuals**, a teacher-forced comparison of layer 0 and then the full stack
+against an independent HF/reference forward on the same represented weights: router/experts/norms/combine
+bit-identical where the contract is exact, dense within the analytical bound above; (b) the retained
+`case0/case1` fixtures used only for the block (they are embedding-derived FFN inputs, not whole-layer
+residuals); and (c) the config refusal removed only in that same change behind a capability admission that is
+off by default. Token determinism or cache-off/cache-on equality is a secondary scheduler check, never the
+numerical acceptance: the GPU cache arithmetic may legitimately differ from a host reference. The new dense
+problems and the canonical GeGLU variant are already covered on fresh deterministic seeded data by the
+existing BF16 Linear oracle sweeps and the GeGLU op test, independent of the trace; no new held-out residual
+column is a statistical validation of the theorem. No 26B conversion, loader, Program, admission or
+generation exists yet, so `config.cpp::text` keeps refusing `enable_moe_block: true` today.
 
 The tooling [initial-gates receipt][T-26-initial] owns the B0 payload/header hashes, revised E0–E7 status,
 bounded B1 scalar FP64/FP32 folding experiment, subsequent file ownership and Qwen nonregression gates.
