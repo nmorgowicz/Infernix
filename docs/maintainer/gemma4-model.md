@@ -748,14 +748,49 @@ Teacher-forced evidence used the 8-token prefix `818 5279 529 7001 563 9079 2367
 transformers 5.15.1 `Gemma4TextDecoderLayer.forward` was run layer by layer with source BF16 dense/router/norm/
 attention tensors and the artifact's q4 bank dequantized to BF16; the engine's per-layer residual and logits
 were captured at the last processed input position. Argmax agreed at all 7 scored positions. The frozen
-relative-L2 envelope was 2^-6 (1.5625e-2): it **failed**. Layer 0 hidden error was 5.15e-3 (inside), and the
-error accumulated to 1.85e-1 by layer 29; logits relative L2 ranged 2.57e-2..1.894e-1. This is the first
-divergence record, not a relaxed gate: the HF arm can only use BF16 dequantized expert weights while the A16
+relative-L2 envelope was 2^-6 (1.5625e-2): it **failed**. Layer 0 hidden error was 5.15e-3 (inside), the
+first exceed was layer 7 at 1.7437e-2, the maximum was layer 18 at 1.8471e-1, and layer 29 was 4.8470e-2;
+logits relative L2 ranged 2.57e-2..1.894e-1. This is the first divergence record, not a relaxed gate: the HF arm can only use BF16 dequantized expert weights while the A16
 kernels consume the exact FP32 represented values, and the per-layer distance grows across 30 layers. The
 result does not qualify fidelity; the router/argmax route is stable on this prefix, but no quality, long-context
 or full-reference claim follows. Cache-on/cache-off equality remains a scheduler check, not numerical proof.
 
-Unsupported and unqualified: MTP/assistant, vision, host/streamed experts, FP8/KeyOnly/NVFP4 KV, prefix-cache
-numerical claims, all-30-layer reference conformance at the frozen envelope, long context, throughput and
-quality. `ExpertShape{2816,704}` and `gate_admitted` GeGLU in the offloaded NVFP4/Qwen routes are still absent;
+### Reference-conformance diagnosis (2026-12-02)
+
+The original cross-arithmetic reference remains **FAILED** and is not rewritten. A bounded diagnosis then
+separated the retained HF arm's three differences: BF16-rounded represented expert weights, HF eager's BF16
+attention weights and BF16 RoPE angles, and reduction order. The arms were preregistered before the GPU stage
+capture; every input, position, KV flag and schedule was the same 8-token prefix, teacher-forced at
+`first_target=1`.
+
+| Arm | Expert representation | Attention/RoPE arithmetic | Hidden first exceed | Hidden max | Logits max | Argmax |
+|---|---|---|---|---|---|---|
+| A retained | artifact q4_g64 bank rounded to BF16 | HF eager / BF16 cos-sin | L7 1.7437e-2 | L18 1.8471e-1 | 1.8945e-1 | 7/7 |
+| B matched weights | exact FP32 represented experts | HF eager / BF16 cos-sin | L6 1.7493e-2 | L28 2.1023e-1 | 2.4350e-1 | 6/7 |
+| C matched arithmetic | exact FP32 represented experts | native FP32 weights / FP32 angles | L7 1.7104e-2 | L18 2.1730e-1 | 3.8502e-1 | 6/7 |
+| D matched kernel | native A16 K64 group dot | native FP32 weights / FP32 angles | L7 1.7637e-2 | L28 1.7090e-1 | 1.2491e-1 | 6/7 |
+
+Arm B exactly reproduces Arm A's retained BF16 numbers when selected, so the harness is faithful. No arm
+passes, and the matched-weight arm is not better at layer 0 (5.593e-3 vs 5.151e-3): BF16 expert-weight
+rounding is **not** the cause of the gate failure.
+
+**Stage attribution (layer 0, Arm D vs native, same input/tokens/weights).** `input` and `input_norm` are
+bit-identical; the qkv projection differs by 8.62e-6 relative L2 (production GEMM reduction), the attention
+output by 2.44e-5 with native arithmetic, `o_proj` by 1.12e-4, the post-attention residual by 1.51e-4, router
+ids are exact and router weights differ by 1.12e-7. The largest remaining stage is the routed expert output
+(`moe_out` 3.69e-3, `h2` 2.56e-3, `mixed` 1.81e-3); the dense branch (`dense_out` 1.04e-3) is next. These are
+reduction-order and BF16 boundary-evaluation differences, not a coherent layout, mask, router or combine bug.
+The native `qkv_prep` rotation uses FP32 angles and the attention kernel keeps FP32 softmax weights; HF eager
+rounds cos/sin to BF16 and casts the weights to BF16 before P*V. A reference must match one side of those two
+boundaries. The retained HF arm matches neither, so the frozen 2^-6 comparison is cross-arithmetic; the gate
+is not a valid native-conformance criterion and is not relaxed.
+
+The original failure is preserved: first exceed at layer 7 (A), maximum at layer 18 (A), argmax 7/7. Later
+router near-ties flip once hidden differences grow (layer 18 routes differ in the retained run), so the
+post-L18 growth is chaotic amplification rather than a second defect. No quality, long-context, or
+all-30-layer conformance claim follows.
+
+**Unsupported and unqualified:** MTP/assistant, vision, host/streamed experts, FP8/KeyOnly/NVFP4 KV,
+prefix-cache numerical claims, all-30-layer reference conformance at the frozen envelope, long context,
+throughput and quality. `ExpertShape{2816,704}` and `gate_admitted` GeGLU in the offloaded NVFP4/Qwen routes are still absent;
 this route calls the dedicated GPU block and does not relabel those routes.

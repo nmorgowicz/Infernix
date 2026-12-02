@@ -19,6 +19,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <span>
+#include <string_view>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -96,12 +99,62 @@ int main() {
         options.use_cuda_graph = false;
         // The Gemma4 head is BF16; scoring's FP32 mode is unsupported for this model.
         options.logits_dtype = LogitsDtype::BF16;
+        // Capability admission: every unsupported cache/draft/logits combination must refuse during
+        // plan_device, before the resident weights or KV are allocated.
+        const auto expect_refused = [&](auto mutate, const char* needle) {
+            EngineOptions bad = options;
+            mutate(bad);
+            try {
+                Engine rejected(bad);
+                (void)rejected;
+            } catch (const std::exception& error) {
+                if (std::strstr(error.what(), needle) == nullptr) {
+                    throw std::runtime_error(std::string("26B refusal does not name ") + needle +
+                                             ": " + error.what());
+                }
+                return;
+            }
+            throw std::runtime_error(std::string("26B admission accepted a route without ") + needle);
+        };
+        expect_refused([](EngineOptions& bad) {
+            bad.gemma4_key_only_kv = true;
+            bad.kv_cache = KvCacheStorage::Fp8E4M3Row256;
+        }, "26B MoE");
+        expect_refused([](EngineOptions& bad) {
+            bad.gemma4_sliding_kv = KvCacheStorage::Fp8E4M3Row256;
+            bad.kv_cache = KvCacheStorage::Fp8E4M3Row256;
+        }, "26B MoE");
+        expect_refused([](EngineOptions& bad) {
+            bad.purpose = EnginePurpose::Generation;
+            bad.speculative.backend = SpeculativeBackend::Mtp;
+            bad.speculative.draft_tokens = 1;
+        }, "MTP");
+        expect_refused([](EngineOptions& bad) { bad.logits_dtype = LogitsDtype::FP32; }, "BF16");
         Engine engine(options);
         ScoreOptions score;
         score.top_k = 8;
         score.prompt_hidden_states = true;
         for (std::uint32_t position = 0; position + 1 < tokens.size(); ++position) {
             score.logits_positions.push_back(position);
+        }
+        const char* stages = std::getenv("INFERNIX_GEMMA4_26B_STAGES");
+        if (stages != nullptr && *stages != '\0') {
+            const std::filesystem::path directory(stages);
+            std::filesystem::create_directories(directory);
+            const char* full = std::getenv("INFERNIX_GEMMA4_26B_STAGES_FULL");
+            score.stage_full_columns = full != nullptr && std::strcmp(full, "1") == 0;
+            const bool full_columns = score.stage_full_columns;
+            score.stage_observer = [directory, full_columns](std::uint32_t layer,
+                                                             std::string_view stage,
+                                                             std::span<const float> values) {
+                const auto name = "native_layer" + std::to_string(layer) + "_" +
+                                  std::string(stage) + (full_columns ? "_full.f32" : ".f32");
+                std::ofstream stream(directory / name, std::ios::binary);
+                if (!stream) { throw std::runtime_error("cannot open stage " + name); }
+                stream.write(reinterpret_cast<const char*>(values.data()),
+                             static_cast<std::streamsize>(values.size() * sizeof(float)));
+                if (!stream) { throw std::runtime_error("cannot write stage " + name); }
+            };
         }
         const auto result = engine.score_tokens(tokens, 1, score);
         if (score.logits_positions.empty() ||

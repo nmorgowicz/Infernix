@@ -14,6 +14,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <string_view>
 
 namespace infernix::models::gemma4 {
 
@@ -69,10 +70,17 @@ struct Gemma4LayerWeights {
     std::optional<Gemma4MoeWeights> moe;
 };
 
+// A test/diagnostic observer of named intermediate tensors. Values are device-resident views;
+// the callback must consume or copy them before it returns. Never set on a captured graph path.
+using Gemma4StageObserver =
+    std::function<void(std::uint32_t, std::string_view, const Tensor&)>;
+
 void gemma4_layer(Tensor& x, const Gemma4LayerWeights& weights, const Tensor& positions,
                   const ops::Gemma4CacheView& cache, ops::Fp8RowCublasContext& gemm,
                   WorkspaceArena& workspace, cudaStream_t stream,
-                  gpu::BlockWorkspace* moe_workspace = nullptr);
+                  gpu::BlockWorkspace* moe_workspace = nullptr,
+                  const Gemma4StageObserver* stage_observer = nullptr,
+                  std::uint32_t layer_index = 0);
 
 // Complete arena capacity for every positive column count up to tokens, including native BF16
 // projection scratch, ready-A8 producer storage and the attention context-split bound. Geometry-only
@@ -117,7 +125,8 @@ void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& tok
                    ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
                    bool final_hidden = true, const Gemma4RingStage* stage = nullptr,
                    gpu::BlockWorkspace* moe_workspace = nullptr,
-                   const Gemma4LayerObserver* observer = nullptr);
+                   const Gemma4LayerObserver* observer = nullptr,
+                   const Gemma4StageObserver* stage_observer = nullptr);
 
 // Final norm, A16-only output head and logit softcap for hidden [hidden,C] into logits [vocab,C].
 // hidden is not modified. The Gemma FP8 vocabulary projection writes BF16 logits.

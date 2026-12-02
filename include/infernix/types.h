@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -2251,6 +2252,14 @@ struct ScoreOptions {
     // ScoreResult::top_ids (one a position, logprobs and top_logprobs empty): a token-frequency measurement over
     // millions of positions (tools/freq_corpus). Excludes top_k, candidates and logits_positions.
     bool argmax_only = false;
+    // Test/diagnostic only: receives every named intermediate tensor of the capture column at
+    // every layer, BF16 widened exactly and integer stages as their numeric value. Setting it
+    // forces an eager prefill; it is never set on a production path and never changes arithmetic.
+    using StageObserver = std::function<void(std::uint32_t layer, std::string_view stage,
+                                             std::span<const float> values)>;
+    StageObserver stage_observer;
+    // With stage_observer: pass every column (token-major flatten) instead of the capture column.
+    bool stage_full_columns = false;
 };
 
 inline constexpr std::uint32_t kMaximumScoreLogitPositions = 256;

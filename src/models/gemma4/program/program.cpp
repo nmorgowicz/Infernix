@@ -364,6 +364,12 @@ struct ProgramImpl {
     // ScoreOptions::prompt_hidden_states: every layer's BF16 output at capture_column of the call.
     std::vector<std::uint16_t> hidden_capture;
     std::int32_t capture_column = -1;
+    // ScoreOptions::stage_observer: named stage tensors of the same capture column.
+    ScoreOptions::StageObserver stage_observer;
+    bool stage_full_columns = false;
+    std::vector<float> stage_host;
+    std::vector<std::uint16_t> stage_u16;
+    std::vector<std::int32_t> stage_i32;
     std::vector<std::uint16_t> observed_logits;
     DecodeGraphDefinition decode_definition;
     DecodeGraphExecutable decode_graph;
@@ -720,8 +726,52 @@ struct ProgramImpl {
             };
             observer_ptr = &observer;
         }
+        Gemma4StageObserver stage_trace;
+        const Gemma4StageObserver* stage_trace_ptr = nullptr;
+        if (stage_observer && capture_column >= 0) {
+            stage_trace = [this](std::uint32_t layer, std::string_view name, const Tensor& values) {
+                const auto rows = static_cast<std::size_t>(values.ne[0]);
+                const auto columns = static_cast<std::size_t>(values.ne[1]);
+                if (rows == 0 || columns == 0 || capture_column < 0 ||
+                    static_cast<std::size_t>(capture_column) >= columns) {
+                    return;
+                }
+                const auto count = stage_full_columns ? rows * columns : rows;
+                const auto offset = stage_full_columns
+                    ? std::size_t{0} : static_cast<std::size_t>(capture_column) * rows;
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                stage_host.resize(count);
+                if (values.dtype == DType::BF16) {
+                    stage_u16.resize(count);
+                    CUDA_CHECK(cudaMemcpy(stage_u16.data(),
+                        static_cast<const std::uint16_t*>(values.data) + offset,
+                        count * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+                    for (std::size_t i = 0; i < count; ++i) {
+                        stage_host[i] = std::bit_cast<float>(
+                            static_cast<std::uint32_t>(stage_u16[i]) << 16);
+                    }
+                } else if (values.dtype == DType::FP32) {
+                    CUDA_CHECK(cudaMemcpy(stage_host.data(),
+                        static_cast<const float*>(values.data) + offset,
+                        count * sizeof(float), cudaMemcpyDeviceToHost));
+                } else if (values.dtype == DType::I32) {
+                    stage_i32.resize(count);
+                    CUDA_CHECK(cudaMemcpy(stage_i32.data(),
+                        static_cast<const std::int32_t*>(values.data) + offset,
+                        count * sizeof(std::int32_t), cudaMemcpyDeviceToHost));
+                    for (std::size_t i = 0; i < count; ++i) {
+                        stage_host[i] = static_cast<float>(stage_i32[i]);
+                    }
+                } else {
+                    return;
+                }
+                stage_observer(layer, name, std::span<const float>(stage_host));
+            };
+            stage_trace_ptr = &stage_trace;
+        }
         gemma4_layers(input, out, parameters.embedding, parameters.layers, caches, pos,
-            gemm, workspace, stream, final_hidden, stage(), moe_workspace.get(), observer_ptr);
+            gemm, workspace, stream, final_hidden, stage(), moe_workspace.get(), observer_ptr,
+            stage_trace_ptr);
         (void)force_eager;
     }
     void head_body(int first, int n, int output_first = 0) {
@@ -2254,6 +2304,8 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
     result.logits.reserve(options.logits_positions.size() * static_cast<std::size_t>(p.config().vocab_size));
     std::size_t selected = 0;
     p.occupied = true; p.fed = p.physical_written = 0;
+    p.stage_observer = options.stage_observer;
+    p.stage_full_columns = options.stage_full_columns;
     const bool capture_hidden = options.prompt_hidden_states;
     bool hidden_captured = false;
     if (capture_hidden) {
@@ -2274,7 +2326,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
                                      capture_position < cursor + width;
             p.capture_column = capture_now ? static_cast<std::int32_t>(capture_position - cursor) : -1;
             p.run_layers(std::span<const TokenId>(tokens).subspan(cursor, width), cursor, nullptr, predicts,
-                         capture_hidden);
+                         capture_hidden || static_cast<bool>(options.stage_observer));
             if (capture_now) {
                 hidden_captured = true;
                 p.capture_column = -1;
@@ -2317,6 +2369,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
                 result.hidden_states.push_back(std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16));
             }
         }
+        p.stage_observer = {};
         p.clear();
         return result;
     } catch (...) {
@@ -2396,6 +2449,7 @@ ScoreResult Program::diagnostic_score_bound(SequenceHandle sequence, std::uint32
         // Ordinary selected-logit scoring reuses this vector as exactly one vocabulary row.
         p.host_logits.resize(p.config().vocab_size);
         p.prefix_finish(false);
+        p.stage_observer = {};
         p.clear();
         return result;
     } catch (...) {
