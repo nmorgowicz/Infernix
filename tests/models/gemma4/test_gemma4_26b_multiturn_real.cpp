@@ -20,6 +20,9 @@
 // INFERNIX_GEMMA4_CACHE_EVIDENCE_DIR names the evidence directory (raw BF16 rows, prompt/text JSONL,
 // defaults.json, matrix.jsonl, comparisons.jsonl).
 // INFERNIX_GEMMA4_HOST_MIB sizes the prefix cache's Host tier (default 8192).
+// INFERNIX_GEMMA4_26B_MULTITURN_TURNS optionally bounds the run to 2 or 3 user turns (default 3). The
+// fixture file still declares three turns; a 2-turn run ignores the third. This is a test-only bound so a
+// finite two-turn cold/warm pair can be qualified without changing the default coverage.
 //
 // The cache route is reproducible (free_cache_resume off) with prefill chunk 64, so a replay skips a
 // whole-chunk prefix and its remaining prefill call has the first pass's exact width and positions.
@@ -677,6 +680,13 @@ int main() {
     }
     try {
         const auto fixtures = load_fixtures(fixtures_path);
+        const int turns = ([](const char* value) {
+            const int parsed = value != nullptr && *value != '\0' ? std::atoi(value) : 3;
+            if (parsed != 2 && parsed != 3) {
+                throw std::runtime_error("INFERNIX_GEMMA4_26B_MULTITURN_TURNS must be 2 or 3");
+            }
+            return parsed;
+        })(std::getenv("INFERNIX_GEMMA4_26B_MULTITURN_TURNS"));
         const std::uint64_t host_bytes = ([](const char* mib) {
             const auto value = mib != nullptr && *mib != '\0' ? std::strtoull(mib, nullptr, 10) : 8192ULL;
             return value << 20U;
@@ -690,7 +700,7 @@ int main() {
         std::printf("26B multi-turn matrix: artifact %s\n", artifact);
         std::printf("fixtures %s (host %llu MiB, evidence %s, cap %u, chunk %u)\n", fixtures_path,
                     static_cast<unsigned long long>(host_bytes >> 20), evidence.string().c_str(), kCap, kChunk);
-        for (const auto& fixture : fixtures) { std::printf("fixture %s (%s), 3 user turns\n", fixture.name.c_str(), fixture.kind.c_str()); }
+        for (const auto& fixture : fixtures) { std::printf("fixture %s (%s), %d user turns\n", fixture.name.c_str(), fixture.kind.c_str(), turns); }
 
         // ---- A. default admission: the Engine's default ContextCacheOptions, no cache flag
         std::string plan_error;
@@ -791,7 +801,7 @@ int main() {
                 *rig.parameters, rig.device, cache_program_options(host_bytes, true, observed));
             for (const auto& fixture : fixtures) {
                 auto& replies = frozen[fixture.name];
-                for (int turn = 0; turn < 3; ++turn) {
+                for (int turn = 0; turn < turns; ++turn) {
                     const PromptInput input = history(fixture, turn, replies);
                     auto a = run_request(*program, *rig.frontend, input, "A-first", fixture, turn, observed);
                     a.derived_scatter_bytes = a.delta.host_image_restores != 0 ? geometry.scatter_bytes(a.quoted) : 0;
@@ -885,7 +895,7 @@ int main() {
                    "cache-clear Program starts at an empty cache");
             for (const auto& fixture : fixtures) {
                 const auto& replies = frozen.at(fixture.name);
-                for (int turn = 0; turn < 3; ++turn) {
+                for (int turn = 0; turn < turns; ++turn) {
                     auto c = run_request(*program, *rig.frontend, history(fixture, turn, replies), "C-clear", fixture,
                                          turn, observed);
                     const auto& a_ref = lane_a.at(fixture.name).at(turn);
@@ -918,7 +928,7 @@ int main() {
                 *rig.parameters, rig.device, cache_program_options(0, false, observed));
             for (const auto& fixture : fixtures) {
                 const auto& replies = frozen.at(fixture.name);
-                for (int turn = 0; turn < 3; ++turn) {
+                for (int turn = 0; turn < turns; ++turn) {
                     auto d = run_request(*program, *rig.frontend, history(fixture, turn, replies), "cache-off", fixture,
                                          turn, observed);
                     const auto& a_ref = lane_a.at(fixture.name).at(turn);
@@ -938,7 +948,7 @@ int main() {
 
         // ---- cost summary: warm replay versus the cache-off lane on the same fixed histories
         for (const auto& fixture : fixtures) {
-            for (int turn = 0; turn < 3; ++turn) {
+            for (int turn = 0; turn < turns; ++turn) {
                 const auto& a = lane_a.at(fixture.name).at(turn);
                 const auto& b = lane_b.at(fixture.name).at(turn);
                 const auto& d = lane_d.at(fixture.name).at(turn);
@@ -954,7 +964,7 @@ int main() {
 
         for (const auto& fixture : fixtures) {
             std::size_t natural = 0;
-            for (int turn = 0; turn < 3; ++turn) {
+            for (int turn = 0; turn < turns; ++turn) {
                 if (lane_a.at(fixture.name).at(turn).finish == FinishReason::StopToken) { ++natural; }
             }
             expect(natural > 0, fixture.name + ": at least one turn stops naturally on the model stop token");

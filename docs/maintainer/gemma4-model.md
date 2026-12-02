@@ -756,6 +756,34 @@ result does not qualify fidelity; the router/argmax route is stable on this pref
 or full-reference claim follows. Cache-on/cache-off equality is a scheduler/state check, not numerical
 conformance; it is bit-identical on the tested decode/cache cells below.
 
+### Finetune loadability (2026-12-02)
+
+The first finetune artifact on this route is `ReadyArt/Dark-Craving-26B-A4B-v3.0` at
+`01437b663090df07d296547031497dbda4f290d1`, converted with the same streaming recipe into its own camp
+(`D:/AI/CONVERSION/ReadyArt__Dark-Craving-26B-A4B-v3.0__resident-20261202/`). It is 18,803,392,770 B,
+SHA-256 `5c19b0c5c36acba699d8b7c64c68da87d062c3771b3cdcdc0a0112fa7135688a`; all 30 banks verify at
+416,808,960 B. The extra 4,096 B over the Google artifact is one payload block caused by the 648-byte
+`tokenizer_config.json` growth, not a tensor-shape change. `tools/convert/gemma4_26b.py` now accepts
+`--source`, `--revision` and `--license` provenance flags; their defaults still name the Google base, so
+the existing recipe is unchanged.
+
+Selected-weight identity is established for layers 0/1 and the layer-29 dense MLP: the artifact's BF16
+attention and dense MLP bytes equal the finetune source and differ from the Google artifact. The layer-0
+router, seven norms, layer scalar and the repacked expert banks at layers 0/1/15/29 are **unchanged** from
+the Google base; the finetune altered attention and dense MLP, not the router/norms/experts at those
+layers. Expert banks are therefore not a derivative-identity signal for this model, and their equality is
+a source property, not a conversion defect. The full receipt is the tooling addendum
+`docs/plans/20261202-gemma4-26b-finetune-resident-route.md`.
+
+Loadability was observed on the existing native route: the text test passes with BF16 K+V/QK/logits and
+the four capability refusals; two same-schedule runs give byte-identical logits and hidden states; CLI
+greedy generation is non-empty and stops on cap; and a two-turn Program/Engine run restores a real
+`HybridSnapshot` with bit-identical warm/cache-clear rows. This is **experimental loadability, determinism
+and cache-state coverage only** — the banks are uncalibrated RTN q4_g64, no quality/GPTQ/imatrix claim is
+made, and the Google artifact's `2^-6` gate failure and pilot KL values do not transfer. MTP/vision,
+host/streamed experts, FP8/key-only KV, long context, arbitrary-frontier restore and full-reference
+fidelity remain unmeasured. No implicit defaults changed.
+
 ### Reference-conformance diagnosis (2026-12-02)
 
 The original cross-arithmetic reference remains **FAILED** and is not rewritten. A bounded diagnosis then

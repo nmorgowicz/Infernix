@@ -61,6 +61,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--format", default="q4_g64_fp16", help="expert bank format")
     parser.add_argument("--rows-per-chunk", type=int, default=512)
     parser.add_argument("--name", default=None)
+    parser.add_argument(
+        "--source",
+        default="google/gemma-4-26B-A4B-it",
+        help="provenance source name written to the artifact (default: the Google base)",
+    )
+    parser.add_argument(
+        "--revision",
+        default="4d7ae4984b7db7de8f8457170b3f1a419ee76d52",
+        help="provenance source revision written to the artifact",
+    )
+    parser.add_argument(
+        "--license",
+        default="Apache-2.0",
+        help="provenance license note written to the artifact",
+    )
     return parser.parse_args(argv)
 
 
@@ -72,8 +87,9 @@ def main(argv: list[str] | None = None) -> int:
     config_path = args.checkpoint / "config.json"
     index_path = args.checkpoint / "model.safetensors.index.json"
     provenance = {
-        "source": "google/gemma-4-26B-A4B-it",
-        "revision": "4d7ae4984b7db7de8f8457170b3f1a419ee76d52",
+        "source": args.source,
+        "revision": args.revision,
+        "license": args.license,
         "config_sha256": sha256_file(config_path),
         "index_sha256": sha256_file(index_path) if index_path.is_file() else None,
         "expert_format": args.format,

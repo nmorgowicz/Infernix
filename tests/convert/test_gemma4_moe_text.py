@@ -101,3 +101,28 @@ def test_streaming_packer_matches_the_batch_packer():
 
     streamed = pack_expert_bank_streaming(contract, "q4_g64_fp16", read_expert)
     assert streamed == batch
+
+
+def test_26b_provenance_defaults_are_unchanged():
+    from tools.convert.gemma4_26b import parse_args
+
+    default = parse_args(["checkpoint", "output.ninfer"])
+    assert default.source == "google/gemma-4-26B-A4B-it"
+    assert default.revision == "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
+    assert default.license == "Apache-2.0"
+
+    finetune = parse_args(
+        [
+            "checkpoint",
+            "output.ninfer",
+            "--source",
+            "ReadyArt/Dark-Craving-26B-A4B-v3.0",
+            "--revision",
+            "01437b663090df07d296547031497dbda4f290d1",
+            "--license",
+            "personal use only",
+        ]
+    )
+    assert finetune.source == "ReadyArt/Dark-Craving-26B-A4B-v3.0"
+    assert finetune.revision == "01437b663090df07d296547031497dbda4f290d1"
+    assert finetune.license == "personal use only"
