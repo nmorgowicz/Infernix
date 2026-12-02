@@ -292,3 +292,14 @@ infernix_add_test(infernix_gemma4_26b_text_test
   LIBRARIES infernix_engine infernix_model_runtime infernix_artifact)
 set_tests_properties(infernix_gemma4_26b_text_test
   PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 900)
+
+# Real 26B incremental decode and prefix-cache reuse on the four frozen fidelity-pilot windows
+# (INFERNIX_GEMMA4_ARTIFACT and INFERNIX_GEMMA4_26B_CACHE_INPUTS; skips 77 without either). Cold,
+# restored and cache-clear requests are scored through the public Program decode path with forced
+# single-token continuation and an actual cache-hit receipt; a derived 1023/1024/1025 sliding
+# boundary is separate. Bit identity is required only for the same-arithmetic cold/restore schedules.
+infernix_add_test(infernix_gemma4_26b_decode_cache_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma4_26b_decode_cache_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+set_tests_properties(infernix_gemma4_26b_decode_cache_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 900)

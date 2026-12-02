@@ -1094,3 +1094,74 @@ the independent native-instrument screen remain **FAILED**; the resident 26B tex
 **experimental runnable**. Evidence:
 `D:/AI/CONVERSION/_evidence/gemma4-26b-fidelity-pilot-20261202/` (`manifest.json` SHA-256
 `067db49e1f82af046a8d50e783c2a98da52e1421efa37bb64693333804c4c8b2`).
+
+### Incremental decode and prefix reuse on the frozen pilot windows (2026-12-02)
+
+This is a native scheduler/arithmetic qualification, not a new fidelity campaign: no HF CPU rerun, no new
+corpus, and no quality or conformance claim. It uses the four frozen pilot windows' exact input ids and
+eight frozen target ids, the inherited q4_g64 artifact, explicit BF16 K+V, BF16 QK, BF16 logits and MTP off.
+The test is
+[`tests/models/gemma4/test_gemma4_26b_decode_cache_real.cpp`](../../tests/models/gemma4/test_gemma4_26b_decode_cache_real.cpp),
+registered as `infernix_gemma4_26b_decode_cache_real_test`; the matrix inputs are the frozen ids copied to
+`D:/AI/CONVERSION/_evidence/gemma4-26b-decode-cache-20261202/matrix-inputs.tsv`
+(SHA-256 `2cedfec3752b4b6192999bdff63955c9aa853366169f0a40c929442490ff5697`).
+
+**The pilot route is reproduced exactly.** The batched arm is the actual `Program::causal_score` path used
+by the pilot producer (tokens `[0,32)`, `first_target=24`, eight scored positions, chunk 1024). Its raw BF16
+logits, passed through the producer's own log-softmax order (FP32 peak, FP64 sum, one narrowing), are
+**bit-identical to all 32 rows** of `rows/native-full.nklref`: 0 differing F32 elements, `32/32` top-1,
+maximum row-mass error `5.85e-8` on both sides. This binds the matrix to the frozen ids, positions, targets
+and batch schedule; it is not a new HF comparison.
+
+**Cache state is exact when the arithmetic schedule matches.** The serving Program used prefill chunk 16 and
+the reproducible (no free-cache-resume) route, so a restored request's remaining prefill calls have the same
+widths and positions as the cold run's calls. Cold, restored and cache-clear requests were scored through the
+public Program decode path with forced single-token continuation (a one-token sampler mask per step).
+
+| Cell | Rows | Cold vs restored | Cold vs cache-clear | Actual restore receipt |
+|---|---:|---|---|---|
+| four frozen windows, 24-token prompt + 8 forced tokens | 8 each | **bit-identical 8/8** (max abs 0) | **bit-identical 8/8** | frontier 16; 1 snapshot hit; 1 Host image restore; 210,821,376 B |
+| derived boundary 1023 | 4 | **bit-identical 4/4** | **bit-identical 4/4** | frontier 896; 1 snapshot hit; 1 image + 14 block restores; 227,860,736 B |
+| derived boundary 1024 | 4 | **bit-identical 4/4** | **bit-identical 4/4** | frontier 896; 1 snapshot hit; 1 image + 14 block restores; 227,860,736 B |
+| derived boundary 1025 | 4 | **bit-identical 4/4** | **bit-identical 4/4** | frontier 1024; 1 snapshot hit; 1 image + 16 block restores; 230,482,176 B |
+
+The warm request's source candidate carried `reused_tokens` 16 (short) or 896/896/1024 (boundary) and
+`reuse_path` `HybridSnapshot`; the cold and cache-clear runs recorded zero reused tokens, zero snapshot hits
+and zero restore bytes. The changed-prefix negative control (one token changed inside the 16-token shared
+prefix) missed the cached snapshot, then hit its own new snapshot and was bit-identical to its cold run
+(8/8 rows). This is an actual restore receipt plus teacher-forced continuation equality, not prompt counting.
+
+**Different schedules differ numerically.** The same eight positions were scored by the batched route, the
+incremental causal-score route, and the serving cold route (chunk 16). These are different GEMM trees and head
+tilings; bit identity is neither expected nor preregistered across them.
+
+| Frozen window | batched vs incremental mean KL / max abs / top-1 | cache-cold vs batched | cache-cold vs incremental | aligned-batch vs incremental |
+|---|---:|---:|---:|---:|
+| rp-a | 0.01231 / 2.656 / 8/8 | 0.02727 / 3.297 / 7/8 | 0.01891 / 3.918 / 7/8 | **bit-identical 8/8** |
+| rp-b | 0.30003 / 9.344 / 8/8 | 0.16779 / 9.0 / 8/8 | 0.03265 / 5.316 / 8/8 | **bit-identical 8/8** |
+| prose | 0.14949 / 7.688 / 4/8 | 0.21385 / 7.438 / 6/8 | 0.28969 / 8.078 / 4/8 | **bit-identical 8/8** |
+| instruction | 0.27199 / 10.449 / 5/8 | 0.23891 / 7.109 / 6/8 | 0.35557 / 11.531 / 5/8 | **bit-identical 8/8** |
+
+The aligned-batch control uses the same 24-token prefill call and single-token steps as the incremental
+route (chunk 1024) and is bit-identical to it on every window. The larger cold-vs-incremental differences
+therefore come from the chunk-16 prefill partition and head tiling, not from a cache or decode-state defect.
+At the derived boundary, batched vs cache-cold mean KL is `8.97e-6` / `1.35e-6` / `4.71e-7`, max abs
+`3.19` / `1.50` / `1.44`, top-1 `4/4`, while incremental vs cache-cold is bit-identical `4/4` in all three
+cells. Router near-ties can amplify a schedule-arithmetic difference; no global bit-identity or quality
+claim follows.
+
+**Cost and admission.** The 26B snapshot image is large at short prefixes: a 16-token restore moved
+210,821,376 B, because the image carries the sliding-ring window, and the ~1024-token boundary restores moved
+227.9/230.5 MB. GPU cost for the whole matrix was 47.40 s in one wrapper lease (minimum free RAM 39.95 GiB),
+with 140,599,131 B of retained evidence over 45 files. The 26B prefix cache therefore remains
+**experimental, test-only**: no default launcher, no public frontend change, no persisted cache
+(`attach_prefix_cache_file` still refuses; the test asserts that refusal), and no cache-on/off claim for the HF pilot. The next bounded step
+is a multi-turn serving check on the same artifact with explicit shared prefixes, to decide whether the Host
+image cost is amortized; it is not a broader benchmark.
+
+**Retained.** The original whole-prefix 2^-6 HF gate and the independent native-instrument screen remain
+**FAILED**, and the pilot's `KL(S||N) 0.8226`, `KL(S||R) 0.9047`, `KL(R||N) 0.5411` are unchanged and not
+reinterpreted. This section adds a scheduler/state check only. Evidence:
+`D:/AI/CONVERSION/_evidence/gemma4-26b-decode-cache-20261202/`; `summary.json` SHA-256
+`7ad977f31dcb23bf2fe2b86720c47431ce6ec338a28a811157efd8dced61943d`, `manifest.json` SHA-256
+`8da17c262ed5bc7c02bcd20b92288591a24c19678437f89e6773345644ba74dc`.
