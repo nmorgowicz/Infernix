@@ -205,14 +205,15 @@ void require_equal_bits(std::span<const std::uint16_t> host,
 
 void compare_expert(const Gemma4ExpertBankGeometry& geometry, std::span<const std::byte> bank,
                     std::uint64_t expert, std::span<const std::uint16_t> x,
-                    canon::GateFunction gate, const std::string& label) {
+                    canon::GateFunction gate, const std::string& label,
+                    host::Workspace& workspace) {
     const auto binding = artifact::gemma4_expert_planes(geometry, bank, expert);
     const std::uint64_t hidden = geometry.hidden;
     std::vector<std::uint16_t> host_y(hidden);
     std::vector<std::uint16_t> reference_y(hidden);
     host::ExpertTrace host_trace;
     reference::ExpertTrace reference_trace;
-    host::expert_forward(binding, gate, x, host_y, &host_trace);
+    host::expert_forward(binding, gate, x, host_y, workspace, &host_trace);
     reference::expert_forward(geometry, bank, expert, x, reference_y, gate, &reference_trace,
                               reference::ExpertAccumulation::kContract);
     require_equal_bits(host_y, reference_y, label + " y");
@@ -245,10 +246,11 @@ void mutate_padding(std::vector<std::byte>& bank, const Gemma4ExpertBankGeometry
 
 void padding_independence(const Gemma4ExpertBankGeometry& geometry,
                           const std::vector<std::byte>& bank, std::uint64_t expert,
-                          std::span<const std::uint16_t> x, const std::string& label) {
+                          std::span<const std::uint16_t> x, const std::string& label,
+                          host::Workspace& workspace) {
     const auto binding = artifact::gemma4_expert_planes(geometry, bank, expert);
     std::vector<std::uint16_t> baseline(geometry.hidden);
-    host::expert_forward(binding, canon::GateFunction::kGegluTanh, x, baseline);
+    host::expert_forward(binding, canon::GateFunction::kGegluTanh, x, baseline, workspace);
 
     auto mutated = bank;
     mutate_padding(mutated, geometry, expert);
@@ -257,7 +259,8 @@ void padding_independence(const Gemma4ExpertBankGeometry& geometry,
         label + ": the bank verifier accepted mutated padding");
     const auto mutated_binding = artifact::gemma4_expert_planes(geometry, mutated, expert);
     std::vector<std::uint16_t> mutated_output(geometry.hidden);
-    host::expert_forward(mutated_binding, canon::GateFunction::kGegluTanh, x, mutated_output);
+    host::expert_forward(mutated_binding, canon::GateFunction::kGegluTanh, x, mutated_output,
+                         workspace);
     require_equal_bits(mutated_output, baseline, label + " padding-mutated");
     std::vector<std::uint16_t> reference_output(geometry.hidden);
     reference::expert_forward(geometry, mutated, expert, x, reference_output,
@@ -310,33 +313,46 @@ void real_geometry(const QType format, const char* name, std::uint32_t seed) {
     require(selection.all.size() >= 8 && selection.all.size() <= 10,
             std::string(name) + ": router selection is not the top-8 plus 0/127");
 
+    host::Workspace workspace;
+    workspace.prepare(artifact::gemma4_expert_planes(geometry, bank, 0), true);
+    require(workspace.trace_enabled() && workspace.hidden() == kRealHidden &&
+                workspace.intermediate() == kRealIntermediate,
+            std::string(name) + ": the workspace did not prepare for the real geometry");
+
     for (const std::uint64_t expert : selection.all) {
         const auto x = make_activation(kRealHidden, 0, seed + static_cast<std::uint32_t>(expert));
         compare_expert(geometry, bank, expert, x, canon::GateFunction::kGegluTanh,
-                       std::string(name) + " expert " + std::to_string(expert));
+                       std::string(name) + " expert " + std::to_string(expert), workspace);
     }
     // Several more activation shapes on the endpoints, still a bounded subset.
     for (unsigned variant = 1; variant < 4; ++variant) {
         compare_expert(geometry, bank, 0, make_activation(kRealHidden, variant, seed + variant),
                        canon::GateFunction::kGegluTanh,
-                       std::string(name) + " expert 0 variant " + std::to_string(variant));
+                       std::string(name) + " expert 0 variant " + std::to_string(variant), workspace);
         compare_expert(geometry, bank, kRealExperts - 1,
                        make_activation(kRealHidden, variant, seed + 100U + variant),
                        canon::GateFunction::kGegluTanh,
-                       std::string(name) + " expert 127 variant " + std::to_string(variant));
+                       std::string(name) + " expert 127 variant " + std::to_string(variant),
+                       workspace);
     }
 
     // SwiGLU is the same contract path at a different activation; host and reference must still
     // agree bit for bit, and it must not be the GeGLU result.
     const auto x0 = make_activation(kRealHidden, 0, seed + 7U);
     compare_expert(geometry, bank, 0, x0, canon::GateFunction::kSwiglu,
-                   std::string(name) + " expert 0 swiglu");
+                   std::string(name) + " expert 0 swiglu", workspace);
     const auto binding = artifact::gemma4_expert_planes(geometry, bank, 0);
+    host::Workspace geglu_workspace;
+    host::Workspace swiglu_workspace;
+    geglu_workspace.prepare(binding, true);
+    swiglu_workspace.prepare(binding, true);
     std::vector<std::uint16_t> geglu(geometry.hidden);
     std::vector<std::uint16_t> swiglu(geometry.hidden);
     host::ExpertTrace geglu_trace, swiglu_trace;
-    host::expert_forward(binding, canon::GateFunction::kGegluTanh, x0, geglu, &geglu_trace);
-    host::expert_forward(binding, canon::GateFunction::kSwiglu, x0, swiglu, &swiglu_trace);
+    host::expert_forward(binding, canon::GateFunction::kGegluTanh, x0, geglu, geglu_workspace,
+                         &geglu_trace);
+    host::expert_forward(binding, canon::GateFunction::kSwiglu, x0, swiglu, swiglu_workspace,
+                         &swiglu_trace);
     std::size_t middle_diff = 0, output_diff = 0;
     for (std::size_t i = 0; i < geglu_trace.middle.size(); ++i) {
         middle_diff += geglu_trace.middle[i] != swiglu_trace.middle[i];
@@ -345,14 +361,14 @@ void real_geometry(const QType format, const char* name, std::uint32_t seed) {
     require(middle_diff > 0 && output_diff > 0,
             std::string(name) + ": SwiGLU and GeGLU host traces do not differ");
 
-    padding_independence(geometry, bank, 0, x0, std::string(name) + " expert 0");
+    padding_independence(geometry, bank, 0, x0, std::string(name) + " expert 0", workspace);
 
     // Bounded timing: one selected-8 layer, host route only (no GPU, no serving claim).
     std::vector<std::uint16_t> y(geometry.hidden);
     const auto run_layer = [&](std::span<const std::uint64_t> ids) {
         for (const std::uint64_t expert : ids) {
             const auto planes = artifact::gemma4_expert_planes(geometry, bank, expert);
-            host::expert_forward(planes, canon::GateFunction::kGegluTanh, x0, y);
+            host::expert_forward(planes, canon::GateFunction::kGegluTanh, x0, y, workspace);
         }
     };
     run_layer(selection.router); // warm
@@ -517,12 +533,65 @@ void negative_bindings() {
                 "the K64 refusal does not name the limb tile");
     }
 
-    // Execution width and out-of-range/bank-size refusals.
+    // Execution width, workspace and out-of-range/bank-size refusals.
     {
+        host::Workspace valid_workspace;
+        valid_workspace.prepare(valid.binding, true);
         std::vector<std::uint16_t> x(63), y(64);
         rejects<std::invalid_argument>(
-            [&] { host::expert_forward(valid.binding, canon::GateFunction::kGegluTanh, x, y); },
+            [&] {
+                host::expert_forward(valid.binding, canon::GateFunction::kGegluTanh, x, y,
+                                     valid_workspace);
+            },
             "accepted a short activation");
+
+        host::Workspace unprepared;
+        std::vector<std::uint16_t> full_x(64, bf(0.5F)), full_y(64);
+        rejects<std::invalid_argument>(
+            [&] {
+                host::expert_forward(valid.binding, canon::GateFunction::kGegluTanh, full_x, full_y,
+                                     unprepared);
+            },
+            "accepted an unprepared workspace");
+
+        host::Workspace no_trace;
+        no_trace.prepare(valid.binding, false);
+        host::ExpertTrace trace;
+        rejects<std::invalid_argument>(
+            [&] {
+                host::expert_forward(valid.binding, canon::GateFunction::kGegluTanh, full_x, full_y,
+                                     no_trace, &trace);
+            },
+            "accepted a trace request on a workspace without trace storage");
+
+        auto tampered_plan = valid.binding;
+        tampered_plan.gate.plan.payload_bytes += 1;
+        rejects<std::invalid_argument>(
+            [&] {
+                host::expert_forward(tampered_plan, canon::GateFunction::kGegluTanh, full_x, full_y,
+                                     valid_workspace);
+            },
+            "accepted a plan mutated after prepare");
+
+        auto tampered_pointer = valid.binding;
+        tampered_pointer.up.codes = tampered_pointer.up.payload.data() + 1;
+        rejects<std::invalid_argument>(
+            [&] {
+                host::expert_forward(tampered_pointer, canon::GateFunction::kGegluTanh, full_x,
+                                     full_y, valid_workspace);
+            },
+            "accepted a pointer mutated after prepare");
+
+        const auto q5_geometry =
+            gemma4_expert_bank_geometry(QType::Q5_G64_FP16, Shape{2, 64, 64});
+        const auto q5_bank = build_bank(q5_geometry, 10);
+        const auto q5_binding = artifact::gemma4_expert_planes(q5_geometry, q5_bank, 0);
+        rejects<std::invalid_argument>(
+            [&] {
+                host::expert_forward(q5_binding, canon::GateFunction::kGegluTanh, full_x, full_y,
+                                     valid_workspace);
+            },
+            "accepted a workspace prepared for another format");
     }
     {
         const auto geometry =
@@ -547,15 +616,57 @@ void negative_bindings() {
         std::byte* scale = bank.data() + geometry.record_offset(0) + geometry.gate.scale_offset;
         store_u16_le(scale, 0xBC00U); // -1.0
         const auto binding = artifact::gemma4_expert_planes(geometry, bank, 0);
+        host::Workspace workspace;
+        workspace.prepare(binding, false);
         std::vector<std::uint16_t> x(64, bf(0.5F)), y(64);
         rejects<std::invalid_argument>(
-            [&] { host::expert_forward(binding, canon::GateFunction::kGegluTanh, x, y); },
+            [&] {
+                host::expert_forward(binding, canon::GateFunction::kGegluTanh, x, y, workspace);
+            },
             "accepted a negative stored logical scale");
         store_u16_le(scale, 0x7C00U); // +Inf
         rejects<std::invalid_argument>(
-            [&] { host::expert_forward(binding, canon::GateFunction::kGegluTanh, x, y); },
+            [&] {
+                host::expert_forward(binding, canon::GateFunction::kGegluTanh, x, y, workspace);
+            },
             "accepted a non-finite stored logical scale");
     }
+}
+
+void workspace_reuse() {
+    const auto geometry = gemma4_expert_bank_geometry(QType::Q4_G32_FP16, Shape{4, 64, 64});
+    const auto bank = build_bank(geometry, 31U);
+    const auto first = artifact::gemma4_expert_planes(geometry, bank, 1);
+    const auto second = artifact::gemma4_expert_planes(geometry, bank, 2);
+    host::Workspace workspace;
+    workspace.prepare(first, true);
+    require(workspace.trace_enabled() && workspace.hidden() == 64 &&
+                workspace.intermediate() == 64,
+            "the reuse workspace did not prepare");
+
+    const auto xa = make_activation(geometry.hidden, 0, 1U);
+    const auto xb = make_activation(geometry.hidden, 1, 2U);
+    std::vector<std::uint16_t> y_first(64), y_other(64), y_again(64);
+    host::ExpertTrace first_trace, other_trace, again_trace;
+    host::expert_forward(first, canon::GateFunction::kGegluTanh, xa, y_first, workspace,
+                         &first_trace);
+    // The trace spans are views; copy them before the intervening call overwrites the workspace.
+    const std::vector<std::uint16_t> gate_first(first_trace.gate.begin(), first_trace.gate.end());
+    const std::vector<std::uint16_t> up_first(first_trace.up.begin(), first_trace.up.end());
+    const std::vector<std::uint16_t> middle_first(first_trace.middle.begin(),
+                                                  first_trace.middle.end());
+    host::expert_forward(second, canon::GateFunction::kGegluTanh, xb, y_other, workspace,
+                         &other_trace);
+    host::expert_forward(first, canon::GateFunction::kGegluTanh, xa, y_again, workspace,
+                         &again_trace);
+    require(y_other != y_first, "the intervening expert produced the same output");
+    require_equal_bits(y_again, y_first, "workspace reuse y");
+    require_equal_bits(again_trace.gate, gate_first, "workspace reuse gate");
+    require_equal_bits(again_trace.up, up_first, "workspace reuse up");
+    require_equal_bits(again_trace.middle, middle_first, "workspace reuse middle");
+    compare_expert(geometry, bank, 1, xa, canon::GateFunction::kGegluTanh, "workspace reuse expert",
+                   workspace);
+    std::cout << "workspace: repeated/different calls reuse buffers without stale data\n";
 }
 
 void tiny_exhaustive(const QType format, const char* name) {
@@ -565,14 +676,17 @@ void tiny_exhaustive(const QType format, const char* name) {
     const auto receipt = artifact::verify_gemma4_expert_bank(geometry, bank);
     require(receipt.experts == 128 && receipt.matrices == 384,
             std::string(name) + ": tiny bank receipt disagrees");
+    host::Workspace workspace;
+    workspace.prepare(artifact::gemma4_expert_planes(geometry, bank, 0), true);
     for (std::uint64_t expert = 0; expert < 128; ++expert) {
         const auto x = make_activation(geometry.hidden, static_cast<unsigned>(expert % 4U),
                                        static_cast<std::uint32_t>(expert));
         compare_expert(geometry, bank, expert, x, canon::GateFunction::kGegluTanh,
-                       std::string(name) + " tiny expert " + std::to_string(expert));
+                       std::string(name) + " tiny expert " + std::to_string(expert), workspace);
     }
     const auto x = make_activation(geometry.hidden, 0, 77U);
-    padding_independence(geometry, bank, 63, x, std::string(name) + " tiny expert 63");
+    padding_independence(geometry, bank, 63, x, std::string(name) + " tiny expert 63",
+                         workspace);
 
     // A non-finite activation column yields canonical NaNs on both routes.
     auto poisoned = make_activation(geometry.hidden, 0, 3U);
@@ -580,7 +694,7 @@ void tiny_exhaustive(const QType format, const char* name) {
     const auto binding = artifact::gemma4_expert_planes(geometry, bank, 5);
     std::vector<std::uint16_t> host_y(geometry.hidden);
     std::vector<std::uint16_t> reference_y(geometry.hidden);
-    host::expert_forward(binding, canon::GateFunction::kGegluTanh, poisoned, host_y);
+    host::expert_forward(binding, canon::GateFunction::kGegluTanh, poisoned, host_y, workspace);
     reference::expert_forward(geometry, bank, 5, poisoned, reference_y,
                               canon::GateFunction::kGegluTanh);
     require_equal_bits(host_y, reference_y, std::string(name) + " tiny nan");
@@ -752,6 +866,8 @@ void tiny_artifact() {
                 "the bound tiny geometry differs from the contract");
         const auto& bank = layer == 0 ? bank_q4 : bank_q5;
         require(binding.bank().size() == bank.size(), "the bound bank size differs");
+        host::Workspace workspace;
+        workspace.prepare(binding.expert(0), true);
         for (std::uint64_t expert = 0; expert < kExperts; ++expert) {
             const auto bound = binding.expert(expert);
             const auto direct = artifact::gemma4_expert_planes(geometry, binding.bank(), expert);
@@ -767,7 +883,8 @@ void tiny_artifact() {
             compare_expert(geometry, binding.bank(), expert, x,
                            canon::GateFunction::kGegluTanh,
                            "artifact layer " + std::to_string(layer) + " expert " +
-                               std::to_string(expert));
+                               std::to_string(expert),
+                           workspace);
         }
     }
     std::cout << "artifact: two tiny layers bound and executed bit-identically\n";
@@ -784,6 +901,7 @@ void real_geometry_all() {
 int main() {
     try {
         negative_bindings();
+        workspace_reuse();
         tiny_exhaustive(QType::Q4_G32_FP16, "q4_g32");
         tiny_exhaustive(QType::Q4_G64_FP16, "q4_g64");
         tiny_exhaustive(QType::Q5_G64_FP16, "q5_g64");

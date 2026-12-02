@@ -3,7 +3,7 @@
 // Host-tier (CPU) execution of one routed expert of a bound gemma4_expert_rs_k64_v1 bank. It consumes
 // the binder's plane view (Gemma4ExpertBinding: the gate/up/down RowSplitMatrixPlans and their
 // codes / Q5 high / FP16 scale pointers) and implements the pinned A16 expert contract of
-// docs/maintainer/gemma4-model.md and the addendum §9.10:
+// docs/maintainer/gemma4-model.md and the addendum §9.12:
 //
 //   per logical stored group (G = 32/64), P_g = exact int64 sum of signed code * X
 //   c_g = fl32(P_g) * 2^(emax - 147) * scale_g   (FP16 scale widened exactly; one binary32 rounding)
@@ -19,11 +19,15 @@
 // This is a distinct implementation, not a reuse of the offloaded_sparse_moe NVFP4 A16 route
 // (w4a16_expert.cpp): that route's record is 16-element blocks with E4M3 scales and one int64
 // accumulation into a16_row_output (2^(emax-157) * multiplier), which cannot represent this bank's
-// per-logical-group FP16 scales and ascending binary32 group fold. The two numeric contracts are
-// genuinely different, so sharing that kernel would change the result. Only canonical primitives
+// per-logical-group FP16 scales and ascending binary32 group fold. Only canonical primitives
 // (ops/common/canonical_math.h) are shared with the rest of the engine. The test-only CPU reference
-// (models/gemma4/reference/moe_reference.cpp) remains an independent implementation; equality
-// between the two is a real comparison, and the NumPy FP64 oracle stays the numeric authority.
+// (models/gemma4/reference/moe_reference.cpp) remains an independent implementation; equality between
+// the two is a real comparison, and the NumPy FP64 oracle stays the numeric authority.
+//
+// Steady-state calls allocate nothing. A caller creates one Workspace per bank geometry (prepare()
+// sizes and validates it), then reuses it for every selected expert and every call. The gate/up
+// arrays exist only when the workspace was prepared with trace support. The returned trace spans
+// point into the workspace and are overwritten by the next call.
 //
 // Reachability is deliberately narrow. This module is compiled into infernix_model_runtime, which
 // the loader library (infernix_model_loading) does not link: no production loader, config, recipe,
@@ -43,10 +47,54 @@
 
 namespace infernix::models::gemma4::host {
 
+// Non-owning views of one call's pre-gate BF16 gate/up rows and BF16 middle. The spans point into
+// the Workspace and are invalidated by the next call through that workspace.
 struct ExpertTrace {
-    std::vector<std::uint16_t> gate;   // [I] BF16 before the gate product
-    std::vector<std::uint16_t> up;     // [I] BF16 before the gate product
-    std::vector<std::uint16_t> middle; // [I] BF16 gate(gate, up)
+    std::span<const std::uint16_t> gate;   // [I]
+    std::span<const std::uint16_t> up;     // [I]
+    std::span<const std::uint16_t> middle; // [I]
+};
+
+// Caller-owned, reusable buffers for one bank geometry. prepare() validates the binding's plans and
+// pointers and sizes the buffers; it is the only allocating step and must run outside the per-expert
+// loop. Copying is disabled so a workspace is never duplicated accidentally.
+class Workspace {
+public:
+    Workspace() = default;
+    Workspace(const Workspace&)            = delete;
+    Workspace& operator=(const Workspace&) = delete;
+    Workspace(Workspace&&) noexcept            = default;
+    Workspace& operator=(Workspace&&) noexcept = default;
+
+    // Validate `binding` (the full plan/pointer/count contract) and size the activation, middle and
+    // optional trace buffers. `with_trace` allocates the gate/up arrays; without it the workspace
+    // only keeps the middle, so a trace request is refused instead of allocating mid-call.
+    void prepare(const artifact::Gemma4ExpertBinding& binding, bool with_trace = false);
+
+    [[nodiscard]] bool prepared() const noexcept { return hidden_ != 0 && intermediate_ != 0; }
+    [[nodiscard]] std::uint64_t hidden() const noexcept { return hidden_; }
+    [[nodiscard]] std::uint64_t intermediate() const noexcept { return intermediate_; }
+    [[nodiscard]] bool trace_enabled() const noexcept { return trace_; }
+    [[nodiscard]] bool matches(const artifact::Gemma4ExpertBinding& binding) const noexcept;
+
+private:
+    friend void expert_forward(const artifact::Gemma4ExpertBinding&, ops::canon::GateFunction,
+                               std::span<const std::uint16_t>, std::span<std::uint16_t>, Workspace&,
+                               ExpertTrace*);
+
+    std::uint64_t hidden_       = 0;
+    std::uint64_t intermediate_ = 0;
+    std::uint64_t group_size_   = 0;
+    unsigned bits_              = 0;
+    bool trace_                 = false;
+    RowSplitMatrixPlan gate_plan_{};
+    RowSplitMatrixPlan up_plan_{};
+    RowSplitMatrixPlan down_plan_{};
+    std::vector<std::int32_t> x_encoded_;       // [H]
+    std::vector<std::int32_t> middle_encoded_;  // [I]
+    std::vector<std::uint16_t> middle_;         // [I]
+    std::vector<std::uint16_t> gate_values_;    // [I], trace only
+    std::vector<std::uint16_t> up_values_;      // [I], trace only
 };
 
 // Validate a bound expert: group/bits agreement, a whole number of K64 limb tiles, the canonical
@@ -55,14 +103,18 @@ struct ExpertTrace {
 // read the payload's codes or scales (a corrupt logical scale fails closed during execution).
 void require_binding(const artifact::Gemma4ExpertBinding& binding);
 
-// y = expert(x), both BF16 [H], for one bound expert. `gate` selects the expert's activation
-// (kGegluTanh is the checkpoint's gelu_pytorch_tanh; kSwiglu exists for the shared contract path).
-// Throws std::invalid_argument on a malformed binding, a wrong activation/output width, a
-// non-finite or negative stored logical-group scale, or a non-finite activation column (which
-// instead yields the canonical A16 NaNs of the contract). `trace`, when non-null, receives the
-// pre-gate BF16 gate/up rows and the BF16 middle.
+// y = expert(x), both BF16 [H], for one bound expert through a prepared workspace. `gate` selects
+// the expert's activation (kGegluTanh is the checkpoint's gelu_pytorch_tanh; kSwiglu exists for the
+// same contract path).
+//
+// NaN/scaling policy: a non-finite activation column does NOT throw. It yields the canonical A16
+// NaNs (0x7FC0) for the outputs, as the pinned contract requires. A negative or non-finite stored
+// logical-group scale, a malformed binding, a workspace prepared for a different geometry, an
+// unprepared/short workspace trace, or a wrong activation/output width throws std::invalid_argument.
+// `trace`, when non-null, must be paired with a workspace prepared with trace support and receives
+// non-owning spans into that workspace; the next call through the same workspace overwrites them.
 void expert_forward(const artifact::Gemma4ExpertBinding& binding, ops::canon::GateFunction gate,
-                    std::span<const std::uint16_t> x, std::span<std::uint16_t> y,
+                    std::span<const std::uint16_t> x, std::span<std::uint16_t> y, Workspace& workspace,
                     ExpertTrace* trace = nullptr);
 
 } // namespace infernix::models::gemma4::host

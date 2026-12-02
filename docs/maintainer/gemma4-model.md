@@ -199,21 +199,26 @@ The numeric contract is the reference's: per logical group (G=32/64) an exact in
 BF16 rounding; GeGLU is `canon::gate_mul_bf16<kGegluTanh>`. The host route walks K in 64-element tiles
 (`A16Planes<G>::kA16KTile`: one g64 group or two g32 groups per tile), which is why H=2816 and I=704 are whole
 tiles; a tile boundary introduces no rounding, so its bits equal the reference's group-by-group traversal.
-Physical K padding, padding groups, plane alignment and the record tail are never read. The route validates the
-binding before executing (group/bits agreement, K a whole number of K64 tiles, the canonical plane arithmetic,
-pointer offsets inside the payload, `[I,H]`/`[H,I]` relation), and a malformed binding, a negative/non-finite
-logical scale or a wrong activation width throws `std::invalid_argument`; a non-finite activation column yields
-the canonical A16 NaNs.
+Physical K padding, padding groups, plane alignment and the record tail are never read. A caller creates one
+`Workspace` per bank geometry: `prepare` validates the full plan/pointer/count contract and sizes the activation,
+middle and optional trace buffers, and every subsequent expert call reuses those buffers and allocates nothing.
+The gate/up arrays exist only when the workspace was prepared with trace support; a returned trace is a
+non-owning view into the workspace and is overwritten by the next call. Per call, the prepared plan is compared
+field-by-field with the binding and the three plane pointers are re-checked, so a mutated plan or pointer is
+refused without re-deriving the arithmetic. A malformed binding, a workspace prepared for another geometry, a
+trace request without trace storage, a negative/non-finite logical scale or a wrong activation width throws
+`std::invalid_argument`; a non-finite activation column does not throw and yields the canonical A16 NaNs.
 
 `infernix_gemma4_host_expert_test` is the evidence (details and measured CPU time in the addendum §9.12): real
 `[128,2816,704]` q4_g32/q4_g64/q5_g64 banks with nontrivial dense codes and diverse finite scales, the router's
 deterministic top-8 plus experts 0/127 and extra activation shapes bit-identical to the reference; exhaustive
 128-expert tiny coverage; padding mutation unchanged while `verify_gemma4_expert_bank` still refuses; a native
 tiny artifact through `Reader`/`Gemma4MoeLayerBinding`; negative bindings and corrupt scales. The NumPy FP64
-oracle is unchanged and passed. On the build host (AMD Ryzen 7 5800XT, MSVC 19.44 Release) the host route ran one
-routed top-8 expert set at real geometry in 142.8 / 122.8 / 236.8 ms (q4_g32 / q4_g64 / q5_g64, best of three,
-synthetic 441/417/515 MB banks, router excluded). That is a bounded CPU fixture measurement for a future host
-tier, not a serving, throughput, GPU or real-weight claim. **Still not provable from this**: real checkpoint
+oracle is unchanged and passed. On the build host (AMD Ryzen 7 5800XT, MSVC 19.44 Release) the host route with
+the reusable workspace ran one routed top-8 expert set at real geometry in 155.5 / 138.6 / 240.3 ms (q4_g32 /
+q4_g64 / q5_g64, best of three, synthetic 441/417/515 MB banks, router excluded); the earlier per-call-allocation
+version measured 142.8 / 122.8 / 236.8 ms on the same bounded fixture. Those are single-run fixture measurements
+for a future host tier, not a serving, throughput, GPU or real-weight claim. **Still not provable from this**: real checkpoint
 weights, GPU execution/qualification, model-level runs, quality, budget/placement, loader/recipe/CLI wiring or
 loadability. 26B remains unloadable:
 `text_config`/`build_model` still raise `Gemma 4 MoE text is not in this adapter`, no `ExpertShape{2816,704}`

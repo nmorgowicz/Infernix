@@ -108,32 +108,30 @@ constexpr std::uint64_t kRowSplitKAlignment = 128;
         canon::mul_rn(canon::mul_rn(canon::i64_to_f32_rn(sum), step_high), step_low), scale);
 }
 
-// The canonical A16 encoding of one BF16 activation column (canon::a16_column_exponent/a16_value).
-struct Column {
-    int exponent = canon::kA16NonFinite;
-    std::vector<std::int32_t> x;
-};
-
-[[nodiscard]] Column encode_column(std::span<const std::uint16_t> values) {
-    Column column;
-    column.exponent = canon::a16_column_exponent(values.data(), static_cast<int>(values.size()));
-    column.x.assign(values.size(), 0);
-    if (column.exponent != canon::kA16NonFinite) {
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            column.x[i] = canon::a16_value(values[i], column.exponent);
-        }
+// The canonical A16 encoding of one BF16 activation column, written into caller-owned storage.
+// A non-finite column zeroes the integers (the callers then emit canonical NaNs instead of reading
+// them), so the workspace never exposes stale values from a previous call.
+void encode_into(std::span<const std::uint16_t> values, std::span<std::int32_t> encoded,
+                 int& exponent) {
+    if (values.size() != encoded.size()) { reject("encoded column width differs from the activation"); }
+    exponent = canon::a16_column_exponent(values.data(), static_cast<int>(values.size()));
+    if (exponent == canon::kA16NonFinite) {
+        std::fill(encoded.begin(), encoded.end(), 0);
+        return;
     }
-    return column;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        encoded[i] = canon::a16_value(values[i], exponent);
+    }
 }
 
 // One stored row through the K64 limb tiles: every tile covers 64 logical elements (one g64 group
 // or two g32 groups), and the groups are folded in ascending order in binary32 with one BF16
 // rounding at the end. A non-finite column yields the canonical A16 NaNs.
 [[nodiscard]] std::uint16_t projection_row(const RowSplitMatrixPlan& plan, const std::byte* matrix,
-                                           std::uint64_t row, const Column& column,
-                                           std::uint64_t group_size, unsigned bits,
+                                           std::uint64_t row, const std::int32_t* x,
+                                           int exponent, std::uint64_t group_size, unsigned bits,
                                            const std::string& matrix_name) {
-    if (column.exponent == canon::kA16NonFinite) { return 0x7FC0U; }
+    if (exponent == canon::kA16NonFinite) { return 0x7FC0U; }
     const std::uint64_t groups = plan.k / group_size;
     const std::uint64_t groups_per_tile = kKTileElements / group_size;
     float accumulator = 0.0F;
@@ -145,11 +143,11 @@ struct Column {
             std::int64_t sum = 0;
             for (std::uint64_t lane = 0; lane < group_size; ++lane) {
                 sum += static_cast<std::int64_t>(signed_code(plan, matrix, row, group, lane, bits)) *
-                       column.x[begin + lane];
+                       x[begin + lane];
             }
             const float scale = group_scale(plan, matrix, row, group, matrix_name);
-            accumulator = canon::add_rn(accumulator,
-                                        group_contribution(sum, column.exponent, scale));
+            accumulator =
+                canon::add_rn(accumulator, group_contribution(sum, exponent, scale));
         }
     }
     return canon::f32_to_bf16_rn(accumulator);
@@ -164,6 +162,37 @@ struct Column {
         return canon::gate_mul_bf16<canon::GateFunction::kGegluTanh>(gate_bf16, up_bf16);
     }
     reject("unknown gate function");
+}
+
+[[nodiscard]] bool same_plan(const RowSplitMatrixPlan& a, const RowSplitMatrixPlan& b) {
+    return a.n == b.n && a.k == b.k && a.padded_columns == b.padded_columns &&
+           a.groups_per_row == b.groups_per_row &&
+           a.base_bytes_per_group == b.base_bytes_per_group &&
+           a.high_bytes_per_group == b.high_bytes_per_group && a.base_row_bytes == b.base_row_bytes &&
+           a.high_row_bytes == b.high_row_bytes && a.scale_row_bytes == b.scale_row_bytes &&
+           a.base_bytes == b.base_bytes && a.high_offset == b.high_offset &&
+           a.high_bytes == b.high_bytes && a.scale_offset == b.scale_offset &&
+           a.scale_bytes == b.scale_bytes && a.payload_bytes == b.payload_bytes;
+}
+
+// The payload's three planes must be exactly where the plan puts them. Cheap enough for every call;
+// the plan arithmetic itself is validated once by Workspace::prepare.
+void require_pointers(const artifact::Gemma4MatrixBinding& matrix, const std::string& name) {
+    if (matrix.payload.size() != matrix.plan.payload_bytes) {
+        reject(name + ": payload byte count differs from the plan");
+    }
+    const std::byte* base = matrix.payload.data();
+    if (matrix.codes != base) { reject(name + ": codes does not start the payload"); }
+    if (matrix.bits == 5) {
+        if (matrix.high != base + matrix.plan.high_offset) {
+            reject(name + ": Q5 high plane is not at the plan's high offset");
+        }
+    } else if (matrix.high != nullptr) {
+        reject(name + ": a Q4 matrix carries a high-plane pointer");
+    }
+    if (matrix.scales != base + matrix.plan.scale_offset) {
+        reject(name + ": scales is not at the plan's scale offset");
+    }
 }
 
 void require_plan(const artifact::Gemma4MatrixBinding& matrix, const std::string& name) {
@@ -223,22 +252,7 @@ void require_plan(const artifact::Gemma4MatrixBinding& matrix, const std::string
     if (plan.payload_bytes != plan.scale_offset + plan.scale_bytes) {
         reject(name + ": payload bytes are not the three planes");
     }
-
-    if (matrix.payload.size() != plan.payload_bytes) {
-        reject(name + ": payload byte count differs from the plan");
-    }
-    const std::byte* base = matrix.payload.data();
-    if (matrix.codes != base) { reject(name + ": codes does not start the payload"); }
-    if (matrix.bits == 5) {
-        if (matrix.high != base + plan.high_offset) {
-            reject(name + ": Q5 high plane is not at the plan's high offset");
-        }
-    } else if (matrix.high != nullptr) {
-        reject(name + ": a Q4 matrix carries a high-plane pointer");
-    }
-    if (matrix.scales != base + plan.scale_offset) {
-        reject(name + ": scales is not at the plan's scale offset");
-    }
+    require_pointers(matrix, name);
 }
 
 } // namespace
@@ -269,38 +283,79 @@ void require_binding(const artifact::Gemma4ExpertBinding& binding) {
     }
 }
 
+void Workspace::prepare(const artifact::Gemma4ExpertBinding& binding, bool with_trace) {
+    require_binding(binding);
+    hidden_       = binding.gate.plan.k;
+    intermediate_ = binding.gate.plan.n;
+    group_size_   = binding.gate.group_size;
+    bits_         = binding.gate.bits;
+    gate_plan_    = binding.gate.plan;
+    up_plan_      = binding.up.plan;
+    down_plan_    = binding.down.plan;
+    trace_        = with_trace;
+
+    x_encoded_.resize(static_cast<std::size_t>(hidden_));
+    middle_encoded_.resize(static_cast<std::size_t>(intermediate_));
+    middle_.resize(static_cast<std::size_t>(intermediate_));
+    gate_values_.resize(with_trace ? static_cast<std::size_t>(intermediate_) : 0);
+    up_values_.resize(with_trace ? static_cast<std::size_t>(intermediate_) : 0);
+}
+
+bool Workspace::matches(const artifact::Gemma4ExpertBinding& binding) const noexcept {
+    if (!prepared()) { return false; }
+    return binding.gate.plan.k == hidden_ && binding.gate.plan.n == intermediate_ &&
+           binding.gate.group_size == group_size_ && binding.gate.bits == bits_ &&
+           binding.up.group_size == group_size_ && binding.down.group_size == group_size_ &&
+           binding.up.bits == bits_ && binding.down.bits == bits_ &&
+           same_plan(binding.gate.plan, gate_plan_) && same_plan(binding.up.plan, up_plan_) &&
+           same_plan(binding.down.plan, down_plan_);
+}
+
 void expert_forward(const artifact::Gemma4ExpertBinding& binding, canon::GateFunction gate,
                     std::span<const std::uint16_t> x, std::span<std::uint16_t> y,
-                    ExpertTrace* trace) {
-    require_binding(binding);
-    const std::uint64_t hidden = binding.gate.plan.k;
-    const std::uint64_t intermediate = binding.gate.plan.n;
-    if (x.size() != hidden || y.size() != hidden) {
+                    Workspace& workspace, ExpertTrace* trace) {
+    if (!workspace.prepared()) { reject("workspace is not prepared"); }
+    if (!workspace.matches(binding)) {
+        reject("workspace was prepared for a different binding geometry");
+    }
+    if (trace != nullptr && !workspace.trace_) {
+        reject("workspace was prepared without trace support");
+    }
+    if (x.size() != workspace.hidden_ || y.size() != workspace.hidden_) {
         reject("activation/output width differs from the bound hidden width");
     }
+    require_pointers(binding.gate, "gate");
+    require_pointers(binding.up, "up");
+    require_pointers(binding.down, "down");
 
-    const Column input = encode_column(x);
-    std::vector<std::uint16_t> gate_values(intermediate);
-    std::vector<std::uint16_t> up_values(intermediate);
-    std::vector<std::uint16_t> middle(intermediate);
-    for (std::uint64_t row = 0; row < intermediate; ++row) {
-        gate_values[row] = projection_row(binding.gate.plan, binding.gate.codes, row, input,
-                                          binding.gate.group_size, binding.gate.bits, "gate");
-        up_values[row] = projection_row(binding.up.plan, binding.up.codes, row, input,
-                                        binding.up.group_size, binding.up.bits, "up");
-        middle[row] = gate_mul(gate, gate_values[row], up_values[row]);
+    int exponent = canon::kA16NonFinite;
+    encode_into(x, workspace.x_encoded_, exponent);
+    for (std::uint64_t row = 0; row < workspace.intermediate_; ++row) {
+        const std::uint16_t gate_value =
+            projection_row(binding.gate.plan, binding.gate.codes, row, workspace.x_encoded_.data(),
+                           exponent, binding.gate.group_size, binding.gate.bits, "gate");
+        const std::uint16_t up_value =
+            projection_row(binding.up.plan, binding.up.codes, row, workspace.x_encoded_.data(),
+                           exponent, binding.up.group_size, binding.up.bits, "up");
+        workspace.middle_[static_cast<std::size_t>(row)] = gate_mul(gate, gate_value, up_value);
+        if (trace != nullptr) {
+            workspace.gate_values_[static_cast<std::size_t>(row)] = gate_value;
+            workspace.up_values_[static_cast<std::size_t>(row)] = up_value;
+        }
     }
 
-    const Column encoded_middle = encode_column(middle);
-    for (std::uint64_t row = 0; row < hidden; ++row) {
-        y[row] = projection_row(binding.down.plan, binding.down.codes, row, encoded_middle,
-                                binding.down.group_size, binding.down.bits, "down");
+    int middle_exponent = canon::kA16NonFinite;
+    encode_into(workspace.middle_, workspace.middle_encoded_, middle_exponent);
+    for (std::uint64_t row = 0; row < workspace.hidden_; ++row) {
+        y[static_cast<std::size_t>(row)] = projection_row(
+            binding.down.plan, binding.down.codes, row, workspace.middle_encoded_.data(),
+            middle_exponent, binding.down.group_size, binding.down.bits, "down");
     }
 
     if (trace != nullptr) {
-        trace->gate = gate_values;
-        trace->up = up_values;
-        trace->middle = middle;
+        *trace = ExpertTrace{std::span<const std::uint16_t>(workspace.gate_values_),
+                             std::span<const std::uint16_t>(workspace.up_values_),
+                             std::span<const std::uint16_t>(workspace.middle_)};
     }
 }
 
