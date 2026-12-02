@@ -59,6 +59,48 @@ DType direct_dtype(QType format) {
     }
 }
 
+// One row_split_k128_v1 matrix's planes, matching tools/artifact/layouts.py's row_split_geometry.
+RowSplitMatrixPlan row_split_matrix_plan(QType format, std::uint64_t n, std::uint64_t k) {
+    RowSplitMatrixPlan out;
+    out.n = n;
+    out.k = k;
+    std::uint64_t group = 0, code_per_group = 0, high_per_group = 0;
+    switch (format) {
+    case QType::Q4_G32_FP16:
+        group           = 32;
+        code_per_group  = 16;
+        break;
+    case QType::Q4_G64_FP16:
+        group          = 64;
+        code_per_group = 32;
+        break;
+    case QType::Q5_G64_FP16:
+        group           = 64;
+        code_per_group  = 32;
+        high_per_group  = 8;
+        break;
+    default:
+        throw std::invalid_argument("gemma4_expert_rs_k64_v1 requires q4_g32_fp16, q4_g64_fp16 or q5_g64_fp16");
+    }
+    if (k % group != 0) {
+        throw std::invalid_argument("gemma4_expert_rs_k64_v1 matrix K must be a multiple of its group");
+    }
+    out.padded_columns       = aligned(k, 128);
+    out.groups_per_row       = out.padded_columns / group;
+    out.base_bytes_per_group = code_per_group;
+    out.high_bytes_per_group = high_per_group;
+    out.base_row_bytes       = mul(out.groups_per_row, code_per_group);
+    out.high_row_bytes       = mul(out.groups_per_row, high_per_group);
+    out.scale_row_bytes      = mul(out.groups_per_row, 2);
+    out.base_bytes           = mul(n, out.base_row_bytes);
+    out.high_offset          = aligned(out.base_bytes, 256);
+    out.high_bytes           = mul(n, out.high_row_bytes);
+    out.scale_offset         = add(out.high_offset, aligned(out.high_bytes, 256));
+    out.scale_bytes          = mul(n, out.scale_row_bytes);
+    out.payload_bytes        = add(out.scale_offset, out.scale_bytes);
+    return out;
+}
+
 void validate_region(const WeightRegion& region) {
     if (!region.parent || region.begin >= region.end ||
         region.end > region.parent->geometry.elements) {
@@ -97,6 +139,46 @@ WeightGeometry bf16_p12_geometry(std::uint64_t n, std::uint64_t k, std::uint64_t
     out.escape_offset      = aligned(add(out.scale_offset, out.scale_bytes), 256);
     out.escape_bytes       = mul(escapes, 4);
     out.bytes              = add(out.escape_offset, out.escape_bytes);
+    return out;
+}
+
+Gemma4ExpertBankGeometry gemma4_expert_bank_geometry(QType format,
+                                                       std::span<const std::uint64_t> shape) {
+    if (format == QType::Q4_G128_FP16 || format == QType::Q4_G256_FP16) {
+        throw std::invalid_argument(
+            "gemma4_expert_rs_k64_v1 refuses coarse-group q4_g128/q4_g256: down_proj's logical K is "
+            "intermediate (704 for 26B), which is not a multiple of the group, and the native RowSplit "
+            "loader refuses a coarse group that does not divide K; use q4_g32_fp16, q4_g64_fp16 or "
+            "q5_g64_fp16");
+    }
+    if (format != QType::Q4_G32_FP16 && format != QType::Q4_G64_FP16 && format != QType::Q5_G64_FP16) {
+        throw std::invalid_argument(
+            "gemma4_expert_rs_k64_v1 requires q4_g32_fp16, q4_g64_fp16 or q5_g64_fp16 at group 32/64");
+    }
+    if (shape.size() != 3) {
+        throw std::invalid_argument(
+            "gemma4_expert_rs_k64_v1 requires [experts, hidden, intermediate]");
+    }
+    for (const auto dim : shape) {
+        if (dim == 0) { throw std::invalid_argument("weight dimensions must be positive"); }
+    }
+    Gemma4ExpertBankGeometry out;
+    out.format       = format;
+    out.group_size   = format == QType::Q4_G32_FP16 ? 32 : 64;
+    out.bits         = format == QType::Q5_G64_FP16 ? 5 : 4;
+    out.experts      = shape[0];
+    out.hidden       = shape[1];
+    out.intermediate = shape[2];
+    if (out.hidden % 64 != 0 || out.intermediate % 64 != 0) {
+        throw std::invalid_argument(
+            "gemma4_expert_rs_k64_v1 requires hidden and intermediate divisible by 64 (the wide expert "
+            "tile and whole 32/64 groups before the 128-aligned K padding)");
+    }
+    out.gate = row_split_matrix_plan(format, out.intermediate, out.hidden);
+    out.up   = out.gate;
+    out.down = row_split_matrix_plan(format, out.hidden, out.intermediate);
+    out.record_bytes  = add(mul(2, out.gate.payload_bytes), out.down.payload_bytes);
+    out.record_stride = aligned(out.record_bytes, 4096);
     return out;
 }
 
@@ -150,6 +232,16 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.code_bytes         = mul(experts, out.record_stride);
         out.scale_offset       = out.code_bytes;
         out.bytes              = out.code_bytes;
+        return out;
+    }
+    if (layout == QuantLayout::Gemma4ExpertRsK64) {
+        const auto bank   = gemma4_expert_bank_geometry(format, shape);
+        out.group_size    = bank.group_size;
+        out.alignment     = 4096;
+        out.record_bytes  = bank.record_bytes;
+        out.record_stride = bank.record_stride;
+        out.code_bytes    = bank.payload_bytes();
+        out.bytes         = out.code_bytes;
         return out;
     }
     if (is_ggml_expert_layout(layout)) {
@@ -548,6 +640,21 @@ ExpertBankPlanes expert_bank_layout(const WeightGeometry& g, const float* multip
         out.gate_up_bytes  = 2ULL * out.intermediate * out.gate_row_bytes;
         return out;
     }
+    if (g.layout == QuantLayout::Gemma4ExpertRsK64) {
+        // The per-matrix RowSplit planes come from gemma4_expert_bank_geometry; this layout is
+        // plane-major, so gate_row_bytes/down_row_bytes have no row-major meaning and stay zero.
+        const auto bank = gemma4_expert_bank_geometry(g.format, g.shape);
+        ExpertBankPlanes out;
+        out.record_bytes   = bank.record_bytes;
+        out.record_stride  = bank.record_stride;
+        out.experts        = static_cast<std::uint32_t>(dimension(bank.experts));
+        out.hidden         = static_cast<std::uint32_t>(dimension(bank.hidden));
+        out.intermediate   = static_cast<std::uint32_t>(dimension(bank.intermediate));
+        out.gate_up_format = g.format;
+        out.down_format    = g.format;
+        out.gate_up_bytes  = bank.down_offset();
+        return out;
+    }
     if (g.layout == QuantLayout::Mxfp8ExpertRg16) {
         ExpertBankPlanes out;
         out.record_bytes   = g.record_bytes;
@@ -572,6 +679,23 @@ ExpertBankPlanes expert_bank_layout(const WeightGeometry& g, const float* multip
     out.intermediate  = static_cast<std::uint32_t>(dimension(g.shape[2]));
     out.gate_up_bytes = 2ULL * out.intermediate / 16 * (out.hidden / 16) * 144;
     return out;
+}
+
+void require_expert_plane_admission(ExpertPlanePath path, std::uint32_t hidden,
+                                    std::uint32_t intermediate) {
+    if (hidden == 0 || intermediate == 0 || hidden % 64 != 0 || intermediate % 64 != 0) {
+        throw std::invalid_argument(
+            "expert planes require hidden and intermediate divisible by 64 (A16Planes<G>'s K64 limb "
+            "tiles)");
+    }
+    if (path == ExpertPlanePath::kA4Residual) {
+        if (hidden % 128 != 0 || intermediate % 128 != 0) {
+            throw std::invalid_argument(
+                "A4 residual expert planes require hidden and intermediate divisible by 128 "
+                "(A4Planes<G>'s whole 128-element K tiles); intermediate=704 is admitted on the A16 "
+                "K64 limb path only");
+        }
+    }
 }
 
 } // namespace infernix

@@ -1,8 +1,9 @@
 """Converter-side representation of Gemma 4 26B-A4B routed experts (E1 prerequisite).
 
 This module defines, packs and verifies the fused expert matrices a future Q4/Q5
-routed-expert bank consumes. It does **not** make 26B text runnable: no layout is
-registered in :mod:`tools.artifact.layouts`, no native binder/opener exists, and
+routed-expert bank consumes. The storage identity is registered in
+:mod:`tools.artifact.layouts` and mirrored by the native reader, but 26B text is
+still not runnable: no native binder/open path exists and
 :func:`tools.convert.gemma4.text_config` still raises ``Gemma 4 MoE text is not in
 this adapter`` before any dense parameter mapping.
 
@@ -18,7 +19,7 @@ For expert ``e``, gate is rows ``[0, intermediate)`` and up is rows
 (``gelu_tanh(gu[:width]) * gu[width:]``) independently pin that order; the header
 shape alone does not.
 
-Bank record, layout name ``gemma4_expert_rs_k64_v1`` (contract only; not registered)::
+Bank record, layout name ``gemma4_expert_rs_k64_v1`` (registered storage identity)::
 
     record   = gate || up || down || zero padding to record_stride (4096 bytes)
     gate/up  = row_split_k128_v1 payload of logical [intermediate, hidden]
@@ -61,20 +62,19 @@ from tools.artifact.codecs.row_split import (
     encode_row_split,
     split_row_planes,
 )
-from tools.artifact.formats import QuantFormat, get_format
+from tools.artifact.formats import get_format
 from tools.artifact.layouts import (
-    EXPERT_RECORD_ALIGNMENT,
+    GEMMA4_EXPERT_RS_K64_V1,
     RowSplitGeometry,
-    align_up,
+    gemma4_expert_bank_geometry,
     row_split_geometry,
 )
 
 from .quantization.groupwise import quantize_matrix
 
-BANK_LAYOUT = "gemma4_expert_rs_k64_v1"
+BANK_LAYOUT = GEMMA4_EXPERT_RS_K64_V1.name
 # Q4 g32/g64 and Q5 g64: the K64-scaled integer routes. Anything else is refused below.
-BANK_FORMATS = frozenset(("q4_g32_fp16", "q4_g64_fp16", "q5_g64_fp16"))
-COARSE_GROUP_FORMATS = frozenset(("q4_g128_fp16", "q4_g256_fp16"))
+BANK_FORMATS = frozenset(GEMMA4_EXPERT_RS_K64_V1.formats)
 # Never quantized into the bank; stored as their own direct BF16 objects.
 HIGH_PRECISION_ROLES = ("router_proj", "router_scale", "per_expert_scale")
 _TEXT_PREFIX = "model.language_model."
@@ -182,60 +182,30 @@ def _expert_shape(shape) -> tuple[int, int, int]:
     return dims
 
 
-def bank_format(format: str) -> QuantFormat:
-    """The registered grouped format of a supported bank, refusing everything else."""
-    spec = get_format(format)
-    if not isinstance(spec, QuantFormat):
-        raise ValueError(f"{format}: an expert bank needs a grouped integer format")
-    if format in COARSE_GROUP_FORMATS:
-        raise ValueError(
-            f"{format}: coarse-group Q4 is refused for a 26B-A4B expert bank: "
-            "down_proj's logical K is intermediate=704, which is not a multiple of "
-            "the group, and the native RowSplit loader refuses a coarse group that "
-            "does not divide K (src/core/weight_view.cpp); use q4_g32_fp16, "
-            "q4_g64_fp16 or q5_g64_fp16"
-        )
-    if format not in BANK_FORMATS:
-        raise ValueError(
-            f"{format}: an expert bank accepts {sorted(BANK_FORMATS)} at group 32/64"
-        )
-    return spec
-
-
 def expert_bank_contract(format: str, shape) -> ExpertBankContract:
     """Validate one layer's expert geometry and return its byte/group contract.
 
-    ``shape`` is the logical bank ``[experts, hidden, intermediate]``. The logical
-    widths must be multiples of 64 (the resident/wide expert tile) and of the
-    chosen group, so no logical group straddles the padding boundary.
+    ``shape`` is the logical bank ``[experts, hidden, intermediate]``. The byte
+    arithmetic is the registered layout's: ``tools.artifact.layouts`` and the
+    native ``weight_view.cpp`` must agree, and the tiny interop pack checks it.
     """
-    spec = bank_format(format)
-    experts, hidden, intermediate = _expert_shape(shape)
-    if hidden % 64 or intermediate % 64:
-        raise ValueError(
-            "a 26B-A4B expert bank requires hidden and intermediate divisible by 64: "
-            "the wide expert tile needs H%64=I%64=0, and at group 32/64 that also puts "
-            "every logical group boundary before the 128-aligned padding; got "
-            f"hidden={hidden}, intermediate={intermediate}"
-        )
-    gate = row_split_geometry(spec, (intermediate, hidden))
-    down = row_split_geometry(spec, (hidden, intermediate))
-    record_bytes = 2 * gate.payload_bytes + down.payload_bytes
-    record_stride = align_up(record_bytes, EXPERT_RECORD_ALIGNMENT)
-    high_precision_bytes = (experts * hidden + hidden + experts) * 2
+    geometry = gemma4_expert_bank_geometry(format, shape)
+    high_precision_bytes = (
+        geometry.experts * geometry.hidden + geometry.hidden + geometry.experts
+    ) * 2
     return ExpertBankContract(
-        layout=BANK_LAYOUT,
-        format=format,
-        group_size=spec.group_size,
-        bits=spec.bits,
-        experts=experts,
-        hidden=hidden,
-        intermediate=intermediate,
-        gate=gate,
-        down=down,
-        record_bytes=record_bytes,
-        record_stride=record_stride,
-        layer_bytes=experts * record_stride,
+        layout=geometry.layout,
+        format=geometry.format,
+        group_size=geometry.group_size,
+        bits=geometry.bits,
+        experts=geometry.experts,
+        hidden=geometry.hidden,
+        intermediate=geometry.intermediate,
+        gate=geometry.gate,
+        down=geometry.down,
+        record_bytes=geometry.record_bytes,
+        record_stride=geometry.record_stride,
+        layer_bytes=geometry.payload_bytes,
         high_precision_bytes=high_precision_bytes,
     )
 

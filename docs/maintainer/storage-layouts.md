@@ -23,10 +23,11 @@ The storage registry contains exactly these identities:
 | `ggml_expert_iq4_nl_v1`, `ggml_expert_q2_0_v1`, `ggml_expert_q5_0_v1` | tensor layout | `ggml_iq2_xxs`, `ggml_iq2_xs`, `ggml_iq2_s`, `ggml_iq3_xxs`, `ggml_iq3_s`, `ggml_iq4_xs` | rank 3 `[E,H,I]`, whole blocks | 4096 bytes |
 | `fp8_expert_b128_v1` | tensor layout | `fp8_e4m3fn_b128` | rank 3 `[E,H,I]`, `H % 128 == 0`, `I % 128 == 0` | 4096 bytes |
 | `mxfp8_expert_rg16_v1` | tensor layout | `fp8_e4m3fn_g32_e8m0` | rank 3 `[E,H,I]`, `H % 32 == 0`, `I % 32 == 0` | 4096 bytes |
+| `gemma4_expert_rs_k64_v1` | tensor layout | `q4_g32_fp16`, `q4_g64_fp16`, `q5_g64_fp16` | rank 3 `[E,H,I]`, `H % 64 == 0`, `I % 64 == 0` | 4096 bytes |
 | `raw_bytes_v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 
 These format/layout pairs define the current codec support. Native consumer requirements are
-covered separately in Section 12.
+covered separately in Section 13.
 
 Object alignment applies to the object's payload-relative `offset` in the `.ninfer` JSON. Internal
 plane offsets and padding belong to the selected layout. Inter-object padding belongs to the
@@ -518,7 +519,52 @@ product: bytes `16l .. 16l+15` (`l = 4g + t`, `g < 8`, `t < 4`) are lane l's fou
 no tail plane; zero bytes pad each record to its stride. For Inkling's `[128, 2304, 1152]` a record is 8,211,456
 bytes in an 8,212,480-byte stride. Codes and scales are the checkpoint's words, NaN words refused.
 
-## 10. `raw_bytes_v1`
+## 10. `gemma4_expert_rs_k64_v1`
+
+`gemma4_expert_rs_k64_v1` stores one MoE layer's routed experts `[E,H,I]` of a grouped signed-integer
+format (Gemma 4 26B-A4B: `H = 2816`, `I = 704`). Each expert is one 4 KiB-aligned record holding three
+complete `row_split_k128_v1` payloads (§3) -- gate, up and down -- then zero bytes to the stride:
+
+```text
+gate          = row_split_k128_v1 payload of logical [I, H]
+up            = row_split_k128_v1 payload of logical [I, H]
+down          = row_split_k128_v1 payload of logical [H, I]
+record_bytes  = 2 * gate.payload_bytes + down.payload_bytes
+record_stride = align_up(record_bytes, 4096)
+payload_bytes = E * record_stride
+```
+
+Record e begins at `e * record_stride`; within it up starts at `gate.payload_bytes` and down at
+`2 * gate.payload_bytes`. Every payload is `[codes][256-align][high][256-align][fp16 scales]`,
+traversed row then K group, exactly as in §3; the K axis is padded to 128.
+
+Only `q4_g32_fp16`, `q4_g64_fp16` and `q5_g64_fp16` are accepted. `H` and `I` must be multiples of 64:
+that is the wide expert tile and it puts every logical 32/64 group boundary before the 128-aligned
+padding. Coarse Q4 `q4_g128_fp16`/`q4_g256_fp16` are refused for the whole bank because `down`'s
+logical K is `I` (704 for 26B), which is not a multiple of the coarse group; a coarse group cannot
+represent the padded tail without inventing padded scale words. `q6`/`q8`, direct and FP8 formats are
+refused as well.
+
+For the 26B shape `[128, 2816, 704]`:
+
+| Format | Gate/up payload | Down payload | Record | Stride | Layer bytes (E128) | Down groups |
+|---|---:|---:|---:|---:|---:|---:|
+| `q4_g32_fp16` | 1,115,136 | 1,216,512 | 3,446,784 | 3,448,832 | 441,450,496 | 22 logical + 2 padding |
+| `q4_g64_fp16` | 1,053,184 | 1,148,928 | 3,255,296 | 3,256,320 | 416,808,960 | 11 logical + 1 padding |
+| `q5_g64_fp16` | 1,300,992 | 1,419,264 | 4,021,248 | 4,022,272 | 514,850,816 | 11 logical + 1 padding |
+
+Gate/up K = `H = 2816` is already 128-aligned, so those payloads have no padding columns. The down
+payload quantizes the physical columns `[I, 768)` from exact zeros: every padding group has scale
+`+0.0` (a `-0.0` word reads as zero) and all codes 0, decodes to exactly zero and is never read as a
+logical value. The bytes between the down payload's end and `record_stride` are zero.
+
+`router.proj.weight`, `router.scale` and `router.per_expert_scale` are never part of a bank; they stay
+separate direct BF16 objects. The native reader (`src/artifact/gemma4_expert_bank.cpp`) checks the
+exact length, every record's plane offsets, finite nonnegative scales, a zero scale hiding no nonzero
+code, zero padding scale/code bytes and a zero record tail. The reader is the only native consumer:
+no binder/open path, recipe or expert kernel admits this layout, and 26B text remains refused.
+
+## 11. `raw_bytes_v1`
 
 `raw_bytes_v1` is a resource encoding, not a tensor layout. Its enclosing object payload is
 the resource byte string itself:
@@ -533,7 +579,7 @@ trailing padding. The resource object's JSON `bytes` is its exact nonzero length
 returns the complete span unchanged. A model contract assigns a resource name and interprets those
 bytes; the common encoding does not infer that meaning from the name.
 
-## 11. Decode boundary
+## 12. Decode boundary
 
 Layout decoding yields only persistent logical words:
 
@@ -547,6 +593,9 @@ Layout decoding yields only persistent logical words:
 - `nvfp4_expert_rg16_v1` yields, per expert, the gate, up and down E2M1 code words and E4M3FN
   scale words in natural `[rows, K]` order (undoing the unit packing and row interleave), and the
   three FP32 multipliers;
+- `gemma4_expert_rs_k64_v1` yields, per expert, the gate, up and down `row_split_k128_v1`
+  payloads at the record's offsets; each payload decodes with its own matrix K and discards its own
+  physical padding columns. Router and per-expert scale tensors are separate objects;
 - `ggml_rows_v1` and the GGUF expert banks yield the verbatim GGUF block rows; `ggml_tiles16_v1`
   the same rows after untiling;
 - `fp8_expert_b128_v1` yields, per expert, the gate, up and down E4M3FN code bytes in natural
@@ -557,7 +606,7 @@ Dequantized values follow the reconstruction rule in `tensor-formats.md`. This d
 not select a quantization encoder, output dtype, accumulation dtype, kernel, runtime device layout,
 or model consumer.
 
-## 12. Logical views and native operands
+## 13. Logical views and native operands
 
 Bindings address C-order logical element ranges of a parent object. The parent retains its full
 geometry and backing allocation, so a view can locate code and scale planes using the original
@@ -566,6 +615,9 @@ matrix dimensions. Materialization uploads each required parent once and binds n
 [`weight_view.cpp`](../../src/core/weight_view.cpp) provides plane addressing and the bridge to
 native operands. Direct tensors can use a contiguous element range. Grouped integer matrices can
 use consecutive complete rows with unchanged K, using independent code, high-bit and scale pointers.
+
+`gemma4_expert_rs_k64_v1` records are read by `src/artifact/gemma4_expert_bank.cpp` and bind through
+their RowSplit planes, never as one dense `Weight` or a row view.
 
 The current native `Weight` bridge requires a complete parent for FP8 and NVFP4. Their consumers
 use the complete matrix geometry for plane addressing; a row slice cannot be passed as though its

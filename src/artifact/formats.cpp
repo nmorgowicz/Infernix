@@ -53,6 +53,7 @@ constexpr std::array kLayouts = {
     std::pair{QuantLayout::G32ScaleRows16, std::string_view{"g32_scale_rows16_v1"}},
     std::pair{QuantLayout::Rg16, std::string_view{"nvfp4_rg16_v1"}},
     std::pair{QuantLayout::Mxfp8ExpertRg16, std::string_view{"mxfp8_expert_rg16_v1"}},
+    std::pair{QuantLayout::Gemma4ExpertRsK64, std::string_view{"gemma4_expert_rs_k64_v1"}},
 };
 
 } // namespace

@@ -77,7 +77,8 @@ would have to use that target layer's scalar, permutation, head mapping, cache i
 not the assistant layer index or query position for inverse RoPE. Metadata agrees, but no26B Program exists to
 prove this wiring or its rounding boundaries. E3/E4 must establish it; ordinary FP8 remains the control.
 
-The native bank boundary is important: RowSplit Q4/Q5 **matrix formats are not offloaded expert banks**.
+The native bank boundary is important: RowSplit Q4/Q5 **matrix formats are not offloaded expert execution**;
+the registered `gemma4_expert_rs_k64_v1` identity below is reader-only.
 The existing offloaded expert path accepts NVFP4 records or its GGML/block-FP8 banks at registered Qwen
 geometries, not arbitrary RowSplit expert tensors. The initial CPU representation fixture chooses to retain
 router projection/input scale and per-expert scale separately (scale in combine), preserving the BF16 source
@@ -104,13 +105,27 @@ CUDA GeGLU instantiations are contract-only: they have not been run, timed or qu
 W4A16 limb layout is structurally K64-capable, but the A4-residual `%128` assertion is not relaxed and no new
 K64 kernel was added; the K64-versus-K128 evidence in the [addendum][T-26-initial] remains a prerequisite.
 
-**Converter-side contract only (2026-12-02).** [`tools/convert/gemma4_experts.py`](../../tools/convert/gemma4_experts.py)
-now maps the fused `[E,2I,H]`/`[E,H,I]` header geometry, packs and verifies a `gemma4_expert_rs_k64_v1` Q4/Q5
-record (`gate || up || down`, RowSplit payloads at group32/64, 4096-byte stride) and refuses coarse
-`q4_g128/q4_g256` at I704 with the same group-division reason as `weight_view.cpp`. This identity is deliberately
-**not** in the storage registry, has no binder/open path, no recipe, no CLI wiring and no kernel; `text_config`
-still raises its MoE refusal. Treat its bytes as an unadmitted contract for later B3 work, never as a loadable
-artifact or a capability change.
+**Registered bank identity, reader only (2026-12-02).** The `gemma4_expert_rs_k64_v1` identity is now in both
+storage registries: [`tools/artifact/layouts.py`](../../tools/artifact/layouts.py) (`gemma4_expert_bank_geometry`,
+`encoded_size`) and the native `QuantLayout::Gemma4ExpertRsK64` (`parse_layout`, `weight_geometry`,
+`expert_bank_layout` in [`src/core/weight_view.cpp`](../../src/core/weight_view.cpp)). It stores one 4 KiB-aligned
+record per expert -- gate `[I,H]`, up `[I,H]` and down `[H,I]` as `row_split_k128_v1` payloads at group32/64 --
+then zero bytes to the stride; `[128,2816,704]` gives the same record/stride/layer bytes as the converter. Only
+`q4_g32`, `q4_g64` and `q5_g64` are admitted. Coarse `q4_g128/q4_g256` are refused because down's logical K is
+I=704, which is not a group multiple; a direct or FP8 format and `H`/`I` not multiples of 64 are refused too.
+Router projection/scale and per-expert scale are separate direct BF16 tensors, never bank bytes.
+[`src/artifact/gemma4_expert_bank.cpp`](../../src/artifact/gemma4_expert_bank.cpp) verifies a packed bank:
+exact length, record/plane offsets, finite nonnegative FP16 scales, a zero scale hiding no nonzero code, zero
+padding groups and a zero record tail. `infernix_artifact_gemma4_expert_interop_test` has the Python packer write
+tiny `[E,128,64]` Q4-g32, Q4-g64 and Q5-g64 artifacts (down K64 pads to 128) and compares the native reader's
+gate/up/down slices byte-for-byte with the packer's, including the Q5 high plane. **Nothing is loadable:** there is no binder/open path, recipe, CLI wiring
+or kernel, and 26B `text_config`/`build_model` still raise `Gemma 4 MoE text is not in this adapter`. Admission
+stays fail-closed: I=704 is representable only on the A16 K64 limb-plane path
+(`expert_plane_shape_admitted(ExpertPlanePath::kA16K64, 2816, 704)`); the A4 residual plane path still requires
+128-divisible H/I and refuses I=704 with `A4Planes<G>`'s whole-128 K-tile reason. No `ExpertShape{2816,704}` is
+registered, so `registered_shape` and `gate_admitted` return false for both SwiGLU and GeGLU; the GeGLU refusal
+lives in [`src/ops/offloaded_sparse_moe/cpu/w4a4_expert.h`](../../src/ops/offloaded_sparse_moe/cpu/w4a4_expert.h)'s
+`gate_admitted`. Treat this as a storage/reader contract for later B3 work, never as a capability change.
 
 The tooling [initial-gates receipt][T-26-initial] owns the B0 payload/header hashes, revised E0–E7 status,
 bounded B1 scalar FP64/FP32 folding experiment, subsequent file ownership and Qwen nonregression gates.

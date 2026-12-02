@@ -3,7 +3,7 @@
 These tests exercise the fused source mapping, the Q4/Q5 K64 bank arithmetic and
 its fail-closed refusals. They do not load a real checkpoint (the evidence script
 does the header-only 26B metadata read) and they do not enable 26B text: the
-artifact layout registry must stay without the contract layout.
+storage identity is registered, but there is still no native binder/open path.
 """
 
 from __future__ import annotations
@@ -16,7 +16,12 @@ from safetensors.torch import save_file
 import torch
 
 from tools.artifact.codecs.row_split import decode_row_split_codes, split_row_planes
-from tools.artifact.layouts import LAYOUTS, row_split_geometry
+from tools.artifact.layouts import (
+    LAYOUTS,
+    gemma4_expert_bank_geometry,
+    get_layout,
+    row_split_geometry,
+)
 from tools.convert.gemma4_experts import (
     BANK_FORMATS,
     BANK_LAYOUT,
@@ -254,11 +259,80 @@ def test_high_precision_router_objects_are_not_banked():
         pack_expert_bank(torch.ones(128, 2816), torch.ones(2816, 704), "q4_g64_fp16")
 
 
-def test_the_contract_layout_is_not_registered_and_26b_stays_unrunnable():
-    assert BANK_LAYOUT not in LAYOUTS
+def test_the_layout_is_registered_but_26b_stays_unrunnable():
+    layout = LAYOUTS[BANK_LAYOUT]
+    assert layout.alignment == 4096
+    assert layout.formats == BANK_FORMATS
+    assert get_layout(BANK_LAYOUT) is layout
     assert "q4_g128_fp16" not in BANK_FORMATS
     # A group is 32/64 only: the padding boundary at I=704 is a whole group.
     assert all(row_split_geometry(fmt, (1, 704)).k_pad == 768 for fmt in BANK_FORMATS)
+    # The registered identity has no opener or 26B loader; the converter's refusal is separate.
+    with pytest.raises(ValueError, match="Gemma 4 MoE text is not in this adapter"):
+        from tools.convert.gemma4 import text_config
+
+        text_config(
+            {
+                "architectures": ["Gemma4ForConditionalGeneration"],
+                "text_config": {
+                    "hidden_activation": "gelu_pytorch_tanh",
+                    "enable_moe_block": True,
+                },
+            }
+        )
+
+
+def test_registry_geometry_equals_the_converter_contract():
+    for fmt in sorted(BANK_FORMATS):
+        registered = gemma4_expert_bank_geometry(fmt, (128, 2816, 704))
+        contract = expert_bank_contract(fmt, (128, 2816, 704))
+        assert registered.layout == contract.layout == BANK_LAYOUT
+        assert registered.format == contract.format
+        assert registered.group_size == contract.group_size
+        assert registered.bits == contract.bits
+        assert registered.gate == contract.gate
+        assert registered.down == contract.down
+        assert registered.record_bytes == contract.record_bytes
+        assert registered.record_stride == contract.record_stride
+        assert registered.payload_bytes == contract.layer_bytes
+        assert registered.up_offset == contract.up_offset
+        assert registered.down_offset == contract.down_offset
+        assert registered.down_logical_groups == contract.down_logical_groups
+        assert registered.down_padding_groups == contract.down_padding_groups
+
+
+@pytest.mark.parametrize("format", ["q4_g128_fp16", "q4_g256_fp16"])
+def test_registry_refuses_coarse_groups(format):
+    with pytest.raises(ValueError, match="coarse-group Q4 is refused"):
+        gemma4_expert_bank_geometry(format, (128, 2816, 704))
+
+
+@pytest.mark.parametrize("format", ["bf16", "q6_g64_fp16", "q8_g32_fp16"])
+def test_registry_refuses_other_formats(format):
+    with pytest.raises(ValueError, match="grouped integer format|group 32/64"):
+        gemma4_expert_bank_geometry(format, (128, 2816, 704))
+
+
+def test_registry_refuses_a_partial_wide_tile():
+    with pytest.raises(ValueError, match="divisible by 64"):
+        gemma4_expert_bank_geometry("q4_g64_fp16", (128, 2816, 96))
+
+
+def test_tiny_pack_padding_stats_match_the_registry():
+    gate_up, down = _fused(1, 128, 64, 0.5, 1.0, 2.0)
+    # Hidden 128 is 128-aligned (no gate/up padding); intermediate 64 pads down to 128.
+    registered = gemma4_expert_bank_geometry("q4_g64_fp16", (1, 128, 64))
+    assert (registered.gate.k, registered.gate.k_pad) == (128, 128)
+    assert (registered.down.k, registered.down.k_pad) == (64, 128)
+    assert registered.down_logical_groups == 1
+    assert registered.down_padding_groups == 1
+    assert registered.record_bytes == 17_408
+    assert registered.record_stride == 20_480
+    assert registered.payload_bytes == 20_480
+    contract = expert_bank_contract("q4_g64_fp16", (1, 128, 64))
+    stats = verify_expert_bank(pack_expert_bank(gate_up, down, "q4_g64_fp16"), contract)
+    assert stats["padding_groups"] == 128
+    assert stats["padding_bytes"] == 128 * (32 + 2)
 
 
 def test_metadata_verifier_reads_fused_headers(tmp_path):

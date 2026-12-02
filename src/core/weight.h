@@ -107,6 +107,10 @@ enum class QuantLayout : std::uint16_t {
     Mxfp8ExpertRg16 = 13,
     // ggml_expert_q5_0_v1: ggml_expert_{iq4_nl,q2_0}_v1's records with the down rows in Q5_0.
     GgmlExpertQ5_0 = 14,
+    // gemma4_expert_rs_k64_v1: [experts, hidden, intermediate] banks of 4 KiB-aligned records,
+    // gate || up || down as row_split_k128_v1 payloads, then zero tail bytes. Only q4_g32,
+    // q4_g64 and q5_g64 (docs/maintainer/storage-layouts.md §10).
+    Gemma4ExpertRsK64 = 15,
 };
 
 // Whether `layout` stores a matrix of GGUF blocks (ggml_rows_v1 or ggml_tiles16_v1).
@@ -118,7 +122,8 @@ enum class QuantLayout : std::uint16_t {
 [[nodiscard]] constexpr bool is_expert_bank_layout(QuantLayout layout) noexcept {
     return layout == QuantLayout::ExpertRg16 || layout == QuantLayout::GgmlExpertIq4Nl ||
            layout == QuantLayout::GgmlExpertQ2_0 || layout == QuantLayout::GgmlExpertQ5_0 ||
-           layout == QuantLayout::Fp8ExpertB128 || layout == QuantLayout::Mxfp8ExpertRg16;
+           layout == QuantLayout::Fp8ExpertB128 || layout == QuantLayout::Mxfp8ExpertRg16 ||
+           layout == QuantLayout::Gemma4ExpertRsK64;
 }
 
 struct Weight {

@@ -2,6 +2,17 @@ infernix_add_test(infernix_artifact_reader_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_reader.cpp"
   LIBRARIES infernix_artifact)
 
+# The gemma4_expert_rs_k64_v1 bank identity: native record arithmetic, row-plane/padding checks and
+# the Python packer's tiny artifact read through the native reader.
+infernix_add_test(infernix_artifact_gemma4_expert_bank_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma4_expert_bank.cpp"
+  LIBRARIES infernix_artifact)
+
+add_test(NAME infernix_artifact_gemma4_expert_interop_test
+  COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/gemma4_expert_interop.py"
+    $<TARGET_FILE:infernix_artifact_gemma4_expert_bank_test>)
+set_tests_properties(infernix_artifact_gemma4_expert_interop_test PROPERTIES SKIP_RETURN_CODE 77)
+
 infernix_add_test(infernix_artifact_peft_lora_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_peft_lora.cpp"
   LIBRARIES infernix_artifact)

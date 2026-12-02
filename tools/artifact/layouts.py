@@ -134,6 +134,51 @@ class Rg16MatrixGeometry:
 
 
 @dataclass(frozen=True, slots=True)
+class Gemma4ExpertBankGeometry:
+    """``gemma4_expert_rs_k64_v1``: one 4 KiB-aligned record per expert of ``[experts, hidden,
+    intermediate]`` -- gate ``[I,H]`` || up ``[I,H]`` || down ``[H,I]``, each a
+    ``row_split_k128_v1`` payload (base codes, 256-aligned high plane, 256-aligned fp16 scales),
+    then zero bytes to the record stride. The router projection/scale and the per-expert scale are
+    separate direct tensors, never part of this bank."""
+
+    layout: str
+    format: str
+    group_size: int
+    bits: int
+    experts: int
+    hidden: int
+    intermediate: int
+    gate: RowSplitGeometry
+    down: RowSplitGeometry
+    record_bytes: int
+    record_stride: int
+    payload_bytes: int
+
+    @property
+    def up_offset(self) -> int:
+        return self.gate.payload_bytes
+
+    @property
+    def down_offset(self) -> int:
+        return self.gate.payload_bytes + self.gate.payload_bytes
+
+    @property
+    def down_logical_groups(self) -> int:
+        return self.intermediate // self.group_size
+
+    @property
+    def down_padding_groups(self) -> int:
+        return self.down.groups_per_row - self.down_logical_groups
+
+    def record_offset(self, expert: int) -> int:
+        if isinstance(expert, bool) or not isinstance(expert, int):
+            raise TypeError("expert index must be an integer")
+        if not 0 <= expert < self.experts:
+            raise IndexError(f"expert {expert} is outside [0, {self.experts})")
+        return expert * self.record_stride
+
+
+@dataclass(frozen=True, slots=True)
 class GgmlRowsGeometry:
     """``ggml_rows_v1``: [n, k] as n rows of whole GGUF blocks, verbatim and contiguous."""
 
@@ -270,6 +315,16 @@ MXFP8_EXPERT_RG16_V1 = Layout(
     "mxfp8_expert_rg16_v1", EXPERT_RECORD_ALIGNMENT, frozenset(("fp8_e4m3fn_g32_e8m0",))
 )
 
+# Gemma 4 26B-A4B's routed experts: gate || up || down as row_split_k128_v1 payloads in one record.
+# The K64 routes are Q4 g32/g64 and Q5 g64; coarse q4 g128/g256 cannot represent down_proj's logical
+# K = intermediate = 704 (not a multiple of the group), so the layout names only the fine groups.
+GEMMA4_EXPERT_RS_K64_V1 = Layout(
+    "gemma4_expert_rs_k64_v1",
+    EXPERT_RECORD_ALIGNMENT,
+    frozenset(("q4_g32_fp16", "q4_g64_fp16", "q5_g64_fp16")),
+)
+GEMMA4_EXPERT_COARSE_FORMATS = frozenset(("q4_g128_fp16", "q4_g256_fp16"))
+
 LAYOUTS = MappingProxyType(
     {
         layout.name: layout
@@ -288,6 +343,7 @@ LAYOUTS = MappingProxyType(
             GGML_EXPERT_Q5_0_V1,
             FP8_EXPERT_B128_V1,
             MXFP8_EXPERT_RG16_V1,
+            GEMMA4_EXPERT_RS_K64_V1,
         )
     }
 )
@@ -624,6 +680,62 @@ def mxfp8_expert_geometry(format: str | Fp8GroupFormat, shape: Sequence[int]) ->
     )
 
 
+def gemma4_expert_bank_geometry(
+    format: str | QuantFormat, shape: Sequence[int]
+) -> Gemma4ExpertBankGeometry:
+    """Geometry of a ``gemma4_expert_rs_k64_v1`` bank ``[experts, hidden, intermediate]``.
+
+    The record is ``gate [I,H] || up [I,H] || down [H,I]``, each matrix the existing
+    ``row_split_k128_v1`` payload (K padded to 128), then zeros to a 4 KiB stride. Logical hidden and
+    intermediate are multiples of 64 (the wide expert tile and every 32/64 group boundary), so a
+    logical 704 becomes a physical 768 in the down payload with whole padding groups. Router and
+    per-expert scale tensors are separate direct objects and have no bytes here.
+    """
+
+    spec = _format(format)
+    if not isinstance(spec, QuantFormat):
+        raise ValueError(f"{format}: an expert bank needs a grouped integer format")
+    if spec.name in GEMMA4_EXPERT_COARSE_FORMATS:
+        raise ValueError(
+            f"{spec.name}: coarse-group Q4 is refused for a 26B-A4B expert bank: "
+            "down_proj's logical K is intermediate=704, which is not a multiple of the "
+            "group, and the native RowSplit loader refuses a coarse group that does not "
+            "divide K (src/core/weight_view.cpp); use q4_g32_fp16, q4_g64_fp16 or "
+            "q5_g64_fp16"
+        )
+    if spec.name not in GEMMA4_EXPERT_RS_K64_V1.formats:
+        raise ValueError(
+            f"{spec.name}: an expert bank accepts "
+            f"{sorted(GEMMA4_EXPERT_RS_K64_V1.formats)} at group 32/64"
+        )
+    experts, hidden, intermediate = _shape(shape, rank=3)
+    if hidden % 64 or intermediate % 64:
+        raise ValueError(
+            "a 26B-A4B expert bank requires hidden and intermediate divisible by 64: "
+            "the wide expert tile needs H%64=I%64=0, and at group 32/64 that also puts "
+            "every logical group boundary before the 128-aligned padding; got "
+            f"hidden={hidden}, intermediate={intermediate}"
+        )
+    gate = row_split_geometry(spec, (intermediate, hidden))
+    down = row_split_geometry(spec, (hidden, intermediate))
+    record_bytes = 2 * gate.payload_bytes + down.payload_bytes
+    record_stride = align_up(record_bytes, EXPERT_RECORD_ALIGNMENT)
+    return Gemma4ExpertBankGeometry(
+        layout=GEMMA4_EXPERT_RS_K64_V1.name,
+        format=spec.name,
+        group_size=spec.group_size,
+        bits=spec.bits,
+        experts=experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        gate=gate,
+        down=down,
+        record_bytes=record_bytes,
+        record_stride=record_stride,
+        payload_bytes=experts * record_stride,
+    )
+
+
 def encoded_size(
     layout: str | Layout,
     format: str | NumericFormat,
@@ -668,4 +780,6 @@ def encoded_size(
         return fp8_expert_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is MXFP8_EXPERT_RG16_V1:
         return mxfp8_expert_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is GEMMA4_EXPERT_RS_K64_V1:
+        return gemma4_expert_bank_geometry(numeric_spec, shape).payload_bytes
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")

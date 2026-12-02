@@ -142,4 +142,78 @@ struct ExpertBankPlanes {
 // null and the multipliers are the caller's copy of the bank's scale tail.
 [[nodiscard]] ExpertBankPlanes expert_bank_layout(const WeightGeometry& geometry, const float* multipliers);
 
+// One row_split_k128_v1 matrix inside a gemma4_expert_rs_k64_v1 record: its logical [n, k], the K
+// padding to 128, and the three planes' offsets from the matrix payload's first byte. The arithmetic
+// is tools/artifact/layouts.py's RowSplitGeometry, mirrored byte for byte.
+struct RowSplitMatrixPlan {
+    std::uint64_t n                    = 0;
+    std::uint64_t k                    = 0;
+    std::uint64_t padded_columns       = 0;
+    std::uint64_t groups_per_row       = 0;
+    std::uint64_t base_bytes_per_group = 0;
+    std::uint64_t high_bytes_per_group = 0;
+    std::uint64_t base_row_bytes       = 0;
+    std::uint64_t high_row_bytes       = 0;
+    std::uint64_t scale_row_bytes      = 0;
+    std::uint64_t base_bytes           = 0;
+    std::uint64_t high_offset          = 0;
+    std::uint64_t high_bytes           = 0;
+    std::uint64_t scale_offset         = 0;
+    std::uint64_t scale_bytes          = 0;
+    std::uint64_t payload_bytes        = 0;
+};
+
+// gemma4_expert_rs_k64_v1: one 4 KiB-aligned record per expert -- gate [I,H] || up [I,H] ||
+// down [H,I], each a row_split_k128_v1 payload, then zero bytes to record_stride. The router
+// projection/scale and per-expert scale are separate direct BF16 tensors, never bank bytes.
+struct Gemma4ExpertBankGeometry {
+    QType format               = QType::Q4_G64_FP16;
+    std::uint64_t group_size   = 0;
+    std::uint64_t bits         = 0;
+    std::uint64_t experts      = 0;
+    std::uint64_t hidden       = 0;
+    std::uint64_t intermediate = 0;
+    RowSplitMatrixPlan gate;
+    RowSplitMatrixPlan up;
+    RowSplitMatrixPlan down;
+    std::uint64_t record_bytes  = 0;
+    std::uint64_t record_stride = 0;
+
+    [[nodiscard]] constexpr std::uint64_t down_offset() const noexcept {
+        return gate.payload_bytes + up.payload_bytes;
+    }
+    [[nodiscard]] constexpr std::uint64_t record_offset(std::uint64_t expert) const noexcept {
+        return expert * record_stride;
+    }
+    [[nodiscard]] constexpr std::uint64_t payload_bytes() const noexcept {
+        return experts * record_stride;
+    }
+};
+
+// Validate a gemma4_expert_rs_k64_v1 [experts, hidden, intermediate] bank and return its exact
+// record/plane arithmetic. Refuses any other format (including coarse q4 g128/g256) and a hidden or
+// intermediate that is not a multiple of 64.
+[[nodiscard]] Gemma4ExpertBankGeometry gemma4_expert_bank_geometry(QType format,
+                                                                   std::span<const std::uint64_t> shape);
+
+// The activation-plane path of a routed expert during wide compute (ops/offloaded_sparse_moe/cuda/
+// wide_expert.h). The A16 K64 limb planes (A16Planes<G>) tile K in 64 elements and represent I=704;
+// the A4 residual planes (A4Planes<G>) assert whole 128-element K tiles and refuse it. Neither is a
+// registered ExpertShape: registered_shape/gate_admitted stay false, so no compute route admits a
+// 2816/704 bank.
+enum class ExpertPlanePath : std::uint8_t { kA16K64, kA4Residual };
+
+[[nodiscard]] constexpr bool expert_plane_shape_admitted(ExpertPlanePath path, std::uint32_t hidden,
+                                                         std::uint32_t intermediate) noexcept {
+    const bool tile64 =
+        hidden != 0 && intermediate != 0 && hidden % 64 == 0 && intermediate % 64 == 0;
+    return tile64 &&
+           (path == ExpertPlanePath::kA16K64 || (hidden % 128 == 0 && intermediate % 128 == 0));
+}
+
+// Throws std::invalid_argument naming the path's exact requirement. The A4 residual refusal is
+// A4Planes<G>'s 128-element tile rule, not a new relaxation of it.
+void require_expert_plane_admission(ExpertPlanePath path, std::uint32_t hidden,
+                                    std::uint32_t intermediate);
+
 } // namespace infernix

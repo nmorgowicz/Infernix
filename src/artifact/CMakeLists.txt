@@ -10,6 +10,7 @@ add_library(infernix_artifact STATIC
   safetensors.cpp
   peft_lora.cpp
   ablate_sidecar.cpp
+  gemma4_expert_bank.cpp
 )
 infernix_internal_includes(infernix_artifact)
 target_link_libraries(infernix_artifact PUBLIC infernix_core infernix::json)
