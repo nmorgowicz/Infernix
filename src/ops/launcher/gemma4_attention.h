@@ -26,6 +26,19 @@ int gemma4_attention_mma_d512_segments(std::int32_t tokens, std::int32_t q_heads
 // Number of key chunks per query; 1 means no split and no workspace.
 int gemma4_attention_chunks(std::int32_t tokens, std::int32_t kv_heads);
 
+// Diagnostic-only (test/experiment, addendum §9.31): a matching plan override for one SIMT
+// attention shape, read once from INFERNIX_TMP_GEMMA4_ATTN_PLAN (`D:QH:KVH:T:CHUNKS:SPLITS`
+// entries separated by `;`). On a match the out-parameters are replaced and true is returned;
+// on no match or an unset variable they are untouched and false is returned. The variable is
+// inert in production, and malformed entries throw rather than silently falling back.
+bool gemma4_attention_diagnostic_plan(std::int32_t head_dim, std::int32_t q_heads,
+                                      std::int32_t kv_heads, std::int32_t tokens,
+                                      int& chunks, int& splits);
+
+// Diagnostic-only launch tracing, read once from INFERNIX_TMP_GEMMA4_ATTN_TRACE (unset or "0":
+// off). Prints the selected path, plan, grid and merge rule of every SIMT attention launch.
+bool gemma4_attention_diagnostic_trace();
+
 // Widest query group (query heads per KV head) the KV-head-shared D=512 decode kernel serves.
 inline constexpr std::int32_t kGemma4DecodeD512MaxGroup = 8;
 

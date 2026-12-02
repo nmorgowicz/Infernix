@@ -7,8 +7,15 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace infernix::ops::detail {
 namespace {
@@ -70,6 +77,85 @@ __device__ __forceinline__ float warp_sum(float value) {
         value += __shfl_xor_sync(0xffffffffU, value, offset);
     }
     return value;
+}
+
+// Diagnostic-only plan overrides (addendum §9.31). Parsed once; inert unless the experiment sets
+// INFERNIX_TMP_GEMMA4_ATTN_PLAN. Never a production selector: no arithmetic changes when unset.
+struct PlanOverride {
+    int head_dim = 0;
+    int q_heads  = 0;
+    int kv_heads = 0;
+    int tokens   = 0;
+    int chunks   = 0;
+    int splits   = 0;
+};
+
+int parse_plan_field(std::string_view text, std::string& error) {
+    if (text.empty()) {
+        error = "empty field";
+        return -1;
+    }
+    std::string copy(text);
+    char* end = nullptr;
+    const long value = std::strtol(copy.c_str(), &end, 10);
+    if (end == copy.c_str() || *end != '\0' || value < 0 || value > 65535) {
+        error = "invalid field '" + copy + "'";
+        return -1;
+    }
+    return static_cast<int>(value);
+}
+
+const std::vector<PlanOverride>& plan_overrides() {
+    static const std::vector<PlanOverride> overrides = [] {
+        std::vector<PlanOverride> out;
+        const char* text = std::getenv("INFERNIX_TMP_GEMMA4_ATTN_PLAN");
+        if (text == nullptr || *text == '\0') { return out; }
+        std::string_view rest(text);
+        while (!rest.empty()) {
+            const auto semicolon = rest.find(';');
+            const std::string_view entry = rest.substr(0, semicolon);
+            std::array<int, 6> fields{};
+            std::string_view remaining = entry;
+            int count = 0;
+            std::string error;
+            while (!remaining.empty()) {
+                if (count == static_cast<int>(fields.size())) {
+                    throw std::invalid_argument(
+                        "INFERNIX_TMP_GEMMA4_ATTN_PLAN: an entry has more than six fields");
+                }
+                const auto colon = remaining.find(':');
+                fields[static_cast<std::size_t>(count)] =
+                    parse_plan_field(remaining.substr(0, colon), error);
+                if (fields[static_cast<std::size_t>(count)] < 0) {
+                    throw std::invalid_argument("INFERNIX_TMP_GEMMA4_ATTN_PLAN: " + error);
+                }
+                ++count;
+                if (colon == std::string_view::npos) { break; }
+                remaining.remove_prefix(colon + 1);
+            }
+            if (count != static_cast<int>(fields.size())) {
+                throw std::invalid_argument(
+                    "INFERNIX_TMP_GEMMA4_ATTN_PLAN: an entry needs D:QH:KVH:T:CHUNKS:SPLITS");
+            }
+            if (fields[0] <= 0 || fields[1] <= 0 || fields[2] <= 0 || fields[3] <= 0 ||
+                fields[4] <= 0 || fields[4] > kMaxChunks) {
+                throw std::invalid_argument(
+                    "INFERNIX_TMP_GEMMA4_ATTN_PLAN: D, QH, KVH, T and CHUNKS must be positive and "
+                    "CHUNKS at most 128");
+            }
+            out.push_back(PlanOverride{fields[0], fields[1], fields[2], fields[3], fields[4],
+                                       fields[5]});
+            if (semicolon == std::string_view::npos) { break; }
+            rest.remove_prefix(semicolon + 1);
+        }
+        return out;
+    }();
+    return overrides;
+}
+
+const char* merge_rule(int chunks) {
+    return chunks == 1 ? "direct-bf16"
+                       : "partial-fp32+combine-chunk-ascending+splits-fixed";
 }
 
 // grid (tokens, kv_heads, chunks); block = group * splits warps. Chunk c of a query covers the
@@ -234,18 +320,28 @@ void launch(const Tensor& q, const Gemma4CacheView& cache,
     const int tokens         = q.ne[2];
     const int kv_heads       = k_pages.ne[2];
     const int group          = q_heads / kv_heads;
-    const int chunks         = gemma4_attention_chunks(tokens, kv_heads);
+    int chunks               = gemma4_attention_chunks(tokens, kv_heads);
     const int keys           = window > 0 ? window : block_table.ne[0] * kPagedKVPageSize;
-    const int keys_per_chunk = (keys + chunks - 1) / chunks;
+    const int stock_keys_per_chunk = (keys + chunks - 1) / chunks;
     const int max_splits     = std::max(1, kMaxThreads / (kWarp * group));
     int splits               = 1;
     while (splits * 2 <= max_splits && tokens * q_heads * chunks * splits < kTargetWarps &&
-           splits * 2 * kMinKeysPerWarp <= keys_per_chunk) {
+           splits * 2 * kMinKeysPerWarp <= stock_keys_per_chunk) {
         splits *= 2;
     }
+    gemma4_attention_diagnostic_plan(D, q_heads, kv_heads, tokens, chunks, splits);
+    const int keys_per_chunk = (keys + chunks - 1) / chunks;
     const dim3 grid(static_cast<unsigned>(tokens), static_cast<unsigned>(kv_heads),
                     static_cast<unsigned>(chunks));
     const int threads        = kWarp * group * splits;
+    if (gemma4_attention_diagnostic_trace()) {
+        std::fprintf(stderr,
+                     "G4ATTN path=simt D=%d qh=%d kv=%d group=%d tokens=%d window=%d keys=%d "
+                     "keys_per_chunk=%d chunks=%d splits=%d max_splits=%d threads=%d "
+                     "grid=%dx%dx%d merge=%s\n",
+                     D, q_heads, kv_heads, group, tokens, window, keys, keys_per_chunk, chunks,
+                     splits, max_splits, threads, tokens, kv_heads, chunks, merge_rule(chunks));
+    }
     const std::size_t shared = sizeof(float) * (static_cast<std::size_t>(group) * D +
                                                 static_cast<std::size_t>(group) * splits * 2);
     if (shared > 48U * 1024U) {
@@ -279,11 +375,36 @@ int gemma4_attention_chunks(std::int32_t tokens, std::int32_t kv_heads) {
     return static_cast<int>(std::min<std::int64_t>(kMaxChunks, kTargetBlocks / blocks));
 }
 
+bool gemma4_attention_diagnostic_plan(std::int32_t head_dim, std::int32_t q_heads,
+                                      std::int32_t kv_heads, std::int32_t tokens,
+                                      int& chunks, int& splits) {
+    for (const auto& override : plan_overrides()) {
+        if (override.head_dim == head_dim && override.q_heads == q_heads &&
+            override.kv_heads == kv_heads && override.tokens == tokens) {
+            if (override.chunks > 0) { chunks = override.chunks; }
+            if (override.splits > 0) { splits = override.splits; }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool gemma4_attention_diagnostic_trace() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("INFERNIX_TMP_GEMMA4_ATTN_TRACE");
+        return text != nullptr && *text != '\0' && std::strcmp(text, "0") != 0;
+    }();
+    return enabled;
+}
+
 int gemma4_attention_simt_chunks(std::int32_t tokens, std::int32_t q_heads,
                                  std::int32_t kv_heads, std::int32_t head_dim) {
-    return gemma4_decode_d512_selected(head_dim, q_heads, kv_heads)
-               ? gemma4_decode_d512_chunks(tokens, kv_heads)
-               : gemma4_attention_chunks(tokens, kv_heads);
+    int chunks = gemma4_decode_d512_selected(head_dim, q_heads, kv_heads)
+                     ? gemma4_decode_d512_chunks(tokens, kv_heads)
+                     : gemma4_attention_chunks(tokens, kv_heads);
+    int splits = 0;
+    gemma4_attention_diagnostic_plan(head_dim, q_heads, kv_heads, tokens, chunks, splits);
+    return chunks;
 }
 
 void gemma4_attention_launch(const Tensor& q, const Gemma4CacheView& cache,

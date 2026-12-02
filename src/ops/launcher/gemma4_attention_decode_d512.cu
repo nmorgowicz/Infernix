@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 
 namespace infernix::ops::detail {
@@ -513,7 +514,16 @@ void launch(const Tensor& q, const Gemma4CacheView& cache, const Tensor& positio
     const int tokens          = q.ne[2];
     const int kv_heads        = k_pages.ne[2];
     const int group           = q_heads / kv_heads;
-    const int chunks          = gemma4_decode_d512_chunks(tokens, kv_heads);
+    int chunks                = gemma4_decode_d512_chunks(tokens, kv_heads);
+    int splits_unused         = 0;
+    gemma4_attention_diagnostic_plan(kD, q_heads, kv_heads, tokens, chunks, splits_unused);
+    if (gemma4_attention_diagnostic_trace()) {
+        std::fprintf(stderr,
+                     "G4ATTN path=d512 D=%d qh=%d kv=%d group=%d tokens=%d window=%d chunks=%d "
+                     "threads=%d grid=%dx%dx%d span=max(ceil(visible/chunks),128) round-8 merge=%s\n",
+                     kD, q_heads, kv_heads, group, tokens, window, chunks, kThreads, tokens,
+                     kv_heads, chunks, chunks == 1 ? "direct-bf16" : "partial-fp32+combine-chunk-ascending");
+    }
     if (chunks > 1 && (partial == nullptr || partial_stats == nullptr)) {
         throw std::invalid_argument("gemma4_attention: split keys need workspace");
     }
