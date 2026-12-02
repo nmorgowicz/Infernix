@@ -78,12 +78,16 @@ struct Gemma4MoeLayerContract {
 
 // One matrix payload of one expert. `payload` spans exactly plan.payload_bytes and `codes`,
 // `high` and `scales` point into it at the plan's plane offsets; `high` is null for Q4.
+// group_size and bits are the bank's registered format parameters (32/64 and 4/5); they are carried
+// here so a bound matrix is self-describing for a host-tier consumer.
 struct Gemma4MatrixBinding {
     RowSplitMatrixPlan plan;
     std::span<const std::byte> payload;
     const std::byte* codes  = nullptr;
     const std::byte* high   = nullptr;
     const std::byte* scales = nullptr;
+    std::uint64_t group_size = 0;
+    unsigned bits            = 0;
 };
 
 struct Gemma4ExpertBinding {
@@ -92,6 +96,13 @@ struct Gemma4ExpertBinding {
     Gemma4MatrixBinding up;
     Gemma4MatrixBinding down;
 };
+
+// The three matrix plane views of expert `expert` over an already verified bank. This is the one
+// plane derivation `Gemma4MoeLayerBinding::expert` and a direct bank consumer both use; it throws
+// ArtifactError for an index outside the bank. It does not re-verify the bytes.
+[[nodiscard]] Gemma4ExpertBinding gemma4_expert_planes(
+    const Gemma4ExpertBankGeometry& geometry, std::span<const std::byte> bank,
+    std::uint64_t expert);
 
 // Derive and validate the registered geometry from a contract alone: format admission (coarse
 // q4_g128/q4_g256 refused for down's non-multiple logical K), rank/width rules, and every

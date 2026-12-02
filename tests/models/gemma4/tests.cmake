@@ -216,3 +216,19 @@ add_test(NAME infernix_gemma4_moe_bind_interop_test
   COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/moe_bind_interop.py"
     $<TARGET_FILE:infernix_gemma4_moe_bind_test>)
 set_tests_properties(infernix_gemma4_moe_bind_interop_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# Host-tier CPU execution of one routed expert directly from a bound gemma4_expert_rs_k64_v1 bank:
+# an independent RowSplit A16 route (K64 limb tiles, GeGLU axis) compared bit-for-bit against the
+# untouched test-only reference at real [128,2816,704] geometry for q4_g32/q4_g64/q5_g64, with
+# exhaustive 128-expert tiny coverage, padding mutation, a native tiny artifact through the binder,
+# negative bindings and bounded CPU timing. CPU only: no loader, recipe, registry, gate admission,
+# GPU execution or 26B enablement.
+infernix_add_test(infernix_gemma4_host_expert_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_host_expert.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/execution/host_expert.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/reference/moe_reference.cpp"
+  LIBRARIES infernix_artifact)
+infernix_op_oracle_options(infernix_gemma4_host_expert_test)
+if(MSVC)
+  target_compile_options(infernix_gemma4_host_expert_test PRIVATE /fp:precise)
+endif()

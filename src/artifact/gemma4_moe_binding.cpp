@@ -352,28 +352,40 @@ Gemma4MoeLayerBinding::Gemma4MoeLayerBinding(const Reader& reader,
         "post_feedforward_norm_2");
 }
 
-Gemma4ExpertBinding Gemma4MoeLayerBinding::expert(std::uint64_t index) const {
-    if (index >= geometry_.experts) {
-        throw ArtifactError("gemma4 expert " + std::to_string(index) + " is outside [0, " +
-                            std::to_string(geometry_.experts) + ")");
+Gemma4ExpertBinding gemma4_expert_planes(const Gemma4ExpertBankGeometry& geometry,
+                                         std::span<const std::byte> bank, std::uint64_t expert) {
+    if (expert >= geometry.experts) {
+        throw ArtifactError("gemma4 expert " + std::to_string(expert) + " is outside [0, " +
+                            std::to_string(geometry.experts) + ")");
     }
-    const std::byte* record = bank_.data() + geometry_.record_offset(index);
+    if (bank.size() != geometry.payload_bytes()) {
+        throw ArtifactError("gemma4 expert bank has " + std::to_string(bank.size()) +
+                            " bytes, the geometry needs " +
+                            std::to_string(geometry.payload_bytes()));
+    }
+    const std::byte* record = bank.data() + geometry.record_offset(expert);
     const auto bind = [&](const RowSplitMatrixPlan& plan, std::uint64_t offset) {
         Gemma4MatrixBinding out;
-        out.plan    = plan;
+        out.plan        = plan;
         const std::byte* base = record + offset;
-        out.payload = std::span<const std::byte>(base, plan.payload_bytes);
-        out.codes   = base;
-        out.high    = plan.high_bytes != 0 ? base + plan.high_offset : nullptr;
-        out.scales  = base + plan.scale_offset;
+        out.payload     = std::span<const std::byte>(base, plan.payload_bytes);
+        out.codes       = base;
+        out.high        = plan.high_bytes != 0 ? base + plan.high_offset : nullptr;
+        out.scales      = base + plan.scale_offset;
+        out.group_size  = geometry.group_size;
+        out.bits        = static_cast<unsigned>(geometry.bits);
         return out;
     };
     Gemma4ExpertBinding out;
-    out.expert = index;
-    out.gate   = bind(geometry_.gate, 0);
-    out.up     = bind(geometry_.up, geometry_.gate.payload_bytes);
-    out.down   = bind(geometry_.down, geometry_.down_offset());
+    out.expert = expert;
+    out.gate   = bind(geometry.gate, 0);
+    out.up     = bind(geometry.up, geometry.gate.payload_bytes);
+    out.down   = bind(geometry.down, geometry.down_offset());
     return out;
+}
+
+Gemma4ExpertBinding Gemma4MoeLayerBinding::expert(std::uint64_t index) const {
+    return gemma4_expert_planes(geometry_, bank_, index);
 }
 
 } // namespace infernix::artifact

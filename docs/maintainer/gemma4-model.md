@@ -179,6 +179,46 @@ g64 groups plus one padding group) with per-object SHA-256 and matches every gat
 and every router/norm object; the artifact stays in the campaign directory, never the repo. No recipe, CLI,
 residency plan, expert kernel, `ExpertShape{2816,704}`, GeGLU admission or real-checkpoint load exists.
 
+**Host-tier expert execution from a bound bank, still unwired (2026-12-02).**
+[`src/models/gemma4/execution/host_expert.{h,cpp}`](../../src/models/gemma4/execution/host_expert.h) executes one
+routed expert directly from a `Gemma4ExpertBinding` (the binder's gate/up/down `RowSplitMatrixPlan` and its
+`codes` / Q5 `high` / FP16 `scales` pointers), so no separate kernel re-derives the bank layout. The binder now
+exposes the one plane derivation (`gemma4_expert_planes`) used by both `Gemma4MoeLayerBinding::expert` and the
+host route, and `Gemma4MatrixBinding` carries the registered `group_size`/`bits` so a bound matrix is
+self-describing. The module is compiled into `infernix_model_runtime` (which a future host-expert tier links);
+the loader library `infernix_model_loading` does not link it, and nothing calls it. It is **not** the existing
+NVFP4 A16 route: `w4a16_expert.cpp` stores 16-element blocks with E4M3 scales and folds one int64 sum into
+`a16_row_output` (`2^(emax-157) * multiplier`), which cannot represent this bank's FP16 per-logical-group
+scales and ascending binary32 group fold. Adapting it would change the pinned arithmetic, so the RowSplit
+route is dedicated. Only `ops/common/canonical_math.h` primitives are shared; the test-only
+`moe_reference.cpp` was restored to its own implementation, so the equality test compares two independent
+decoders rather than one function twice.
+
+The numeric contract is the reference's: per logical group (G=32/64) an exact int64 sum of signed code × X,
+`fl32(P) * 2^(emax-147) * scale` with the FP16 scale widened exactly, an ascending binary32 group fold and one
+BF16 rounding; GeGLU is `canon::gate_mul_bf16<kGegluTanh>`. The host route walks K in 64-element tiles
+(`A16Planes<G>::kA16KTile`: one g64 group or two g32 groups per tile), which is why H=2816 and I=704 are whole
+tiles; a tile boundary introduces no rounding, so its bits equal the reference's group-by-group traversal.
+Physical K padding, padding groups, plane alignment and the record tail are never read. The route validates the
+binding before executing (group/bits agreement, K a whole number of K64 tiles, the canonical plane arithmetic,
+pointer offsets inside the payload, `[I,H]`/`[H,I]` relation), and a malformed binding, a negative/non-finite
+logical scale or a wrong activation width throws `std::invalid_argument`; a non-finite activation column yields
+the canonical A16 NaNs.
+
+`infernix_gemma4_host_expert_test` is the evidence (details and measured CPU time in the addendum §9.12): real
+`[128,2816,704]` q4_g32/q4_g64/q5_g64 banks with nontrivial dense codes and diverse finite scales, the router's
+deterministic top-8 plus experts 0/127 and extra activation shapes bit-identical to the reference; exhaustive
+128-expert tiny coverage; padding mutation unchanged while `verify_gemma4_expert_bank` still refuses; a native
+tiny artifact through `Reader`/`Gemma4MoeLayerBinding`; negative bindings and corrupt scales. The NumPy FP64
+oracle is unchanged and passed. On the build host (AMD Ryzen 7 5800XT, MSVC 19.44 Release) the host route ran one
+routed top-8 expert set at real geometry in 142.8 / 122.8 / 236.8 ms (q4_g32 / q4_g64 / q5_g64, best of three,
+synthetic 441/417/515 MB banks, router excluded). That is a bounded CPU fixture measurement for a future host
+tier, not a serving, throughput, GPU or real-weight claim. **Still not provable from this**: real checkpoint
+weights, GPU execution/qualification, model-level runs, quality, budget/placement, loader/recipe/CLI wiring or
+loadability. 26B remains unloadable:
+`text_config`/`build_model` still raise `Gemma 4 MoE text is not in this adapter`, no `ExpertShape{2816,704}`
+is registered, `gate_admitted` still refuses GeGLU, and the binder/host route remain uncalled by production.
+
 The tooling [initial-gates receipt][T-26-initial] owns the B0 payload/header hashes, revised E0–E7 status,
 bounded B1 scalar FP64/FP32 folding experiment, subsequent file ownership and Qwen nonregression gates.
 Its synthetic oracle does not execute production CUDA. Converter behavior tests cover fail-closed MoE,
