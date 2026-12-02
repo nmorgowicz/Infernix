@@ -900,14 +900,32 @@ permutations), so the earlier 13/7 membership flips and 40/48 rank permutations 
 (PyTorch's unspecified tie order). The full-stack factor against the unchanged native capture does not close:
 original repr_bf16 0.1847 max / 0.1895 logits / 7-7, stable repr_bf16 0.1766 / 0.2376 / 5-7; original
 repr_fp32 0.2102 / 0.2435 / 6-7, stable repr_fp32 0.2011 / 0.2476 / 6-7. First exceed stays L7/L6. The tie
-policy is therefore eliminated as the dominant cause at the stack level, not promoted, and the original
+policy is therefore not sufficient in these factor arms to close the gate, not promoted, and the original
 FAILED receipt is untouched. The next single-factor candidate is the HF eager BF16 attention/RoPE boundary
 (the remaining measured difference against native) or the HF BF16 expert representation, tested one at a
 time.
 
+**HF attention-boundary factor (preregistered diagnostic; original gate unchanged).** Named baseline: actual
+HF decoder layer with source BF16 dense/router/norm/attention, exact FP32 represented experts, stable lower-id
+tie and actual HF two-round GeGLU, compared to native one-round. Four single-factor attention arms: baseline
+(BF16 cos/sin + BF16 P*V weights), `cos` (FP32 angles, rope output BF16, BF16 weights), `weights` (BF16
+angles, FP32 softmax/P*V, output BF16), `both`. The baseline HF hidden/logits arrays are byte-identical to the
+preserved stable-tie baseline; only report metadata differs. Local attention (30x7, same captured
+input_norm/positions, global layers unpermuted): baseline 2.912e-3 mean / 1.179e-2 max, `cos` 2.893e-3 /
+1.174e-2, `weights` 2.350e-3 / 1.191e-2, `both` 2.301e-3 / 1.183e-2; position 0 is 2.7e-6 in every arm, so
+there is no structural mask/head-order error. Cos/sin rounding is nearly irrelevant locally; the BF16 weight
+cast explains ~19% of the mean and ~30% of the global-layer local error. Full-stack: baseline L6 / 0.2011 /
+0.2476 / 6-7; `cos` L7 / 0.2488 / 0.2306 / 6-7; `weights` L6 / 0.2254 / 0.2664 / 6-7; `both` L8 / 0.2096 /
+0.3790 / 4-7. No factor closes the gate or is monotone. The largest local difference under identical captured
+inputs remains sliding-layer attention at L0p6: 1.179e-2 at baseline and 1.183e-2 after both boundaries, while
+the GeGLU local delta is 5.7e-4..6.2e-3 and the router tie policy is fully explained. The attention boundary
+is not sufficient in these factor arms; no automatic next arm is run. The open question for parent review is
+whether that residual is a reference-instrument difference (HF source projections/qk-norm/reduction order) or
+a native attention bug; no production arithmetic change is prescribed.
+
 The original failure is preserved: first exceed at layer 7 (A), maximum at layer 18 (A), argmax 7/7. Router
-near-ties were the dominant local router difference but the stable-tie arm shows they are not the stack cause;
-the failure persists after that local difference is removed. No quality, long-context, or all-30-layer
+near-ties were the local router difference, but the stable-tie arm shows the policy is not sufficient in these
+factor arms; the attention factor arms likewise do not close it. No quality, long-context, or all-30-layer
 conformance claim follows.
 
 **Unsupported and unqualified:** MTP/assistant, vision, host/streamed experts, FP8/KeyOnly/NVFP4 KV,

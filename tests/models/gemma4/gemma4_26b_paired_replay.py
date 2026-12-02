@@ -125,6 +125,13 @@ def main() -> int:
     parser.add_argument("--positions", choices=("last", "all"), default="last")
     parser.add_argument("--replay-attention", action="store_true",
                         help="recompute attention from the captured prefix (native arithmetic wrapper)")
+    parser.add_argument("--attention-boundary", choices=("native-arithmetic", "baseline", "cos",
+                                                         "weights", "both"),
+                        default="native-arithmetic",
+                        help="attention arithmetic for the replay: native-arithmetic (existing wrapper) "
+                             "or an HF eager-attention single-factor boundary")
+    parser.add_argument("--attention-only", action="store_true",
+                        help="replay only attention (all layers/positions) and skip expert/dense work")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--layers", default="0,7,18")
     args = parser.parse_args()
@@ -151,6 +158,10 @@ def main() -> int:
     source = diag.Shards(checkpoint)
     artifact = diag.Artifact.open(args.artifact)
     rotary = Gemma4TextRotaryEmbedding(config)
+    if args.attention_boundary in ("cos", "both"):
+        diag.install_cos_rotary(rotary)
+    if args.attention_boundary != "native-arithmetic":
+        diag.install_attention_boundary(args.attention_boundary)
     hidden_size = config.hidden_size
     report = {
         "kind": "gemma4-26b-paired-layer-replay",
@@ -167,7 +178,8 @@ def main() -> int:
     for layer in layers:
         module = diag.load_layer(config, source, artifact, layer, {}, "repr_fp32", False, True,
                                  True, "native_canonical")
-        diag.install_native_arithmetic(module, config, rotary, layer)
+        if args.attention_boundary == "native-arithmetic":
+            diag.install_native_arithmetic(module, config, rotary, layer)
         layer_type = config.layer_types[layer]
         global_layer = layer_type == "full_attention"
         perm = diag.GLOBAL_PERM
@@ -186,6 +198,35 @@ def main() -> int:
             record = {}
             inp = stages.bf16("input", hidden_size, stages_position)
             input_norm = stages.bf16("input_norm", hidden_size, stages_position)
+
+            if args.attention_only:
+                if args.full_dir is None:
+                    raise SystemExit("--attention-only requires --full-dir")
+                prefix = torch.stack([
+                    stages.bf16("input_norm", hidden_size, q) for q in range(position + 1)
+                ]).unsqueeze(0)
+                position_ids = torch.arange(position + 1, dtype=torch.long).unsqueeze(0)
+                cos, sin = rotary(torch.zeros(1, position + 1, hidden_size, dtype=torch.bfloat16),
+                                  position_ids, layer_type)
+                mask_fn = create_causal_mask if global_layer else create_sliding_window_causal_mask
+                mask = mask_fn(config=config, inputs_embeds=prefix, attention_mask=None,
+                               past_key_values=None, position_ids=position_ids)
+                captured = {}
+                handle = module.self_attn.o_proj.register_forward_pre_hook(
+                    lambda _m, inputs: captured.__setitem__("attention", inputs[0].detach()))
+                try:
+                    module.self_attn(hidden_states=prefix, position_embeddings=(cos, sin),
+                                     attention_mask=mask, position_ids=position_ids,
+                                     shared_kv_states={})
+                finally:
+                    handle.remove()
+                q_rows = int(module.self_attn.q_proj.out_features)
+                attention_native = stages.bf16("attention", q_rows, stages_position)
+                if global_layer:
+                    attention_native = unpermute_heads(attention_native, perm)
+                compare(record, "attention", captured["attention"][0, -1], attention_native)
+                local[str(position)] = record
+                continue
 
             # Isolated qkv projection from the captured input norm.
             q = module.self_attn.q_proj(input_norm[None, :].to(torch.bfloat16))[0]

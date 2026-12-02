@@ -105,6 +105,105 @@ def hf_stable_tie_provenance() -> dict:
     }
 
 
+def fp32_rotary_forward(self, x, position_ids, layer_type):
+    """The installed HF rotary math, returning FP32 cos/sin (no final BF16 cast).
+
+    This is the cos/sin factor only; the caller's rope wrapper casts the rotated q/k back to
+    BF16, so the attention operand dtypes are held fixed across the factor arms.
+    """
+    inv_freq = getattr(self, f"{layer_type}_inv_freq")
+    attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
+    inv_freq_expanded = inv_freq[None, :, None].expand(
+        position_ids.shape[0], -1, 1).to(dtype=torch.float, device=x.device)
+    position_ids_expanded = position_ids[:, None, :].float()
+    device_type = x.device.type if isinstance(x.device.type, str) and x.device.type != "mps" else "cpu"
+    with torch.autocast(device_type=device_type, enabled=False):
+        freqs = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos = emb.cos() * attention_scaling
+        sin = emb.sin() * attention_scaling
+    return cos, sin
+
+
+def apply_rope_bf16_output(x, cos, sin, unsqueeze_dim: int = 1):
+    """HF rope arithmetic with the rotated operand rounded back to its input dtype.
+
+    With FP32 cos/sin this holds the q/k dtype at BF16 instead of letting the matmul upcast.
+    """
+    cos = cos.unsqueeze(unsqueeze_dim)
+    sin = sin.unsqueeze(unsqueeze_dim)
+    return ((x * cos) + (hf_gemma4_modeling.rotate_half(x) * sin)).to(x.dtype)
+
+
+def eager_attention_fp32_weights(module, query, key, value, attention_mask, dropout: float = 0.0,
+                                 scaling=None, softcap=None, **kwargs):
+    """The installed HF eager attention, keeping FP32 softmax weights for the P*V matmul.
+
+    The only changes from `eager_attention_forward` are: no `.to(query.dtype)` after softmax, and
+    the P*V result is rounded to `query.dtype` (BF16) before returning. Everything else is the
+    installed expression.
+    """
+    if scaling is None:
+        scaling = module.head_dim**-0.5
+    key_states = hf_gemma4_modeling.repeat_kv(key, module.num_key_value_groups)
+    value_states = hf_gemma4_modeling.repeat_kv(value, module.num_key_value_groups)
+    attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
+    if softcap is not None:
+        attn_weights = attn_weights / softcap
+        attn_weights = torch.tanh(attn_weights)
+        attn_weights = attn_weights * softcap
+    if attention_mask is not None:
+        attn_weights = attn_weights + attention_mask
+    attn_weights = torch.nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32)
+    attn_weights = torch.nn.functional.dropout(attn_weights, p=dropout, training=module.training)
+    attn_output = torch.matmul(attn_weights, value_states.float()).to(query.dtype)
+    attn_output = attn_output.transpose(1, 2).contiguous()
+    return attn_output, attn_weights
+
+
+def install_attention_boundary(mode: str) -> None:
+    """Patch only the requested HF eager-attention boundary; one mode per process."""
+    if mode not in ("baseline", "cos", "weights", "both"):
+        raise ValueError(f"unknown attention boundary mode {mode}")
+    if mode in ("cos", "both"):
+        hf_gemma4_modeling.apply_rotary_pos_emb = apply_rope_bf16_output
+    if mode in ("weights", "both"):
+        hf_gemma4_modeling.eager_attention_forward = eager_attention_fp32_weights
+
+
+def install_cos_rotary(rotary) -> None:
+    rotary.forward = types.MethodType(fp32_rotary_forward, rotary)
+
+
+def attention_boundary_provenance(mode: str) -> dict:
+    return {
+        "mode": mode,
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "modeling_sha256": hf_stable_tie_provenance()["modeling_sha256"],
+        "rotary_forward_sha256": hashlib.sha256(
+            inspect.getsource(hf_gemma4_modeling.Gemma4TextRotaryEmbedding.forward).encode()).hexdigest(),
+        "eager_attention_sha256": hashlib.sha256(
+            inspect.getsource(hf_gemma4_modeling.eager_attention_forward).encode()).hexdigest(),
+        "cos_override_sha256": hashlib.sha256(
+            inspect.getsource(fp32_rotary_forward).encode()).hexdigest()
+        if mode in ("cos", "both") else None,
+        "rope_override_sha256": hashlib.sha256(
+            inspect.getsource(apply_rope_bf16_output).encode()).hexdigest()
+        if mode in ("cos", "both") else None,
+        "weights_override_sha256": hashlib.sha256(
+            inspect.getsource(eager_attention_fp32_weights).encode()).hexdigest()
+        if mode in ("weights", "both") else None,
+        "dtype_path": {
+            "qk": "BF16",
+            "cos_sin": "FP32" if mode in ("cos", "both") else "BF16",
+            "softmax": "FP32",
+            "pv_weights": "FP32" if mode in ("weights", "both") else "BF16",
+            "pv_output": "BF16",
+        },
+    }
+
+
 def permute_head_rows(values: torch.Tensor, heads: int, perm: torch.Tensor) -> torch.Tensor:
     dim = values.numel() // heads
     return values.reshape(heads, dim)[:, perm].reshape(-1)
@@ -759,6 +858,12 @@ def main() -> int:
                         help="HF-arm diagnostic only: keep the actual HF router math but select exact "
                              "top-k ties by lower expert id (stable sort); never used for a native arm "
                              "or the retained original gate")
+    parser.add_argument("--attention-boundary", choices=("baseline", "cos", "weights", "both"),
+                        default="baseline",
+                        help="HF-arm single-factor attention boundary: baseline (BF16 cos/sin and BF16 "
+                             "P*V weights), cos (FP32 angles, rope output cast BF16), weights (FP32 "
+                             "softmax weights, P*V output cast BF16), both. Requires --hf-stable-tie "
+                             "--expert-arm repr_fp32; never combined with --native-arithmetic")
     args = parser.parse_args()
     if args.native_matched:
         args.native_arithmetic = True
@@ -768,6 +873,13 @@ def main() -> int:
     if args.geglu_contract == "two_round" and not args.native_matched:
         parser.error("--geglu-contract two_round requires --native-matched (the HF two-round arm is a "
                      "native-matched diagnostic)")
+    if args.attention_boundary != "baseline":
+        if args.native_arithmetic or args.native_matched:
+            parser.error("--attention-boundary is an HF eager-attention factor and cannot accompany "
+                         "--native-arithmetic/--native-matched")
+        if not args.hf_stable_tie or args.expert_arm != "repr_fp32":
+            parser.error("--attention-boundary factor arms require --hf-stable-tie --expert-arm repr_fp32 "
+                         "(the named baseline) so GELU/expert/attention factors are not mixed")
 
     stage_layers: set[int] = set()
     for part in args.stage_layers.split(","):
@@ -798,6 +910,9 @@ def main() -> int:
     position_ids = torch.arange(len(tokens), dtype=torch.long).unsqueeze(0)
     from transformers.models.gemma4.modeling_gemma4 import Gemma4TextRotaryEmbedding
     rotary = Gemma4TextRotaryEmbedding(config)
+    if args.attention_boundary in ("cos", "both"):
+        install_cos_rotary(rotary)
+    install_attention_boundary(args.attention_boundary)
     position_embeddings = {
         kind: rotary(hidden, position_ids, kind) for kind in set(config.layer_types)
     }
@@ -910,6 +1025,10 @@ def main() -> int:
         "geglu_contract": args.geglu_contract if args.native_matched else "hf-actual",
         "hf_stable_tie": bool(args.hf_stable_tie),
         "hf_stable_tie_provenance": hf_stable_tie_provenance() if args.hf_stable_tie else None,
+        "attention_boundary": args.attention_boundary,
+        "attention_boundary_provenance": attention_boundary_provenance(args.attention_boundary),
+        "geglu_factor_held": "actual-hf-two-round" if not args.native_matched else "selected-native-diagnostic",
+        "native_comparator_geglu": "native-one-round",
         "hidden_rel_l2": hidden_errors,
         "logits_rel_l2": logits_errors,
         "hidden_rel_l2_max": max(hidden_errors),
