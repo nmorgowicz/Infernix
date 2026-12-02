@@ -994,3 +994,15 @@ is promoted, and because the observed flip margins are 0 or 1–2 BF16 ulps, any
 be preregistered from the observations before a rerun. Evidence is under
 `D:/AI/CONVERSION/_evidence/gemma4-26b-text-native-instrument-20261202/`; the addendum §9.23 has the full
 table, the L3p6 fixture, the 210-position router replay and caveats.
+
+**L0 qkv ideal check (2026-12-02).** On the captured L0 `input_norm` (bit-identical to the instrument and the
+embedding output), the native qkv is within the FP32 reduction theorem bound including the BF16 output
+boundary: worst any-order utilization 0.936, worst two-level estimate 0.997, 0 violations over 57,344
+elements. Native differs from the correctly rounded BF16 ideal at 5 elements (max 2 BF16 codes; worst 1.625
+spacings) and BLAS at 8. The artifact q/k/v bytes are exactly the source BF16 bytes (no transpose or
+permutation). An independent Python float32/`math.fma` emulation of the T≤8 skinny lane-chunk + XOR-butterfly
+order matches the captured native bit-for-bit on all five worst rows. The FP64 ideal is verified (summation
+error bound 1.63e-4 of half a BF16 ulp; `math.fsum` agrees on the changed rows). No root fix is inferred; the
+observed first projection-reduction-tree → residual-drift chain is a single fixture and does not prove all
+layers. No cancellation fixture was needed because the emulator matched and the native did not violate the
+bound.
