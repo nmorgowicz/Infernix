@@ -343,6 +343,15 @@ set_tests_properties(infernix_gemma4_26b_decode_cache_real_test
 # INFERNIX_GEMMA4_SCHEDULE_EVIDENCE_DIR; skips 77 without them). Diagnostic only: the stage observer
 # forces an eager prefill, dumps the eight full-vocabulary rows and every named stage of the capture
 # column, and changes no arithmetic. Addendum §9.29.
+# Real 26B-A4B route counts: the per-layer top-8 ids the route observer reports for every processed
+# column equal an independent full-column stage capture of router_ids, sum to eight distinct legal
+# ids per column, and change no log-probability bit.
+infernix_add_test(infernix_gemma4_26b_route_counts_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma4_26b_route_counts_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+set_tests_properties(infernix_gemma4_26b_route_counts_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 900)
+
 infernix_add_test(infernix_gemma4_26b_decode_schedule_stage_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma4_26b_decode_schedule_stage_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime)

@@ -920,6 +920,22 @@ prefix is mmap only. This is accounting, not measured physical VRAM residency/fi
 process/dedicated-use reading was taken. The Google artifact was not run. Full receipts and hashes are in the tooling
 addendum §9.28.1.
 
+### Router route counts (2026-12-02)
+
+`infernix-perplexity --route-counts FILE` is the routing-statistics instrument: after each
+`gemma4_layer` MoE block it copies only `BlockWorkspace::router_ids()` (`columns x 8`) to the host and
+counts the ids. The public seam is `ScoreOptions::route_observer`; it is absent unless the flag is
+given, forces an eager prefill, validates eight distinct legal ids per column, and changes no
+arithmetic (a real test compares its per-layer counts with an independent full-column
+`stage_observer` capture and checks the log-probabilities bit-for-bit against a no-observer run).
+`--window-limit N` bounds the sample. A count is a processed-token occurrence, so overlapping
+windows count each time; the final input token of a window is only a target. The last layer is
+skipped on non-predicting prefill chunks, so its column count is legitimately lower than the other
+layers'. The counts are static and conditional on the artifact and schedule: they are not cache
+hits, expert traffic, prefetch, latency or a placement result, and they do not transfer to another
+artifact or schedule. The measured Dark Craving `q4_g64` general/roleplay rows are recorded in the
+tooling addendum §9.33.1.
+
 ### Reference-conformance diagnosis (2026-12-02)
 
 The original cross-arithmetic reference remains **FAILED** and is not rewritten. A bounded diagnosis then

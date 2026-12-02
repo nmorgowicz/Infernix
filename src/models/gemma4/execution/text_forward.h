@@ -77,12 +77,19 @@ struct Gemma4LayerWeights {
 using Gemma4StageObserver =
     std::function<void(std::uint32_t, std::string_view, const Tensor&)>;
 
+// A test/diagnostic observer of one MoE layer's actual top-k router ids. `ids` is the device
+// workspace's [columns, slots] array in slot order; the callback must copy it before the next
+// layer reuses the workspace. Never set on a captured graph path.
+using Gemma4RouteObserver = std::function<void(std::uint32_t layer, std::uint32_t experts,
+                                               const std::uint32_t* ids, std::uint32_t columns)>;
+
 void gemma4_layer(Tensor& x, const Gemma4LayerWeights& weights, const Tensor& positions,
                   const ops::Gemma4CacheView& cache, ops::Fp8RowCublasContext& gemm,
                   WorkspaceArena& workspace, cudaStream_t stream,
                   gpu::BlockWorkspace* moe_workspace = nullptr,
                   const Gemma4StageObserver* stage_observer = nullptr,
-                  std::uint32_t layer_index = 0, bool hf_two_round_geglu = false);
+                  std::uint32_t layer_index = 0, bool hf_two_round_geglu = false,
+                  const Gemma4RouteObserver* route_observer = nullptr);
 
 // Complete arena capacity for every positive column count up to tokens, including native BF16
 // projection scratch, ready-A8 producer storage and the attention context-split bound. Geometry-only
@@ -129,7 +136,8 @@ void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& tok
                    gpu::BlockWorkspace* moe_workspace = nullptr,
                    const Gemma4LayerObserver* observer = nullptr,
                    const Gemma4StageObserver* stage_observer = nullptr,
-                   bool hf_two_round_geglu = false);
+                   bool hf_two_round_geglu = false,
+                   const Gemma4RouteObserver* route_observer = nullptr);
 
 // Final norm, A16-only output head and logit softcap for hidden [hidden,C] into logits [vocab,C].
 // hidden is not modified. The Gemma FP8 vocabulary projection writes BF16 logits.

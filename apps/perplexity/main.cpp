@@ -59,6 +59,8 @@ struct Options {
     std::optional<std::filesystem::path> output;
     std::optional<std::filesystem::path> save_top_tokens;
     std::optional<std::filesystem::path> save_tokens;
+    std::optional<std::filesystem::path> route_counts;
+    std::uint32_t window_limit = 0;
     std::optional<std::filesystem::path> kl_reference;
     std::optional<std::filesystem::path> full_vocab_reference_write;
     std::optional<std::filesystem::path> full_vocab_reference;
@@ -157,6 +159,9 @@ std::string usage_text() {
            "       [--save-top-tokens <file>] (record each position's 64 most probable tokens)\n"
            "       [--save-tokens <file>] (record each window's input tokens as JSON, for an external\n"
            "        evaluator that writes a --kl-reference of the same windows)\n"
+           "       [--route-counts <file>] (Gemma4 26B-A4B only: write each layer's actual top-k\n"
+           "        router-id counts over every processed column; forces an eager prefill; diagnostic)\n"
+           "       [--window-limit N] (score at most the first N windows of the selected corpus; 0 all)\n"
            "       [--kl-reference <file>] (KL divergence from a --save-top-tokens run of the\n"
            "        same corpus, context and stride, by context length)\n"
            "       [--full-vocab-reference-write <cache.nklref> | --full-vocab-reference <cache.nklref>]\n"
@@ -314,6 +319,10 @@ Options parse_options(int argc, char** argv) {
             out.save_top_tokens = std::filesystem::path(value("--save-top-tokens"));
         } else if (option == "--save-tokens") {
             out.save_tokens = std::filesystem::path(value("--save-tokens"));
+        } else if (option == "--route-counts") {
+            out.route_counts = std::filesystem::path(value("--route-counts"));
+        } else if (option == "--window-limit") {
+            out.window_limit = parse_integer<std::uint32_t>(value("--window-limit"), "window-limit");
         } else if (option == "--kl-reference") {
             out.kl_reference = std::filesystem::path(value("--kl-reference"));
         } else if (option == "--full-vocab-reference-write") {
@@ -360,6 +369,13 @@ Options parse_options(int argc, char** argv) {
         usage_error("exactly one of --corpus and --text is required");
     }
     if (out.quick && !out.corpus) { usage_error("--quick requires --corpus"); }
+    if (out.route_counts && (out.full_vocab_reference_write || out.full_vocab_reference ||
+                              out.kl_reference || out.save_top_tokens)) {
+        usage_error("--route-counts cannot be combined with a full-vocabulary or KL reference run");
+    }
+    if (out.route_counts && out.incremental) {
+        usage_error("--route-counts uses the block-prefill schedule; --incremental is a different schedule");
+    }
     if (out.incremental && (out.kl_reference || out.save_top_tokens)) {
         usage_error("--incremental requires NLL or full-vocabulary mode; top-token caches do not bind its schedule");
     }
@@ -462,11 +478,156 @@ json aggregate_json(const ScoreAggregate& value) {
                 {"perplexity", value.ppl()}};
 }
 
+// --route-counts: one MoE layer's actual top-k router ids for every processed column. The observer
+// validates each column (8 distinct legal ids) before counting, so a malformed route cannot become a
+// plausible-looking histogram. Counts are token occurrences: overlapping windows count each time.
+class RouteCountAccumulator {
+public:
+    void observe(std::uint32_t layer, std::uint32_t experts,
+                 std::span<const std::uint32_t> ids, std::uint32_t columns) {
+        if (columns == 0 || ids.empty()) {
+            throw std::runtime_error("route counts: an empty MoE call was observed");
+        }
+        if (ids.size() % columns != 0) {
+            throw std::runtime_error("route counts: the id array is not a whole number of columns");
+        }
+        const auto top_k = ids.size() / columns;
+        if (top_k != 8) {
+            throw std::runtime_error("route counts: the 26B route must have top_k == 8, saw " +
+                                     std::to_string(top_k));
+        }
+        if (experts == 0 || layer >= 128) {
+            throw std::runtime_error("route counts: invalid layer/expert geometry");
+        }
+        if (layers_ == 0) {
+            experts_ = experts;
+            top_k_ = top_k;
+        }
+        if (experts != experts_) {
+            throw std::runtime_error("route counts: the observed MoE geometry changed mid-run");
+        }
+        if (layer >= layers_) {
+            layers_ = layer + 1;
+            counts_.resize(layers_, std::vector<std::uint64_t>(experts_, 0));
+            columns_.resize(layers_, 0);
+        }
+        for (std::uint32_t column = 0; column < columns; ++column) {
+            std::array<std::uint32_t, 8> seen{};
+            for (std::size_t slot = 0; slot < top_k; ++slot) {
+                const std::uint32_t id = ids[static_cast<std::size_t>(column) * top_k + slot];
+                if (id >= experts_) {
+                    throw std::runtime_error("route counts: layer " + std::to_string(layer) +
+                                             " has an id outside the expert bank");
+                }
+                for (std::size_t prior = 0; prior < slot; ++prior) {
+                    if (seen[prior] == id) {
+                        throw std::runtime_error("route counts: layer " + std::to_string(layer) +
+                                                 " routes one expert twice in a column");
+                    }
+                }
+                seen[slot] = id;
+                ++counts_[layer][id];
+            }
+        }
+        columns_[layer] += columns;
+    }
+
+    [[nodiscard]] bool observed() const noexcept { return layers_ != 0; }
+
+    [[nodiscard]] json report(const Options& options, const CorpusSelection& corpus,
+                              const infernix::LoadSummary& load,
+                              std::uint64_t scored_tokens) const {
+        if (!observed()) {
+            throw std::runtime_error("route counts: the run observed no MoE layer (not a 26B-A4B artifact?)");
+        }
+        std::uint64_t min_columns = columns_[0];
+        std::uint64_t max_columns = columns_[0];
+        for (std::uint32_t layer = 0; layer < layers_; ++layer) {
+            std::uint64_t total = 0;
+            for (const auto count : counts_[layer]) { total += count; }
+            if (columns_[layer] == 0 || total != top_k_ * columns_[layer]) {
+                throw std::runtime_error("route counts: layer " + std::to_string(layer) +
+                                         " does not sum to top_k per processed column");
+            }
+            min_columns = std::min(min_columns, columns_[layer]);
+            max_columns = std::max(max_columns, columns_[layer]);
+        }
+        json layers = json::array();
+        for (std::uint32_t layer = 0; layer < layers_; ++layer) {
+            layers.push_back({{"layer", layer},
+                              {"processed_columns", columns_[layer]},
+                              {"counts", counts_[layer]}});
+        }
+        return json{
+            {"schema", "infernix-gemma4-route-counts/1"},
+            {"artifact",
+             {{"path", std::filesystem::absolute(options.artifact).lexically_normal().string()},
+              {"architecture", load.architecture},
+              {"name", load.model_name},
+              {"prefill_signature", load.prefill_signature},
+              {"formats", load.weight_formats}}},
+            {"corpus",
+             {{"id", corpus.corpus_id},
+              {"mode", corpus.mode},
+              {"source", corpus.source.string()}}},
+            {"schedule",
+             {{"context_tokens", options.context},
+              {"stride_tokens", options.stride},
+              {"window_limit", options.window_limit},
+              {"prefix_ids", options.full_vocab_prefix},
+              {"incremental", options.incremental},
+              {"score_window_tail", options.score_tail},
+              {"processed_columns_first_layer", columns_[0]},
+              {"processed_columns_min", min_columns},
+              {"processed_columns_max", max_columns},
+              {"scored_tokens", scored_tokens},
+              {"note",
+               "counts are processed-token occurrences; the last token of each window is a target "
+               "and is not processed; overlapping windows count each occurrence; no padding; no "
+               "per-trace order is kept; these are static counts, not cache hits, traffic or timing"}}},
+            {"route",
+             {{"layers", layers_},
+              {"experts", experts_},
+              {"top_k", top_k_},
+              {"id_layout", "column-major, slot order"}}},
+            {"validation",
+             {{"sum_equals_top_k_per_column", true},
+              {"distinct_ids_per_column", true},
+              {"legal_ids", true},
+              {"per_layer_columns_positive", true},
+              {"note", "the last layer is skipped on non-predicting prefill chunks, so its processed "
+                       "column count is legitimately lower; every layer sums to top_k over its own count"}}},
+            {"layers", std::move(layers)}};
+    }
+
+private:
+    std::uint32_t layers_ = 0;
+    std::uint32_t experts_ = 0;
+    std::uint32_t top_k_ = 0;
+    std::vector<std::vector<std::uint64_t>> counts_;
+    std::vector<std::uint64_t> columns_;
+};
+
 struct EvaluationStream {
     infernix::perplexity::CorpusStream source;
     std::vector<infernix::TokenId> tokens;
     std::vector<WindowPlan> windows;
 };
+
+void apply_window_limit(std::vector<EvaluationStream>& streams, std::uint32_t limit) {
+    if (limit == 0) { return; }
+    std::uint64_t remaining = limit;
+    for (auto& stream : streams) {
+        if (remaining == 0) {
+            stream.windows.clear();
+            continue;
+        }
+        if (stream.windows.size() > remaining) {
+            stream.windows.resize(static_cast<std::size_t>(remaining));
+        }
+        remaining -= stream.windows.size();
+    }
+}
 
 namespace kl = infernix::perplexity::kl;
 
@@ -797,9 +958,6 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
                                  : infernix::perplexity::load_custom_text(*options.text);
     std::vector<EvaluationStream> streams;
     streams.reserve(corpus.streams.size());
-    std::uint64_t total_scored_tokens = 0;
-    std::uint64_t total_input_tokens  = 0;
-    std::uint64_t total_windows       = 0;
     for (auto& source : corpus.streams) {
         std::vector<infernix::TokenId> tokens = engine.tokenize_text(source.text);
         if (tokens.size() < 2) {
@@ -807,15 +965,24 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
         }
         std::vector<WindowPlan> windows =
             infernix::perplexity::plan_windows(tokens.size(), options.context, options.stride, options.score_tail);
-        total_input_tokens += static_cast<std::uint64_t>(tokens.size());
-        for (const auto& window : windows) {
-            total_scored_tokens += static_cast<std::uint64_t>(window.target_end - window.target_begin);
-        }
-        total_windows += static_cast<std::uint64_t>(windows.size());
         streams.push_back(EvaluationStream{.source  = std::move(source),
                                            .tokens  = std::move(tokens),
                                            .windows = std::move(windows)});
     }
+    apply_window_limit(streams, options.window_limit);
+    std::uint64_t total_scored_tokens = 0;
+    std::uint64_t total_input_tokens  = 0;
+    std::uint64_t total_windows       = 0;
+    for (const auto& stream : streams) {
+        total_input_tokens += static_cast<std::uint64_t>(stream.tokens.size());
+        for (const auto& window : stream.windows) {
+            total_scored_tokens += static_cast<std::uint64_t>(window.target_end - window.target_begin);
+        }
+        total_windows += static_cast<std::uint64_t>(stream.windows.size());
+    }
+    if (total_windows == 0) { throw std::runtime_error("the window limit selected no windows"); }
+    std::optional<RouteCountAccumulator> route_counts;
+    if (options.route_counts) { route_counts.emplace(); }
     const double preflight_seconds = seconds_since(preflight_started);
     logger->info("corpus ready | {} streams | {} input tokens | {} scored tokens | {} windows | {}",
                  infernix::product::format_pretty_count(streams.size()),
@@ -901,6 +1068,13 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
             }
             infernix::ScoreOptions score_options{.top_k = own_top_tokens};
             score_options.incremental = options.incremental;
+            if (route_counts) {
+                score_options.route_observer = [&route_counts](std::uint32_t layer, std::uint32_t experts,
+                                                               std::span<const std::uint32_t> ids,
+                                                               std::uint32_t columns) {
+                    route_counts->observe(layer, experts, ids, columns);
+                };
+            }
             std::optional<infernix::perplexity::ReferenceWindow> reference;
             if (kl_reference) {
                 reference = kl_reference->next();
@@ -1064,6 +1238,26 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
         domain_reports.push_back(std::move(item));
     }
 
+    std::optional<json> route_report;
+    if (route_counts) {
+        route_report = route_counts->report(options, corpus, load, overall.scored_tokens);
+        const std::filesystem::path route_path = *options.route_counts;
+        std::ofstream route_file(route_path, std::ios::binary | std::ios::trunc);
+        if (!route_file) {
+            throw std::runtime_error("cannot create route counts: " + route_path.string());
+        }
+        route_file << std::setw(2) << *route_report << '\n';
+        route_file.flush();
+        if (!route_file) {
+            throw std::runtime_error("cannot write route counts: " + route_path.string());
+        }
+        logger->info("route counts | {} layers | {} experts | {} processed columns | {}",
+                     (*route_report)["route"]["layers"].get<std::uint32_t>(),
+                     (*route_report)["route"]["experts"].get<std::uint32_t>(),
+                     (*route_report)["schedule"]["processed_columns_first_layer"].get<std::uint64_t>(),
+                     route_path.string());
+    }
+
     json report{
         {"schema_version", 3},
         {"metric",
@@ -1138,6 +1332,16 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     if (kl_run) {
         report["kl"] = kl_run->finish(output_directory);
         report["logit_window_hashes_fnv64"] = kl_run->logit_hashes();
+    }
+    if (route_report) {
+        report["route_counts"] = {
+            {"path", std::filesystem::absolute(*options.route_counts).lexically_normal().string()},
+            {"layers", (*route_report)["route"]["layers"]},
+            {"experts", (*route_report)["route"]["experts"]},
+            {"top_k", (*route_report)["route"]["top_k"]},
+            {"processed_columns_first_layer", (*route_report)["schedule"]["processed_columns_first_layer"]},
+            {"processed_columns_min", (*route_report)["schedule"]["processed_columns_min"]},
+            {"processed_columns_max", (*route_report)["schedule"]["processed_columns_max"]}};
     }
 
     const std::filesystem::path temporary = output_directory / "report.json.tmp";

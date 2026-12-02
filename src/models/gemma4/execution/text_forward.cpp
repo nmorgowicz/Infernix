@@ -109,7 +109,8 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
                 const Gemma4RingStage* stage = nullptr,
                 gpu::BlockWorkspace* moe_workspace = nullptr,
                 const Gemma4StageObserver* trace = nullptr,
-                std::uint32_t layer_index = 0, bool hf_two_round_geglu = false) {
+                std::uint32_t layer_index = 0, bool hf_two_round_geglu = false,
+                const Gemma4RouteObserver* route_observer = nullptr) {
     const int tokens = x.ne[1];
     const int hidden = weights.hidden;
     const int dim = weights.head_dim;
@@ -210,6 +211,10 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
             emit("final_norm", stage(ws.final_norm(), DType::BF16, h));
             emit("output", x);
         }
+        if (route_observer != nullptr) {
+            (*route_observer)(layer_index, static_cast<std::uint32_t>(weights.moe->geometry.experts),
+                              moe_workspace->router_ids(), static_cast<std::uint32_t>(tokens));
+        }
         return;
     }
     const Tensor pre_ff_norm = norm_weight(weights.pre_ff_norm, hidden);
@@ -250,14 +255,15 @@ void gemma4_layer(Tensor& x, const Gemma4LayerWeights& weights, const Tensor& po
                   WorkspaceArena& workspace, cudaStream_t stream,
                   gpu::BlockWorkspace* moe_workspace,
                   const Gemma4StageObserver* stage_observer, std::uint32_t layer_index,
-                  bool hf_two_round_geglu) {
+                  bool hf_two_round_geglu, const Gemma4RouteObserver* route_observer) {
     auto scope = workspace.scope();
     auto hidden_n = workspace.alloc(DType::BF16, {weights.hidden, x.ne[1]});
     ops::rmsnorm(x, norm_weight(weights.input_norm, weights.hidden), weights.rms_eps, false,
                  hidden_n, stream);
     if (stage_observer != nullptr) { (*stage_observer)(layer_index, "input_norm", hidden_n); }
     layer_body(x, hidden_n, weights, nullptr, positions, cache, gemm, workspace, stream, false,
-               nullptr, moe_workspace, stage_observer, layer_index, hf_two_round_geglu);
+               nullptr, moe_workspace, stage_observer, layer_index, hf_two_round_geglu,
+               route_observer);
 }
 
 void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& token_embedding,
@@ -267,7 +273,7 @@ void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& tok
                    bool final_hidden, const Gemma4RingStage* stage,
                    gpu::BlockWorkspace* moe_workspace, const Gemma4LayerObserver* observer,
                    const Gemma4StageObserver* stage_observer,
-                   bool hf_two_round_geglu) {
+                   bool hf_two_round_geglu, const Gemma4RouteObserver* route_observer) {
     if (layers.size() != caches.size()) {
         throw std::invalid_argument("gemma4_layers: one cache per layer");
     }
@@ -286,7 +292,7 @@ void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& tok
         }
         layer_body(hidden, hidden_n, layers[layer], next, positions, caches[layer], gemm,
                    workspace, stream, last && !final_hidden, stage, moe_workspace, stage_observer,
-                   static_cast<std::uint32_t>(layer), hf_two_round_geglu);
+                   static_cast<std::uint32_t>(layer), hf_two_round_geglu, route_observer);
         if (layers[layer].moe && !last) {
             // The routed block writes the layer output directly, so the fused dense tail could not
             // pre-compute the next layer's input norm. Compute the same rmsnorm here.

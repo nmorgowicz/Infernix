@@ -376,6 +376,9 @@ struct ProgramImpl {
     // ScoreOptions::prompt_hidden_states: every layer's BF16 output at capture_column of the call.
     std::vector<std::uint16_t> hidden_capture;
     std::int32_t capture_column = -1;
+    // ScoreOptions::route_observer: one MoE layer's router ids per call.
+    ScoreOptions::RouteObserver route_observer;
+    std::vector<std::uint32_t> route_ids_host;
     // ScoreOptions::stage_observer: named stage tensors of the same capture column.
     ScoreOptions::StageObserver stage_observer;
     bool stage_full_columns = false;
@@ -745,6 +748,23 @@ struct ProgramImpl {
             };
             observer_ptr = &observer;
         }
+        Gemma4RouteObserver route_trace;
+        const Gemma4RouteObserver* route_trace_ptr = nullptr;
+        if (route_observer) {
+            route_trace = [this](std::uint32_t layer, std::uint32_t experts,
+                                 const std::uint32_t* ids, std::uint32_t columns) {
+                if (ids == nullptr || columns == 0) { return; }
+                const auto slots = static_cast<std::size_t>(ops::gemma4_moe::kRouterTopK);
+                const auto count = static_cast<std::size_t>(columns) * slots;
+                route_ids_host.resize(count);
+                CUDA_CHECK(cudaMemcpyAsync(route_ids_host.data(), ids, count * sizeof(std::uint32_t),
+                                           cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                route_observer(layer, experts,
+                               std::span<const std::uint32_t>(route_ids_host.data(), count), columns);
+            };
+            route_trace_ptr = &route_trace;
+        }
         Gemma4StageObserver stage_trace;
         const Gemma4StageObserver* stage_trace_ptr = nullptr;
         if (stage_observer && capture_column >= 0) {
@@ -790,7 +810,7 @@ struct ProgramImpl {
         }
         gemma4_layers(input, out, parameters.embedding, parameters.layers, caches, pos,
             gemm, workspace, stream, final_hidden, stage(), moe_workspace.get(), observer_ptr,
-            stage_trace_ptr, hf_two_round_geglu);
+            stage_trace_ptr, hf_two_round_geglu, route_trace_ptr);
         (void)force_eager;
     }
     void head_body(int first, int n, int output_first = 0) {
@@ -2367,6 +2387,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
     result.logits.reserve(options.logits_positions.size() * static_cast<std::size_t>(p.config().vocab_size));
     std::size_t selected = 0;
     p.occupied = true; p.fed = p.physical_written = 0;
+    p.route_observer = options.route_observer;
     p.stage_observer = options.stage_observer;
     p.stage_full_columns = options.stage_full_columns;
     p.hf_two_round_geglu = options.gemma4_hf_two_round_geglu;
@@ -2397,6 +2418,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
             p.capture_column = capture_now ? static_cast<std::int32_t>(capture_position - cursor) : -1;
             p.run_layers(std::span<const TokenId>(tokens).subspan(cursor, width), cursor, nullptr, predicts,
                          capture_hidden || static_cast<bool>(options.stage_observer) ||
+                             static_cast<bool>(options.route_observer) ||
                              options.gemma4_hf_two_round_geglu);
             if (capture_now) {
                 hidden_captured = true;
@@ -2440,6 +2462,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
                 result.hidden_states.push_back(std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16));
             }
         }
+        p.route_observer = {};
         p.stage_observer = {};
         p.hf_two_round_geglu = false;
         p.clear();
@@ -2521,6 +2544,7 @@ ScoreResult Program::diagnostic_score_bound(SequenceHandle sequence, std::uint32
         // Ordinary selected-logit scoring reuses this vector as exactly one vocabulary row.
         p.host_logits.resize(p.config().vocab_size);
         p.prefix_finish(false);
+        p.route_observer = {};
         p.stage_observer = {};
         p.hf_two_round_geglu = false;
         p.clear();

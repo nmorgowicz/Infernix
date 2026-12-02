@@ -2280,6 +2280,15 @@ struct ScoreOptions {
     // ScoreResult::top_ids (one a position, logprobs and top_logprobs empty): a token-frequency measurement over
     // millions of positions (tools/freq_corpus). Excludes top_k, candidates and logits_positions.
     bool argmax_only = false;
+    // Test/diagnostic only: receives every MoE layer's actual router top-k ids for every processed
+    // column of the call (the 26B-A4B route only; never called for a dense model), layer and expert
+    // counts included. Setting it forces an eager prefill and one host copy per layer call; it is
+    // never set on a production path and never changes arithmetic. The span lives only for the
+    // callback and holds columns x ids().size()/columns ids, column-major.
+    using RouteObserver = std::function<void(std::uint32_t layer, std::uint32_t experts,
+                                             std::span<const std::uint32_t> ids,
+                                             std::uint32_t columns)>;
+    RouteObserver route_observer;
     // Test/diagnostic only: receives every named intermediate tensor of the capture column at
     // every layer, BF16 widened exactly and integer stages as their numeric value. Setting it
     // forces an eager prefill; it is never set on a production path and never changes arithmetic.

@@ -155,6 +155,18 @@ non-BF16 KV and the generic host/stream placement flags. It is a placement corre
 throughput or quality claim, and the resident `N=0` route is the default. See the engine's
 [26B host tier](maintainer/gemma4-model.md#experimental-26b-host-expert-tier-static-cpu-prefix-2026-12-02).
 
+On the 26B-A4B text artifact only, `--route-counts FILE` writes the actual per-layer, per-expert
+top-8 router-id counts of every processed column. It reads the existing device router ids after each
+MoE block (no logits, activations or expert outputs are dumped), forces an eager prefill so a graph
+cannot hide the call, and is a diagnostic, not a score. `--window-limit N` scores only the first N
+windows of the selected corpus, for a bounded, reproducible route sample. The JSON records the
+artifact, corpus, schedule, per-layer processed-column counts and 30 x 128 counts; a column counts
+each token occurrence, so overlapping windows count each time, and the last input token of a window
+is a target and is not processed. The last layer is skipped on non-predicting prefill chunks, so its
+processed-column count is legitimately lower. Counts are static and conditional on this artifact and
+schedule: they are not cache hits, expert traffic, prefetch or a timing measurement, and they do not
+transfer to another artifact or schedule without re-running the instrument.
+
 `--save-tokens FILE` writes each scored window's input tokens, targets and fingerprint as JSON, so an
 external evaluator can write a `--kl-reference` file for the same windows
 (`tools/flash_next/fp64_kl_reference.py` does so with the FP64 reference forward of
