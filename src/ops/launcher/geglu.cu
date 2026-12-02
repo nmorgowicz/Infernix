@@ -38,6 +38,7 @@ bool can_use_dim0_split_fast_path(const Tensor& gate, const Tensor& up, const Te
 // One column per CTA. GeGLU matches geglu_kernel element for element. The FP8 codes are the
 // absmax/448 E4M3 quantize of those stored BF16 values, the same rule as fp8_a8_quantize_kernel.
 // The maximum does not depend on reduction order, and each pair is converted on its own.
+template <GegluVariant Variant>
 __global__ void geglu_column_fp8_kernel(const __nv_bfloat16* __restrict__ gate,
                                         const __nv_bfloat16* __restrict__ up,
                                         __nv_bfloat16* __restrict__ out,
@@ -52,9 +53,7 @@ __global__ void geglu_column_fp8_kernel(const __nv_bfloat16* __restrict__ gate,
 
     float local = 0.0f;
     for (int row = tid; row < rows; row += kBlock) {
-        const float activated = geglu_gelu_tanh(__bfloat162float(gate_col[row])) *
-                                __bfloat162float(up_col[row]);
-        const __nv_bfloat16 stored = __float2bfloat16_rn(activated);
+        const __nv_bfloat16 stored = geglu_element<Variant>(gate_col[row], up_col[row]);
         out_col[row]               = stored;
         local                      = fmaxf(local, fabsf(__bfloat162float(stored)));
     }
@@ -81,7 +80,11 @@ __global__ void geglu_column_fp8_kernel(const __nv_bfloat16* __restrict__ gate,
 } // namespace
 
 void geglu_launch(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_t stream,
-                  std::uint8_t* fp8_codes, float* fp8_scales) {
+                  std::uint8_t* fp8_codes, float* fp8_scales, ops::GegluVariant variant) {
+    const bool canonical = variant == ops::GegluVariant::kCanonical;
+    if (variant != ops::GegluVariant::kTanh && variant != ops::GegluVariant::kCanonical) {
+        throw std::invalid_argument("geglu: unknown evaluation variant");
+    }
     if (fp8_codes != nullptr) {
         const int rows = gate.ne[0];
         if (rows <= 0 || (rows % 256) != 0 || gate.ne[1] <= 0) {
@@ -89,17 +92,24 @@ void geglu_launch(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_
         }
         const auto gate_stride = gate.nb[1] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
         const auto up_stride   = up.nb[1] / static_cast<std::int64_t>(sizeof(__nv_bfloat16));
-        geglu_column_fp8_kernel<<<gate.ne[1], 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(gate.data),
-            static_cast<const __nv_bfloat16*>(up.data), static_cast<__nv_bfloat16*>(out.data),
-            fp8_codes, fp8_scales, rows, gate_stride, up_stride);
+        if (canonical) {
+            geglu_column_fp8_kernel<ops::GegluVariant::kCanonical><<<gate.ne[1], 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(gate.data),
+                static_cast<const __nv_bfloat16*>(up.data), static_cast<__nv_bfloat16*>(out.data),
+                fp8_codes, fp8_scales, rows, gate_stride, up_stride);
+        } else {
+            geglu_column_fp8_kernel<ops::GegluVariant::kTanh><<<gate.ne[1], 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(gate.data),
+                static_cast<const __nv_bfloat16*>(up.data), static_cast<__nv_bfloat16*>(out.data),
+                fp8_codes, fp8_scales, rows, gate_stride, up_stride);
+        }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
     const std::int64_t n = out.numel();
     constexpr int kBlock = 256;
     if (!gate.is_contiguous() || !up.is_contiguous()) {
-        if (can_use_dim0_split_fast_path(gate, up, out)) {
+        if (!canonical && can_use_dim0_split_fast_path(gate, up, out)) {
             const std::int64_t row_pairs          = gate.ne[0] / 2;
             constexpr std::int64_t kPairsPerBlock = kBlock * kGegluPairsPerThread;
             const int grid_x =
@@ -122,20 +132,34 @@ void geglu_launch(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_
         }
         const int scalar_grid = static_cast<int>(std::min<std::int64_t>(
             div_up(n, static_cast<std::int64_t>(kBlock)), std::numeric_limits<int>::max()));
-        geglu_strided_input_kernel<<<scalar_grid, kBlock, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(gate.data),
-            static_cast<const __nv_bfloat16*>(up.data), static_cast<__nv_bfloat16*>(out.data), n,
-            gate.ne[0], gate.ne[1], gate.ne[2], gate.nb[0], gate.nb[1], gate.nb[2], gate.nb[3],
-            up.nb[0], up.nb[1], up.nb[2], up.nb[3]);
+        if (canonical) {
+            geglu_strided_input_kernel<ops::GegluVariant::kCanonical><<<scalar_grid, kBlock, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(gate.data),
+                static_cast<const __nv_bfloat16*>(up.data), static_cast<__nv_bfloat16*>(out.data), n,
+                gate.ne[0], gate.ne[1], gate.ne[2], gate.nb[0], gate.nb[1], gate.nb[2], gate.nb[3],
+                up.nb[0], up.nb[1], up.nb[2], up.nb[3]);
+        } else {
+            geglu_strided_input_kernel<ops::GegluVariant::kTanh><<<scalar_grid, kBlock, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(gate.data),
+                static_cast<const __nv_bfloat16*>(up.data), static_cast<__nv_bfloat16*>(out.data), n,
+                gate.ne[0], gate.ne[1], gate.ne[2], gate.nb[0], gate.nb[1], gate.nb[2], gate.nb[3],
+                up.nb[0], up.nb[1], up.nb[2], up.nb[3]);
+        }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
 
     const int grid = static_cast<int>(std::min<std::int64_t>(
         div_up(n, static_cast<std::int64_t>(kBlock)), std::numeric_limits<int>::max()));
-    geglu_kernel<<<grid, kBlock, 0, stream>>>(static_cast<const __nv_bfloat16*>(gate.data),
-                                              static_cast<const __nv_bfloat16*>(up.data),
-                                              static_cast<__nv_bfloat16*>(out.data), n);
+    if (canonical) {
+        geglu_kernel<ops::GegluVariant::kCanonical><<<grid, kBlock, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(gate.data), static_cast<const __nv_bfloat16*>(up.data),
+            static_cast<__nv_bfloat16*>(out.data), n);
+    } else {
+        geglu_kernel<ops::GegluVariant::kTanh><<<grid, kBlock, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(gate.data), static_cast<const __nv_bfloat16*>(up.data),
+            static_cast<__nv_bfloat16*>(out.data), n);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

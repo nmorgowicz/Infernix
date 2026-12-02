@@ -35,6 +35,14 @@
 
 namespace infernix::models::gemma4::gpu {
 
+// The dense-branch execution route. `kRegistered` is the production entry: it runs the registered
+// BF16 Linear problems [2112,2816]/[2816,2112] and the registered GeGLU op (canonical evaluation),
+// so its reduction order is the production kernels', not the CPU reference's. `kSerialDiagnostic`
+// keeps the one-thread ascending-K dense kernel and the block-local GeGLU kernel: it exists only
+// for the exact-boundary reference tests and must be selected explicitly; it is not a production
+// route and carries no throughput claim.
+enum class DenseRoute : std::uint8_t { kRegistered, kSerialDiagnostic };
+
 // Device tensors of one block. The dense branch is BF16 weights with binary32 accumulation; the
 // router projection/scale/per-expert scale are the binder's direct BF16 objects.
 struct BlockWeights {
@@ -206,7 +214,7 @@ private:
     friend void moe_block_forward(const Gemma4ExpertBankGeometry&, const std::byte*,
                                   const BlockWeights&, const std::uint16_t*, std::uint16_t*,
                                   BlockWorkspace&, ops::canon::GateFunction, cudaStream_t,
-                                  ops::gemma4_moe::Traversal);
+                                  ops::gemma4_moe::Traversal, DenseRoute);
 };
 
 // Evaluate the complete block for `workspace.columns()` independent BF16 columns. `residual` and
@@ -218,6 +226,7 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
                        const BlockWeights& weights, const std::uint16_t* residual,
                        std::uint16_t* out, BlockWorkspace& workspace,
                        ops::canon::GateFunction expert_gate, cudaStream_t stream,
-                       ops::gemma4_moe::Traversal traversal = ops::gemma4_moe::Traversal::k64);
+                       ops::gemma4_moe::Traversal traversal = ops::gemma4_moe::Traversal::k64,
+                       DenseRoute dense_route = DenseRoute::kRegistered);
 
 } // namespace infernix::models::gemma4::gpu

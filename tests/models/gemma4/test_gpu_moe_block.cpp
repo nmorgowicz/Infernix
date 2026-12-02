@@ -387,8 +387,11 @@ public:
         require(residual.size() == static_cast<std::size_t>(columns_) * geometry_.hidden,
                 "block runner residual width disagrees with the column count");
         residual_->copy_from_host(residual.data(), residual.size() * 2);
+        // This suite pins the declared native boundary bit for bit, so it selects the exact-serial
+        // dense diagnostic arm explicitly. The production entry defaults to the registered ops.
         gpu::moe_block_forward(geometry_, bank_ptr(), weights_, residual_ptr(), out_ptr(),
-                               workspace_, gate, stream_, traversal);
+                               workspace_, gate, stream_, traversal,
+                               gpu::DenseRoute::kSerialDiagnostic);
         test::cuda_synchronize(stream_);
     }
 
@@ -1514,7 +1517,8 @@ void refusals_and_corruption(cudaStream_t stream) {
     const auto forward = [&](const gpu::BlockWeights& given, const std::uint16_t* residual_ptr,
                              std::uint16_t* out_ptr) {
         gpu::moe_block_forward(geometry, block.bank_ptr(), given, residual_ptr, out_ptr,
-                               block.workspace(), canon::GateFunction::kGegluTanh, stream);
+                               block.workspace(), canon::GateFunction::kGegluTanh, stream,
+                               gpuops::Traversal::k64, gpu::DenseRoute::kSerialDiagnostic);
     };
     (void)rejection<std::invalid_argument>(
         [&] { forward(weights, nullptr, block.out_ptr()); }, "null residual accepted");

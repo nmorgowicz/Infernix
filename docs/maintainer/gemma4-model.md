@@ -51,11 +51,14 @@ embedding and head are byte-identical merely because the HF source is tied.
 
 ### 26B-A4B initial CPU boundary (2026-12-01)
 
-26B is **not runnable**. The converter retains its original MoE refusal verbatim; the missing capabilities
-are router/combine, GeGLU expert-bank execution and parallel dense+expert execution. Do not remove the refusal
-before those paths, their binder and their native oracles exist. `TextConfig`, `LayerWeights` and the forward
-composition are still dense; there is no 26B schema, expert recipe, Program or launcher. The existing
-Qwen `moe_route` requires E+1 logits and emits a sigmoid shared gate; it is not Gemma routing.
+26B is **not runnable**. The converter retains its original MoE refusal verbatim. As of 2026-12-02 the
+test-only paths for the missing arithmetic exist: a CPU reference block, a host-tier expert route, a GPU
+RowSplit A16 GeGLU expert operator, and a device-routed block with the router, five norms, dense GeGLU
+branch, expert-id-order combine and final scalar, now using the registered production dense ops by default.
+They are still unwired: `TextConfig`/`LayerWeights`/`text_forward` are dense, there is no 26B layer schema,
+expert recipe, production binder call, Program, residency plan or launcher, and `config.cpp::text` refuses
+`enable_moe_block: true`. Do not remove that refusal before those paths and a real end-to-end run exist. The
+existing Qwen `moe_route` requires E+1 logits and emits a sigmoid shared gate; it is not Gemma routing.
 `resident_moe_experts` is SwiGLU-only and lacks a host route. A geometry alias alone cannot fix either.
 
 Small reads of the pinned Google 26B (`4d7ae498…`) **and** Dark Craving 26B v3 (`01437b66…`)
@@ -281,14 +284,17 @@ throughput or serving claim). The whole GPU qualification took 10.0 s, under the
 verified only on synthetic fixture banks. Their behavior on Google/Dark Craving weight distributions is
 untested use, not a missing implementation; no loader, recipe or Program calls them.
 
-**Device-routed MoE block slice, still unwired (2026-12-02).**
+**Device-routed MoE block slice, production dense branch, real-weight qualified (2026-12-02).**
 [`src/ops/gemma4_moe/moe_block.{h,cu}`](../../src/ops/gemma4_moe/moe_block.h) adds the device router, the
 block norms, the dense BF16 GeGLU branch and the pinned HF BF16 expert-id-order combine;
 [`rowsplit_a16_expert.{h,cu}`](../../src/ops/gemma4_moe/rowsplit_a16_expert.h) adds device-ID expert
 dispatch with a real independent-column axis; and
 [`src/models/gemma4/execution/gpu_moe_block.{h,cpp}`](../../src/models/gemma4/execution/gpu_moe_block.h) is
-the callable block entry point with a prepared, guarded `BlockWorkspace`. This is still unwired: no loader,
-recipe, CLI, Program, registry or admission calls it.
+the callable block entry point with a prepared, guarded `BlockWorkspace`. The entry now has an explicit
+`DenseRoute`: `kRegistered` (the default) runs the registered production BF16 Linear problems and the
+registered GeGLU op; `kSerialDiagnostic` keeps the one-thread ascending-K dense kernel for the exact-boundary
+reference tests and must be selected explicitly. This is still unwired: no loader, recipe, CLI, Program,
+registry or admission calls it, and the synthetic and real-weight qualifications are test-only.
 
 The router consumes the raw post-attention residual and reproduces the pinned HF tensor boundaries:
 unweighted RMSNorm output BF16, `* scale` BF16, `* H^-1/2` BF16, [E] BF16 projection outputs, FP32 softmax
@@ -303,14 +309,20 @@ the BF16 `h1+h2` add, the BF16 `residual + final_norm` add, and the BF16 checkpo
 A non-finite residual, projection result or per-expert scale sets a device error word and makes the column's
 outputs canonical NaN instead of routing silently.
 
-Reuse is limited to `ops/common/canonical_math.h` and the expert's IMAD.WIDE primitive. The existing dense
-`linear`/GeGLU ops are not reused *by this exact-serial arm*: they register neither `[2112,2816]` nor
-`[2816,2112]`, and their GeGLU is `tanhf`-based rather than this path's `canon::gate_mul_bf16<kGegluTanh>`.
-Their reduction order is not the reference's ascending fold either, but that is not evidence that a parallel
-production reduction is numerically wrong: the serial one-thread fold is a diagnostic/oracle route that pins
-the declared native boundary bit for bit, not a production-performance qualification. A resident production
-path should use the registered dense ops (or register these two problems) under an independently
-preregistered FP32-reduction envelope; serial bit identity is not required for production compute.
+**Production dense reuse.** The dense branch has two routes over the same BF16 tensors and the same HF
+boundaries. `kRegistered` calls `ops::linear` on the registered BF16 problems `[2112,2816]` (gate and up) and
+`[2816,2112]` (down) and `ops::geglu(..., GegluVariant::kCanonical)`; the problems select the runtime-shape
+production route (skinny GEMV to 8 columns, chain to 64, tiled SIMT GEMM above). `kSerialDiagnostic` keeps the
+one-thread ascending-K dense kernel and the block-local canonical GeGLU; it is a diagnostic/oracle route, not
+a production-performance route, and production never imposes serial bit identity on the registered kernels.
+The registered GeGLU op's default `kTanh` evaluation is unchanged for every existing family; `kCanonical` is
+the `canonical_math.h` `geglu_bf16` form the 26B dense branch and the routed experts use. The arithmetic a
+resident path must meet is the FP32 summation theorem plus the BF16 output-storage boundary, not a threshold
+fitted to the trace: for each output of length K, with `u=2^-24`, `gamma_K=K u/(1-K u)`,
+`S=sum|w_k x_k|` and `ideal=sum w_k x_k` in FP64,
+`|stored BF16 - ideal| <= gamma_K S + 2^-8 S (1+gamma_K) + 2^-134`. The first term is the reduction-order
+bound, the second is the BF16 tensor boundary the block stores, and the last covers a subnormal store.
+Conflating the BF16 output rounding with FP32 roundoff is exactly the error corrected below.
 
 `infernix_gemma4_gpu_moe_block_test` is the synthetic qualification (tooling gate and hashes: addendum
 §9.14/§9.15). It requires GPU bit identity with the untouched CPU reference for every block tensor (dense
@@ -325,6 +337,35 @@ activations and routes, exact lower-ID ties, a near-tie case where FP64 reorders
 (classified as route instability, not kernel error), and the per-format dispatch/padding/guards checks passed
 in a 13.0 s bounded run. These are synthetic fixture measurements for the declared native boundary, not a
 throughput, serving, real-weight GPU, checkpoint-bit-identity or quality claim.
+
+**Real-weight GPU block qualification, production dense route (2026-12-02).** `tests/models/gemma4/`
+`test_gpu_moe_real_block.cpp` (target `infernix_gemma4_gpu_moe_real_block_test`, run only with
+`INFERNIX_GEMMA4_26B_TRACE` set; skips otherwise) runs the retained layer-0 evidence directory from the CPU
+trace: the real 416,808,960-byte q4_g64 bank (16 nonzero records, native verifier receipt 3,255,296 /
+3,256,320 bytes record/stride, 360,448 zero padding groups), the real BF16 dense matrices, router tensors,
+five norms and the two frozen residual columns. It runs the production block with `DenseRoute::kRegistered`
+on two independent columns, then the explicit serial diagnostic arm. Results (final bounded run, 2.791 s
+test time: 0.533 s CPU reference, 1.057 s production GPU, 0.098 s bank verification):
+
+| Check | Result |
+|---|---|
+| Coverage | exactly the 16 retained nonzero records; both columns' ids equal the retained routes and all name nonzero records; unused expert 1 record all zero; every selected expert output nonzero |
+| Router | ids exact; q/logits/weights **bit-identical** to the untouched CPU reference on both real columns |
+| Experts | 16/16 routed real experts **bit-identical** to the CPU reference on the same represented bank |
+| GeGLU/norms/combine/mix/final scale | **bit-identical** to a host recomputation from the GPU's own inputs |
+| Dense theorem bound | zero violations for both arms; worst observed error/bound 0.146/0.130/0.307/0.136/0.156/0.381 for production gate/up/down cases 0-1 (identical maxima on the CPU arm) |
+| Serial diagnostic arm | full block (dense included) **bit-identical** to the CPU reference on these real weights |
+| First divergence, production vs CPU | case 0 `dense_out` index 489: one BF16 ulp (`0xBD78`/`0xBD77`); gate/up/middle and case 1 are bit-identical; `h1` inherits that one ulp, downstream `moe/h2/final_norm/out` are bit-identical |
+| HF diagnostic (not a gate) | production dense stage rel L2 4.11e-4/5.57e-4/3.57e-4 (gate/up/middle), dense 1.03e-3, experts 1.2e-3..3.7e-3, out 2.14e-3 for case 0 (case 1 5.03e-4/5.17e-4/2.88e-4, 8.39e-4, 1.7e-3..3.7e-3, 2.48e-3), matching the retained source-BF16 arm's distance; this is representation/reduction provenance, not kernel identity |
+
+The BF16 output-storage term was initially omitted from the gate draft; a debug run then reported 199 rows
+above the (wrong) bound with a maximum ratio of 3.52, which located the omission. The corrected theorem was
+fixed before the qualifying run; the failed debug run is retained in the tooling record. These are two real
+columns and one real layer on synthetic-free weights, not a full-layer or full-model run, not a throughput
+claim, and not a quality claim. `[INFERENCE]` A third real residual column was not required: the gate is a
+theorem on the represented values, not a threshold calibrated on the two columns; the HF comparison is
+diagnostic only. GPU execution on Dark Craving weights, a resident layer and text generation remain
+unqualified.
 
 **Pinned HF semantics, adopted 2026-12-02, and the real-checkpoint CPU trace.** The canonical 26B production
 semantics are the pinned transformers implementation's BF16 tensor boundaries, not ninfer-all's historical
@@ -376,11 +417,24 @@ immutable shards):
 | moe / h2 / mixed / final_norm / out | rel L2 1.9e-3..5.0e-3 |
 | Guards/identity | bank verified, shard pins re-hashed, no model/checkpoint copy |
 
-The declared envelopes are one BF16 ulp at a tensor boundary (relative L2 2^-7) and the observed per-stage
-max; they are not a claim that the quantized A16 kernel must equal unquantized HF bit for bit. The trace also
-demonstrates the historical FP32 glue would differ at the fixtures in
+This table is **exploratory error characterization, not a passed preregistered numeric gate.** The gate
+fixed before that trace bounded native-vs-FP32-represented expert rel L2 at **2^-13 (1.2207e-4)**; it
+**failed** on the observed **1.2e-3..3.7e-3**. The recorded **2^-7 (7.8125e-3)** and the 10% RMS-outlier
+allowance (`norm_max: 0.1`) were chosen **after** observing these two columns. They are post-hoc and are not
+independent validation: the same two frozen columns calibrated the number and reported it. They are also not
+a claim that the quantized A16 kernel must equal unquantized HF bit for bit. A single BF16 code flip near zero
+is not "2^-7 relative"; a tensor relative-L2 norm ratio and an elementwise ulp bound are different quantities
+and must not be equated. The provenance is also narrower than "HF block": only `Gemma4RMSNorm.forward`,
+`Gemma4TextMLP.forward` and `Gemma4TextRouter.forward` executed; `Gemma4TextExperts` and
+`Gemma4TextDecoderLayer` did not, and the selected-expert loop and block glue are a handwritten
+source-aligned reimplementation. The correct label is **composite source-aligned trace**. Its three arms stay
+distinct: `repr_fp32` (exact FP32 dequantized represented weights), `repr_bf16` (those weights rounded to
+BF16) and `source` (the checkpoint's original BF16 experts); native-vs-`repr_fp32` is reduction order on the
+same represented values, `source`-vs-represented is the q4_g64 quantization gap. The trace also demonstrates
+the historical FP32 glue would differ at the fixtures in
 `tests/models/gemma4/test_moe_reference.cpp::boundary_contract` and the direct GPU operator fixtures. The
-independent NumPy FP64 oracle was updated to the same BF16 boundaries and still passes.
+independent NumPy FP64 oracle was updated to the same BF16 boundaries and still passes. The real GPU gate
+above uses neither 2^-7 nor a fitted threshold.
 
 **Overflow policy.** Finite BF16 inputs can still overflow the binary32 RMS sum of squares, a router
 `q` product or the routed combine's weighted sum. All three now fail closed: the router/combine set a device
@@ -389,21 +443,60 @@ error word and write canonical NaN (never a silently uniform or infinite route),
 residual and a finite-maximal BF16 combine fixture.
 
 **Not implemented.** A `Program`/residency path, loader/recipe/CLI wiring, `ExpertShape{2816,704}`,
-`gate_admitted` GeGLU admission, real-checkpoint conversion and the resident 26B text path. The real-weight
-trace above is a bounded CPU reference run; the GPU block has not run on real Google/Dark Craving weights,
-and no production dense op consumes these tensors yet. 26B stays unloadable: `config.cpp::text` still refuses
-`enable_moe_block: true`, no expert shape is registered, GeGLU is still refused, and nothing in production
-calls the binder, host route, GPU expert operator or this block.
+`gate_admitted` GeGLU admission, real-checkpoint conversion, Dark Craving qualification and the resident 26B
+text path. The GPU block has now run on the real Google layer-0 weights (two frozen columns) through the
+production dense route; that is a bounded layer-0 qualification, not a resident layer or a text run. 26B
+stays unloadable: `config.cpp::text` still refuses `enable_moe_block: true`, no expert shape is registered,
+GeGLU is still refused by the offloaded-expert gate, and nothing in production calls the binder, host route,
+GPU expert operator or this block.
 
-**Next integration slice (production dense + resident text, still refused until real).** (1) Register the
-`[2112,2816]` gate/up and `[2816,2112]` down problems and route the block's dense branch through the
-production dense/GeGLU ops under the declared FP32-reduction envelope, keeping the one-thread arm diagnostic;
-the 26B router/norm/combine operators stay the same. (2) Admit `ExpertShape{2816,704}` and GeGLU in
-`gate_admitted`, call `Gemma4MoeLayerBinding` from the production loader, and expose
-`gpu::moe_block_forward` behind a capability admission that is off by default. (3) Run the real layer-0 pack
-(five norms, dense matrices, router tensors, selected expert bank) through the GPU block and a bounded
-real-model text smoke before advertising 26B. Until (1)-(3) exist, `config.cpp::text` keeps refusing
-`enable_moe_block: true` and 26B stays unloadable; no recipe, CLI or default alias may bypass that refusal.
+**Prerequisites for the minimal resident text path (mapped 2026-12-02, not implemented).**
+
+* `src/models/gemma4/config.cpp::text` refuses `enable_moe_block: true` before `plan_load`; `TextConfig` in
+  `config.h` has no expert fields. The official 26B text config is 30 layers (25 sliding, 5 full), hidden
+  2816, dense intermediate 2112, moe intermediate 704, 128 experts, top-8, 16/8 sliding Q/KV heads D256,
+  global D512 with 4 KV heads, tied 262,144 vocabulary, GeGLU, vocab softcap 30 and the same proportional
+  RoPE as 31B.
+* `src/models/gemma4/weights.h::LayerWeights` is dense: `gate/up/down` plus four norms and a scalar, with
+  gate/up fused into one stored parent. A 26B layer needs separate dense gate/up/down, five named norms
+  (`pre_ffn_norm`, `post_ffn_norm_1`, `pre_ffn_norm_2`, `post_ffn_norm_2`, `post_ffn_norm`), router
+  `proj/scale/per_expert_scale`, a bank `WeightId` with its `Gemma4ExpertBankGeometry`, and the layer scalar.
+  `src/models/gemma4/load.cpp::LayerBinder` binds the dense schema and fuses gate/up; the MoE schema and the
+  production call site for `Gemma4MoeLayerBinding` do not exist.
+* `src/models/gemma4/execution/parameters.{h,cpp}` prepares dense `Weight`s and `Gemma4LayerWeights` per
+  layer. It needs per-layer `BlockWeights` and a resident bank (`DeviceBuffer`; 416,808,960 B/layer, about
+  12.5 GB for 30 layers), plus a `BlockWorkspace` per layer/column schedule. Total resident text estimate
+  `[INFERENCE]`: about 15.5 GB of BF16/banked weights plus KV on the 32 GB card.
+* `src/models/gemma4/execution/text_forward.cpp::layer_body` computes the dense `gate_up` GeGLU and down
+  proj after `gemma4_residual_norm`. A 26B branch must call `gpu::moe_block_forward` with the prepared weights
+  and workspace; the block owns its own five norms, so the branch must feed it the raw post-attention
+  residual and not pre-apply `pre_feedforward_norm`. Attention/QKV/cache code is reusable unchanged.
+* `src/models/gemma4/program/program.cpp` needs the 26B residency plan and shape capture for the resident
+  path. A layer-0 smoke does not need the full Program, but the minimal text run does.
+* `tools/convert/gemma4.py::text_config` raises `Gemma 4 MoE text is not in this adapter`; it must emit
+  `enable_moe_block`, `num_experts`, `moe_intermediate_size` and `top_k_experts` and add a 26B layer schema to
+  `_Builder`. `tools/convert/gemma4_experts.py` already has `expert_bank_contract`, `pack_expert_bank` and
+  `verify_expert_bank`; the converter needs an expert-bank logical source for the fused
+  `experts.gate_up_proj` `[E,2I,H]` plus `experts.down_proj` `[E,H,I]` (the trace script already exercises
+  this packing) and a recipe method writing the `q4_g64_fp16` tensor object in layout
+  `gemma4_expert_rs_k64_v1`. Router tensors and norms stay direct BF16 parameters.
+* `ExpertShape{2816,704}` and GeGLU in `gate_admitted` are prerequisites for the *registered offloaded-expert*
+  compute routes. The device block's own `rowsplit_a16_expert` path does not consult `gate_admitted`; the
+  minimal resident path can use the block directly. Advertising the general offloaded route remains separate,
+  and no registration should be added just to advertise an unsupported offload.
+
+**One end-to-end next slice (bounded, real Google text).** Convert the pinned Google 26B checkpoint once into
+a v3 artifact containing text config (with the MoE fields above), the tied BF16 embedding/head and final
+norm, and all 30 layers: five norms, dense matrices, router `proj/scale/per_expert_scale`, layer scalar and a
+complete q4_g64 bank per layer (128 experts; the layer-0 trace bank is the packing precedent); keep the
+converter's determinism/verification. Then wire the production `plan_load` to the MoE layer schema and bank
+binder, prepare the resident `Parameters`, and make `text_forward` call `gpu::moe_block_forward`. Acceptance
+is a real greedy continuation of a short fixed prompt through the full 30-layer text path, with (a) layer 0's
+block compared stage by stage to the retained `case0/case1` fixtures (bit-exact experts/router/norms, dense
+within the theorem bound above), (b) token ids deterministic across two runs and cache-off/cache-on agreement,
+and (c) the config refusal removed only in that same change behind a capability admission that is off by
+default. No 26B conversion, loader, Program, admission or generation exists yet, so `config.cpp::text` keeps
+refusing `enable_moe_block: true` today.
 
 The tooling [initial-gates receipt][T-26-initial] owns the B0 payload/header hashes, revised E0–E7 status,
 bounded B1 scalar FP64/FP32 folding experiment, subsequent file ownership and Qwen nonregression gates.

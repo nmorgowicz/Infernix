@@ -15,20 +15,24 @@
 //           renormalize in binary32, then multiply the BF16 per-expert scale (no rounding).
 //   norms:  one thread folds ss over ascending h in binary32, then every element is
 //           bf16_rn(mul_rn(mul_rn(x, inv), gain)); the final norm consumes the BF16 h1+h2 sum.
-//   dense:  BF16 weights, one binary32 fma per ascending K step, one BF16 rounding per output.
-//   GeGLU:  canon::gate_mul_bf16<kGegluTanh> (the checkpoint's gelu_pytorch_tanh).
+//   dense:  BF16 weights. The production entry (gpu_moe_block's DenseRoute::kRegistered) runs the
+//           registered BF16 Linear problems and the registered GeGLU op in canonical form; the
+//           kernels below are the exact-serial diagnostic route (one ascending-K fold, one BF16
+//           rounding per output) selected explicitly by the reference tests.
+//   GeGLU:  canon::gate_mul_bf16<kGegluTanh> (the diagnostic route; kRegistered uses the registered
+//           op's GegluVariant::kCanonical, the same canonical_math.h function).
 //   combine: each expert's BF16 y is multiplied by its binary32 weight and rounded to BF16;
 //            those products are added into a BF16 accumulator in ascending expert-id order (the
 //            pinned HF Gemma4TextExperts loop's index_add_ order), one BF16 rounding per add.
 //
 // One thread per output row is the exact-serial diagnostic route used to pin and test the declared
 // native boundary: it reproduces the test-only CPU reference's ascending fold bit for bit. It is
-// NOT a production-performance qualification and it is NOT evidence that an existing registered
-// dense/GeGLU kernel is numerically incompatible with this architecture. The reuse gap is concrete:
-// the existing dense ops register other `[N,K]` problems, and their GeGLU is `tanhf`-based rather
-// than this checkpoint path's canonical GeGLU. A production resident path should use the registered
-// dense ops (or a registered `[2112,2816]`/`[2816,2112]` problem) under an independently
-// preregistered numeric envelope; serial bit identity is not required for production compute.
+// NOT the production route and carries no throughput claim. The production entry calls the
+// registered `[2112,2816]`/`[2816,2112]` BF16 problems and the registered GeGLU op under the
+// declared FP32-summation + BF16-storage envelope (docs/maintainer/gemma4-model.md); serial bit
+// identity is not imposed on those kernels. The real layer-0 trace showed the registered dense
+// gate/up producing the same bits and one BF16-ulp difference in the down projection, well inside
+// the bound.
 // These are single-token/verify-column operators and carry no throughput claim.
 //
 // There is no host-device copy and no stream synchronization in any launcher here. A router error

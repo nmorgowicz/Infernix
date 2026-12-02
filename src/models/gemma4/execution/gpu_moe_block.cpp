@@ -1,5 +1,9 @@
 #include "models/gemma4/execution/gpu_moe_block.h"
 
+#include "core/tensor.h"
+#include "core/weight.h"
+#include "infernix/ops/geglu.h"
+#include "infernix/ops/linear.h"
 #include "models/gemma4/execution/gpu_expert.h"
 
 #include <array>
@@ -33,6 +37,34 @@ std::size_t bytes_of(std::uint64_t count, std::uint64_t element) {
     const std::uint64_t limit = std::numeric_limits<std::size_t>::max();
     if (count != 0 && element > limit / count) { reject("a workspace size overflows size_t"); }
     return static_cast<std::size_t>(count * element);
+}
+
+// One dense projection through the registered production BF16 Linear problem. The workspace views
+// are contiguous [rows][columns] (row fastest), which is the linear op's [N,T] column layout.
+void registered_dense(const std::uint16_t* weights, const std::uint16_t* x, std::uint16_t* out,
+                      std::int32_t rows, std::int32_t k, std::int32_t columns,
+                      cudaStream_t stream) {
+    Weight weight;
+    weight.qtype  = QType::BF16;
+    weight.layout = QuantLayout::Contiguous;
+    weight.qdata  = weights;
+    weight.n      = rows;
+    weight.k      = k;
+    Tensor x_tensor(const_cast<std::uint16_t*>(x), DType::BF16, {k, columns});
+    Tensor out_tensor(out, DType::BF16, {rows, columns});
+    ops::linear(x_tensor, weight, out_tensor, stream);
+}
+
+// The registered GeGLU op in its canonical evaluation form, the same BF16 boundary the routed
+// experts and the pinned HF dense FFN use. `kTanh` (the op's default) is bit-different and is not
+// the 26B production gate.
+void registered_geglu(const std::uint16_t* gate, const std::uint16_t* up, std::uint16_t* out,
+                      std::int32_t rows, std::int32_t columns, cudaStream_t stream) {
+    Tensor gate_tensor(const_cast<std::uint16_t*>(gate), DType::BF16, {rows, columns});
+    Tensor up_tensor(const_cast<std::uint16_t*>(up), DType::BF16, {rows, columns});
+    Tensor out_tensor(out, DType::BF16, {rows, columns});
+    ops::geglu(gate_tensor, up_tensor, out_tensor, stream, nullptr, nullptr,
+               ops::GegluVariant::kCanonical);
 }
 
 } // namespace
@@ -158,7 +190,7 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
                        const BlockWeights& weights, const std::uint16_t* residual,
                        std::uint16_t* out, BlockWorkspace& workspace,
                        ops::canon::GateFunction expert_gate, cudaStream_t stream,
-                       gpuops::Traversal traversal) {
+                       gpuops::Traversal traversal, DenseRoute dense_route) {
     if (device_bank == nullptr || residual == nullptr || out == nullptr) {
         reject("the block received a null device pointer");
     }
@@ -198,19 +230,35 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
     // Dense GeGLU branch from its own pre-FFN norm.
     gpuops::rmsnorm_bf16_launch(residual, weights.pre_ffn_norm, weights.eps,
                                 workspace.pre_norm_view(), hidden, columns, stream);
-    gpuops::dense_launch(weights.dense_gate, workspace.pre_norm_view(),
+    if (dense_route == DenseRoute::kRegistered) {
+        registered_dense(weights.dense_gate, workspace.pre_norm_view(),
                          workspace.dense_gate_values_view(), dense_intermediate, hidden, columns,
                          stream);
-    gpuops::dense_launch(weights.dense_up, workspace.pre_norm_view(),
+        registered_dense(weights.dense_up, workspace.pre_norm_view(),
                          workspace.dense_up_values_view(), dense_intermediate, hidden, columns,
                          stream);
-    gpuops::geglu_canon_launch(workspace.dense_gate_values_view(),
-                               workspace.dense_up_values_view(), workspace.dense_middle_view(),
-                               static_cast<std::int32_t>(static_cast<std::int64_t>(columns) *
-                                                         dense_intermediate),
-                               stream);
-    gpuops::dense_launch(weights.dense_down, workspace.dense_middle_view(),
+        registered_geglu(workspace.dense_gate_values_view(), workspace.dense_up_values_view(),
+                         workspace.dense_middle_view(), dense_intermediate, columns, stream);
+        registered_dense(weights.dense_down, workspace.dense_middle_view(),
                          workspace.dense_out_view(), hidden, dense_intermediate, columns, stream);
+    } else {
+        // Exact-serial diagnostic arm: one thread per output, ascending-K fold. Selected only by
+        // the reference tests; never a production route.
+        gpuops::dense_launch(weights.dense_gate, workspace.pre_norm_view(),
+                             workspace.dense_gate_values_view(), dense_intermediate, hidden, columns,
+                             stream);
+        gpuops::dense_launch(weights.dense_up, workspace.pre_norm_view(),
+                             workspace.dense_up_values_view(), dense_intermediate, hidden, columns,
+                             stream);
+        gpuops::geglu_canon_launch(
+            workspace.dense_gate_values_view(), workspace.dense_up_values_view(),
+            workspace.dense_middle_view(),
+            static_cast<std::int32_t>(static_cast<std::int64_t>(columns) * dense_intermediate),
+            stream);
+        gpuops::dense_launch(weights.dense_down, workspace.dense_middle_view(),
+                             workspace.dense_out_view(), hidden, dense_intermediate, columns,
+                             stream);
+    }
     gpuops::rmsnorm_bf16_launch(workspace.dense_out_view(), weights.post_ffn_norm_1, weights.eps,
                                 workspace.h1_view(), hidden, columns, stream);
 

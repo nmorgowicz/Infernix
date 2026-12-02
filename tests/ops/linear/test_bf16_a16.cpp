@@ -551,6 +551,10 @@ constexpr std::array kNewGeometries{
     Geometry{16384, 2560, {1, 8, 32, 64, 128, 256, 512}},
     Geometry{1280, 2560, {1, 8, 64, 128, 384, 512}},
     Geometry{2560, 640, {1, 8, 32, 192, 384, 512}},
+    // Gemma 4 26B-A4B dense GeGLU branch: gate/up [2112,2816] and down [2816,2112], registered
+    // in the BF16 shape table and consumed by the block's production entry.
+    Geometry{2112, 2816, {1, 2, 16, 64, 128, 512}},
+    Geometry{2816, 2112, {1, 2, 16, 64, 128, 512}},
 };
 
 infernix::test::quantized_weight::PackedWeight cancellation_weight(int n, int k, std::uint32_t seed) {
