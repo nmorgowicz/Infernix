@@ -629,8 +629,12 @@ drafts and a full all-accepted round can commit **three outputs**, not a fixed t
 **26B-A4B MTP (2026-12-02).** The same assembly is now admitted on the resident 26B route. `config.cpp`
 parses the 26B assistant and refuses only `--gemma4-host-experts` + MTP; `program.cpp` refuses the same
 host-tier combination and keeps the 26B BF16 K+V/QK cache restriction. `tools/convert/gemma4_26b.py
---mtp-assistant DIR` embeds the plain four-layer BF16 assistant as the `mtp` component, preserving the text
-expert banks and the provenance receipt; the assistant's per-kind sources are `[28,28,28,29]`. The draft
+--mtp-assistant DIR` embeds the plain four-layer assistant as the `mtp` component, preserving the text
+expert banks and the provenance receipt; the assistant's per-kind sources are `[28,28,28,29]`. Its layer
+projections and its own vocabulary head are stored like the 31B assistant: FP8 per-row by default
+(`--mtp-weights fp8`, `--mtp-head fp8`), `bf16` as the test-only opt-out (with `--mtp-head bf16` for the old
+all-BF16 layout) and native `q4_g32` as an opt-in; the flags are independent, the outer projection and the
+norms stay BF16, and the resolved choices are written to the artifact name, provenance and receipt. The draft
 position is the last fed absolute index for every step of a round, and the carry is the target final-normed
 hidden. Initial route: resident experts only, BF16 K+V and BF16 QK, d1. Not yet a qualified feature until a
 fresh artifact and the bounded real evidence below pass; no 31B acceptance, cost or quality number transfers.
@@ -806,9 +810,9 @@ from the Google base. This does not generalize: layers outside that sample and t
 not compared, and **all 30 banks may differ at unsampled layers**; no full-model “only attention/MLP
 changed” claim is made. At the sampled layers the router/norm/expert payloads are not a derivative-identity
 signal; the attention/dense payloads are. Expert-bank equality is a source property, not a conversion
-defect. The converter's public entry (`python -m tools.convert.gemma4_26b --help`) lists exactly
-`--source`, `--revision` and `--license` with Google defaults; no other default changed. The full receipt
-is the tooling addendum `docs/plans/20261202-gemma4-26b-finetune-resident-route.md`.
+defect. The converter accepts `--source`, `--revision` and `--license` with Google defaults; no other
+default changed by the finetune packet. The full receipt is the tooling addendum
+`docs/plans/20261202-gemma4-26b-finetune-resident-route.md`.
 
 Loadability was observed on the existing native route: the text test passes with BF16 K+V/QK/logits and
 the four capability refusals; two same-schedule runs give byte-identical logits and hidden states; CLI
@@ -820,10 +824,16 @@ is not waived retrospectively and was not retried with a different cap, fixture 
 **experimental loadability, determinism and cache-state coverage only** — the banks are uncalibrated RTN
 q4_g64, no quality/GPTQ/imatrix claim is made, and the Google artifact's `2^-6` gate failure and pilot KL
 values do not transfer. MTP/vision, dynamic host/streamed experts (the static CPU prefix is separate), FP8/key-only KV, long context,
-arbitrary-frontier restore and full-reference fidelity remain unmeasured. **Update 2026-12-02:** the *code* path
-for resident 26B MTP d1 now exists and its CPU admission/oracle harnesses are in the tree, but no fresh 26B
-text+mtp artifact or real acceptance/cost run had been produced when this paragraph was written; until that
-evidence lands, 26B MTP is untested, not a qualified feature. No implicit defaults changed.
+arbitrary-frontier restore and full-reference fidelity remain unmeasured. **Update 2026-12-02:** resident
+26B MTP d1 now has text+mtp artifacts, the CPU admission/oracle harnesses and a bounded real d1 run. The
+assistant-storage packet (FP8 default against the BF16 reference, twelve fixed prompts) is preregistered and
+measured in the tooling addendum §9.30. The artifact and storage gates pass and FP8 is token-identical to
+BF16 on that matrix (aggregate acceptance −0.53 pp, paired 95 % interval −1.91..+1.38 pp), but the **frozen
+per-arm A4 screen fails at prompt 0 in both arms**, so the packet is not a pass and FP8-specific causation
+is inconclusive; its numbers are storage/draft-acceptance evidence, not target quality. 26B MTP d1 remains
+experimental, and d2..d7, sampled acceptance, FP8/key-only KV with MTP, the host tier with MTP and
+quality/conformance stay unqualified. No implicit defaults changed beyond the converter's assistant storage
+(FP8 when `--mtp-assistant` is passed).
 
 Storage/layout debt: the owning camp/model is
 `D:/AI/CONVERSION/ReadyArt__Dark-Craving-26B-A4B-v3.0`, but this artifact and its evidence were written to

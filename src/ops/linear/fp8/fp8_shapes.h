@@ -70,4 +70,7 @@ extern const Fp8LinearShape kFp8N8192K1024;
 extern const Fp8LinearShape kFp8N16384K1024;
 extern const Fp8LinearShape kFp8N1024K8192;
 extern const Fp8LinearShape kFp8N1024K16384;
+// Gemma 4 26B-A4B assistant: sliding query [4096, 1024] and output [1024, 4096].
+extern const Fp8LinearShape kFp8N4096K1024;
+extern const Fp8LinearShape kFp8N1024K4096;
 } // namespace infernix::ops::detail

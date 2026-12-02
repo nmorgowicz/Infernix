@@ -9,8 +9,10 @@ This is the first end-to-end 26B path, not a general recipe framework:
 * no GPTQ/imatrix calibration: the expert banks are RTN q4_g64 bring-up, and no quality claim is
   implied;
 * optional ``--mtp-assistant`` embeds the agent ``Gemma4AssistantForCausalLM`` checkpoint as the
-  ``mtp`` component, BF16 (the same plain four-layer drafter the 31B route already runs). Without
-  it the artifact is text-only; ``--no-mtp`` states that choice explicitly.
+  ``mtp`` component, stored like the 31B route: FP8 per-row layer projections and FP8 per-row head by
+  default (``--mtp-weights``/``--mtp-head``), with ``bf16`` as the test-only opt-out and ``q4_g32`` as
+  an opt-in. The assistant's outer projection and norms stay BF16. Without the assistant the artifact
+  is text-only; ``--no-mtp`` states that choice explicitly.
 * no vision component.
 
 The source is read per expert through the safetensors header, so a 50 GB checkpoint is never
@@ -27,9 +29,17 @@ import sys
 
 from .gemma4 import build_model
 from .gemma4_experts import BANK_LAYOUT, pack_gemma4_expert_bank
+from .gemma4_q4 import q4_table_assignment
+from .official_recipes import FP8, fp8_row_maxabs
 from .pipeline import convert
 from .recipe import Recipe
 from .sources.safetensors import SafetensorsSource
+
+# The 26B assistant is a plain four-layer drafter, so it takes the 31B storage choices for the same
+# reasons: fp8 layers + fp8 head are the default, bf16 is the old layout (test-only), q4_g32 the
+# 16 GB-card option. `q4`/`q4_g256` are not offered here until that sizing decision is made.
+MTP_WEIGHTS = ("bf16", "fp8", "q4_g32")
+MTP_HEADS = ("bf16", "fp8", "q4_g32")
 
 
 def sha256_file(path: Path) -> str:
@@ -58,7 +68,47 @@ def assistant_identity(path: Path) -> dict:
     }
 
 
-def build_recipe(model, model_dir: Path, *, format: str = "q4_g64_fp16") -> Recipe:
+def resolve_mtp_encoding(
+    has_assistant: bool, mtp_weights: str | None = None, mtp_head: str = "fp8"
+) -> tuple[str, str]:
+    """The assistant storage actually written: `(layer weights, head)`, following the 31B flags.
+
+    With the assistant present the layers default to FP8 and the head follows ``--mtp-head`` (FP8 by
+    default); the two choices are independent, as on the 31B route. Without the assistant both flags
+    are refused: a text-only artifact has no MTP component to encode.
+    """
+    if not has_assistant:
+        if mtp_weights is not None:
+            raise ValueError("--mtp-weights needs the mtp component; pass --mtp-assistant")
+        if mtp_head != "fp8":
+            raise ValueError("--mtp-head needs the mtp component; pass --mtp-assistant")
+        return "bf16", "bf16"
+    weights = mtp_weights or "fp8"
+    if weights not in MTP_WEIGHTS:
+        raise ValueError(f"--mtp-weights must be one of {MTP_WEIGHTS}, got {weights!r}")
+    if mtp_head not in MTP_HEADS:
+        raise ValueError(f"--mtp-head must be one of {MTP_HEADS}, got {mtp_head!r}")
+    return weights, mtp_head
+
+
+def artifact_name(has_assistant: bool, mtp_weights: str, mtp_head: str) -> str:
+    """The receipt name: it states the text recipe and, when present, the assistant's storage."""
+    if not has_assistant:
+        return "Gemma 4 26B-A4B text (q4_g64 experts, BF16 rest)"
+    return (
+        f"Gemma 4 26B-A4B text + MTP assistant (layers {mtp_weights}, head {mtp_head}; "
+        "q4_g64 experts)"
+    )
+
+
+def build_recipe(
+    model,
+    model_dir: Path | None,
+    *,
+    format: str = "q4_g64_fp16",
+    mtp_weights: str | None = None,
+    mtp_head: str = "fp8",
+) -> Recipe:
     recipe = Recipe(model)
     config = model.config
     if not config.get("enable_moe_block"):
@@ -71,6 +121,21 @@ def build_recipe(model, model_dir: Path, *, format: str = "q4_g64_fp16") -> Reci
             method=pack_gemma4_expert_bank,
             parameters={"model_dir": str(model_dir)},
         )
+    weights, head = resolve_mtp_encoding("mtp" in model.components, mtp_weights, mtp_head)
+    if weights != "bf16":
+        # The same generic `Recipe.assign` calls as the 31B route: every assistant layer projection
+        # (query, output, gate, up, down), never the outer projection or the norms.
+        for name, parameter in model.parameters.items():
+            if not name.startswith("mtp/layers/") or not parameter.projection:
+                continue
+            if weights == "fp8":
+                recipe.assign(name, format=FP8, method=fp8_row_maxabs)
+            else:
+                recipe.assign(name, **q4_table_assignment(weights))
+    if head == "fp8":
+        recipe.assign("mtp/output_head", format=FP8, method=fp8_row_maxabs)
+    elif head != "bf16":
+        recipe.assign("mtp/output_head", **q4_table_assignment(head))
     return recipe
 
 
@@ -86,13 +151,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--mtp-assistant",
         type=Path,
         default=None,
-        help="local gemma-4-26B-A4B-it-assistant checkpoint embedded as the mtp component "
-        "(BF16 plain head)",
+        help="local gemma-4-26B-A4B-it-assistant checkpoint embedded as the mtp component",
     )
     parser.add_argument(
         "--no-mtp",
         action="store_true",
         help="explicitly build without the MTP assistant (the default)",
+    )
+    parser.add_argument(
+        "--mtp-weights",
+        choices=MTP_WEIGHTS,
+        default=None,
+        help="storage of the MTP assistant's layer projections (query, output, gate, up, down): "
+        "fp8 (FP8 per-row; the default), bf16 (the old layout) or q4_g32 (native q4_g32_fp16). "
+        "They run on 16-bit activations; the assistant's outer projection and norms are unchanged "
+        "and its head follows --mtp-head. Draft quality, not target output, is at risk",
+    )
+    parser.add_argument(
+        "--mtp-head",
+        choices=MTP_HEADS,
+        default="fp8",
+        help="storage of the MTP assistant's own 262,144 x 1,024 vocabulary head: fp8 (FP8 per-row; "
+        "the default), bf16 (the old layout; with --mtp-weights bf16 this reproduces the all-BF16 "
+        "assistant) or q4_g32 (native q4_g32_fp16). Needs the assistant. Draft quality, not target "
+        "output, is at risk",
     )
     parser.add_argument(
         "--assistant-source",
@@ -124,6 +206,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.mtp_assistant is not None and args.no_mtp:
         parser.error("--mtp-assistant and --no-mtp are mutually exclusive")
+    if args.mtp_assistant is None:
+        if args.mtp_weights is not None:
+            parser.error("--mtp-weights needs --mtp-assistant")
+        if args.mtp_head != "fp8":
+            parser.error("--mtp-head needs --mtp-assistant")
     if args.mtp_assistant is not None:
         for name in ("config.json",):
             if not (args.mtp_assistant / name).is_file():
@@ -144,7 +231,16 @@ def main(argv: list[str] | None = None) -> int:
         components=("text", "mtp") if assistant_source is not None else ("text",),
         companions={"mtp": assistant_source} if assistant_source is not None else None,
     )
-    recipe = build_recipe(model, args.checkpoint, format=args.format)
+    recipe = build_recipe(
+        model,
+        args.checkpoint,
+        format=args.format,
+        mtp_weights=args.mtp_weights,
+        mtp_head=args.mtp_head,
+    )
+    mtp_weights, mtp_head = resolve_mtp_encoding(
+        assistant_source is not None, args.mtp_weights, args.mtp_head
+    )
     config_path = args.checkpoint / "config.json"
     index_path = args.checkpoint / "model.safetensors.index.json"
     provenance = {
@@ -155,8 +251,11 @@ def main(argv: list[str] | None = None) -> int:
         "index_sha256": sha256_file(index_path) if index_path.is_file() else None,
         "expert_format": args.format,
         "expert_method": "rtn_q4_g64_no_imatrix",
+        "mtp_weights": mtp_weights if assistant_source is not None else None,
+        "mtp_head": mtp_head if assistant_source is not None else None,
         "artifact": (
-            "text + BF16 MTP assistant; explicit global K==V; no vision"
+            f"text + MTP assistant (layers {mtp_weights}, head {mtp_head}); "
+            "explicit global K==V; no vision"
             if assistant_source is not None
             else "text-only; explicit global K==V; no vision; no MTP"
         ),
@@ -170,11 +269,7 @@ def main(argv: list[str] | None = None) -> int:
         recipe,
         args.output,
         name=args.name
-        or (
-            "Gemma 4 26B-A4B text + BF16 MTP assistant (q4_g64 experts)"
-            if assistant_source is not None
-            else "Gemma 4 26B-A4B text (q4_g64 experts, BF16 rest)"
-        ),
+        or artifact_name(assistant_source is not None, mtp_weights, mtp_head),
         provenance=provenance,
         device=args.device,
         rows_per_chunk=args.rows_per_chunk,

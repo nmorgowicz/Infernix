@@ -140,6 +140,15 @@ infernix_add_test(infernix_gemma4_26b_mtp_real_test
 set_tests_properties(infernix_gemma4_26b_mtp_real_test
   PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 1800)
 
+# Fixed twelve-prompt d1 storage sweep (tooling addendum §9.30): plain and MTP traces on one artifact,
+# per-prompt drafted/accepted/rounds/fallback, greedy equality with the candidate-local screen, and
+# informational same-width decode milliseconds. One model load per arm; explicit artifact, skips (77).
+infernix_add_test(infernix_gemma4_26b_mtp_fp8_accept_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma4_26b_mtp_fp8_accept_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+set_tests_properties(infernix_gemma4_26b_mtp_fp8_accept_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 1800)
+
 # Native assistant stage evidence on the real 26B text+mtp artifact: target gather, final-normed
 # carry, layers 28/29 BF16 K/V and one native draft step. gemma4_26b_assistant_stage_oracle.py
 # consumes the directory with the pinned HF assistant.

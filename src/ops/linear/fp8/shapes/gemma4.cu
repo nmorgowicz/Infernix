@@ -32,4 +32,8 @@ const Fp8LinearShape kFp8N8192K1024   = fp8_dense::shape<8192, 1024>();
 const Fp8LinearShape kFp8N16384K1024  = fp8_dense::shape<16384, 1024>();
 const Fp8LinearShape kFp8N1024K8192   = fp8_dense::shape<1024, 8192>();
 const Fp8LinearShape kFp8N1024K16384  = fp8_dense::shape<1024, 16384>();
+// 26B-A4B assistant: the two shapes the 31B drafter does not have (hidden 1,024, sliding head
+// 16 x 256 = 4,096). Query and output are the same projection transposed.
+const Fp8LinearShape kFp8N4096K1024   = fp8_dense::shape<4096, 1024>();
+const Fp8LinearShape kFp8N1024K4096   = fp8_dense::shape<1024, 4096>();
 } // namespace infernix::ops::detail

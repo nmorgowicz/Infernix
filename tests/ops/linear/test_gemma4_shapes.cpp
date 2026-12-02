@@ -83,6 +83,15 @@ int run_gemma4_shapes() {
     failures += run_shape("Gemma4 FP8_A16 draft head", ActivationCompute::A16, make_fp8_weight,
                           {262144, 1024, seed++, Comparison::Sampled, true, draft_head});
     failures += verify_workspace_envelopes(QType::FP8_E4M3FN_ROW_BF16, 262144, 1024);
+    // 26B-A4B assistant (hidden 1,024): the sliding query and output, which the 31B drafter lacks.
+    std::vector<Invocation> draft_shapes;
+    for (int t : {1, 2, 4, 8, 16, 32, 33, 64, 129}) draft_shapes.push_back({t});
+    draft_shapes.push_back({1, CallForm::Policy, ops::LinearPolicy::A16Only, true});
+    for (auto [n, k] : {std::pair{4096, 1024}, std::pair{1024, 4096}}) {
+        failures += run_shape("Gemma4 FP8_A16 26B draft", ActivationCompute::A16, make_fp8_weight,
+                              {n, k, seed++, Comparison::Sampled, true, draft_shapes});
+        failures += verify_workspace_envelopes(QType::FP8_E4M3FN_ROW_BF16, n, k);
+    }
     return failures;
 }
 

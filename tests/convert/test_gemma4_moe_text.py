@@ -198,10 +198,188 @@ def test_26b_assistant_refuses_a_foreign_or_mismatched_checkpoint():
         assistant_config(mismatch, _26b_target(), target)
 
 
+def _mtp_recipe_model():
+    from tools.convert.model import Model, Parameter
+    from tools.convert.sources.logical import array_source
+
+    model = Model(
+        components={
+            "text": {"config": {"enable_moe_block": True, "num_hidden_layers": 0}},
+            "mtp": {"config": {}},
+        }
+    )
+
+    def add(name, shape, inputs=()):
+        values = torch.randn(*shape).to(torch.bfloat16)
+        model.add(Parameter(name, shape, array_source(values, name), inputs=inputs))
+
+    add("text/output_head", (512, 256), inputs=("text/final_hidden",))
+    add("mtp/input_projection", (256, 512), inputs=("mtp/stem_input",))
+    add("mtp/output_projection", (256, 256), inputs=("mtp/final_hidden",))
+    add("mtp/output_head", (512, 256), inputs=("mtp/final_hidden",))
+    add("mtp/final_norm", (256,))
+    for role, shape in (
+        ("attention/query", (256, 256)),
+        ("attention/output", (256, 256)),
+        ("mlp/gate", (512, 256)),
+        ("mlp/up", (512, 256)),
+        ("mlp/down", (256, 512)),
+    ):
+        add(f"mtp/layers/0/{role}", shape, inputs=(f"mtp/layers/0/{role}/input",))
+    add("mtp/layers/0/input_norm", (256,))
+    return model
+
+
+def _selection(recipe, name):
+    assert len(recipe.selections[name]) == 1
+    return recipe.selections[name][0]
+
+
+def test_26b_mtp_defaults_to_fp8_layers_and_head_and_leaves_the_outer_weights_alone():
+    from tools.convert.gemma4_26b import artifact_name, build_recipe
+
+    model = _mtp_recipe_model()
+    recipe = build_recipe(model, None)
+    layers = [
+        name
+        for name, parameter in model.parameters.items()
+        if name.startswith("mtp/layers/") and parameter.projection
+    ]
+    assert len(layers) == 5
+    for name in layers:
+        selection = _selection(recipe, name)
+        assert (selection.format, selection.method.__name__) == (
+            "fp8_e4m3fn_row_bf16",
+            "fp8_row_maxabs",
+        )
+    head = _selection(recipe, "mtp/output_head")
+    assert (head.format, head.method.__name__) == ("fp8_e4m3fn_row_bf16", "fp8_row_maxabs")
+    # Outer projections, the assistant norm and the target's own head stay direct BF16.
+    for name in (
+        "mtp/input_projection",
+        "mtp/output_projection",
+        "mtp/final_norm",
+        "mtp/layers/0/input_norm",
+        "text/output_head",
+    ):
+        selection = _selection(recipe, name)
+        assert (selection.format, selection.method.__name__) == ("bf16", "cast_direct")
+    assert artifact_name(True, "fp8", "fp8") == (
+        "Gemma 4 26B-A4B text + MTP assistant (layers fp8, head fp8; q4_g64 experts)"
+    )
+    assert artifact_name(False, "bf16", "bf16") == (
+        "Gemma 4 26B-A4B text (q4_g64 experts, BF16 rest)"
+    )
+
+
+def test_26b_mtp_bf16_opt_out_restores_the_old_layout():
+    from tools.convert.gemma4_26b import build_recipe
+
+    model = _mtp_recipe_model()
+    recipe = build_recipe(model, None, mtp_weights="bf16", mtp_head="bf16")
+    for name in recipe.selections:
+        if name.startswith("mtp/"):
+            assert _selection(recipe, name).format == "bf16"
+    # The layers and the head are independent, exactly as on the 31B route.
+    mixed = build_recipe(_mtp_recipe_model(), None, mtp_weights="bf16")
+    for name in mixed.selections:
+        if name.startswith("mtp/layers/"):
+            assert _selection(mixed, name).format == "bf16"
+    assert _selection(mixed, "mtp/output_head").format == "fp8_e4m3fn_row_bf16"
+
+
+def test_26b_mtp_q4_g32_is_an_opt_in_for_layers_and_head():
+    from tools.convert.gemma4_26b import build_recipe
+
+    model = _mtp_recipe_model()
+    recipe = build_recipe(model, None, mtp_weights="q4_g32", mtp_head="q4_g32")
+    for name, parameter in model.parameters.items():
+        if not name.startswith("mtp/layers/") or not parameter.projection:
+            continue
+        selection = _selection(recipe, name)
+        assert (selection.format, selection.method.__name__) == ("q4_g32_fp16", "grouped_absmax")
+    head = _selection(recipe, "mtp/output_head")
+    assert (head.format, head.method.__name__) == ("q4_g32_fp16", "grouped_absmax")
+    assert _selection(recipe, "text/output_head").format == "bf16"
+
+
+def test_26b_mtp_payload_follows_the_requested_encoding():
+    from tools.artifact.layouts import encoded_size
+    from tools.convert.gemma4_26b import build_recipe
+
+    sizes = {}
+    for weights, head in (("bf16", "bf16"), ("fp8", "fp8"), ("q4_g32", "q4_g32")):
+        prepared = build_recipe(
+            _mtp_recipe_model(), None, mtp_weights=weights, mtp_head=head
+        ).prepare(device="cpu", rows_per_chunk=64)
+        sizes[weights] = sum(
+            encoded_size(job.spec.layout, job.spec.format, job.spec.shape)
+            for job in prepared.weights
+            if any(name.startswith("mtp/layers/") for name in job.parameters)
+            or "mtp/output_head" in job.parameters
+        )
+    assert sizes["q4_g32"] < sizes["fp8"] < sizes["bf16"]
+
+
+def test_26b_mtp_flags_need_the_assistant_and_names_are_stable():
+    import argparse
+
+    from tools.convert.gemma4_26b import (
+        MTP_HEADS,
+        MTP_WEIGHTS,
+        parse_args,
+        resolve_mtp_encoding,
+    )
+
+    assert MTP_WEIGHTS == ("bf16", "fp8", "q4_g32")
+    assert MTP_HEADS == ("bf16", "fp8", "q4_g32")
+    assert resolve_mtp_encoding(True) == ("fp8", "fp8")
+    assert resolve_mtp_encoding(True, "bf16") == ("bf16", "fp8")
+    with pytest.raises(ValueError, match="needs the mtp component"):
+        resolve_mtp_encoding(False, "fp8")
+    with pytest.raises(ValueError, match="needs the mtp component"):
+        resolve_mtp_encoding(False, "bf16", "q4_g32")
+    with pytest.raises(ValueError, match="--mtp-weights"):
+        resolve_mtp_encoding(True, "q4")
+    with pytest.raises(ValueError, match="--mtp-head"):
+        resolve_mtp_encoding(True, "fp8", "q4_g256")
+
+
+def test_26b_cli_accepts_the_mtp_encoding_flags_only_with_the_assistant(tmp_path, capsys):
+    from tools.convert.gemma4_26b import parse_args
+
+    with pytest.raises(SystemExit) as error:
+        parse_args(["checkpoint", "output.ninfer", "--mtp-weights", "fp8"])
+    assert error.value.code == 2 and "--mtp-weights needs --mtp-assistant" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as error:
+        parse_args(["checkpoint", "output.ninfer", "--mtp-head", "q4_g32"])
+    assert error.value.code == 2 and "--mtp-head needs --mtp-assistant" in capsys.readouterr().err
+
+    assistant = tmp_path / "assistant"
+    assistant.mkdir()
+    (assistant / "config.json").write_text("{}", encoding="utf-8")
+    (assistant / "model.safetensors").write_bytes(b"")
+    args = parse_args(
+        [
+            "checkpoint",
+            "output.ninfer",
+            "--mtp-assistant",
+            str(assistant),
+            "--mtp-weights",
+            "q4_g32",
+            "--mtp-head",
+            "bf16",
+        ]
+    )
+    assert (args.mtp_weights, args.mtp_head) == ("q4_g32", "bf16")
+
+
 def test_26b_provenance_defaults_are_unchanged():
     from tools.convert.gemma4_26b import parse_args
 
     default = parse_args(["checkpoint", "output.ninfer"])
+    assert default.mtp_weights is None
+    assert default.mtp_head == "fp8"
     assert default.source == "google/gemma-4-26B-A4B-it"
     assert default.revision == "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
     assert default.license == "Apache-2.0"
