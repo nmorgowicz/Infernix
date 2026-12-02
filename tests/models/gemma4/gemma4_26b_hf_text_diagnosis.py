@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
+import inspect
 import json
 import sys
 import types
@@ -31,6 +33,8 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
+import transformers
+import transformers.models.gemma4.modeling_gemma4 as hf_gemma4_modeling
 from transformers.models.gemma4.modeling_gemma4 import (
     Gemma4RMSNorm,
     Gemma4TextConfig,
@@ -53,6 +57,52 @@ from tools.convert.gemma4_experts import expert_bank_contract  # noqa: E402
 PREFIX = "model.language_model."
 BANK_LAYOUT = "gemma4_expert_rs_k64_v1"
 GLOBAL_PERM = prope_perm(512, 0.25)
+
+
+def stable_lower_id_topk(probabilities: torch.Tensor, k: int, dim: int = -1):
+    """Deterministic lower-expert-id selection on exact ties.
+
+    Identical to `torch.topk` for distinct values (descending order, same indices/values); only exact
+    ties resolve by ascending expert id instead of PyTorch's unspecified tie order. The caller keeps
+    the unmodified softmax/renormalization/per-expert-scale expressions.
+    """
+    values, indices = torch.sort(probabilities, dim=dim, descending=True, stable=True)
+    return values.narrow(dim, 0, k), indices.narrow(dim, 0, k)
+
+
+def stable_tie_router_forward(self, hidden_states: torch.Tensor):
+    """The installed HF `Gemma4TextRouter.forward`, with only the top-k selection replaced.
+
+    Provenance is recorded by `hf_stable_tie_provenance()`; this function is installed only when the
+    explicit `--hf-stable-tie` diagnostic flag is set.
+    """
+    hidden_states = self.norm(hidden_states)
+    hidden_states = hidden_states * self.scale * self.scalar_root_size
+    expert_scores = self.proj(hidden_states)
+    router_probabilities = torch.nn.functional.softmax(expert_scores, dim=-1, dtype=torch.float32)
+    top_k_weights, top_k_index = stable_lower_id_topk(
+        router_probabilities, self.config.top_k_experts, dim=-1)
+    top_k_weights = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
+    top_k_weights = top_k_weights * self.per_expert_scale[top_k_index]
+    return router_probabilities, top_k_weights, top_k_index
+
+
+def install_stable_tie_router(module) -> None:
+    module.router.forward = types.MethodType(stable_tie_router_forward, module.router)
+
+
+def hf_stable_tie_provenance() -> dict:
+    modeling_path = Path(hf_gemma4_modeling.__file__)
+    return {
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "modeling_file": str(modeling_path),
+        "modeling_sha256": hashlib.sha256(modeling_path.read_bytes()).hexdigest(),
+        "installed_router_forward_sha256": hashlib.sha256(
+            inspect.getsource(hf_gemma4_modeling.Gemma4TextRouter.forward).encode()).hexdigest(),
+        "override_sha256": hashlib.sha256(
+            inspect.getsource(stable_tie_router_forward).encode()).hexdigest(),
+    }
 
 
 def permute_head_rows(values: torch.Tensor, heads: int, perm: torch.Tensor) -> torch.Tensor:
@@ -705,10 +755,16 @@ def main() -> int:
     parser.add_argument("--geglu-contract", choices=("one_round", "two_round"), default="one_round",
                         help="native-matched diagnostic GeGLU boundary: one-round canonical (Dprime) or "
                              "the actual HF two-round activation/product (requires --native-matched)")
+    parser.add_argument("--hf-stable-tie", action="store_true",
+                        help="HF-arm diagnostic only: keep the actual HF router math but select exact "
+                             "top-k ties by lower expert id (stable sort); never used for a native arm "
+                             "or the retained original gate")
     args = parser.parse_args()
     if args.native_matched:
         args.native_arithmetic = True
         args.exact_expert_kernel = True
+    if args.hf_stable_tie and args.native_matched:
+        parser.error("--hf-stable-tie is an HF-arm intervention and cannot accompany --native-matched")
     if args.geglu_contract == "two_round" and not args.native_matched:
         parser.error("--geglu-contract two_round requires --native-matched (the HF two-round arm is a "
                      "native-matched diagnostic)")
@@ -767,6 +823,8 @@ def main() -> int:
                             "hf_two_round" if args.geglu_contract == "two_round" else "hf_one_round")
         if args.native_arithmetic:
             install_native_arithmetic(module, config, rotary, layer)
+        if args.hf_stable_tie:
+            install_stable_tie_router(module)
         if layer in stage_layers and args.stage_dir is not None:
             tracer = trace_layer(module, hidden, position_embeddings[config.layer_types[layer]],
                                  masks[config.layer_types[layer]], position_ids, config, layer,
@@ -824,6 +882,23 @@ def main() -> int:
     native_argmax = native_logits.argmax(axis=1).tolist()
     hf_argmax = hf_logits.argmax(axis=1).tolist()
     agreement = [int(a == b) for a, b in zip(native_argmax, hf_argmax)]
+    if args.native_matched:
+        representation = (
+            "native-matched diagnostic: source BF16 dense/router/norm/attention, exact FP32 represented "
+            "expert weights, native A16 K64 dot, "
+            + ("HF two-round (BF16 activation then BF16 product) GeGLU"
+               if args.geglu_contract == "two_round" else "one-round FP32 GeGLU")
+            + " and canonical RNE combine; this is not an HF-conformance arm")
+    elif args.expert_arm == "repr_fp32":
+        representation = ("source BF16 dense/router/norm/attention; exact FP32 represented expert "
+                          "weights with BF16 expert output boundaries (bounded selected-expert "
+                          "functional wrapper)")
+    else:
+        representation = ("source BF16 dense/router/norm/attention; artifact q4_g64 bank dequantized "
+                          "to BF16")
+    if args.hf_stable_tie:
+        representation += ("; actual HF router math with exact ties resolved to the lower expert id "
+                           "(HF stable-tie diagnostic)")
     report = {
         "tokens": tokens,
         "positions": positions,
@@ -833,6 +908,8 @@ def main() -> int:
         "expert_kernel": "native-a16-k64" if args.exact_expert_kernel else "torch-linear",
         "oracle": "native-matched-diagnostic" if args.native_matched else "hf-or-native-arm",
         "geglu_contract": args.geglu_contract if args.native_matched else "hf-actual",
+        "hf_stable_tie": bool(args.hf_stable_tie),
+        "hf_stable_tie_provenance": hf_stable_tie_provenance() if args.hf_stable_tie else None,
         "hidden_rel_l2": hidden_errors,
         "logits_rel_l2": logits_errors,
         "hidden_rel_l2_max": max(hidden_errors),
@@ -851,18 +928,7 @@ def main() -> int:
         "first_logits_exceed_position": next(
             (positions[index] for index, value in enumerate(logits_errors) if value > 2.0 ** -6), None
         ),
-        "representation": (
-            "native-matched diagnostic: source BF16 dense/router/norm/attention, exact FP32 represented "
-            "expert weights, native A16 K64 dot, "
-            + ("HF two-round (BF16 activation then BF16 product) GeGLU"
-               if args.geglu_contract == "two_round" else "one-round FP32 GeGLU")
-            + " and canonical RNE combine; this is not an HF-conformance arm"
-            if args.native_matched else
-            "source BF16 dense/router/norm/attention; exact FP32 represented expert weights with "
-            "BF16 expert output boundaries (bounded selected-expert functional wrapper)"
-            if args.expert_arm == "repr_fp32"
-            else "source BF16 dense/router/norm/attention; artifact q4_g64 bank dequantized to BF16"
-        ),
+        "representation": representation,
     }
     (args.out / args.report_name).write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))

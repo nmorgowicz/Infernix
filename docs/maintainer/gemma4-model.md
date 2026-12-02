@@ -862,30 +862,52 @@ of 210 positions; the whole expert chain is otherwise bit-identical to the refer
 kernel semantics against the independent reference rather than against itself. The local two-round delta on
 the same captured gates is 5.7e-4..6.2e-3 relative in the dense middle (max at L11p0) and 2.3e-3..4.7e-3 in the
 expert outputs (first at L0p0), i.e. a real per-layer perturbation that the stack amplifies. Isolated
-attention replay (native arithmetic) stays <=9.5e-4 with a 2.6e-5 mean; qkv <=2.0e-4. Two remaining measured
-local differences are the router head: with the same captured post-attention residual, HF routing changes the
-top-8 id order at 53/210 (one-round capture) and 55/210 (two-round) layer-positions, with router-weight
-relative differences up to 2.04e-2 on the one-round capture (1.31e-2 on the two-round capture) with router
-logits <=2.26e-3 (near-tie reordering), and the HF arm's
-BF16 expert-weight representation. These are the next single-cause candidates; the attention reproduction
-error measured here is against the native-arithmetic wrapper, not HF eager's BF16 cos/sin/weights.
+attention replay (native arithmetic) stays <=9.5e-4 with a 2.6e-5 mean; qkv <=2.0e-4. The router head is the
+remaining measured local difference: with the same captured post-attention residual, top-8 *order* differs at
+53/210 (one-round capture) and 55/210 (two-round), but only 13 and 7 are *membership* flips. The other 40/48
+are pure rank permutations of the same set; with HF weights mapped by expert id, the canonical combine is
+bit-identical (rel 0.0), so rank order is not material. Every membership flip is exactly one expert at an
+exact top8/9 tie (margin 0.0, 8th/9th logits bit-identical): native picks the lower expert id, HF `topk` picks
+the other tied id. Common-expert weights are identical (<=9e-8); the combine changes 0.058..0.258. Selected
+logits are bit-identical (1680/1680 one-round, 1678/1680 two-round) and `router_q` is 99.98% BF16-identical,
+so this is a tie-policy confound, not a projection/softmax error. The HF arm's BF16 expert-weight
+representation is the other remaining contributor. The attention reproduction error measured here is against
+the native-arithmetic wrapper, not HF eager's BF16 cos/sin/weights.
 
 A harness defect found during this extension: native global layers (`layer_types == full_attention`, layers
 5/11/17/23/29) keep their attention output in the prope-permuted head order, while the HF wrapper's
 pre-`o_proj` tensor is unpermuted. The first replay pass compared them directly and reported spurious ~1.0
-attention/`o_proj` deltas at exactly those layers; the corrected replay unpermutes (inverse `prope_perm`) and
-reproduces `o_proj` to <=1.55e-4. The pre-fix JSONs are retained for chronology.
+attention/`o_proj` deltas at exactly those layers; the corrected replay unpermutes (inverse `prope_perm`).
+Independent tensor identity at all five layers, p0 and p6: `o_proj(unpermute(attention))` reproduces the
+captured native `o_proj` to 0..1.55e-4, the permuted tensor gives 0.996..1.462, and a random 512-permutation
+gives 1.328..1.906; the mapping is the 512-unique `prope_perm(512,0.25)`. The pre-fix JSONs are retained.
+
+Independence scope: the router comparison and the two-round boundary check use the actual HF module/ops; the
+canonical 30x7 replay is a Python reimplementation of the documented formulas (same arithmetic, not a
+different-arithmetic oracle). Its 0/210 exact result means the documented local formulas reproduce the
+captured outputs, not that every possible local defect was excluded.
 
 **26B-only GeGLU disposition.** The two-round boundary is now implemented and verified against the actual HF
 expression, but it remains **diagnostic/experimental**: it improves the same-arithmetic L0/L7 residual and
 changes the hidden curve materially, yet the native-vs-HF gate still fails from L8 with a worse logits maximum
-and one argmax flip. It is not promoted to the resident 26B contract. The next step is a single-cause
-experiment on the remaining local differences (router near-tie reordering and/or the HF arm's BF16 expert
-representation), not a new tolerance.
+and one argmax flip. It is not promoted to the resident 26B contract.
 
-The original failure is preserved: first exceed at layer 7 (A), maximum at layer 18 (A), argmax 7/7. Later
-router near-ties flip once hidden differences grow (layer 18 routes differ in the retained run); that is a
-plausible amplification path, not a proven second cause. No quality, long-context, or all-30-layer
+**HF stable-tie intervention (preregistered diagnostic, original gate unchanged).** The actual HF
+`Gemma4TextRouter.forward` was left numerically intact except that exact top-k ties resolve to the lower expert
+id (stable descending sort), matching the resident policy. At matched router inputs this makes the selected
+ids and order **exactly native at 210/210 layer-positions on both captures** (0 set differences, 0 rank
+permutations), so the earlier 13/7 membership flips and 40/48 rank permutations were entirely the tie policy
+(PyTorch's unspecified tie order). The full-stack factor against the unchanged native capture does not close:
+original repr_bf16 0.1847 max / 0.1895 logits / 7-7, stable repr_bf16 0.1766 / 0.2376 / 5-7; original
+repr_fp32 0.2102 / 0.2435 / 6-7, stable repr_fp32 0.2011 / 0.2476 / 6-7. First exceed stays L7/L6. The tie
+policy is therefore eliminated as the dominant cause at the stack level, not promoted, and the original
+FAILED receipt is untouched. The next single-factor candidate is the HF eager BF16 attention/RoPE boundary
+(the remaining measured difference against native) or the HF BF16 expert representation, tested one at a
+time.
+
+The original failure is preserved: first exceed at layer 7 (A), maximum at layer 18 (A), argmax 7/7. Router
+near-ties were the dominant local router difference but the stable-tie arm shows they are not the stack cause;
+the failure persists after that local difference is removed. No quality, long-context, or all-30-layer
 conformance claim follows.
 
 **Unsupported and unqualified:** MTP/assistant, vision, host/streamed experts, FP8/KeyOnly/NVFP4 KV,
