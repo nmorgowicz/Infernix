@@ -863,9 +863,13 @@ decode) — a single-sample bring-up cost, not a throughput result. The compact 
 include `prepared_weights_bytes`; the CLI subtracts that overlap from the reservation display, so the
 same artifact reports 14.6 GiB weights, 9.04 GiB runtime reservation and an unchanged 14.9 GiB planned
 total (the historical pre-fix 5.84 GiB line was only the materialized storage arena). Bank+dense
-weights are about 5.855 + 8.734 = 14.589 GiB versus 17.5 GiB resident; row scales make the tracked
-weight figure 14.6 GiB. The 2.911 GiB host prefix is mmap only. This is accounting, not measured
-physical VRAM residency/fit; no process/dedicated-use reading was taken. The Google artifact was not run. Full receipts and hashes are in the tooling
+weights are about 5.855 + 8.734 = 14.589 GiB versus 17.5 GiB resident. Exact retained-plan bytes:
+N=32 storage arena 6,266,707,968 B + derived compact bank 9,378,201,600 B = tracked 15,644,909,568 B
+(14.568 GiB, CLI 14.6); prepared row scales are 0. The full-bank storage removal is
+12,504,346,880 B = 12,504,268,800 bank + 78,080 B arena alignment; the storage+fixed total moves from
+19,009,003,840 to 15,882,858,560 B, i.e. −(host prefix 3,126,067,200 + 78,080). The 2.911 GiB host
+prefix is mmap only. This is accounting, not measured physical VRAM residency/fit; no
+process/dedicated-use reading was taken. The Google artifact was not run. Full receipts and hashes are in the tooling
 addendum §9.28.1.
 
 ### Reference-conformance diagnosis (2026-12-02)

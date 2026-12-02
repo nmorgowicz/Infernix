@@ -13,6 +13,7 @@
 #include "infernix/engine.h"
 #include "infernix/types.h"
 #include "models/gemma4/load.h"
+#include "models/gemma4/execution/parameters.h"
 #include "models/gemma4/program/program.h"
 #include "models/load_options.h"
 #include "models/registry.h"
@@ -164,21 +165,74 @@ int main() {
             const auto plan_32 = models::gemma4::Program::plan_device(
                 *model_32, accounting, model_32->config().text.vocab_size);
             constexpr std::uint64_t kExpectedBank = 30ULL * 96ULL * 3'256'320ULL;
+            constexpr std::uint64_t kFullBank = 30ULL * 128ULL * 3'256'320ULL;
+            constexpr std::uint64_t kExpectedHost = 3'126'067'200ULL;
+            const std::uint64_t storage_0 = model_0->storage_stats().device_capacity_bytes;
+            const std::uint64_t storage_32 = model_32->storage_stats().device_capacity_bytes;
+            const std::uint64_t derived_0 =
+                models::gemma4::execution::Parameters::geometry(*model_0).derived_device_bytes;
+            const std::uint64_t derived_32 =
+                models::gemma4::execution::Parameters::geometry(*model_32).derived_device_bytes;
+            const std::uint64_t row_scales = derived_0; // zero for this bank plan
+            const std::uint64_t total_0 = storage_0 + plan_0.fixed_bytes();
+            const std::uint64_t total_32 = storage_32 + plan_32.fixed_bytes();
+            std::printf("accounting raw: storage0 %llu storage32 %llu derived0 %llu derived32 %llu "
+                        "plan0 fixed %llu plan32 fixed %llu total0 %llu total32 %llu\n",
+                        static_cast<unsigned long long>(storage_0),
+                        static_cast<unsigned long long>(storage_32),
+                        static_cast<unsigned long long>(derived_0),
+                        static_cast<unsigned long long>(derived_32),
+                        static_cast<unsigned long long>(plan_0.fixed_bytes()),
+                        static_cast<unsigned long long>(plan_32.fixed_bytes()),
+                        static_cast<unsigned long long>(total_0),
+                        static_cast<unsigned long long>(total_32));
             if (plan_32.prepared_row_scales - plan_0.prepared_row_scales != kExpectedBank) {
                 throw std::runtime_error("the static CPU prefix did not price exactly its compact resident bank");
             }
             if (plan_32.fixed_bytes() - plan_0.fixed_bytes() != kExpectedBank) {
                 throw std::runtime_error("the static CPU prefix changed the fixed device total by another amount");
             }
+            // Removing the 30 Streamed-bank objects also removes their arena alignment/packing:
+            // 78,080 B measured on this artifact's plan. The bank bytes are exact below; this is not
+            // a row-scale term (derived row scales are zero for this q4_g64/BF16 bank plan).
+            constexpr std::uint64_t kRemovedArenaAlignment = 78'080ULL;
+            if (storage_0 - storage_32 != kFullBank + kRemovedArenaAlignment) {
+                throw std::runtime_error("the Streamed bank did not remove exactly the full bank plus its arena alignment");
+            }
+            if (static_cast<std::int64_t>(total_32) - static_cast<std::int64_t>(total_0) !=
+                -static_cast<std::int64_t>(kExpectedHost + kRemovedArenaAlignment)) {
+                throw std::runtime_error("the whole storage+fixed delta is not host prefix plus removed arena alignment");
+            }
+            if (derived_0 != 0 || derived_32 != kExpectedBank) {
+                throw std::runtime_error("derived weights are not exactly the compact bank (row scales zero)");
+            }
             if (plan_32.moe_workspace != plan_0.moe_workspace) {
                 throw std::runtime_error("the static CPU prefix changed the MoE device workspace price");
             }
-            std::printf("accounting: N=0 prepared %llu B, N=32 prepared %llu B, delta %llu B; "
-                        "fixed delta %llu B\n",
-                        static_cast<unsigned long long>(plan_0.prepared_row_scales),
-                        static_cast<unsigned long long>(plan_32.prepared_row_scales),
-                        static_cast<unsigned long long>(plan_32.prepared_row_scales - plan_0.prepared_row_scales),
-                        static_cast<unsigned long long>(plan_32.fixed_bytes() - plan_0.fixed_bytes()));
+            std::printf("accounting exact: storage N0 %llu N32 %llu (delta -%llu); derived N0 %llu "
+                        "N32 %llu; row scales/other %llu; compact bank %llu; host mmap %llu; fixed N0 "
+                        "%llu N32 %llu; kv N0 %llu N32 %llu; workspace %llu; io %llu; state %llu; moe %llu; "
+                        "storage+fixed N0 %llu N32 %llu (delta %+lld)\n",
+                        static_cast<unsigned long long>(storage_0),
+                        static_cast<unsigned long long>(storage_32),
+                        static_cast<unsigned long long>(storage_0 - storage_32),
+                        static_cast<unsigned long long>(derived_0),
+                        static_cast<unsigned long long>(derived_32),
+                        static_cast<unsigned long long>(row_scales),
+                        static_cast<unsigned long long>(kExpectedBank),
+                        static_cast<unsigned long long>(kExpectedHost),
+                        static_cast<unsigned long long>(plan_0.fixed_bytes()),
+                        static_cast<unsigned long long>(plan_32.fixed_bytes()),
+                        static_cast<unsigned long long>(plan_0.kv),
+                        static_cast<unsigned long long>(plan_32.kv),
+                        static_cast<unsigned long long>(plan_0.workspace),
+                        static_cast<unsigned long long>(plan_0.io),
+                        static_cast<unsigned long long>(plan_0.state),
+                        static_cast<unsigned long long>(plan_0.moe_workspace),
+                        static_cast<unsigned long long>(total_0),
+                        static_cast<unsigned long long>(total_32),
+                        static_cast<long long>(static_cast<std::int64_t>(total_32) - static_cast<std::int64_t>(total_0)));
+            if (std::getenv("INFERNIX_GEMMA4_ACCOUNTING_ONLY") != nullptr) { return 0; }
         }
         Engine engine(options);
         ScoreOptions score;

@@ -185,6 +185,46 @@ int main() {
                           "a refused plan counts the adapter beside the smallest reservation");
     }
 
+    // ---- prepared weights included in weights_bytes overlap the Program reservation ----
+    {
+        // prepared = 0: the accounting is the historical one exactly.
+        EnginePlan zero;
+        zero.vram.weights_bytes = 20000;
+        const SequenceCapacityCurve curve = curve_for(8192, 1);
+        const std::size_t free_bytes = planned_free_after_weights(60000, zero.vram.weights_bytes);
+        const auto resolved = plan_capacity(zero, KvCapacityPolicy::automatic(), curve, free_bytes, 1000);
+        failures += check(resolved && zero.vram.prepared_weights_bytes == 0 &&
+                              zero.vram.planned_bytes == 20000 + resolved->runtime_reservation_bytes,
+                          "zero prepared weight overlap changes nothing");
+
+        // Nonzero: weights includes 3000 prepared bytes that are also inside the reservation. The
+        // admission free memory still excludes only the materialized weights (17000).
+        EnginePlan host;
+        host.vram.weights_bytes          = 20000;
+        host.vram.prepared_weights_bytes = 3000;
+        const std::size_t host_free = planned_free_after_weights(60000, 20000 - 3000);
+        const auto host_resolved = plan_capacity(host, KvCapacityPolicy::automatic(), curve, host_free, 1000);
+        failures += check(host_resolved &&
+                              host.vram.planned_bytes == 20000 + host_resolved->runtime_reservation_bytes - 3000,
+                          "nonzero prepared overlap is subtracted once from the planned total");
+        failures += check(host.vram.minimum_reservation_bytes ==
+                              curve.minimum_device_reservation_bytes - 3000,
+                          "the reported minimum reservation excludes prepared overlap");
+        failures += check(host.vram.left_bytes ==
+                              host_free - host_resolved->runtime_reservation_bytes - 1000,
+                          "the admission left-bytes check is unchanged by prepared overlap");
+
+        // Invalid overlap (larger than the reservation): clamp, never underflow, no negative total.
+        EnginePlan invalid;
+        invalid.vram.weights_bytes          = 20000;
+        invalid.vram.prepared_weights_bytes = 50000;
+        const auto invalid_resolved =
+            plan_capacity(invalid, KvCapacityPolicy::explicit_capacity(8192), curve, 60000, 1000);
+        failures += check(invalid_resolved && invalid.vram.planned_bytes >= 20000 &&
+                              invalid.vram.minimum_reservation_bytes == 0,
+                          "an overlap larger than the reservation clamps without underflow");
+    }
+
     // ---- an explicit capacity carries no headroom; the first refusal is kept ----
     {
         EnginePlan plan;
