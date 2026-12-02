@@ -1,7 +1,9 @@
 // Device router, norms, dense branch and block glue of one Gemma 4 26B-A4B MoE block
 // (contract: docs/maintainer/gemma4-model.md; test support: addendum §9.14). The expert operator
-// itself lives in rowsplit_a16_expert.cu. Everything here is canonical_math.h arithmetic so the
-// bits equal the test-only CPU reference and are identical on every launch.
+// itself lives in rowsplit_a16_expert.cu. Everything here is canonical_math.h arithmetic so this
+// route's bits equal the test-only CPU reference and are repeatable on every launch of this route.
+// That is a pinned diagnostic boundary, not a claim that a differently-ordered production kernel
+// is wrong: other reduction orders are covered by a declared envelope.
 #include "ops/gemma4_moe/moe_block.h"
 
 #include "core/device.h"
@@ -83,7 +85,21 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
             }
             const float mean = canon::div_rn(sum_squares, static_cast<float>(hidden));
             const float denominator = sqrt_rn(canon::add_rn(mean, eps));
-            column_inverse = canon::div_rn(1.0F, denominator);
+            const float inverse = canon::div_rn(1.0F, denominator);
+            if (!f32_finite(sum_squares) || !f32_finite(mean) || !f32_finite(denominator) ||
+                !f32_finite(inverse) || !(inverse > 0.0F)) {
+                // Finite inputs can overflow the binary32 sum of squares. Fail closed: this must
+                // not become inv = 0, q = 0 and a silently uniform route.
+                column_bad = 1;
+                error[column] = 1;
+                column_inverse = 0.0F;
+                for (std::int32_t s = 0; s < kRouterTopK; ++s) {
+                    selected[s] = 0;
+                    selected_weights[s] = 0.0F;
+                }
+            } else {
+                column_inverse = inverse;
+            }
         }
     }
     __syncthreads();
@@ -100,6 +116,24 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
             canon::mul_rn(value, canon::bf16_to_f32(scale[h])), inverse_sqrt_hidden);
     }
     __syncthreads();
+    if (tid == 0) {
+        for (std::int32_t h = 0; h < hidden; ++h) {
+            if (!f32_finite(q[h])) {
+                column_bad = 1;
+                error[column] = 1;
+                for (std::int32_t s = 0; s < kRouterTopK; ++s) {
+                    selected[s] = 0;
+                    selected_weights[s] = 0.0F;
+                }
+                break;
+            }
+        }
+    }
+    __syncthreads();
+    if (column_bad != 0) {
+        for (std::int32_t e = tid; e < experts; e += kBlockThreads) { l[e] = 0.0F; }
+        return;
+    }
     for (std::int32_t e = tid; e < experts; e += kBlockThreads) {
         const std::uint16_t* row = projection + static_cast<std::size_t>(e) * hidden;
         float accumulator = 0.0F;
@@ -172,8 +206,17 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
     }
     for (std::int32_t slot = 0; slot < kRouterTopK; ++slot) {
         const float normalized_weight = canon::div_rn(selected_probability[slot], selected_total);
-        selected_weights[slot] = canon::mul_rn(
+        const float combined = canon::mul_rn(
             normalized_weight, canon::bf16_to_f32(per_expert_scale[selected[slot]]));
+        if (!f32_finite(combined)) {
+            error[column] = 1;
+            for (std::int32_t s = 0; s < kRouterTopK; ++s) {
+                selected[s] = 0;
+                selected_weights[s] = 0.0F;
+            }
+            return;
+        }
+        selected_weights[slot] = combined;
     }
 }
 
@@ -261,7 +304,8 @@ __global__ __launch_bounds__(kDenseThreads) void mix_kernel(
 
 __global__ __launch_bounds__(kDenseThreads) void combine_fma_kernel(
     const std::uint16_t* __restrict__ outputs, std::uint64_t stride,
-    const float* __restrict__ weights, std::int32_t slots, std::uint16_t* __restrict__ out,
+    const float* __restrict__ weights, std::int32_t slots,
+    std::int32_t* __restrict__ column_error, std::uint16_t* __restrict__ out,
     std::int32_t hidden) {
     const std::int64_t index =
         static_cast<std::int64_t>(blockIdx.x) * kDenseThreads + threadIdx.x;
@@ -274,6 +318,11 @@ __global__ __launch_bounds__(kDenseThreads) void combine_fma_kernel(
             __ldg(outputs + static_cast<std::uint64_t>(column * slots + slot) * stride + h);
         accumulator = canon::fma_rn(__ldg(weights + column * slots + slot),
                                     canon::bf16_to_f32(value), accumulator);
+    }
+    if (!f32_finite(accumulator)) {
+        atomicExch(column_error + column, 1);
+        out[static_cast<std::size_t>(column) * hidden + h] = 0x7FC0U;
+        return;
     }
     out[static_cast<std::size_t>(column) * hidden + h] = canon::f32_to_bf16_rn(accumulator);
 }
@@ -378,9 +427,9 @@ void mix_launch(const std::uint16_t* h1, const std::uint16_t* h2, float* mixed,
 }
 
 void combine_fma_launch(const std::uint16_t* outputs, std::uint64_t stride, const float* weights,
-                        std::int32_t slots, std::int32_t columns, std::uint16_t* out,
-                        std::int32_t hidden, cudaStream_t stream) {
-    if (outputs == nullptr || weights == nullptr || out == nullptr) {
+                        std::int32_t slots, std::int32_t columns, std::int32_t* column_error,
+                        std::uint16_t* out, std::int32_t hidden, cudaStream_t stream) {
+    if (outputs == nullptr || weights == nullptr || column_error == nullptr || out == nullptr) {
         reject("combine_fma received a null device pointer");
     }
     if (slots <= 0 || columns <= 0 || hidden <= 0 || stride < static_cast<std::uint64_t>(hidden)) {
@@ -388,7 +437,7 @@ void combine_fma_launch(const std::uint16_t* outputs, std::uint64_t stride, cons
     }
     const unsigned blocks = static_cast<unsigned>((hidden + kDenseThreads - 1) / kDenseThreads);
     combine_fma_kernel<<<dim3(blocks, static_cast<unsigned>(columns)), kDenseThreads, 0, stream>>>(
-        outputs, stride, weights, slots, out, hidden);
+        outputs, stride, weights, slots, column_error, out, hidden);
     CUDA_CHECK(cudaGetLastError());
 }
 

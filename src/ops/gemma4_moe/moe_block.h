@@ -17,9 +17,15 @@
 //   GeGLU:  canon::gate_mul_bf16<kGegluTanh> (the checkpoint's gelu_pytorch_tanh).
 //   combine: acc = fma_rn(w_slot, bf16(y_slot), acc) in ascending slot order, one BF16 store.
 //
-// One thread per output row is deliberate: the reference's ascending fold is part of the contract,
-// so a parallel tree reduction would change the bits. These are single-token/verify-column
-// operators, not a throughput route; no performance claim attaches to them.
+// One thread per output row is the exact-serial diagnostic route used to pin and test the declared
+// native boundary: it reproduces the test-only CPU reference's ascending fold bit for bit. It is
+// NOT a production-performance qualification and it is NOT evidence that an existing registered
+// dense/GeGLU kernel is numerically incompatible with this architecture. The reuse gap is concrete:
+// the existing dense ops register other `[N,K]` problems, and their GeGLU is `tanhf`-based rather
+// than this checkpoint path's canonical GeGLU. A production resident path should use the registered
+// dense ops (or a registered `[2112,2816]`/`[2816,2112]` problem) under an independently
+// preregistered numeric envelope; serial bit identity is not required for production compute.
+// These are single-token/verify-column operators and carry no throughput claim.
 //
 // There is no host-device copy and no stream synchronization in any launcher here. A router error
 // (non-finite residual, scale, projection result or per-expert scale) is reported through the
@@ -79,10 +85,12 @@ void mix_launch(const std::uint16_t* h1, const std::uint16_t* h2, float* mixed,
                 std::int32_t hidden, std::int32_t columns, cudaStream_t stream);
 
 // m[column][h] = bf16_rn(sum_slot fma_rn(w[column][slot], bf16(y[column][slot][h]), acc)) with the
-// slots ascending. outputs is [columns][slots][hidden], weights [columns][slots].
+// slots ascending. outputs is [columns][slots][hidden], weights [columns][slots]. A finite input
+// whose accumulation overflows binary32 fails closed: column_error[column] is set and the value is
+// the canonical NaN, never a finite-looking inf.
 void combine_fma_launch(const std::uint16_t* outputs, std::uint64_t stride, const float* weights,
-                        std::int32_t slots, std::int32_t columns, std::uint16_t* out,
-                        std::int32_t hidden, cudaStream_t stream);
+                        std::int32_t slots, std::int32_t columns, std::int32_t* column_error,
+                        std::uint16_t* out, std::int32_t hidden, cudaStream_t stream);
 
 // out = bf16((bf16(residual) + bf16(final_norm)) * layer_scalar), one binary32 add and multiply.
 void final_scale_launch(const std::uint16_t* residual, const std::uint16_t* final_norm,

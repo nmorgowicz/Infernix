@@ -299,11 +299,13 @@ block composes the dense GeGLU branch (`I=2112`) from its own pre-FFN norm, the 
 error word and makes the column's outputs canonical NaN instead of routing silently.
 
 Reuse is limited to `ops/common/canonical_math.h` and the expert's IMAD.WIDE primitive. The existing dense
-`linear`/GeGLU ops are not reused for this block: they register neither `[2112,2816]` nor `[2816,2112]`, their
-GeGLU is `tanhf`-based rather than the checkpoint path's `canon::gate_mul_bf16<kGegluTanh>`, and their
-reduction order is not the reference's ascending fold. The router's logit fold and the norms' sum-of-squares
-are one-thread ascending FP32 folds for that reason; these are single-token/verify operators, not a throughput
-route.
+`linear`/GeGLU ops are not reused *by this exact-serial arm*: they register neither `[2112,2816]` nor
+`[2816,2112]`, and their GeGLU is `tanhf`-based rather than this path's `canon::gate_mul_bf16<kGegluTanh>`.
+Their reduction order is not the reference's ascending fold either, but that is not evidence that a parallel
+production reduction is numerically wrong: the serial one-thread fold is a diagnostic/oracle route that pins
+the declared native boundary bit for bit, not a production-performance qualification. A resident production
+path should use the registered dense ops (or register these two problems) under an independently
+preregistered FP32-reduction envelope; serial bit identity is not required for production compute.
 
 `infernix_gemma4_gpu_moe_block_test` is the synthetic qualification (tooling gate and hashes: addendum §9.14).
 It requires GPU bit identity with the untouched CPU reference for every block tensor (dense output, h1,
@@ -314,8 +316,37 @@ bytes intact, and fail-closed corrupt inputs. Real `[128,2816,704]` q4_g32/q4_g6
 `[128,128,192]` with a full FP64 block within one BF16 ulp, independent columns 1/2/4/8/16/17/32 with distinct
 activations and routes, exact lower-ID ties, a near-tie case where FP64 reorders at a 5.33e-14 decision gap
 (classified as route instability, not kernel error), and the per-format dispatch/padding/guards checks passed
-in a 13.03 s bounded run. These are synthetic fixture measurements, not a throughput, serving, real-weight or
-quality claim.
+in a 13.03 s bounded run. These are synthetic fixture measurements for the declared native boundary, not a
+throughput, serving, real-weight, checkpoint-bit-identity or quality claim.
+
+**Checkpoint semantics and compute boundaries (audit 2026-12-02; qualification pending).** Source checks
+against the pinned transformers implementation and the ninfer-all reference make three distinctions explicit:
+
+- **Norm gain convention.** Gemma 4's `Gemma4RMSNorm` applies `weight` directly, not `1 + weight`
+  (`transformers/models/gemma4/modeling_gemma4.py:197-216`, `normed_output * self.weight.float()`); the
+  converter copies `*.weight` unchanged (`tools/convert/gemma4.py:542-545,621-624,783-786`) and the native
+  31B path calls `ops::rmsnorm(..., unit_offset=false)`. The 26B reference/GPU gain is therefore the raw
+  checkpoint weight, matching Gemma 4 and unlike Gemma 1-3. The router `scale` and `per_expert_scale` are also
+  direct parameters (`modeling_gemma4.py:1320-1356`), with no `1 +`.
+- **Router precision.** The pinned implementation computes `norm -> * scale * hidden^-0.5` from a BF16 norm
+  output (BF16 elementwise storage) and FP32 softmax; this native arm keeps the normalized value in FP32 and
+  the FP32 logits/softmax/top-8, which is a declared higher-precision boundary, not an HF-bit-identical one.
+- **Post-FFN combine boundary.** HF rounds `h1` and `h2` to BF16 and performs `h1 + h2` as a BF16 tensor
+  add before the final norm; the final `residual + normed` is likewise BF16 before `layer_scalar`
+  (`modeling_gemma4.py:1400-1440`). The native arm stores `h1`/`h2` BF16 but sums them in binary32 and rounds
+  `(residual + final_norm) * layer_scalar` once; ninfer-all's native combine instead keeps the norm sums in
+  FP32 (`src/models/gemma4/kernels.cu:1141-1210`, `FfnCombineArgs::h` is `float*`) and its FP64 reference
+  (`tools/reference/gemma4.py:150-196`) applies no BF16 rounding. The native arm therefore resembles
+  ninfer-all's FP32 glue, not HF's BF16 tensor-add boundary. **Real-checkpoint semantic qualification of
+  these boundaries is pending**: it requires an HF-produced activation trace on the converted pack (or an
+  explicit switch to the HF boundaries) before any claim of checkpoint-equivalent block output. The
+  synthetic exactness statement below is bounded to the declared native arm and fixtures.
+
+**Overflow policy.** Finite BF16 inputs can still overflow the binary32 RMS sum of squares, a router
+`q` product or the routed combine's weighted sum. All three now fail closed: the router/combine set a device
+error word and write canonical NaN (never a silently uniform or infinite route), and the CPU reference throws
+`std::invalid_argument`. This is a policy boundary of the native arm, tested with a finite wide-exponent
+residual and a finite-maximal BF16 combine fixture.
 
 **Not implemented.** A `Program`/residency path, loader/recipe/CLI wiring, `ExpertShape{2816,704}`,
 `gate_admitted` GeGLU admission, real-checkpoint conversion and the resident 26B text path. The block has not

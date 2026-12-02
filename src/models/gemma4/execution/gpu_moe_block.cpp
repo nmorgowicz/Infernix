@@ -225,7 +225,8 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
 
     gpuops::combine_fma_launch(workspace.dispatch_scratch_.expert_outputs, geometry.hidden,
                                workspace.router_scratch_.weights, slots, columns,
-                               workspace.moe_out_view(), hidden, stream);
+                               workspace.router_scratch_.error, workspace.moe_out_view(), hidden,
+                               stream);
     gpuops::rmsnorm_bf16_launch(workspace.moe_out_view(), weights.post_ffn_norm_2, weights.eps,
                                 workspace.h2_view(), hidden, columns, stream);
     gpuops::mix_launch(workspace.h1_view(), workspace.h2_view(), workspace.mixed_view(), hidden,

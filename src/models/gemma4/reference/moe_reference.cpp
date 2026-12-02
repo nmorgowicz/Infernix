@@ -343,6 +343,8 @@ RouterResult route_from_logits(std::span<const float> logits,
         const float normalized = canon::div_rn(result.softmax[slot], selected);
         result.weights[slot] = canon::mul_rn(
             normalized, bf16_value(per_expert_scale[result.ids[slot]]));
+        require(std::isfinite(result.weights[slot]),
+                "router combine weight overflowed with finite inputs");
     }
     return result;
 }
@@ -371,8 +373,15 @@ RouterResult router(const RouterWeights& weights, std::span<const std::uint16_t>
         const float value = bf16_value(word);
         sum_squares = canon::fma_rn(value, value, sum_squares);
     }
+    // Finite inputs can still overflow the binary32 sum of squares. This is a fail-closed
+    // policy: a non-finite RMS intermediate is not routed as a uniform distribution.
+    require(std::isfinite(sum_squares), "router RMS sum of squares is not finite");
     const float mean = canon::div_rn(sum_squares, static_cast<float>(hidden));
-    const float inverse = canon::div_rn(1.0F, std::sqrt(canon::add_rn(mean, eps)));
+    const float denominator = std::sqrt(canon::add_rn(mean, eps));
+    const float inverse = canon::div_rn(1.0F, denominator);
+    require(std::isfinite(mean) && std::isfinite(denominator) && std::isfinite(inverse) &&
+                inverse > 0.0F,
+            "router RMS inverse is not positive finite");
     const float inverse_sqrt_hidden =
         static_cast<float>(1.0 / std::sqrt(static_cast<double>(hidden)));
 
@@ -381,6 +390,8 @@ RouterResult router(const RouterWeights& weights, std::span<const std::uint16_t>
         const float value = canon::mul_rn(bf16_value(residual[h]), inverse);
         normalized[h] = canon::mul_rn(
             canon::mul_rn(value, bf16_value(weights.scale[h])), inverse_sqrt_hidden);
+        require(std::isfinite(normalized[h]),
+                "router normalized value overflowed with finite inputs");
     }
 
     std::vector<float> logits(experts);
@@ -465,6 +476,10 @@ void moe_block_forward(const MoeBlockWeights& weights, std::span<const std::uint
             moe_accumulator[h] = canon::fma_rn(weight, bf16_value(y[h]), moe_accumulator[h]);
         }
         if (trace != nullptr) { expert_outputs[slot] = std::move(y); }
+    }
+    for (std::uint64_t h = 0; h < hidden; ++h) {
+        require(std::isfinite(moe_accumulator[h]),
+                "routed combine overflowed with finite inputs");
     }
     std::vector<std::uint16_t> moe_out(hidden);
     for (std::uint64_t h = 0; h < hidden; ++h) {

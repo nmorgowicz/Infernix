@@ -1541,6 +1541,58 @@ void refusals_and_corruption(cudaStream_t stream) {
     block.run(nan_residual);
     require(block.errors()[0] == 1, "a NaN residual did not raise the router error");
 
+    // Finite but dynamically extreme activation: the binary32 sum of squares overflows. This is a
+    // policy case, not a fixture defect: the router must signal the error and emit canonical NaN,
+    // and the CPU reference must reject it instead of silently routing uniformly.
+    const auto wide_residual = make_activation(geometry.hidden, 1, 55U);
+    block.run(wide_residual);
+    require(block.errors()[0] == 1,
+            "a finite residual whose RMS sum of squares overflows did not raise the router error");
+    for (const std::uint16_t word : block.out()) {
+        require(word == 0x7FC0U,
+                "an overflowing finite residual did not produce a canonical NaN block");
+    }
+    (void)rejection<std::invalid_argument>(
+        [&] {
+            (void)run_reference(geometry, bank, tensors, wide_residual);
+        },
+        "the CPU reference accepted an overflowing finite router input");
+
+    // The routed combine's final weights can overflow binary32 even when every input is finite.
+    // The combine must set the column error and store canonical NaN.
+    {
+        constexpr std::int64_t kCombineWidth = 128;
+        test::GuardedDeviceBuffer outputs(8 * kCombineWidth * 2);
+        test::GuardedDeviceBuffer weights(8 * sizeof(float));
+        test::GuardedDeviceBuffer output(kCombineWidth * 2);
+        test::GuardedDeviceBuffer error(sizeof(std::int32_t));
+        std::vector<std::uint16_t> large(8 * kCombineWidth, 0x7F7FU); // finite BF16 maximum
+        std::vector<float> combine_weights(8, 0.0F);
+        combine_weights[0] = 3.0e38F;
+        outputs.copy_from_host(large.data(), large.size() * 2);
+        weights.copy_from_host(combine_weights.data(), combine_weights.size() * sizeof(float));
+        const std::int32_t zero = 0;
+        error.copy_from_host(&zero, sizeof zero);
+        gpuops::combine_fma_launch(
+            static_cast<const std::uint16_t*>(outputs.data()), kCombineWidth,
+            static_cast<const float*>(weights.data()), 8, 1,
+            static_cast<std::int32_t*>(error.data()),
+            static_cast<std::uint16_t*>(output.data()), static_cast<std::int32_t>(kCombineWidth),
+            stream);
+        test::cuda_synchronize(stream);
+        require(test::from_device<std::int32_t>(error.data(), 1)[0] == 1,
+                "an overflowing finite routed combine did not set the column error");
+        for (const std::uint16_t word :
+             test::from_device<std::uint16_t>(output.data(), kCombineWidth)) {
+            require(word == 0x7FC0U,
+                    "an overflowing finite routed combine did not store canonical NaN");
+        }
+        require(outputs.verify_guards("combine outputs") == 0 &&
+                    weights.verify_guards("combine weights") == 0 &&
+                    output.verify_guards("combine output") == 0,
+                "combine policy: a device guard was overwritten");
+    }
+
     // Corrupt router per-expert scale fails closed in the device kernel.
     {
         auto bad_scale = tensors.router_per_expert_scale;
