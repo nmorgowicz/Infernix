@@ -454,9 +454,12 @@ GPU expert operator or this block.
 
 * `src/models/gemma4/config.cpp::text` refuses `enable_moe_block: true` before `plan_load`; `TextConfig` in
   `config.h` has no expert fields. The official 26B text config is 30 layers (25 sliding, 5 full), hidden
-  2816, dense intermediate 2112, moe intermediate 704, 128 experts, top-8, 16/8 sliding Q/KV heads D256,
-  global D512 with 4 KV heads, tied 262,144 vocabulary, GeGLU, vocab softcap 30 and the same proportional
-  RoPE as 31B.
+  2816, dense intermediate 2112, moe intermediate 704, 128 experts, top-8, 16 Q heads with 8 sliding KV
+  heads D256, and 2 global KV heads D512 with K==V (GQA 2 sliding, 8 global). Header crosscheck:
+  layer 0 (sliding) `q_proj` [4096,2816] = 16x256, `k_proj`/`v_proj` [2048,2816] = 8x256, norms 256;
+  layer 5 (global) `q_proj` [8192,2816] = 16x512, `k_proj` [1024,2816] = 2x512, no `v_proj`, norms 512.
+  Tied 262,144 vocabulary, GeGLU, vocab softcap 30 and the same proportional RoPE as 31B. (The 31B table
+  above remains 32 Q / 4 global KV; these are different models.)
 * `src/models/gemma4/weights.h::LayerWeights` is dense: `gate/up/down` plus four norms and a scalar, with
   gate/up fused into one stored parent. A 26B **layer has seven RMSNorms**: the attention side's
   `input_layernorm` and `post_attention_layernorm` (already bound by the dense schema) plus the block's five
