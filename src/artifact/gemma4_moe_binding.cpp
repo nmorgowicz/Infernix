@@ -153,6 +153,17 @@ void require_digest(const Gemma4ObjectContract& object, std::span<const std::byt
     return {shape.begin(), shape.end()};
 }
 
+// Reader::geometry validates an encoded object lazily and may throw std::invalid_argument from the
+// layout arithmetic; the binder's refusal contract is ArtifactError for every failure.
+[[nodiscard]] const WeightGeometry& require_geometry(const Reader& reader, ObjectHandle handle,
+                                                     const Gemma4ObjectContract& object) {
+    try {
+        return reader.geometry(handle);
+    } catch (const std::invalid_argument& error) {
+        refuse(object, error.what());
+    }
+}
+
 // Exact BF16 words of one direct tensor; refuses a non-BF16/non-contiguous layout, any shape
 // disagreement with the contract or the role's geometry, a non-finite word, and a bad digest.
 [[nodiscard]] std::vector<std::uint16_t> read_bf16_tensor(
@@ -162,7 +173,7 @@ void require_digest(const Gemma4ObjectContract& object, std::span<const std::byt
         refuse(contract.object, std::string(role) + " contract shape differs from the role shape");
     }
     const auto handle    = reader.find(contract.object.object);
-    const auto& geometry = reader.geometry(handle);
+    const auto& geometry = require_geometry(reader, handle, contract.object);
     if (geometry.layout != QuantLayout::Contiguous) {
         refuse(contract.object, std::string(role) + " is not a contiguous tensor");
     }
@@ -293,7 +304,7 @@ Gemma4MoeLayerBinding::Gemma4MoeLayerBinding(const Reader& reader,
     require_gemma4_expert_plane_path(path, geometry_);
 
     const auto handle   = reader.find(contract.bank.object.object);
-    const auto& stored  = reader.geometry(handle);
+    const auto& stored  = require_geometry(reader, handle, contract.bank.object);
     if (stored.layout != QuantLayout::Gemma4ExpertRsK64) {
         refuse(contract.bank.object, "layout is " + std::string(layout_name(stored.layout)) +
                                         ", expected gemma4_expert_rs_k64_v1");
