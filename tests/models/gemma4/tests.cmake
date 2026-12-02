@@ -249,3 +249,19 @@ if(MSVC)
 endif()
 set_tests_properties(infernix_gemma4_gpu_expert_test
   PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 900)
+
+# One device-routed 26B MoE block: GPU router ids consumed by device-ID expert dispatch, the dense
+# GeGLU branch, the five block norms, the ascending-slot combine and the final layer scalar, for
+# independent columns 1/2/4/8/16 (plus 17/32 tiny), the three registered bank formats, a near-tie
+# diagnostic, padding/terminal independence and fail-closed corrupt metadata. GPU=CPU reference
+# bit-exact; the test-local FP64 arm is within one BF16 ulp; no loader/registry/admission change.
+infernix_add_test(infernix_gemma4_gpu_moe_block_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gpu_moe_block.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/reference/moe_reference.cpp"
+  LIBRARIES infernix_model_runtime infernix_artifact)
+infernix_op_oracle_options(infernix_gemma4_gpu_moe_block_test)
+if(MSVC)
+  target_compile_options(infernix_gemma4_gpu_moe_block_test PRIVATE /fp:precise)
+endif()
+set_tests_properties(infernix_gemma4_gpu_moe_block_test
+  PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 900)
