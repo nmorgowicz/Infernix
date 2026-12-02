@@ -22,7 +22,7 @@ bool same_shape(const Tensor& a, const Tensor& b) {
 } // namespace
 
 void geglu(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_t stream,
-           std::uint8_t* fp8_codes, float* fp8_scales) {
+           std::uint8_t* fp8_codes, float* fp8_scales, GegluVariant variant) {
     if (gate.dtype != DType::BF16 || up.dtype != DType::BF16 || out.dtype != DType::BF16) {
         throw std::invalid_argument("geglu: gate/up/out must be BF16");
     }
@@ -50,7 +50,7 @@ void geglu(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_t strea
             throw std::invalid_argument("geglu: out must not overlap gate or up");
         }
     }
-    detail::geglu_launch(gate, up, out, stream, fp8_codes, fp8_scales);
+    detail::geglu_launch(gate, up, out, stream, fp8_codes, fp8_scales, variant);
 }
 
 } // namespace infernix::ops

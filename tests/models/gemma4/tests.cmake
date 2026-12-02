@@ -265,3 +265,20 @@ if(MSVC)
 endif()
 set_tests_properties(infernix_gemma4_gpu_moe_block_test
   PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 900)
+
+# Real-weight qualification of the production 26B-A4B block on the retained Google layer-0 trace
+# (INFERNIX_GEMMA4_26B_TRACE; skips 77 without it). The production dense branch runs the registered
+# [2112,2816]/[2816,2112] BF16 problems and the canonical GeGLU variant; the expert path must be
+# bit-identical to the CPU reference on the same represented bank, dense projections must satisfy
+# the FP32 FMA-summation bound, and the explicitly selected serial diagnostic arm must still be
+# bit-identical to the CPU reference. No loader/registry/admission change; 26B stays unloadable.
+infernix_add_test(infernix_gemma4_gpu_moe_real_block_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gpu_moe_real_block.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/reference/moe_reference.cpp"
+  LIBRARIES infernix_model_runtime infernix_artifact)
+infernix_op_oracle_options(infernix_gemma4_gpu_moe_real_block_test)
+if(MSVC)
+  target_compile_options(infernix_gemma4_gpu_moe_real_block_test PRIVATE /fp:precise)
+endif()
+set_tests_properties(infernix_gemma4_gpu_moe_real_block_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 900)

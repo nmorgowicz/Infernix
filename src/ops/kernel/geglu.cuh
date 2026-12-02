@@ -4,6 +4,9 @@
 // Match: BF16 GeGLU with the tanh GELU approximation. out is contiguous; gate and
 // up may use arbitrary valid Tensor strides.
 
+#include "infernix/ops/geglu.h"
+#include "ops/common/canonical_math.h"
+
 #include <cuda_bf16.h>
 
 #include <cstdint>
@@ -23,16 +26,31 @@ __device__ __forceinline__ __nv_bfloat162 geglu_pair(__nv_bfloat162 gate, __nv_b
     return __floats2bfloat162_rn(r0, r1);
 }
 
+// One BF16 GeGLU element with the caller-selected evaluation form. kTanh keeps the historical
+// `0.5*z*(1 + tanh(...))` bits; kCanonical is canonical_math.h's geglu_bf16 (the same mathematical
+// function, evaluated as z * sigmoid(2a) and rounded to BF16 once).
+template <GegluVariant Variant>
+__device__ __forceinline__ __nv_bfloat16 geglu_element(__nv_bfloat16 gate, __nv_bfloat16 up) {
+    if constexpr (Variant == GegluVariant::kCanonical) {
+        return __ushort_as_bfloat16(canon::geglu_bf16(__bfloat16_as_ushort(gate),
+                                                       __bfloat16_as_ushort(up)));
+    } else {
+        const float activated = geglu_gelu_tanh(__bfloat162float(gate));
+        return __float2bfloat16_rn(activated * __bfloat162float(up));
+    }
+}
+
+template <GegluVariant Variant>
 __global__ void geglu_kernel(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out,
                              std::int64_t n) {
     const std::int64_t start  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
     const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
     for (std::int64_t i = start; i < n; i += stride) {
-        const float activated = geglu_gelu_tanh(__bfloat162float(gate[i]));
-        out[i]                = __float2bfloat16_rn(activated * __bfloat162float(up[i]));
+        out[i] = geglu_element<Variant>(gate[i], up[i]);
     }
 }
 
+template <GegluVariant Variant>
 __global__ void geglu_strided_input_kernel(const __nv_bfloat16* gate, const __nv_bfloat16* up,
                                            __nv_bfloat16* out, std::int64_t n, std::int32_t ne0,
                                            std::int32_t ne1, std::int32_t ne2, std::int64_t gnb0,
@@ -58,13 +76,14 @@ __global__ void geglu_strided_input_kernel(const __nv_bfloat16* gate, const __nv
         const std::int64_t uoff =
             static_cast<std::int64_t>(d0) * unb0 + static_cast<std::int64_t>(d1) * unb1 +
             static_cast<std::int64_t>(d2) * unb2 + static_cast<std::int64_t>(d3) * unb3;
-        const auto gv         = *reinterpret_cast<const __nv_bfloat16*>(gate_bytes + goff);
-        const auto uv         = *reinterpret_cast<const __nv_bfloat16*>(up_bytes + uoff);
-        const float activated = geglu_gelu_tanh(__bfloat162float(gv));
-        out[i]                = __float2bfloat16_rn(activated * __bfloat162float(uv));
+        const auto gv = *reinterpret_cast<const __nv_bfloat16*>(gate_bytes + goff);
+        const auto uv = *reinterpret_cast<const __nv_bfloat16*>(up_bytes + uoff);
+        out[i]        = geglu_element<Variant>(gv, uv);
     }
 }
 
+// The tanh form's packed-row fast path. kCanonical uses the scalar kernel (exact same per-element
+// arithmetic as the canonical CPU path).
 __launch_bounds__(256) __global__
     void geglu_dim0_split_kernel(const __nv_bfloat16* gate, const __nv_bfloat16* up,
                                  __nv_bfloat16* out, std::int32_t rows,

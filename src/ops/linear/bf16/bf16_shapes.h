@@ -38,6 +38,10 @@ namespace infernix::ops::detail {
 [[nodiscard]] Bf16Launch select_bf16_n5120_k512(std::int32_t tokens);
 
 
+// Gemma 4 26B-A4B's dense GeGLU branch: gate/up [2112,2816] and down [2816,2112].
+[[nodiscard]] Bf16Launch select_bf16_n2112_k2816(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_n2816_k2112(std::int32_t tokens);
+
 // Runtime-shape GEMM fallback for any (n, k) the table above does not specialise.
 [[nodiscard]] Bf16Launch select_bf16_general_launch(std::int32_t tokens);
 

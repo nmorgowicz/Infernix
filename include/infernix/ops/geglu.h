@@ -7,6 +7,20 @@
 namespace infernix::ops {
 
 /**
+ * The two evaluation forms of the same tanh-GELU activation. The mathematical function is
+ * identical; the binary32 evaluation order differs.
+ *
+ *  - `kTanh`: `0.5*z*(1 + tanh(sqrt(2/pi)*(z + 0.044715*z^3)))` (the long-standing default).
+ *  - `kCanonical`: `z * sigmoid(2*sqrt(2/pi)*(z + 0.044715*z^3))`, the canonical_math.h
+ *    `gelu_tanh_c`/`geglu_bf16` form the Gemma 4 26B routed experts and its pinned HF boundary
+ *    use. Operands are promoted, the product is rounded to BF16 once.
+ *
+ * `kTanh` is the default, so no existing caller's bits change. Only an explicit selector uses
+ * `kCanonical`.
+ */
+enum class GegluVariant { kTanh, kCanonical };
+
+/**
  * GeGLU with the tanh GELU approximation:
  *
  *   ideal[i] = gelu_tanh(gate[i]) * up[i]
@@ -22,6 +36,7 @@ namespace infernix::ops {
 // (scale = absmax/448) from the same BF16 values this call stores. Both are null, or both are
 // set to one column of `out.ne[0]` codes and one float scale per column.
 void geglu(const Tensor& gate, const Tensor& up, Tensor& out, cudaStream_t stream,
-           std::uint8_t* fp8_codes = nullptr, float* fp8_scales = nullptr);
+           std::uint8_t* fp8_codes = nullptr, float* fp8_scales = nullptr,
+           GegluVariant variant = GegluVariant::kTanh);
 
 } // namespace infernix::ops
