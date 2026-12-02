@@ -753,7 +753,8 @@ first exceed was layer 7 at 1.7437e-2, the maximum was layer 18 at 1.8471e-1, an
 logits relative L2 ranged 2.57e-2..1.894e-1. This is the first divergence record, not a relaxed gate: the HF arm can only use BF16 dequantized expert weights while the A16
 kernels consume the exact FP32 represented values, and the per-layer distance grows across 30 layers. The
 result does not qualify fidelity; the router/argmax route is stable on this prefix, but no quality, long-context
-or full-reference claim follows. Cache-on/cache-off equality remains a scheduler check, not numerical proof.
+or full-reference claim follows. Cache-on/cache-off equality is a scheduler/state check, not numerical
+conformance; it is bit-identical on the tested decode/cache cells below.
 
 ### Reference-conformance diagnosis (2026-12-02)
 
@@ -1116,9 +1117,11 @@ and batch schedule; it is not a new HF comparison.
 **Cache state is exact when the arithmetic schedule matches.** The serving Program used prefill chunk 16 and
 the reproducible (no free-cache-resume) route, so a restored request's remaining prefill calls have the same
 widths and positions as the cold run's calls. Cold, restored and cache-clear requests were scored through the
-public Program decode path with forced single-token continuation (a one-token sampler mask per step).
+public Program decode path with forced single-token continuation (a one-token sampler mask per step). No
+free-running generation or unconstrained sampler choice was exercised: the only emitted tokens are the
+frozen continuation ids, used as teacher-forced inputs.
 
-| Cell | Rows | Cold vs restored | Cold vs cache-clear | Actual restore receipt |
+| Cell | Rows | Cold vs restored | Cold vs cache-clear | Restore counter (image reservation + blocks) |
 |---|---:|---|---|---|
 | four frozen windows, 24-token prompt + 8 forced tokens | 8 each | **bit-identical 8/8** (max abs 0) | **bit-identical 8/8** | frontier 16; 1 snapshot hit; 1 Host image restore; 210,821,376 B |
 | derived boundary 1023 | 4 | **bit-identical 4/4** | **bit-identical 4/4** | frontier 896; 1 snapshot hit; 1 image + 14 block restores; 227,860,736 B |
@@ -1129,9 +1132,10 @@ The warm request's source candidate carried `reused_tokens` 16 (short) or 896/89
 `reuse_path` `HybridSnapshot`; the cold and cache-clear runs recorded zero reused tokens, zero snapshot hits
 and zero restore bytes. The changed-prefix negative control (one token changed inside the 16-token shared
 prefix) missed the cached snapshot, then hit its own new snapshot and was bit-identical to its cold run
-(8/8 rows). This is an actual restore receipt plus teacher-forced continuation equality, not prompt counting.
+(8/8 rows). This is a restore receipt plus teacher-forced continuation equality, not prompt counting; the
+image byte figures below are reservation/accounting bytes, not wire bytes (see Cost and admission).
 
-**Different schedules differ numerically.** The same eight positions were scored by the batched route, the
+**Different schedules differ numerically; this is a fidelity risk.** The same eight positions were scored by the batched route, the
 incremental causal-score route, and the serving cold route (chunk 16). These are different GEMM trees and head
 tilings; bit identity is neither expected nor preregistered across them.
 
@@ -1143,21 +1147,41 @@ tilings; bit identity is neither expected nor preregistered across them.
 | instruction | 0.27199 / 10.449 / 5/8 | 0.23891 / 7.109 / 6/8 | 0.35557 / 11.531 / 5/8 | **bit-identical 8/8** |
 
 The aligned-batch control uses the same 24-token prefill call and single-token steps as the incremental
-route (chunk 1024) and is bit-identical to it on every window. The larger cold-vs-incremental differences
-therefore come from the chunk-16 prefill partition and head tiling, not from a cache or decode-state defect.
+route (chunk 1024) and is bit-identical to it on every window. That removes the prefill-partition difference
+from *this comparison*; it does **not** prove a broad "not a cache defect" statement for every alternative
+partition, and it does not attribute the residual to head tiling versus FFN/attention reduction (no stage
+capture was taken). It is a repeat/path control, not a per-stage proof. The large rows are a material
+schedule-sensitive fidelity risk, not a benign detail: rp-b's batched-vs-incremental mean KL `0.300` and
+instruction `0.272` are not small, and the native distribution at the same frozen positions depends on the
+prefill partition. They are not evidence of a cache bug, but they may matter for roleplay/instruction
+fidelity and must not be dismissed as "just different GEMMs" without local stage evidence. The tested
+statement is limited to: no state bug was found in these same-schedule restore cells.
 At the derived boundary, batched vs cache-cold mean KL is `8.97e-6` / `1.35e-6` / `4.71e-7`, max abs
 `3.19` / `1.50` / `1.44`, top-1 `4/4`, while incremental vs cache-cold is bit-identical `4/4` in all three
 cells. Router near-ties can amplify a schedule-arithmetic difference; no global bit-identity or quality
 claim follows.
 
-**Cost and admission.** The 26B snapshot image is large at short prefixes: a 16-token restore moved
-210,821,376 B, because the image carries the sliding-ring window, and the ~1024-token boundary restores moved
-227.9/230.5 MB. GPU cost for the whole matrix was 47.40 s in one wrapper lease (minimum free RAM 39.67 GiB),
-with 140,599,131 B of retained evidence over 45 files. The 26B prefix cache therefore remains
-**experimental, test-only**: no default launcher, no public frontend change, no persisted cache
-(`attach_prefix_cache_file` still refuses; the test asserts that refusal), and no cache-on/off claim for the HF pilot. The next bounded step
-is a multi-turn serving check on the same artifact with explicit shared prefixes, to decide whether the Host
-image cost is amortized; it is not a broader benchmark.
+**Cost and admission.** The restore counter reports 210,821,376 B for a 16-token prefix and 227.9/230.5 MB
+for the ~1024-token boundary, but these are **reservation/accounting bytes, not wire bytes or latency**:
+the 26B state image reserves one full `W-1` (1023-token) sliding-ring window per sliding layer (25 layers,
+BF16 K+V), so its `image_bytes` is ~201 MiB independent of the frontier; the scatter copies only
+`[image_start, frontier)` (about 3.3 MB at 16 tokens from the layer/token geometry, derived not measured).
+The block-record portions are per-block. The counter is therefore not evidence that 210.8 MB moved, and it
+does not establish cost amortization.
+
+At the Engine level, Gemma4 generation's prefix cache is **enabled by default when a Host tier resolves**
+(`ContextCacheOptions::enabled`; `--host-context-mib 0` disables it). The 26B artifact has no named
+launcher/serve preset or default public frontend, but it is loadable by the normal explicit artifact path;
+this matrix used a dedicated test Program with explicit chunk/host settings, so **default CLI/serve 26B
+behavior is not established here**. The scoring route never binds the cache, and persistence is refused
+(`attach_prefix_cache_file`; the test asserts that refusal). "Test-only" in this packet means the dedicated
+harness and the absence of a named 26B launcher default, not an Engine-wide off switch.
+
+GPU cost for the whole matrix was 47.40 s in one wrapper lease (minimum free RAM 39.67 GiB), with
+140,599,131 B of retained evidence over 45 files. The next step is not a broader benchmark: first answer
+default admission and measure cold-vs-warm **wall** cost amortization (bytes are not latency), then run a
+bounded multi-turn serving check with explicit shared prefixes. Arbitrary-frontier/free-cache-resume
+restore, sampling, longer contexts and multi-turn reuse remain untested.
 
 **Retained.** The original whole-prefix 2^-6 HF gate and the independent native-instrument screen remain
 **FAILED**, and the pilot's `KL(S||N) 0.8226`, `KL(S||R) 0.9047`, `KL(R||N) 0.5411` are unchanged and not
