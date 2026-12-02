@@ -30,6 +30,7 @@
 // No tolerance may be relaxed, and no reference/verifier change may be used to pass.
 
 #include "artifact/gemma4_expert_bank.h"
+#include "artifact/gemma4_moe_binding.h"
 #include "core/device.h"
 #include "models/gemma4/execution/gpu_expert.h"
 #include "models/gemma4/execution/gpu_moe_block.h"
@@ -342,10 +343,36 @@ void upload(DeviceBuffer& buffer, const std::vector<T>& values) {
 class DeviceBlock {
 public:
     DeviceBlock(const Gemma4ExpertBankGeometry& geometry, const std::vector<std::byte>& bank,
-                const HostTensors& tensors, std::int32_t columns)
-        : geometry_(geometry), tensors_(tensors), columns_(columns) {
-        workspace_.prepare(geometry, tensors.dense_intermediate, columns);
-        upload(bank_, bank);
+                const HostTensors& tensors, std::int32_t columns, std::uint32_t host_experts = 0)
+        : geometry_(geometry), tensors_(tensors), columns_(columns), host_experts_(host_experts) {
+        workspace_.prepare(geometry, tensors.dense_intermediate, columns, host_experts);
+        if (host_experts == 0) {
+            upload(bank_, bank);
+        } else {
+            require(host_experts < geometry.experts, "host expert count is not a proper prefix");
+            const std::uint64_t resident = geometry.experts - host_experts;
+            bank_ = DeviceBuffer(static_cast<std::size_t>(resident * geometry.record_stride));
+            for (std::uint64_t expert = host_experts; expert < geometry.experts; ++expert) {
+                bank_.copy_from_host(bank.data() + expert * geometry.record_stride,
+                                     static_cast<std::size_t>(geometry.record_stride),
+                                     static_cast<std::size_t>((expert - host_experts) * geometry.record_stride));
+            }
+            host_bank_ = bank;
+            auto host_geometry = geometry;
+            host_geometry.experts = host_experts;
+            host_bindings_.reserve(host_experts);
+            const std::span<const std::byte> host_prefix(
+                host_bank_.data(), static_cast<std::size_t>(host_experts * geometry.record_stride));
+            for (std::uint32_t expert = 0; expert < host_experts; ++expert) {
+                host_bindings_.push_back(
+                    artifact::gemma4_expert_planes(host_geometry, host_prefix, expert));
+            }
+            host_workspace_.prepare(host_bindings_.front());
+            host_plan_.experts = host_experts;
+            host_plan_.layer = 0;
+            host_plan_.bindings = host_bindings_.data();
+            host_plan_.workspace = &host_workspace_;
+        }
         upload(dense_gate_, tensors.dense_gate);
         upload(dense_up_, tensors.dense_up);
         upload(dense_down_, tensors.dense_down);
@@ -379,6 +406,7 @@ public:
         weights_.dense_intermediate = tensors.dense_intermediate;
         weights_.eps          = tensors.eps;
         weights_.layer_scalar = tensors.layer_scalar;
+        weights_.host = host_experts_ != 0 ? &host_plan_ : nullptr;
     }
 
     void run(std::span<const std::uint16_t> residual,
@@ -447,6 +475,10 @@ public:
         return static_cast<std::uint16_t*>(out_->data());
     }
     [[nodiscard]] gpu::BlockWorkspace& workspace() noexcept { return workspace_; }
+    [[nodiscard]] const gpu::HostTransferWorkspace::Stats& host_stats() const noexcept {
+        return workspace_.host_transfer()->stats();
+    }
+    [[nodiscard]] std::uint32_t host_experts() const noexcept { return host_experts_; }
     [[nodiscard]] const gpu::BlockWorkspace& workspace() const noexcept { return workspace_; }
     [[nodiscard]] const gpu::BlockWeights& weights() const noexcept { return weights_; }
     [[nodiscard]] const HostTensors& tensors() const noexcept { return tensors_; }
@@ -477,6 +509,11 @@ private:
     std::unique_ptr<test::GuardedDeviceBuffer> residual_;
     std::unique_ptr<test::GuardedDeviceBuffer> out_;
     gpu::BlockWeights weights_{};
+    std::uint32_t host_experts_ = 0;
+    std::vector<std::byte> host_bank_;
+    std::vector<artifact::Gemma4ExpertBinding> host_bindings_;
+    host::Workspace host_workspace_;
+    gpu::HostExpertPlan host_plan_{};
 
 public:
     void set_stream(cudaStream_t stream) { stream_ = stream; }
@@ -1768,6 +1805,161 @@ void boundary_ops(cudaStream_t stream) {
                  "distinguish the historical FP32 glue; guards ok\n";
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Host expert tier: a forced CPU prefix must equal the all-resident route bit for bit, and the
+// counters must show real CPU work, real D2H/H2D traffic and one explicit synchronization per call.
+
+void host_tier_cases(cudaStream_t stream) {
+    const auto geometry = gemma4_expert_bank_geometry(QType::Q4_G64_FP16, Shape{128, 128, 192});
+    const auto bank = build_bank(geometry, 907U);
+    (void)artifact::verify_gemma4_expert_bank(geometry, bank);
+    const auto tensors = make_tensors(geometry.hidden, geometry.intermediate, 96, geometry.experts, 12U);
+    constexpr std::int32_t kColumns = 2;
+
+    const std::vector<std::uint16_t> zero(static_cast<std::size_t>(kColumns) * geometry.hidden, 0U);
+    DeviceBlock resident(geometry, bank, tensors, kColumns);
+    resident.set_stream(stream);
+    resident.run(zero);
+    const auto expected = resident.out();
+    const auto expected_ids = resident.ids();
+    for (std::size_t i = 0; i < 8; ++i) {
+        require(expected_ids[i] == i, "the zero-residual route did not select the lower ids");
+    }
+
+    // Mixed: ids 0..3 host, 4..7 resident.
+    DeviceBlock mixed(geometry, bank, tensors, kColumns, 4U);
+    mixed.set_stream(stream);
+    mixed.run(zero);
+    require_bits(mixed.out(), expected, "mixed host/resident block output");
+    require(mixed.ids() == expected_ids, "the host tier changed the device route");
+    const auto mixed_stats = mixed.host_stats();
+    require(mixed_stats.calls == 1, "the host tier did not count its call");
+    require(mixed_stats.routed_slots == static_cast<std::uint64_t>(kColumns) * 8,
+            "the host tier did not count the routed slots");
+    require(mixed_stats.host_slots == static_cast<std::uint64_t>(kColumns) * 4,
+            "the host tier did not execute exactly the host-selected slots");
+    require(mixed_stats.resident_slots == static_cast<std::uint64_t>(kColumns) * 4,
+            "the host tier did not count the resident-selected slots");
+    require(mixed_stats.host_syncs == 1, "the host tier did not perform exactly one handoff sync");
+    require(mixed_stats.d2h_bytes != 0 && mixed_stats.h2d_bytes != 0,
+            "the host tier reported no D2H/H2D traffic");
+    require(mixed_stats.h2d_bytes == static_cast<std::uint64_t>(kColumns) * 4 * geometry.hidden * 2,
+            "the host tier's H2D bytes are not the host slots' outputs");
+
+    // All-host: ids 0..7 all below the prefix.
+    DeviceBlock all_host(geometry, bank, tensors, kColumns, 8U);
+    all_host.set_stream(stream);
+    all_host.run(zero);
+    require_bits(all_host.out(), expected, "all-host block output");
+    const auto all_host_stats = all_host.host_stats();
+    require(all_host_stats.host_slots == static_cast<std::uint64_t>(kColumns) * 8 &&
+                all_host_stats.resident_slots == 0,
+            "the all-host case did not execute every selected slot on the CPU");
+
+    // Host tier active but the route selects only resident experts: find a deterministic input.
+    DeviceBlock probe(geometry, bank, tensors, 1, 4U);
+    probe.set_stream(stream);
+    std::vector<std::uint16_t> resident_only;
+    for (std::uint32_t seed = 0; seed < 64 && resident_only.empty(); ++seed) {
+        auto candidate = make_columns(geometry.hidden, 1, 1700U + seed);
+        probe.run(candidate);
+        const auto ids = probe.ids();
+        if (std::all_of(ids.begin(), ids.end(), [](std::uint32_t id) { return id >= 4U; })) {
+            resident_only = std::move(candidate);
+        }
+    }
+    require(!resident_only.empty(), "no deterministic all-resident route was found for the host tier");
+    DeviceBlock resident_one(geometry, bank, tensors, 1);
+    resident_one.set_stream(stream);
+    resident_one.run(resident_only);
+    const auto resident_expected = resident_one.out();
+    DeviceBlock resident_route(geometry, bank, tensors, 1, 4U);
+    resident_route.set_stream(stream);
+    resident_route.run(resident_only);
+    require_bits(resident_route.out(), resident_expected, "resident-only route under a host tier");
+    const auto resident_stats = resident_route.host_stats();
+    require(resident_stats.host_slots == 0 && resident_stats.resident_slots == 8 &&
+                resident_stats.h2d_bytes == 0,
+            "a resident-only route performed host work or uploaded host output");
+
+    // A plan/workspace disagreement fails before any launch reaches the combine.
+    auto no_plan = mixed.weights();
+    no_plan.host = nullptr;
+    (void)rejection<std::invalid_argument>(
+        [&] {
+            gpu::moe_block_forward(geometry, mixed.bank_ptr(), no_plan, mixed.residual_ptr(),
+                                   mixed.out_ptr(), mixed.workspace(),
+                                   canon::GateFunction::kGegluTanh, stream,
+                                   gpuops::Traversal::k64, gpu::DenseRoute::kSerialDiagnostic);
+        },
+        "a host-prepared workspace accepted a block with no host plan");
+
+    // A forged host binding fails in the CPU expert after the D2H handoff, before a combine.
+    auto bad = *mixed.weights().host;
+    artifact::Gemma4ExpertBinding forged = *bad.bindings;
+    forged.gate.codes = nullptr;
+    bad.bindings = &forged;
+    auto bad_weights = mixed.weights();
+    bad_weights.host = &bad;
+    (void)rejection<std::invalid_argument>(
+        [&] {
+            gpu::moe_block_forward(geometry, mixed.bank_ptr(), bad_weights, mixed.residual_ptr(),
+                                   mixed.out_ptr(), mixed.workspace(),
+                                   canon::GateFunction::kGegluTanh, stream,
+                                   gpuops::Traversal::k64, gpu::DenseRoute::kSerialDiagnostic);
+        },
+        "a malformed host binding did not fail the CPU expert");
+
+    // Consumer-observable recovery: after the failed call above, the same prepared workspace still
+    // produces the untouched result (no poisoned combine or stale staged host output).
+    mixed.run(zero);
+    require_bits(mixed.out(), expected, "mixed block after a failed host call");
+
+    // The compact-bank dispatch: a host id yields NaN without an error word; an id past the
+    // resident suffix sets the error word; repeated ids are the combine's fail-closed case.
+    const auto scratch = mixed.workspace().dispatch_scratch();
+    const gpuops::Expert expert0 = gpu::device_expert(geometry, mixed.bank_ptr(), 0);
+    test::GuardedDeviceBuffer ids(8 * sizeof(std::uint32_t));
+    test::GuardedDeviceBuffer error(sizeof(std::int32_t));
+    test::GuardedDeviceBuffer out(geometry.hidden * 2);
+    std::vector<std::uint32_t> host_ids(8, 3U); // all host-tier ids
+    ids.copy_from_host(host_ids.data(), host_ids.size() * 4);
+    std::int32_t zero_error = 0;
+    error.copy_from_host(&zero_error, sizeof zero_error);
+    gpuops::dispatch_launch(expert0, geometry.record_stride,
+                            static_cast<std::uint32_t>(geometry.experts) - 4U,
+                            static_cast<const std::uint32_t*>(ids.data()),
+                            static_cast<std::int32_t*>(error.data()),
+                            mixed.workspace().expert_input(), 1, 8, scratch,
+                            canon::GateFunction::kGegluTanh, gpuops::Traversal::k64, stream, 4U);
+    test::cuda_synchronize(stream);
+    require(test::from_device<std::int32_t>(error.data(), 1)[0] == 0,
+            "a host-tier id set the device dispatch error word");
+    const auto host_nan = test::from_device<std::uint16_t>(scratch.expert_outputs,
+                                                           static_cast<std::size_t>(8) * geometry.hidden);
+    for (const std::uint16_t word : host_nan) {
+        require(word == 0x7FC0U, "a host-tier dispatch slot was not the canonical NaN placeholder");
+    }
+    std::vector<std::uint32_t> invalid_ids(8, static_cast<std::uint32_t>(geometry.experts) + 4U);
+    ids.copy_from_host(invalid_ids.data(), invalid_ids.size() * 4);
+    error.copy_from_host(&zero_error, sizeof zero_error);
+    gpuops::dispatch_launch(expert0, geometry.record_stride,
+                            static_cast<std::uint32_t>(geometry.experts) - 4U,
+                            static_cast<const std::uint32_t*>(ids.data()),
+                            static_cast<std::int32_t*>(error.data()),
+                            mixed.workspace().expert_input(), 1, 8, scratch,
+                            canon::GateFunction::kGegluTanh, gpuops::Traversal::k64, stream, 4U);
+    test::cuda_synchronize(stream);
+    require(test::from_device<std::int32_t>(error.data(), 1)[0] == 1,
+            "an id beyond the compact resident bank did not set the error word");
+
+    std::cout << "host tier: mixed/all-host/resident-only block output bit-identical; "
+              << mixed_stats.host_slots << " CPU slots, " << mixed_stats.d2h_bytes << " D2H B, "
+              << mixed_stats.h2d_bytes << " H2D B, " << mixed_stats.host_syncs
+              << " explicit syncs; dispatch placeholders and errors checked\n";
+}
+
 } // namespace
 
 int main() {
@@ -1789,6 +1981,7 @@ int main() {
         real_block(QType::Q4_G64_FP16, "q4_g64", 607U, stream);
         real_block(QType::Q5_G64_FP16, "q5_g64", 613U, stream);
         real_columns(stream);
+        host_tier_cases(stream);
         std::cout << "gemma4 gpu moe block: all checks passed\n";
         return 0;
     } catch (const std::exception& error) {

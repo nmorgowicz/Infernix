@@ -65,7 +65,8 @@ struct PendingWeight {
 // Logical demands of the selected model; each parameter is declared exactly once.
 class Bindings {
 public:
-    explicit Bindings(artifact::Binder& binder) : binder(binder) {}
+    Bindings(artifact::Binder& binder, bool host_expert_bank)
+        : binder(binder), host_expert_bank(host_expert_bank) {}
 
     // A stored matrix [rows, K] (a projection, the vocabulary table or a head): device-resident, one of
     // kMatrixFormats, whole rows, and a complete stored parent where its layout needs one. Text-layer
@@ -156,7 +157,10 @@ public:
     WeightId expert_bank(std::string name, Shape shape, const TextConfig& config) {
         if (shape.size() != 3) { throw ArtifactError(name + ": an expert bank is three-dimensional"); }
         PendingWeight pending;
-        pending.reference = binder.parameter(name, shape, Residency::Device);
+        // The host-expert route keeps the whole registered bank object in Host memory: the CPU experts
+        // read it in place and Parameters streams only the resident records to its compact device bank.
+        pending.reference = binder.parameter(name, shape,
+                                             host_expert_bank ? Residency::Streamed : Residency::Device);
         if (pending.reference.binding.parts.size() != 1 ||
             pending.reference.binding.parts[0].begin != 0) {
             throw ArtifactError(name + ": an expert bank binds one complete object");
@@ -243,6 +247,7 @@ public:
     }
 
     artifact::Binder& binder;
+    bool host_expert_bank;
     std::vector<PendingWeight> weights;
 
 private:
@@ -462,7 +467,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     out->config  = parse_config(reader.directory(), options);
     artifact::Binder binder(reader);
     out->resources = bind_resources(binder);
-    Bindings bindings(binder);
+    Bindings bindings(binder, options.gemma4_host_experts != 0);
     out->weights.text = bind_text(bindings, out->config.text);
     if (out->config.mtp) { out->weights.mtp = bind_mtp(bindings, *out->config.mtp); }
     out->pending         = std::move(bindings.weights);

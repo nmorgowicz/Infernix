@@ -97,6 +97,14 @@ int main() {
         options.prefill_chunk = 128;
         options.kv_capacity = KvCapacityPolicy::explicit_capacity(512);
         options.use_cuda_graph = false;
+        if (const char* host_experts = std::getenv("INFERNIX_GEMMA4_26B_HOST_EXPERTS");
+            host_experts != nullptr && *host_experts != '\0') {
+            const long count = std::strtol(host_experts, nullptr, 10);
+            if (count < 0 || count >= 128) {
+                throw std::runtime_error("INFERNIX_GEMMA4_26B_HOST_EXPERTS must be in [0,128)");
+            }
+            options.gemma4_host_experts = static_cast<std::uint32_t>(count);
+        }
         // The Gemma4 head is BF16; scoring's FP32 mode is unsupported for this model.
         options.logits_dtype = LogitsDtype::BF16;
         // Capability admission: every unsupported cache/draft/logits combination must refuse during
@@ -178,6 +186,22 @@ int main() {
             std::printf("logits position %u: argmax %zu value %.9g\n", score.logits_positions[row],
                         static_cast<std::size_t>(best - (result.logits.begin() + static_cast<std::ptrdiff_t>(begin))),
                         *best);
+        }
+        if (const auto host = engine.memory_summary().gemma4_host_experts) {
+            std::size_t covered = 0;
+            for (std::uint32_t layer = 0; layer < 30 && layer < host->layers.size(); ++layer) {
+                if (host->layers[layer].host_slots != 0 && host->layers[layer].resident_slots != 0) {
+                    ++covered;
+                }
+            }
+            std::printf("host experts: %u CPU / %u resident; slots %llu CPU, %llu resident; "
+                        "%zu/30 layers both; D2H %llu B, H2D %llu B, %llu syncs\n",
+                        host->host_experts, host->resident_experts,
+                        static_cast<unsigned long long>(host->host_slots),
+                        static_cast<unsigned long long>(host->resident_slots), covered,
+                        static_cast<unsigned long long>(host->d2h_bytes),
+                        static_cast<unsigned long long>(host->h2d_bytes),
+                        static_cast<unsigned long long>(host->host_syncs));
         }
         const char* out = std::getenv("INFERNIX_GEMMA4_26B_OUT");
         if (out != nullptr && *out != '\0') {

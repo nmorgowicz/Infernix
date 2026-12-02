@@ -787,7 +787,7 @@ closed pass.** Its only failing check is the test's non-preregistered per-fixtur
 is not waived retrospectively and was not retried with a different cap, fixture or setting. This is
 **experimental loadability, determinism and cache-state coverage only** — the banks are uncalibrated RTN
 q4_g64, no quality/GPTQ/imatrix claim is made, and the Google artifact's `2^-6` gate failure and pilot KL
-values do not transfer. MTP/vision, host/streamed experts, FP8/key-only KV, long context,
+values do not transfer. MTP/vision, dynamic host/streamed experts (the static CPU prefix is separate), FP8/key-only KV, long context,
 arbitrary-frontier restore and full-reference fidelity remain unmeasured. No implicit defaults changed.
 
 Storage/layout debt: the owning camp/model is
@@ -795,6 +795,71 @@ Storage/layout debt: the owning camp/model is
 the sibling camp `D:/AI/CONVERSION/ReadyArt__Dark-Craving-26B-A4B-v3.0__resident-20261202/`. That violates
 one-camp-per-model; the files are preserved and must not be moved or deleted without approval, and future
 receipts belong under the actual source camp's `variants/`, `convert/` or `eval/` paths.
+
+### Experimental 26B host expert tier: static CPU prefix (2026-12-02)
+
+This is one explicit bring-up route, not the final efficient host/stream architecture. `infernix
+--gemma4-host-experts N` places the **lowest N expert ids of every routed layer** on the CPU
+(`N` in `[1,127]`; 0, the default, is the resident route unchanged). It is a static CPU offload, not a
+dynamic expert cache, host-to-device expert stream, SSD prefetch or placement tuner. No model-specific
+default, recipe or preset changes.
+
+* **Placement and bytes.** The expert bank binds `Residency::Streamed`, so the quantized bank stays in
+  the artifact instead of the device arena. `Parameters` requires the bank object to be **one
+  contiguous single-file streamed object** and refuses a multipart or cross-segment record layout
+  explicitly. It memory-maps the artifact file (`ReadOnlyFile`), runs
+  `verify_gemma4_expert_bank` once over the complete bank (host prefix **and** resident suffix: exact
+  length, record/plane offsets, finite nonnegative scales, zero scale hiding no nonzero code, zero
+  padding groups and a zero record tail), and only then builds one host binding per placed expert and
+  one reusable host `Workspace` per layer. The resident suffix `[N,128)` is copied once from the same
+  validated mapping into a compact device bank (it does not retain the original full device bank).
+  Runtime reads the host prefix in place from the mapping; the mapping lives as long as `Parameters`,
+  so it outlives every CPU expert call.
+* **Block call.** Router, the block norms, the dense GeGLU branch and the combine stay on the device.
+  For each block call the host tier copies the BF16 expert input and the device router's ids, weights
+  and error word D2H on the caller's compute stream, records one reusable CUDA event and waits for it
+  (one explicit, counted synchronization; this is not a hidden sync and never a “no host sync” claim).
+  Each host column is A16-encoded once and reused across its host-routed experts; the CPU runs
+  `host::expert_forward_encoded` (the same A16/group-fold/GeGLU contract as the resident dispatch) for
+  each selected expert id `< N`, and its output is copied H2D into exactly its router slot. The device
+  dispatch runs for ids `>= N` over the compact bank and writes canonical NaN for host slots **before**
+  the H2D uploads; the combine is enqueued after every host slot was merged. A partial merge is refused
+  before the combine. A router error or an out-of-range id still fails the column closed (error word +
+  canonical NaN). A CPU/validation failure throws to the caller; the GPU work already enqueued is the
+  layer's earlier router/dense/norm work, not a combine over placeholders.
+* **Capability boundaries.** The route refuses CUDA graphs (`--no-cuda-graph` is mandatory: the D2H
+  handoff is eager), MTP/vision, FP8/key-only/NVFP4 KV, `--embedding-host` and the generic
+  `--stream-experts`, and non-26B-MoE artifacts. `N == 128` (all experts on the CPU) is not implemented
+  in this slice: the compact resident dispatch and its device-ID path are exercised by this route, so
+  its contract requires a nonempty resident suffix. That is a bounded bring-up choice, not a
+  fundamental limit; an all-host variant would skip the dispatch and its placeholder rule and needs its
+  own gate.
+* **Accounting and diagnostics.** `Parameters::geometry` prices the compact resident bank in the device
+  plan, so the Program's resident reservation and `derived_device_bytes()` agreement still hold. The
+  host-transfer workspace is bounded pinned memory for the widest prepared column count; it allocates
+  once outside the per-token loop. It records cumulative calls, routed slots, host/resident slots,
+  D2H/H2D bytes and explicit synchronizations; the GPU test prints them. The D2H ids/sync are a real
+  cost of CPU placement, not a “no copy” route.
+* **Verification.** `infernix_gemma4_gpu_moe_block_test` adds tiny-bank cases at `[E=128,H=128,I=192]`:
+  mixed host/resident, all-host and resident-only routes must all equal the untouched all-resident
+  block bit for bit; the zero-residual route must select ids 0..7 (both host and resident for N=4);
+  counters must show the expected host/resident slots and D2H/H2D bytes with one sync; a forged host
+  binding must throw in the CPU expert before a combine; device dispatch must write NaN without an
+  error for host ids and set the error for ids past the compact bank. Real-artifact equality is a
+  separate, preregistered run (tooling addendum §9.28): same artifact, prefix, BF16 K+V/QK/logits and
+  `--no-cuda-graph`, resident N=0 versus forced N=32 chosen from captured routes so every layer
+  records at least one host and one resident execution. It is a correctness check of the placement,
+  not a throughput, quality, long-context or final host-stream qualification.
+
+**Result (2026-12-02).** The tiny GPU gate passed (mixed/all-host/resident-only bit-identical; host
+placeholder/error and forged-binding failures checked; post-failure recovery equal). On the Dark Craving
+artifact with the frozen 32-token teacher-forced prefix and the short greedy prompt, N=0 and N=32
+produced byte-identical `logits.f32` and `hidden.f32`; the N=32 counters recorded 1852 CPU / 5588
+resident slots, 30/30 layers with both, 5,301,000 B D2H, 10,430,464 B H2D and 30 explicit syncs. The
+CLI N=32 run kept "Paris", stopped on the same token, used a 5.84 GiB compact device bank versus
+17.5 GiB resident, and was much slower (25.9 s prefill, 1.1 s decode) — a single-sample bring-up cost,
+not a throughput result. The Google artifact was not run. Full receipts and hashes are in the tooling
+addendum §9.28.1.
 
 ### Reference-conformance diagnosis (2026-12-02)
 
@@ -1000,7 +1065,7 @@ near-ties were the local router difference, but the stable-tie arm shows the pol
 factor arms; the attention factor arms likewise do not close it. No quality, long-context, or all-30-layer
 conformance claim follows.
 
-**Unsupported and unqualified:** MTP/assistant, vision, host/streamed experts, FP8/KeyOnly/NVFP4 KV,
+**Unsupported and unqualified:** MTP/assistant, vision, dynamic host/streamed experts (not the static CPU prefix), FP8/KeyOnly/NVFP4 KV,
 prefix-cache numerical claims, all-30-layer reference conformance at the frozen envelope, long context,
 throughput and quality. `ExpertShape{2816,704}` and `gate_admitted` GeGLU in the offloaded NVFP4/Qwen routes are still absent;
 this route calls the dedicated GPU block and does not relabel those routes.
@@ -1346,5 +1411,5 @@ read-only; no new artifact, no full rehash.
 **Retained.** The original whole-prefix `2^-6` HF gate and the independent native-instrument screen remain
 **FAILED**, and the pilot's `KL(S||N) 0.8226`, `KL(S||R) 0.9047`, `KL(R||N) 0.5411` are unchanged and not
 reinterpreted. This section adds generated-text/scheduler coverage on two fixtures only. Non-greedy sampling,
-long context, arbitrary-frontier/free-cache-resume restore, MTP/assistant, vision, host/streamed experts and human
+long context, arbitrary-frontier/free-cache-resume restore, MTP/assistant, vision, dynamic host/streamed experts (not the static CPU prefix) and human
 or model-judged quality remain unmeasured; nothing here is a benchmark or a capability claim.

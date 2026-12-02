@@ -272,6 +272,15 @@ bool StreamSource::contains(ObjectHandle object) const noexcept {
     return object.index < objects_.size() && objects_[object.index].has_value();
 }
 
+std::optional<ObjectHandle> StreamSource::find(std::string_view id) const {
+    for (std::size_t i = 0; i < objects_.size(); ++i) {
+        if (objects_[i] && objects_[i]->id == id) {
+            return ObjectHandle{i};
+        }
+    }
+    return std::nullopt;
+}
+
 std::uint64_t StreamSource::object_bytes(ObjectHandle object) const {
     if (!contains(object)) { throw ArtifactError("object is not streamed"); }
     return objects_[object.index]->bytes;
@@ -335,6 +344,7 @@ void MaterializedArtifact::locate_streamed(const Reader& reader, const Materiali
         const auto& geometry = reader.geometry(handle);
         if (geometry.bytes != object_bytes(object)) { throw ArtifactError("streamed object size differs"); }
         StreamSource::Object streamed;
+        streamed.id    = object_id(object);
         streamed.bytes = geometry.bytes;
         for (const auto& segment : reader.segments(object_offset(object), geometry.bytes)) {
             auto& index = file_of.at(segment.file_index);

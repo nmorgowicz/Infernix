@@ -82,6 +82,7 @@ struct Options {
     bool gemma4_key_only_kv = false;
     infernix::KvCacheStorage gemma4_sliding_kv = infernix::KvCacheStorage::BFloat16;
     infernix::Gemma4Q5Prefill gemma4_q5_prefill = infernix::Gemma4Q5Prefill::A16;
+    std::uint32_t gemma4_host_experts = 0;
     std::optional<infernix::KvCacheStorage> kv_window; // EngineOptions::kv_window_cache (empty: auto)
     infernix::LogitsDtype logits_dtype    = infernix::LogitsDtype::FP32;
     bool quick                          = false;
@@ -297,6 +298,8 @@ Options parse_options(int argc, char** argv) {
             } catch (const std::invalid_argument& error) {
                 usage_error(error.what());
             }
+        } else if (option == "--gemma4-host-experts") {
+            out.gemma4_host_experts = parse_integer<std::uint32_t>(value("--gemma4-host-experts"), "gemma4-host-experts");
         } else if (option == "--kv-window-dtype") {
             try {
                 out.kv_window = infernix::product::parse_kv_window_dtype(value("--kv-window-dtype"));
@@ -764,6 +767,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.gemma4_key_only_kv = options.gemma4_key_only_kv;
     engine_options.gemma4_sliding_kv = options.gemma4_sliding_kv;
     engine_options.gemma4_q5_prefill = options.gemma4_q5_prefill;
+    engine_options.gemma4_host_experts = options.gemma4_host_experts;
     engine_options.kv_window_cache  = options.kv_window;
     engine_options.logits_dtype     = options.logits_dtype;
     engine_options.original_int8_prefill_kernel = options.original_int8_prefill_kernel;

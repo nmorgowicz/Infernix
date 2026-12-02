@@ -304,6 +304,19 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         }
         Config out;
         out.text = text(directory.component("text").config);
+        if (options.gemma4_host_experts != 0) {
+            // One explicit experimental route: 26B-A4B text only, a proper prefix of each bank, and no
+            // other host/streamed placement that would need a second meaning for the same bytes.
+            if (!out.text.enable_moe_block) {
+                throw ArtifactError("--gemma4-host-experts is implemented only for the Gemma 4 26B-A4B MoE text route");
+            }
+            if (options.embedding_host || options.stream_experts) {
+                throw ArtifactError("--gemma4-host-experts is exclusive with --embedding-host and --stream-experts");
+            }
+            if (options.gemma4_host_experts >= out.text.num_experts) {
+                throw ArtifactError("--gemma4-host-experts must be smaller than the 128-experts bank");
+            }
+        }
         if (out.text.enable_moe_block && options.mtp()) {
             throw ArtifactError("26B MoE text does not support the MTP assistant");
         }

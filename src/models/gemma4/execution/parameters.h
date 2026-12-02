@@ -12,6 +12,8 @@
 #include <optional>
 #include <vector>
 
+namespace infernix { class ReadOnlyFile; }
+
 namespace infernix::models::gemma4::execution {
 
 // The block width of a global output projection's input permutation (GGUF imports keep its columns in
@@ -35,11 +37,8 @@ struct ParameterGeometry {
 };
 
 class Parameters {
-private:
-    // Backing precedes its borrowers so prepared scales outlive every native descriptor.
-    std::vector<DeviceBuffer> row_scales_;
-    DeviceBuffer output_perm_;
-    std::size_t derived_device_bytes_ = 0;
+public:
+    ~Parameters();
 
 public:
     Parameters(const Model& model, cudaStream_t stream);
@@ -56,6 +55,18 @@ public:
     const void* final_norm = nullptr;
     Weight output_head;
     std::optional<Gemma4DraftWeights> draft;
+
+private:
+    struct MoeHostStorage;
+    // Backing precedes its borrowers so prepared scales/host arrays outlive every native descriptor.
+    std::vector<std::unique_ptr<MoeHostStorage>> moe_host_;
+    std::vector<DeviceBuffer> moe_device_banks_;
+    std::vector<std::unique_ptr<ReadOnlyFile>> moe_mapped_files_;
+    std::vector<DeviceBuffer> row_scales_;
+    DeviceBuffer output_perm_;
+    std::size_t derived_device_bytes_ = 0;
+
+    void setup_moe_host_experts(const Model& source, cudaStream_t stream);
 };
 
 } // namespace infernix::models::gemma4::execution

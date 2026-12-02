@@ -147,6 +147,14 @@ and true incremental positions separately. Changing prefill precision changes th
 by decode even when every decode kernel remains A16; a matched narrow-prefix control distinguishes
 that history effect from changed decode arithmetic. See [bounded Q5 evidence](maintainer/gemma4-q5-prefill.md).
 
+On the 26B-A4B text artifact only, `--gemma4-host-experts N` is an experimental static CPU offload:
+the lowest N expert ids of every routed layer run on the CPU from the artifact's memory-mapped
+(once-verified) bank, the device keeps experts `[N,128)` in a compact bank, and each block performs one
+explicit D2H handoff plus bounded H2D results. It requires `--no-cuda-graph` and refuses MTP/vision,
+non-BF16 KV and the generic host/stream placement flags. It is a placement correctness arm, not a
+throughput or quality claim, and the resident `N=0` route is the default. See the engine's
+[26B host tier](maintainer/gemma4-model.md#experimental-26b-host-expert-tier-static-cpu-prefix-2026-12-02).
+
 `--save-tokens FILE` writes each scored window's input tokens, targets and fingerprint as JSON, so an
 external evaluator can write a `--kl-reference` file for the same windows
 (`tools/flash_next/fp64_kl_reference.py` does so with the FP64 reference forward of

@@ -23,7 +23,9 @@ namespace infernix::models::gemma4 {
 
 struct Gemma4MoeWeights {
     Gemma4ExpertBankGeometry geometry;
+    // Device base of the resident suffix [host.experts, geometry.experts), records counting from 0.
     const std::byte* bank = nullptr;
+    gpu::HostExpertPlan host; // experts == 0: every expert is resident (bit-identical default)
     gpu::BlockWeights block;
 };
 

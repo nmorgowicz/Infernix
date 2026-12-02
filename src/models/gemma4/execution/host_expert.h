@@ -81,6 +81,9 @@ private:
     friend void expert_forward(const artifact::Gemma4ExpertBinding&, ops::canon::GateFunction,
                                std::span<const std::uint16_t>, std::span<std::uint16_t>, Workspace&,
                                ExpertTrace*);
+    friend void encode_activation(std::span<const std::uint16_t>, Workspace&);
+    friend void expert_forward_encoded(const artifact::Gemma4ExpertBinding&, ops::canon::GateFunction,
+                                       std::span<std::uint16_t>, Workspace&, ExpertTrace*);
 
     std::uint64_t hidden_       = 0;
     std::uint64_t intermediate_ = 0;
@@ -91,6 +94,8 @@ private:
     RowSplitMatrixPlan up_plan_{};
     RowSplitMatrixPlan down_plan_{};
     std::vector<std::int32_t> x_encoded_;       // [H]
+    int x_exponent_ = 0;                        // the encoded column's A16 exponent
+    bool encoded_   = false;                    // encode_activation() ran since prepare()
     std::vector<std::int32_t> middle_encoded_;  // [I]
     std::vector<std::uint16_t> middle_;         // [I]
     std::vector<std::uint16_t> gate_values_;    // [I], trace only
@@ -116,5 +121,15 @@ void require_binding(const artifact::Gemma4ExpertBinding& binding);
 void expert_forward(const artifact::Gemma4ExpertBinding& binding, ops::canon::GateFunction gate,
                     std::span<const std::uint16_t> x, std::span<std::uint16_t> y, Workspace& workspace,
                     ExpertTrace* trace = nullptr);
+
+// Encode `x` once into a prepared workspace, for several experts that consume the same activation
+// (all host slots of one block column). `expert_forward_encoded` then runs one expert over it.
+void encode_activation(std::span<const std::uint16_t> x, Workspace& workspace);
+
+// y = expert(x) over the column encode_activation() last wrote. Same checks and NaN policy as
+// expert_forward; a workspace that has not been encoded since prepare() is refused.
+void expert_forward_encoded(const artifact::Gemma4ExpertBinding& binding, ops::canon::GateFunction gate,
+                            std::span<std::uint16_t> y, Workspace& workspace,
+                            ExpertTrace* trace = nullptr);
 
 } // namespace infernix::models::gemma4::host

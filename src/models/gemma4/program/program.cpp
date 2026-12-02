@@ -186,6 +186,16 @@ void validate_options(const Model& model, const ProgramOptions& o, std::uint32_t
         if (o.draft_tokens != 0) {
             throw std::invalid_argument("26B MoE text does not support speculative drafts");
         }
+        if (o.gemma4_host_experts != 0) {
+            // The host tier synchronizes once per block to hand its CPU experts their ids/input. That
+            // is not graph-capturable, so the route is eager and says so before any allocation.
+            if (o.use_cuda_graph) {
+                throw std::invalid_argument("--gemma4-host-experts requires --no-cuda-graph (the host tier's D2H handoff is eager)");
+            }
+            if (o.gemma4_host_experts >= c.num_experts) {
+                throw std::invalid_argument("--gemma4-host-experts must be smaller than the expert count");
+            }
+        }
     }
 }
 } // namespace
@@ -573,10 +583,16 @@ struct ProgramImpl {
             }
         }
         if (c.enable_moe_block) {
+            const std::uint32_t host_experts = p.layers.front().moe->host.experts;
+            for (const auto& layer : p.layers) {
+                if (!layer.moe || layer.moe->host.experts != host_experts) {
+                    throw std::invalid_argument("26B MoE text requires one host-expert placement for every layer");
+                }
+            }
             moe_workspace = std::make_unique<gpu::BlockWorkspace>();
             moe_workspace->prepare(p.layers.front().moe->geometry,
                                    static_cast<std::uint64_t>(p.layers.front().intermediate),
-                                   static_cast<std::int32_t>(options.prefill_chunk));
+                                   static_cast<std::int32_t>(options.prefill_chunk), host_experts);
             const auto actual = gpu::BlockWorkspace::workspace_bytes(
                 p.layers.front().moe->geometry,
                 static_cast<std::uint64_t>(p.layers.front().intermediate),
@@ -2208,6 +2224,30 @@ PhysicalUsageSnapshot Program::physical_usage() const noexcept {
     }
     return result;
 }
+std::optional<Gemma4HostExpertTotals> Program::gemma4_host_expert_totals() const noexcept {
+    const auto& p = *impl_;
+    if (!p.moe_workspace || p.moe_workspace->host_experts() == 0) { return std::nullopt; }
+    const auto* transfer = p.moe_workspace->host_transfer();
+    if (transfer == nullptr) { return std::nullopt; }
+    const auto& stats = transfer->stats();
+    Gemma4HostExpertTotals out;
+    const auto& layers = p.parameters.layers;
+    if (layers.empty() || !layers.front().moe) { return std::nullopt; }
+    out.host_experts = p.moe_workspace->host_experts();
+    out.resident_experts = static_cast<std::uint32_t>(layers.front().moe->geometry.experts) - out.host_experts;
+    out.host_slots = stats.host_slots;
+    out.resident_slots = stats.resident_slots;
+    out.d2h_bytes = stats.d2h_bytes;
+    out.h2d_bytes = stats.h2d_bytes;
+    out.host_syncs = stats.host_syncs;
+    for (std::size_t i = 0; i < out.layers.size(); ++i) {
+        out.layers[i].calls        = stats.layers[i].calls;
+        out.layers[i].host_slots   = stats.layers[i].host_slots;
+        out.layers[i].resident_slots = stats.layers[i].resident_slots;
+    }
+    return out;
+}
+
 MemorySummary Program::memory_summary() const noexcept {
     const auto& p = *impl_; MemorySummary result;
     result.device = p.device.device; result.max_context = p.options.max_context;
@@ -2224,6 +2264,7 @@ MemorySummary Program::memory_summary() const noexcept {
         .global_payload_bytes = p.global_payload_bytes,
         .sliding_payload_bytes = p.sliding_payload_bytes};
     result.kv_payload_bytes = p.global_payload_bytes + p.sliding_payload_bytes;
+    result.gemma4_host_experts = gemma4_host_expert_totals();
     result.sequence.capacity_bytes = static_cast<std::size_t>(p.plan.kv + p.plan.io);
     result.sequence.used_bytes = result.sequence.capacity_bytes;
     result.sequence.peak_used_bytes = result.sequence.capacity_bytes;

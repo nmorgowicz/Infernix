@@ -30,10 +30,27 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+
+namespace infernix::artifact { struct Gemma4ExpertBinding; }
+
+namespace infernix::models::gemma4::host { class Workspace; }
 
 namespace infernix::models::gemma4::gpu {
+
+// The CPU host tier of a 26B block: experts [0, experts) execute from the artifact's bank bytes on
+// the CPU, the device's compact bank holds only [experts, geometry.experts) in that order. The caller
+// owns the two arrays; Parameters prepares one binding and one reusable host workspace per placed
+// expert, once, before the first call.
+struct HostExpertPlan {
+    std::uint32_t experts = 0;
+    std::uint32_t layer   = 0;
+    const artifact::Gemma4ExpertBinding* bindings = nullptr; // [experts]
+    host::Workspace* workspace = nullptr;                     // one per layer/geometry, reused
+};
 
 // The dense-branch execution route. `kRegistered` is the production entry: it runs the registered
 // BF16 Linear problems [2112,2816]/[2816,2112] and the registered GeGLU op (canonical evaluation),
@@ -60,6 +77,61 @@ struct BlockWeights {
     std::uint64_t dense_intermediate = 0;
     float eps          = 0.0F;
     std::uint16_t layer_scalar = 0; // the checkpoint's BF16 [1] scalar word
+    // Non-null with experts > 0 selects the host tier: router ids/weights and the expert input are
+    // copied D2H on the caller's stream (one explicit synchronize), host experts run on the CPU, and
+    // their outputs are copied H2D before the combine. Null is the resident route, bit for bit.
+    const HostExpertPlan* host = nullptr;
+};
+
+// Host-side staging of one host-tier block call: bounded pinned buffers for the D2H router result and
+// expert input, the CPU expert outputs and their H2D return, plus one reusable CUDA event. prepare()
+// allocates once for the widest column count the caller will run; move-only.
+class HostTransferWorkspace {
+public:
+    HostTransferWorkspace() = default;
+    ~HostTransferWorkspace();
+    HostTransferWorkspace(const HostTransferWorkspace&)            = delete;
+    HostTransferWorkspace& operator=(const HostTransferWorkspace&) = delete;
+    HostTransferWorkspace(HostTransferWorkspace&&) noexcept;
+    HostTransferWorkspace& operator=(HostTransferWorkspace&&) noexcept;
+
+    void prepare(std::int32_t columns, std::uint64_t hidden, std::int32_t slots);
+    [[nodiscard]] bool prepared() const noexcept { return prepared_; }
+    [[nodiscard]] bool matches(std::int32_t columns, std::uint64_t hidden, std::int32_t slots) const noexcept;
+
+    [[nodiscard]] std::uint16_t* input() noexcept;
+    [[nodiscard]] std::uint32_t* ids() noexcept;
+    [[nodiscard]] float* weights() noexcept;
+    [[nodiscard]] std::int32_t* errors() noexcept;
+    [[nodiscard]] std::uint16_t* outputs() noexcept;
+    [[nodiscard]] cudaEvent_t event() const noexcept { return event_; }
+
+    // Cumulative since prepare(): CPU expert executions, routed slots across all calls, the routed
+    // slots the CPU executed, the D2H/H2D bytes actually copied, and the host synchronizations.
+    struct LayerStats {
+        std::uint64_t calls = 0, host_slots = 0, resident_slots = 0;
+    };
+    struct Stats {
+        std::uint64_t calls = 0, routed_slots = 0, host_slots = 0, resident_slots = 0;
+        std::uint64_t d2h_bytes = 0, h2d_bytes = 0, host_syncs = 0;
+        // Indexed by text-layer number; 26B has 30 layers.
+        std::array<LayerStats, 128> layers{};
+    };
+    [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
+    void reset_stats() noexcept { stats_ = {}; }
+    Stats& mutable_stats() noexcept { return stats_; }
+
+private:
+    bool prepared_ = false;
+    std::int32_t columns_ = 0, slots_ = 0;
+    std::uint64_t hidden_ = 0;
+    std::unique_ptr<PinnedHostBuffer> input_;
+    std::unique_ptr<PinnedHostBuffer> ids_;
+    std::unique_ptr<PinnedHostBuffer> weights_;
+    std::unique_ptr<PinnedHostBuffer> errors_;
+    std::unique_ptr<PinnedHostBuffer> outputs_;
+    cudaEvent_t event_ = nullptr;
+    Stats stats_{};
 };
 
 // Caller-owned device scratch for one bank geometry and one column count. prepare() validates and
@@ -76,7 +148,7 @@ public:
     BlockWorkspace& operator=(BlockWorkspace&&) noexcept = default;
 
     void prepare(const Gemma4ExpertBankGeometry& geometry, std::uint64_t dense_intermediate,
-                 std::int32_t columns);
+                 std::int32_t columns, std::uint32_t host_experts = 0);
 
     // Device bytes prepare() allocates for the same geometry and column count, including one guard
     // pair per region. Program::plan_device prices the shared 26B workspace with this; no allocation.
@@ -86,7 +158,8 @@ public:
 
     [[nodiscard]] bool prepared() const noexcept { return prepared_; }
     [[nodiscard]] bool matches(const Gemma4ExpertBankGeometry& geometry,
-                               std::uint64_t dense_intermediate, std::int32_t columns) const noexcept;
+                               std::uint64_t dense_intermediate, std::int32_t columns,
+                               std::uint32_t host_experts = 0) const noexcept;
     [[nodiscard]] std::uint64_t hidden() const noexcept { return hidden_; }
     [[nodiscard]] std::uint64_t intermediate() const noexcept { return intermediate_; }
     [[nodiscard]] std::uint64_t dense_intermediate() const noexcept { return dense_intermediate_; }
@@ -98,6 +171,9 @@ public:
     [[nodiscard]] const ops::gemma4_moe::DispatchScratch& dispatch_scratch() const noexcept {
         return dispatch_scratch_;
     }
+    [[nodiscard]] HostTransferWorkspace* host_transfer() noexcept { return &host_transfer_; }
+    [[nodiscard]] const HostTransferWorkspace* host_transfer() const noexcept { return &host_transfer_; }
+    [[nodiscard]] std::uint32_t host_experts() const noexcept { return host_experts_; }
 
     // Non-owning device views used by the block and by its tests. All are overwritten in place by
     // the next forward; none may be retained across a call.
@@ -170,6 +246,7 @@ private:
     }
 
     bool prepared_                 = false;
+    std::uint32_t host_experts_    = 0;
     Gemma4ExpertBankGeometry geometry_{};
     std::uint64_t hidden_          = 0;
     std::uint64_t intermediate_    = 0;
@@ -202,6 +279,7 @@ private:
 
     ops::gemma4_moe::RouterScratch router_scratch_{};
     ops::gemma4_moe::DispatchScratch dispatch_scratch_{};
+    HostTransferWorkspace host_transfer_;
 
     [[nodiscard]] std::uint16_t* pre_norm_view() noexcept { return bf16(pre_norm_); }
     [[nodiscard]] std::uint16_t* expert_input_view() noexcept { return bf16(expert_input_); }

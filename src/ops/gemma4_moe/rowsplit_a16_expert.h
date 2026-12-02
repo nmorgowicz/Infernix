@@ -154,10 +154,14 @@ void encode_a16_slots_launch(const std::uint16_t* values, std::int32_t count, st
 
 // Writes each (column, slot) expert's final BF16 output into `scratch.expert_outputs`. Caller then
 // combines; see combine_bf16_launch in ops/gemma4_moe/moe_block.h for the block's combine order.
+// `resident_begin` is the first expert id the device bank holds: ids below it are host-tier experts.
+// Their slots receive canonical NaN without setting the column error (the CPU fills them before the
+// combine); ids at or above it address the compact device bank at id - resident_begin. 0 is the
+// resident route, unchanged.
 void dispatch_launch(const Expert& expert0, std::uint64_t record_stride, std::uint32_t experts,
                      const std::uint32_t* ids, std::int32_t* column_error,
                      const std::uint16_t* expert_input, std::int32_t columns, std::int32_t slots,
                      const DispatchScratch& scratch, GateFunction gate, Traversal traversal,
-                     cudaStream_t stream);
+                     cudaStream_t stream, std::uint32_t resident_begin = 0);
 
 } // namespace infernix::ops::gemma4_moe

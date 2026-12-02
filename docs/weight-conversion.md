@@ -664,6 +664,11 @@ exclude the preserved original source. `--keep-work` retains logs/checkpoint/sta
 Artifact selection and compute selection are independent.
 **Q5 profiles default to `int8-g64`**, the measured speed/fidelity balance; explicit
 `--gemma4-q5-prefill a16|fp8|int8-g32|int8-g64` always wins. `fp8` is faster but less faithful;
+For the 26B-A4B MoE artifact, `--gemma4-host-experts N` is a runtime placement opt-in, not a
+conversion or requantization: it executes the lowest N expert ids of every routed layer on the CPU
+from the artifact's existing `gemma4_expert_rs_k64_v1` bank and keeps the rest in a compact device bank.
+The bank is mapped read-only and verified once; the default 0 is the unchanged resident route. It
+requires `--no-cuda-graph` and static BF16 K+V/QK; it is not a dynamic expert stream or SSD tier.
 `a16` preserves artifact policy (A16 on the builder's A16Only artifact). Narrow trunk decode/MTP
 verification stays A16. Do not rebuild or duplicate weights to change compute.
 

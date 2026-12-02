@@ -114,6 +114,7 @@ constexpr std::array kCliOptions{
     CliOption{"--gemma4-key-only-kv", false},
     CliOption{"--gemma4-sliding-kv"},
     CliOption{"--gemma4-q5-prefill"},
+    CliOption{"--gemma4-host-experts"},
     CliOption{"--allow-shared-memory", false},
     CliOption{"--shared-memory-placement"},
     CliOption{"--kv-window-dtype"},
@@ -314,6 +315,11 @@ std::string usage_text(const char* argv0) {
            "                           calls of 64+ columns; a16 preserves artifact policy; fp8 bakes\n"
            "                           row-E4M3, int8-g* use groupwise INT8 activations (lossy opt-ins).\n"
            "                           Narrow decode/MTP verification stays A16; artifact unchanged.\n"
+           "                           Narrow decode/MTP verification stays A16; artifact unchanged.\n"
+           "  --gemma4-host-experts N  experimental 26B-A4B only: execute the lowest N experts of\n"
+           "                           every routed bank on the CPU from the artifact's mapped bytes;\n"
+           "                           the device keeps a compact bank of experts [N,128). Requires\n"
+           "                           --no-cuda-graph. 0 (default) is the resident route.\n"
            "  --allow-shared-memory    Gemma4 only: start even when weights plus runtime do not fit the\n"
            "                           free VRAM; the shortfall lives in shared GPU memory (much slower)\n"
            "  --shared-memory-placement P  runtime (default) | blind: which allocations stay resident\n"
@@ -633,6 +639,12 @@ Options parse_options(int argc, char** argv) {
             options.gemma4_sliding_kv = parse_gemma4_sliding_kv(value(arg));
         } else if (arg == "--gemma4-q5-prefill") {
             options.gemma4_q5_prefill = parse_gemma4_q5_prefill(value(arg));
+        } else if (arg == "--gemma4-host-experts") {
+            const std::uint64_t count = parse_u64(value(arg), "gemma4-host-experts");
+            if (count > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("--gemma4-host-experts is out of range");
+            }
+            options.gemma4_host_experts = static_cast<std::uint32_t>(count);
         } else if (arg == "--allow-shared-memory") {
             options.allow_shared_memory = true;
         } else if (arg == "--shared-memory-placement") {

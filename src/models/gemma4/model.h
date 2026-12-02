@@ -53,6 +53,11 @@ public:
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
         return backing_.stats();
     }
+    // Artifact files and object segments of Streamed objects (the 26B host-expert banks): the
+    // host route reads records in place, so the quantized bank is never copied to Host RAM.
+    [[nodiscard]] const artifact::StreamSource& stream_source() const noexcept {
+        return backing_.stream_source();
+    }
 
 private:
     friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&,

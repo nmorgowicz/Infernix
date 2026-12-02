@@ -295,6 +295,8 @@ void Workspace::prepare(const artifact::Gemma4ExpertBinding& binding, bool with_
     up_plan_      = binding.up.plan;
     down_plan_    = binding.down.plan;
     trace_        = with_trace;
+    x_exponent_   = canon::kA16NonFinite;
+    encoded_      = false;
 
     x_encoded_.resize(static_cast<std::size_t>(hidden_));
     middle_encoded_.resize(static_cast<std::size_t>(intermediate_));
@@ -313,9 +315,17 @@ bool Workspace::matches(const artifact::Gemma4ExpertBinding& binding) const noex
            same_plan(binding.down.plan, down_plan_);
 }
 
-void expert_forward(const artifact::Gemma4ExpertBinding& binding, canon::GateFunction gate,
-                    std::span<const std::uint16_t> x, std::span<std::uint16_t> y,
-                    Workspace& workspace, ExpertTrace* trace) {
+void encode_activation(std::span<const std::uint16_t> x, Workspace& workspace) {
+    if (!workspace.prepared()) { reject("workspace is not prepared"); }
+    if (x.size() != workspace.hidden_) {
+        reject("activation width differs from the bound hidden width");
+    }
+    encode_into(x, workspace.x_encoded_, workspace.x_exponent_);
+    workspace.encoded_ = true;
+}
+
+void expert_forward_encoded(const artifact::Gemma4ExpertBinding& binding, canon::GateFunction gate,
+                            std::span<std::uint16_t> y, Workspace& workspace, ExpertTrace* trace) {
     if (!workspace.prepared()) { reject("workspace is not prepared"); }
     if (!workspace.matches(binding)) {
         reject("workspace was prepared for a different binding geometry");
@@ -323,15 +333,14 @@ void expert_forward(const artifact::Gemma4ExpertBinding& binding, canon::GateFun
     if (trace != nullptr && !workspace.trace_) {
         reject("workspace was prepared without trace support");
     }
-    if (x.size() != workspace.hidden_ || y.size() != workspace.hidden_) {
-        reject("activation/output width differs from the bound hidden width");
+    if (y.size() != workspace.hidden_) {
+        reject("output width differs from the bound hidden width");
     }
+    if (!workspace.encoded_) { reject("workspace has no encoded activation"); }
     require_pointers(binding.gate, "gate");
     require_pointers(binding.up, "up");
     require_pointers(binding.down, "down");
-
-    int exponent = canon::kA16NonFinite;
-    encode_into(x, workspace.x_encoded_, exponent);
+    const int exponent = workspace.x_exponent_;
     for (std::uint64_t row = 0; row < workspace.intermediate_; ++row) {
         const std::uint16_t gate_value =
             projection_row(binding.gate.plan, binding.gate.codes, row, workspace.x_encoded_.data(),
@@ -359,6 +368,13 @@ void expert_forward(const artifact::Gemma4ExpertBinding& binding, canon::GateFun
                              std::span<const std::uint16_t>(workspace.up_values_),
                              std::span<const std::uint16_t>(workspace.middle_)};
     }
+}
+
+void expert_forward(const artifact::Gemma4ExpertBinding& binding, canon::GateFunction gate,
+                    std::span<const std::uint16_t> x, std::span<std::uint16_t> y,
+                    Workspace& workspace, ExpertTrace* trace) {
+    encode_activation(x, workspace);
+    expert_forward_encoded(binding, gate, y, workspace, trace);
 }
 
 } // namespace infernix::models::gemma4::host

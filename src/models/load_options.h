@@ -76,6 +76,10 @@ struct LoadOptions {
     bool hc_q8_repack = false;
     // Gemma4 (EngineOptions::gemma4_q5_prefill): the native Q5 trunk projections' compute at 64 or more columns.
     Gemma4Q5Prefill gemma4_q5_prefill = Gemma4Q5Prefill::A16;
+    // Gemma4 26B-A4B only (EngineOptions::gemma4_host_experts): experts [0, N) of every routed bank are
+    // executed by the CPU host tier from the artifact's bank bytes (read-only mapping), and the device
+    // keeps only the resident [N, 128) records in a compact bank. 0 is the resident route, unchanged.
+    std::uint32_t gemma4_host_experts = 0;
     // Inkling 2 --q8-weights (EngineOptions::q8_weights): the fused attention input projections and the head become
     // Q8 at load (models/q8_weights.h), and the head is not packed.
     bool q8_weights = false;
@@ -183,6 +187,7 @@ struct LoadOptions {
             .hc_q8_repack    = architecture == Architecture::Qwen4Exp && options.a8_activations && !options.lossless &&
                             options.fast_paths,
             .gemma4_q5_prefill = architecture == Architecture::Gemma4 ? options.gemma4_q5_prefill : Gemma4Q5Prefill::A16,
+            .gemma4_host_experts = architecture == Architecture::Gemma4 ? options.gemma4_host_experts : 0,
             .q8_weights = architecture == Architecture::Inkling2Loop && options.q8_weights && !options.lossless &&
                           options.fast_paths};
 }

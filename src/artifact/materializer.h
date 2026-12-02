@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace infernix::artifact {
@@ -99,10 +100,13 @@ public:
     // The file segments of [offset, offset + bytes) of a streamed object.
     [[nodiscard]] std::vector<FileSegment> segments(ObjectHandle object, std::uint64_t offset,
                                                     std::uint64_t bytes) const;
+    // The handle of the streamed object with artifact object ID `id`, or nullopt.
+    [[nodiscard]] std::optional<ObjectHandle> find(std::string_view id) const;
 
 private:
     friend class MaterializedArtifact; // locate_streamed fills it
     struct Object {
+        std::string id; // artifact object ID, for find()
         std::uint64_t bytes = 0;
         std::vector<FileSegment> segments; // the whole object, `at` from its start
     };

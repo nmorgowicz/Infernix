@@ -260,6 +260,9 @@ struct ProgramOptions {
     // one shared staging ring of the full size, when the chunk is at least 1,024 and that is smaller. Not a serving
     // flag: false is the full-size ring on every layer, the reference the staged route is compared against.
     bool staged_sliding_ring = true;
+    // 26B-A4B experimental host tier: the lowest N experts of every routed bank execute on the CPU,
+    // the device bank holds only [N, 128). 0 is the resident route. Requires use_cuda_graph == false.
+    std::uint32_t gemma4_host_experts = 0;
 };
 class Program {
 public:
@@ -269,6 +272,8 @@ public:
     Program& operator=(const Program&) = delete;
     [[nodiscard]] static ProgramDevicePlan plan_device(const Model&, const ProgramOptions&, std::uint32_t public_tokens);
     [[nodiscard]] const ProgramDevicePlan& device_plan() const noexcept;
+    // The 26B static CPU prefix's cumulative placement/transfer counters, absent on every other route.
+    [[nodiscard]] std::optional<Gemma4HostExpertTotals> gemma4_host_expert_totals() const noexcept;
     // The prefix cache's pinned Host tier the Program was constructed with (0: none constructed).
     [[nodiscard]] std::uint64_t host_bytes() const noexcept;
     [[nodiscard]] RequestBasePlan plan_request(PreparedPrompt&&, const runtime::ResolvedExecutionOptions&);

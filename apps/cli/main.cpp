@@ -192,7 +192,8 @@ private:
 
 void print_generation_summary(const infernix::GenerationResult& result,
                               const infernix::ResolvedSamplingParameters& sampling,
-                              const infernix::MemorySummary& memory) {
+                              const infernix::MemorySummary& memory,
+                              const infernix::RuntimeStats& stats) {
     print_stage("prepare", "request preparation", result.timings.prepare_seconds);
     print_stage("generate", "vision", result.timings.vision_seconds);
     print_stage("generate", "text prefill", result.timings.prefill_seconds);
@@ -256,6 +257,21 @@ void print_generation_summary(const infernix::GenerationResult& result,
     print_metric("CUDA Graph allowance", format_bytes(memory.cuda_graph_allowance_bytes));
     print_metric("CUDA Graph memory used", format_bytes(memory.cuda_graph_measured_bytes));
     print_metric("planned device total", format_bytes(reserved));
+    if (const auto& host = stats.gemma4_host_experts) {
+        std::size_t covered = 0;
+        for (std::uint32_t layer = 0; layer < 30 && layer < host->layers.size(); ++layer) {
+            if (host->layers[layer].host_slots != 0 && host->layers[layer].resident_slots != 0) { ++covered; }
+        }
+        print_metric("gemma4 host experts",
+                     std::to_string(host->host_experts) + " CPU / " + std::to_string(host->resident_experts) +
+                         " resident per layer");
+        print_metric("gemma4 host slots",
+                     std::to_string(host->host_slots) + " CPU, " + std::to_string(host->resident_slots) +
+                         " resident; " + std::to_string(covered) + "/30 layers both");
+        print_metric("gemma4 host transfer",
+                     format_bytes(host->d2h_bytes) + " D2H, " + format_bytes(host->h2d_bytes) + " H2D, " +
+                         std::to_string(host->host_syncs) + " explicit syncs");
+    }
     if (const auto& cache = memory.expert_cache) {
         print_metric("expert cache frames",
                      std::to_string(cache->frames) + " (" + format_bytes(cache->frames * cache->frame_bytes) + ", " +
@@ -420,6 +436,7 @@ int main(int argc, char** argv) {
         engine_options.gemma4_key_only_kv        = cli.gemma4_key_only_kv;
         engine_options.gemma4_sliding_kv        = cli.gemma4_sliding_kv;
         engine_options.gemma4_q5_prefill        = cli.gemma4_q5_prefill;
+        engine_options.gemma4_host_experts      = cli.gemma4_host_experts;
         engine_options.allow_shared_memory       = cli.allow_shared_memory;
         engine_options.shared_memory_placement   = cli.shared_memory_placement;
         engine_options.rope_yarn_factor         = cli.rope_yarn_factor;
@@ -510,7 +527,7 @@ int main(int argc, char** argv) {
             }
             std::cerr << '\n';
         }
-        print_generation_summary(result, sampling, engine.memory_summary());
+        print_generation_summary(result, sampling, engine.memory_summary(), engine.runtime_stats());
         return 0;
     } catch (const std::exception& error) {
         logger->error("{}", infernix::product::format_pretty_text(error.what()));

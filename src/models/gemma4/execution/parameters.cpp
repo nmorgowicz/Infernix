@@ -1,15 +1,23 @@
 #include "models/gemma4/execution/parameters.h"
 
+#include "artifact/gemma4_expert_bank.h"
+#include "artifact/gemma4_moe_binding.h"
+#include "core/device.h"
+#include "core/read_only_file.h"
 #include "core/weight_view.h"
 #include "infernix/ops/weight_input.h"
+#include "models/gemma4/execution/host_expert.h"
 
 #include <algorithm>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace infernix::models::gemma4::execution {
 namespace {
@@ -53,7 +61,8 @@ struct PreparedProjection {
 
 class Prepare {
 public:
-    explicit Prepare(const Model& model) : model_(model) {}
+    explicit Prepare(const Model& model)
+        : model_(model), host_expert_bank_(model.options().gemma4_host_experts != 0) {}
 
     Weight matrix(const WeightView& view) const {
         return model_.weights_resident() ? device_native_weight(view) : matrix_geometry(view);
@@ -130,11 +139,23 @@ public:
             throw std::invalid_argument(bound.name + ": expert bank logical shape differs from its record geometry");
         }
         if (!model_.weights_resident()) { return nullptr; }
+        if (host_expert_bank_) {
+            // The host route binds the bank Streamed: its records stay in the artifact, the CPU
+            // experts read the host prefix in place and Parameters uploads only the resident suffix
+            // into its compact device bank in the resident constructor.
+            if (region.parent->device != nullptr || region.parent->data != nullptr) {
+                throw std::invalid_argument(bound.name + ": the host-expert route requires a streamed bank");
+            }
+            return nullptr;
+        }
         if (!region.parent->device) { throw std::invalid_argument(bound.name + ": expert bank is not device-visible"); }
         return reinterpret_cast<const std::byte*>(region.parent->device);
     }
 
+    [[nodiscard]] bool host_expert_bank() const noexcept { return host_expert_bank_; }
+
 private:
+    bool host_expert_bank_ = false;
     // Whether the parameters are stored as GGUF blocks (ggml_rows_v1); a projection mixing them with native
     // formats is refused.
     bool ggml(std::initializer_list<WeightId> ids) const {
@@ -330,6 +351,21 @@ ParameterGeometry Parameters::geometry(const Model& source) {
             const auto& stored_moe = *stored.moe;
             Gemma4MoeWeights moe;
             moe.bank = prepare.expert_bank(stored_moe.expert_bank, moe.geometry);
+            if (prepare.host_expert_bank()) {
+                const std::uint32_t host_experts = source.options().gemma4_host_experts;
+                if (host_experts == 0 || host_experts >= moe.geometry.experts) {
+                    throw std::invalid_argument(prefix + "experts: the host expert count is not a proper prefix");
+                }
+                moe.host.experts = host_experts;
+                moe.host.layer = static_cast<std::uint32_t>(i);
+                const std::uint64_t resident = moe.geometry.experts - host_experts;
+                if (resident > std::numeric_limits<std::size_t>::max() / moe.geometry.record_stride ||
+                    resident * moe.geometry.record_stride >
+                        std::numeric_limits<std::size_t>::max() - out.derived_device_bytes) {
+                    throw std::overflow_error("Gemma4 parameters: host-route device bank size overflow");
+                }
+                out.derived_device_bytes += static_cast<std::size_t>(resident * moe.geometry.record_stride);
+            }
             moe.block.dense_gate = static_cast<const std::uint16_t*>(
                 prepare.direct_bf16(stored.gate, {static_cast<std::uint64_t>(layer.intermediate),
                                                    static_cast<std::uint64_t>(layer.hidden)}));
@@ -438,6 +474,130 @@ ParameterGeometry Parameters::geometry(const Model& source) {
     return out;
 }
 
+struct Parameters::MoeHostStorage {
+    // One prepared binding and reusable host workspace per placed expert (prefix ids [0, experts)).
+    std::vector<artifact::Gemma4ExpertBinding> bindings;
+    host::Workspace workspace;
+};
+
+Parameters::~Parameters() = default;
+
+void Parameters::setup_moe_host_experts(const Model& source, cudaStream_t /*stream*/) {
+    const std::uint32_t host_experts = source.options().gemma4_host_experts;
+    if (host_experts == 0) { return; }
+    const auto& stream_source = source.stream_source();
+    const auto& files = stream_source.files();
+    const auto& text = source.weights().text;
+    moe_host_.reserve(text.layers.size());
+    moe_device_banks_.reserve(text.layers.size());
+
+    const auto mapped_file = [&](std::uint32_t index) -> const std::byte* {
+        if (index >= files.size()) {
+            throw std::invalid_argument("Gemma4 host experts: a streamed segment names an unknown artifact file");
+        }
+        if (index >= moe_mapped_files_.size()) { moe_mapped_files_.resize(index + 1); }
+        if (!moe_mapped_files_[index]) {
+            moe_mapped_files_[index] = std::make_unique<ReadOnlyFile>(files[index]);
+        }
+        const auto mapped = moe_mapped_files_[index]->mapped_bytes();
+        if (mapped.empty()) {
+            throw std::invalid_argument("Gemma4 host experts: the artifact file is not mapped for reading");
+        }
+        return mapped.data();
+    };
+    const auto copy_segments = [&](const std::vector<artifact::FileSegment>& segments, std::byte* destination,
+                                   std::uint64_t bytes) {
+        std::uint64_t covered = 0;
+        for (const auto& segment : segments) {
+            if (segment.at > bytes || segment.bytes > bytes - segment.at) {
+                throw std::invalid_argument("Gemma4 host experts: a bank segment exceeds its record");
+            }
+            std::memcpy(destination + segment.at, mapped_file(segment.file) + segment.offset,
+                        static_cast<std::size_t>(segment.bytes));
+            covered += segment.bytes;
+        }
+        if (covered != bytes) {
+            throw std::invalid_argument("Gemma4 host experts: the bank segments do not cover the record");
+        }
+    };
+
+    for (std::size_t i = 0; i < text.layers.size(); ++i) {
+        const auto& stored_moe = text.layers[i].moe;
+        if (!stored_moe) {
+            if (host_experts != 0) {
+                throw std::invalid_argument("Gemma4 host experts: a text layer has no routed bank");
+            }
+            continue;
+        }
+        auto& layer = layers[i];
+        if (!layer.moe || layer.moe->host.experts != host_experts) {
+            throw std::invalid_argument("Gemma4 host experts: the prepared layer plan disagrees");
+        }
+        const auto& bound = source.weight(stored_moe->expert_bank);
+        if (bound.source_objects.size() != 1) {
+            throw std::invalid_argument(bound.name + ": the host expert bank needs one artifact object");
+        }
+        const auto handle = stream_source.find(bound.source_objects.front());
+        if (!handle) {
+            throw std::invalid_argument(bound.name + ": the bank is not a streamed artifact object");
+        }
+        const auto& geometry = layer.moe->geometry;
+        if (geometry.experts <= host_experts) {
+            throw std::invalid_argument(bound.name + ": the host expert count is not a proper prefix");
+        }
+        const std::uint64_t host_bytes = static_cast<std::uint64_t>(host_experts) * geometry.record_stride;
+        const std::uint64_t resident = geometry.experts - host_experts;
+        const std::uint64_t resident_bytes = resident * geometry.record_stride;
+
+        // One contiguous single-file object, explicitly. A multipart or cross-segment bank could map
+        // to non-adjacent bytes and a raw pointer would silently read the wrong records; this route
+        // refuses that instead of falling back to a copy.
+        const auto whole = stream_source.segments(*handle, 0, geometry.payload_bytes());
+        if (whole.size() != 1 || whole.front().at != 0 || whole.front().bytes != geometry.payload_bytes()) {
+            throw std::invalid_argument(bound.name +
+                ": the host-expert route requires one contiguous single-file bank object (no multipart or cross-segment records)");
+        }
+        const std::byte* bank_bytes = mapped_file(whole.front().file) + whole.front().offset;
+        // The complete bank, host prefix AND resident suffix, is verified once here: exact length,
+        // record/plane offsets, finite nonnegative scales, zero scale hiding no nonzero code, zero
+        // padding groups and a zero record tail. The kernels below trust these validated bytes.
+        (void)artifact::verify_gemma4_expert_bank(
+            geometry, std::span<const std::byte>(bank_bytes, static_cast<std::size_t>(geometry.payload_bytes())));
+
+        auto storage = std::make_unique<MoeHostStorage>();
+        const std::byte* host_bank = bank_bytes;
+        // A per-expert view over the same validated object: the host prefix is a proper prefix of the
+        // verified full bank, so this is a geometry slice, not a second decode.
+        auto host_geometry = geometry;
+        host_geometry.experts = host_experts;
+
+        storage->bindings.reserve(host_experts);
+        for (std::uint32_t expert = 0; expert < host_experts; ++expert) {
+            storage->bindings.push_back(artifact::gemma4_expert_planes(
+                host_geometry, std::span<const std::byte>(host_bank, static_cast<std::size_t>(host_bytes)),
+                expert));
+        }
+        storage->workspace.prepare(storage->bindings.front());
+
+        DeviceBuffer bank(static_cast<std::size_t>(resident_bytes));
+        PinnedHostBuffer staging(static_cast<std::size_t>(geometry.record_stride));
+        for (std::uint64_t expert = host_experts; expert < geometry.experts; ++expert) {
+            const auto record = stream_source.segments(
+                *handle, expert * geometry.record_stride, geometry.record_stride);
+            copy_segments(record, static_cast<std::byte*>(staging.data()), geometry.record_stride);
+            bank.copy_from_host(staging.data(), static_cast<std::size_t>(geometry.record_stride),
+                                static_cast<std::size_t>((expert - host_experts) * geometry.record_stride));
+        }
+        derived_device_bytes_ += bank.bytes;
+        layer.moe->bank = static_cast<const std::byte*>(bank.p);
+        layer.moe->host.experts = host_experts;
+        layer.moe->host.bindings = storage->bindings.data();
+        layer.moe->host.workspace = &storage->workspace;
+        moe_device_banks_.push_back(std::move(bank));
+        moe_host_.push_back(std::move(storage));
+    }
+}
+
 Parameters::Parameters(const Model& source, cudaStream_t stream) : model(source) {
     if (!source.weights_resident()) {
         throw std::invalid_argument("Gemma4 parameters: resident execution requires materialized weights");
@@ -445,6 +605,10 @@ Parameters::Parameters(const Model& source, cudaStream_t stream) : model(source)
     auto prepared = geometry(source);
     embedding = prepared.embedding;
     layers = std::move(prepared.layers);
+    for (auto& layer : layers) {
+        if (layer.moe) { layer.moe->block.host = layer.moe->host.experts != 0 ? &layer.moe->host : nullptr; }
+    }
+    setup_moe_host_experts(source, stream);
     final_norm = prepared.final_norm;
     output_head = prepared.output_head;
     row_scales_.reserve(layers.size() * 4);

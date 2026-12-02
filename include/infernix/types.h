@@ -840,6 +840,10 @@ struct EngineOptions {
     // Gemma4 native Q5 trunk: default preserves artifact routing; fp8 enables the row-E4M3 bake,
     // int8-g* select groupwise INT8 activations. Lossy opt-ins; other families/lossless refuse them.
     Gemma4Q5Prefill gemma4_q5_prefill = Gemma4Q5Prefill::A16;
+    // Gemma4 26B-A4B only, experimental (--gemma4-host-experts N): the lowest N experts of every routed
+    // bank execute on the CPU host tier (the bank bytes remain read-only in the artifact) and the device
+    // holds only the resident [N, 128) records. 0 is the resident route, unchanged.
+    std::uint32_t gemma4_host_experts = 0;
     // Gemma4 only, opt-in (--allow-shared-memory): start even when weights plus runtime do not fit the free resident
     // VRAM; what does not fit is placed in shared GPU memory (system RAM over PCIe) and the Engine reports how much.
     // Off: a startup that would spill is refused. shared_memory_placement says which allocations get the resident
@@ -2162,6 +2166,24 @@ struct ExpertCacheTotals {
     std::uint64_t cpu_served = 0; // misses computed by the CPU expert team
 };
 
+// The experimental Gemma 4 26B static CPU expert prefix (--gemma4-host-experts): the device router's
+// actual selected slots, split by where they executed. `layers` is indexed by text-layer number.
+struct Gemma4HostLayerStats {
+    std::uint64_t calls        = 0;
+    std::uint64_t host_slots   = 0;
+    std::uint64_t resident_slots = 0;
+};
+struct Gemma4HostExpertTotals {
+    std::uint32_t host_experts     = 0;
+    std::uint32_t resident_experts = 0;
+    std::uint64_t host_slots       = 0;
+    std::uint64_t resident_slots   = 0;
+    std::uint64_t d2h_bytes        = 0;
+    std::uint64_t h2d_bytes        = 0;
+    std::uint64_t host_syncs       = 0;
+    std::array<Gemma4HostLayerStats, 128> layers{};
+};
+
 struct GenerationResult {
     // Unique within this Engine instance; diagnostic correlation only.
     std::uint64_t engine_request_id = 0;
@@ -2386,6 +2408,8 @@ struct MemorySummary {
     KvCacheStorage kv_cache                   = KvCacheStorage::BFloat16;
     // Present only for Gemma4's mixed global/sliding cache.
     std::optional<Gemma4KvMemorySummary> gemma4_kv;
+    // Present only for the 26B static CPU prefix (--gemma4-host-experts).
+    std::optional<Gemma4HostExpertTotals> gemma4_host_experts;
     ArenaMemorySummary weights;
     // Beside the weights' arena: the DFlash2 drafter's proposal-head screen, and a LoRA adapter's factors (--lora).
     std::size_t draft_screen_bytes = 0;
@@ -2633,6 +2657,8 @@ struct RuntimeStats {
     // The VRAM expert cache of an offloaded-expert model (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B);
     // absent otherwise.
     std::optional<ExpertCacheTotals> expert_cache;
+    // The Gemma 4 26B static CPU prefix when --gemma4-host-experts is active; absent otherwise.
+    std::optional<Gemma4HostExpertTotals> gemma4_host_experts;
 
     // What the Program holds now, by category (MemoryUsage).
     MemoryUsage memory;

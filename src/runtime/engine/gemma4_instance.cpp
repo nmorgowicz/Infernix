@@ -56,6 +56,8 @@ ProgramOptions program_options(const EngineOptions& options, std::uint64_t host_
     out.free_cache_resume = std::find(options.fast_path_exclusions.begin(), options.fast_path_exclusions.end(),
                                       FastPath::FreeCacheResume) == options.fast_path_exclusions.end();
     out.use_cuda_graph = options.use_cuda_graph;
+    out.use_cuda_graph = options.use_cuda_graph;
+    out.gemma4_host_experts = options.gemma4_host_experts;
     out.diagnostics = options.diagnostic_observer;
     out.startup_observer = options.startup_observer;
     return out;

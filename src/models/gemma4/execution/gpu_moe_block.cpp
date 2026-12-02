@@ -1,7 +1,9 @@
 #include "models/gemma4/execution/gpu_moe_block.h"
 
+#include "core/device.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "models/gemma4/execution/host_expert.h"
 #include "infernix/ops/geglu.h"
 #include "infernix/ops/linear.h"
 #include "models/gemma4/execution/gpu_expert.h"
@@ -12,6 +14,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace infernix::models::gemma4::gpu {
 namespace {
@@ -75,6 +78,82 @@ void registered_geglu(const std::uint16_t* gate, const std::uint16_t* up, std::u
 
 } // namespace
 
+HostTransferWorkspace::~HostTransferWorkspace() {
+    if (event_ != nullptr) { (void)cudaEventDestroy(event_); }
+}
+
+HostTransferWorkspace::HostTransferWorkspace(HostTransferWorkspace&& other) noexcept
+    : prepared_(other.prepared_), columns_(other.columns_), slots_(other.slots_), hidden_(other.hidden_),
+      input_(std::move(other.input_)), ids_(std::move(other.ids_)), weights_(std::move(other.weights_)),
+      errors_(std::move(other.errors_)), outputs_(std::move(other.outputs_)), event_(other.event_),
+      stats_(other.stats_) {
+    other.event_ = nullptr;
+}
+
+HostTransferWorkspace& HostTransferWorkspace::operator=(HostTransferWorkspace&& other) noexcept {
+    if (this == &other) { return *this; }
+    if (event_ != nullptr) { (void)cudaEventDestroy(event_); }
+    prepared_ = other.prepared_;
+    columns_  = other.columns_;
+    slots_    = other.slots_;
+    hidden_   = other.hidden_;
+    input_    = std::move(other.input_);
+    ids_      = std::move(other.ids_);
+    weights_  = std::move(other.weights_);
+    errors_   = std::move(other.errors_);
+    outputs_  = std::move(other.outputs_);
+    event_    = other.event_;
+    stats_    = other.stats_;
+    other.event_ = nullptr;
+    return *this;
+}
+
+void HostTransferWorkspace::prepare(std::int32_t columns, std::uint64_t hidden, std::int32_t slots) {
+    if (columns <= 0 || hidden == 0 || slots <= 0) { reject("the host transfer extents are empty"); }
+    const std::uint64_t c = static_cast<std::uint64_t>(columns);
+    const std::uint64_t s = static_cast<std::uint64_t>(slots);
+    if (c * hidden > std::numeric_limits<std::size_t>::max() ||
+        c * s * hidden > std::numeric_limits<std::size_t>::max()) {
+        reject("a host transfer size overflows size_t");
+    }
+    input_   = std::make_unique<PinnedHostBuffer>(static_cast<std::size_t>(c * hidden * 2));
+    ids_     = std::make_unique<PinnedHostBuffer>(static_cast<std::size_t>(c * s * 4));
+    weights_ = std::make_unique<PinnedHostBuffer>(static_cast<std::size_t>(c * s * 4));
+    errors_  = std::make_unique<PinnedHostBuffer>(static_cast<std::size_t>(c * 4));
+    outputs_ = std::make_unique<PinnedHostBuffer>(static_cast<std::size_t>(c * s * hidden * 2));
+    if (event_ == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&event_, cudaEventDisableTiming));
+    }
+    columns_ = columns;
+    slots_   = slots;
+    hidden_  = hidden;
+    prepared_ = true;
+    stats_ = {};
+}
+
+bool HostTransferWorkspace::matches(std::int32_t columns, std::uint64_t hidden,
+                                    std::int32_t slots) const noexcept {
+    // Prepared for the widest column count; a decode or short prompt call is narrower and reuses
+    // the same bounded pinned buffers.
+    return prepared_ && columns > 0 && columns <= columns_ && hidden == hidden_ && slots == slots_;
+}
+
+std::uint16_t* HostTransferWorkspace::input() noexcept {
+    return static_cast<std::uint16_t*>(input_->data());
+}
+std::uint32_t* HostTransferWorkspace::ids() noexcept {
+    return static_cast<std::uint32_t*>(ids_->data());
+}
+float* HostTransferWorkspace::weights() noexcept {
+    return static_cast<float*>(weights_->data());
+}
+std::int32_t* HostTransferWorkspace::errors() noexcept {
+    return static_cast<std::int32_t*>(errors_->data());
+}
+std::uint16_t* HostTransferWorkspace::outputs() noexcept {
+    return static_cast<std::uint16_t*>(outputs_->data());
+}
+
 void BlockWorkspace::Region::allocate(std::size_t payload_bytes) {
     if (payload_bytes == 0) { reject("a block workspace region is empty"); }
     storage_      = DeviceBuffer(payload_bytes + 2 * kGuard);
@@ -126,9 +205,11 @@ std::uint64_t BlockWorkspace::workspace_bytes(const Gemma4ExpertBankGeometry& ge
 }
 
 void BlockWorkspace::prepare(const Gemma4ExpertBankGeometry& geometry,
-                             std::uint64_t dense_intermediate, std::int32_t columns) {
+                             std::uint64_t dense_intermediate, std::int32_t columns,
+                             std::uint32_t host_experts) {
     if (columns <= 0) { reject("the block column count is not positive"); }
     if (dense_intermediate == 0) { reject("the dense intermediate width is zero"); }
+    if (host_experts >= geometry.experts) { reject("the host expert count is not a proper prefix of the bank"); }
     validate_expert_bank_geometry(geometry);
 
     geometry_           = geometry;
@@ -137,6 +218,8 @@ void BlockWorkspace::prepare(const Gemma4ExpertBankGeometry& geometry,
     dense_intermediate_ = dense_intermediate;
     columns_            = columns;
     slots_              = gpuops::kRouterTopK;
+    host_experts_       = host_experts;
+    if (host_experts != 0) { host_transfer_.prepare(columns, geometry.hidden, slots_); }
 
     const std::uint64_t c = static_cast<std::uint64_t>(columns);
     const std::uint64_t slots = static_cast<std::uint64_t>(slots_);
@@ -185,9 +268,11 @@ void BlockWorkspace::prepare(const Gemma4ExpertBankGeometry& geometry,
 
 bool BlockWorkspace::matches(const Gemma4ExpertBankGeometry& geometry,
                              std::uint64_t dense_intermediate,
-                             std::int32_t columns) const noexcept {
+                             std::int32_t columns, std::uint32_t host_experts) const noexcept {
     if (!prepared_) { return false; }
     return columns == columns_ && dense_intermediate == dense_intermediate_ &&
+           host_experts == host_experts_ &&
+           (host_experts_ == 0 || host_transfer_.matches(columns, geometry.hidden, slots_)) &&
            geometry.format == geometry_.format && geometry.group_size == geometry_.group_size &&
            geometry.bits == geometry_.bits && geometry.experts == geometry_.experts &&
            geometry.hidden == geometry_.hidden && geometry.intermediate == geometry_.intermediate &&
@@ -222,7 +307,7 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
         reject("the block received a null device pointer");
     }
     if (!workspace.prepared()) { reject("the block workspace is not prepared"); }
-    if (!workspace.matches(geometry, weights.dense_intermediate, workspace.columns())) {
+    if (!workspace.matches(geometry, weights.dense_intermediate, workspace.columns(), workspace.host_experts())) {
         reject("the block workspace was prepared for a different geometry or dense width");
     }
     if (weights.dense_gate == nullptr || weights.dense_up == nullptr ||
@@ -253,6 +338,23 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
     const std::int32_t slots   = workspace.slots_;
     const std::int32_t hidden  = static_cast<std::int32_t>(geometry.hidden);
     const std::int32_t dense_intermediate = static_cast<std::int32_t>(weights.dense_intermediate);
+    const bool host_tier = weights.host != nullptr && weights.host->experts != 0;
+    HostTransferWorkspace* transfer = nullptr;
+    if (host_tier) {
+        if (workspace.host_experts() != weights.host->experts) {
+            reject("the host expert plan disagrees with the prepared workspace");
+        }
+        if (weights.host->experts >= geometry.experts || weights.host->bindings == nullptr ||
+            weights.host->workspace == nullptr) {
+            reject("the host expert plan is incomplete");
+        }
+        transfer = workspace.host_transfer();
+        if (transfer == nullptr || !transfer->matches(columns, geometry.hidden, slots)) {
+            reject("the host transfer workspace does not cover this call's columns");
+        }
+    } else if (workspace.host_experts() != 0) {
+        reject("the workspace was prepared for host experts but the block has no host plan");
+    }
 
     gpuops::router_launch(weights.router, residual, columns, weights.eps,
                           workspace.router_scratch_, stream);
@@ -297,12 +399,109 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
     gpuops::rmsnorm_bf16_launch(residual, weights.pre_ffn_norm_2, weights.eps,
                                 workspace.expert_input_view(), hidden, columns, stream);
 
-    const gpuops::Expert expert0 = device_expert(geometry, device_bank, 0);
-    gpuops::dispatch_launch(expert0, geometry.record_stride,
-                            static_cast<std::uint32_t>(geometry.experts),
-                            workspace.router_scratch_.ids, workspace.router_scratch_.error,
-                            workspace.expert_input_view(), columns, slots,
-                            workspace.dispatch_scratch_, expert_gate, traversal, stream);
+    if (!host_tier) {
+        const gpuops::Expert expert0 = device_expert(geometry, device_bank, 0);
+        gpuops::dispatch_launch(expert0, geometry.record_stride,
+                                static_cast<std::uint32_t>(geometry.experts),
+                                workspace.router_scratch_.ids, workspace.router_scratch_.error,
+                                workspace.expert_input_view(), columns, slots,
+                                workspace.dispatch_scratch_, expert_gate, traversal, stream);
+    } else {
+        const HostExpertPlan& plan = *weights.host;
+        const std::uint32_t resident = static_cast<std::uint32_t>(geometry.experts) - plan.experts;
+        auto& stats = transfer->mutable_stats();
+        ++stats.calls;
+
+        // Explicit bounded D2H of exactly what the CPU experts need. Every copy is on the caller's
+        // compute stream and one event orders them; no later kernel may observe a half copy.
+        const std::size_t input_bytes =
+            static_cast<std::size_t>(columns) * static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
+        const std::size_t slots_bytes =
+            static_cast<std::size_t>(columns) * static_cast<std::size_t>(slots) * sizeof(std::uint32_t);
+        const std::size_t route_bytes =
+            static_cast<std::size_t>(columns) * static_cast<std::size_t>(slots) * sizeof(float);
+        const std::size_t error_bytes = static_cast<std::size_t>(columns) * sizeof(std::int32_t);
+        CUDA_CHECK(cudaMemcpyAsync(transfer->input(), workspace.expert_input_view(), input_bytes,
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(transfer->ids(), workspace.router_scratch_.ids, slots_bytes,
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(transfer->weights(), workspace.router_scratch_.weights, route_bytes,
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(transfer->errors(), workspace.router_scratch_.error, error_bytes,
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaEventRecord(transfer->event(), stream));
+        CUDA_CHECK(cudaEventSynchronize(transfer->event()));
+        ++stats.host_syncs;
+        stats.d2h_bytes += input_bytes + slots_bytes + route_bytes + error_bytes;
+
+        const std::uint16_t* input = transfer->input();
+        const std::uint32_t* routed_ids = transfer->ids();
+        const std::int32_t* routed_errors = transfer->errors();
+        std::uint16_t* outputs = transfer->outputs();
+        std::uint64_t host_slots = 0, resident_slots = 0;
+        for (std::int32_t column = 0; column < columns; ++column) {
+            if (routed_errors[column] != 0) { continue; } // the device route fails the whole column
+            const std::uint16_t* x = input + static_cast<std::size_t>(column) * hidden;
+            // One A16 encode per column, shared by every host expert routed to it.
+            bool encoded = false;
+            for (std::int32_t slot = 0; slot < slots; ++slot) {
+                const std::size_t pair = static_cast<std::size_t>(column) * slots + slot;
+                const std::uint32_t id = routed_ids[pair];
+                if (id < plan.experts) {
+                    if (!encoded) {
+                        host::encode_activation(std::span<const std::uint16_t>(x, hidden),
+                                                *plan.workspace);
+                        encoded = true;
+                    }
+                    std::uint16_t* y = outputs + pair * hidden;
+                    host::expert_forward_encoded(plan.bindings[id], expert_gate,
+                                                 std::span<std::uint16_t>(y, hidden),
+                                                 *plan.workspace);
+                    ++host_slots;
+                } else if (id < geometry.experts) {
+                    ++resident_slots;
+                }
+            }
+        }
+        stats.routed_slots += static_cast<std::uint64_t>(columns) * slots;
+        stats.host_slots += host_slots;
+        stats.resident_slots += resident_slots;
+        if (plan.layer < stats.layers.size()) {
+            auto& layer_stats = stats.layers[plan.layer];
+            ++layer_stats.calls;
+            layer_stats.host_slots += host_slots;
+            layer_stats.resident_slots += resident_slots;
+        }
+
+        // The resident dispatch writes canonical NaN for every host slot, so a missing CPU result can
+        // never be mistaken for a resident one; it runs before the host results are uploaded.
+        const gpuops::Expert expert0 = device_expert(geometry, device_bank, 0);
+        gpuops::dispatch_launch(expert0, geometry.record_stride, resident,
+                                workspace.router_scratch_.ids, workspace.router_scratch_.error,
+                                workspace.expert_input_view(), columns, slots,
+                                workspace.dispatch_scratch_, expert_gate, traversal, stream,
+                                plan.experts);
+
+        // Bounded H2D of the CPU results only; resident slots are never overwritten. The count is
+        // checked below so a partial merge can never reach the combine.
+        const std::size_t output_bytes = static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
+        std::uint64_t uploaded = 0;
+        for (std::int32_t column = 0; column < columns; ++column) {
+            if (routed_errors[column] != 0) { continue; }
+            for (std::int32_t slot = 0; slot < slots; ++slot) {
+                const std::size_t pair = static_cast<std::size_t>(column) * slots + slot;
+                if (routed_ids[pair] >= plan.experts) { continue; }
+                CUDA_CHECK(cudaMemcpyAsync(
+                    workspace.dispatch_scratch_.expert_outputs + pair * hidden,
+                    outputs + pair * hidden, output_bytes, cudaMemcpyHostToDevice, stream));
+                stats.h2d_bytes += output_bytes;
+                ++uploaded;
+            }
+        }
+        if (uploaded != host_slots) {
+            reject("a host-routed expert output was not merged into its slot");
+        }
+    }
 
     gpuops::combine_bf16_launch(workspace.dispatch_scratch_.expert_outputs, geometry.hidden,
                                 workspace.router_scratch_.weights,
