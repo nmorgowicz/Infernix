@@ -963,3 +963,28 @@ conformance claim follows.
 prefix-cache numerical claims, all-30-layer reference conformance at the frozen envelope, long context,
 throughput and quality. `ExpertShape{2816,704}` and `gate_admitted` GeGLU in the offloaded NVFP4/Qwen routes are still absent;
 this route calls the dedicated GPU block and does not relabel those routes.
+
+**Independent native-arithmetic CPU instrument (2026-12-02).** A new, complete Python/NumPy implementation
+of the documented 26B text arithmetic
+([`tests/models/gemma4/gemma4_26b_native_cpu_instrument.py`](../../tests/models/gemma4/gemma4_26b_native_cpu_instrument.py))
+streams one source layer at a time, decodes the q4_g64 bank itself, and implements its own whole
+projections, head norm, FP32-angle RoPE (with the global prope transform and its inverse before `o_proj`),
+FP32-score/softmax/PV attention, router, exact A16 group fold, dense GeGLU, expert-id-order combine and block
+tail. It shares only BF16 round-to-nearest-even, the one-round `geglu_bf16` definition and the storage decoder;
+it does not call the engine or the HF decoder. This qualifies the local arithmetic, not HF conformance and
+not quality. On the captured L0 p6 (sliding) and L5 p6 (global) inputs an independent FP64 oracle and the
+instrument reproduce the captured native attention to 2.39e-5 / 0.0 and 0.0 / 0.0 (the installed HF eager
+BF16-score path is 1.17e-2 / 2.61e-3), the expert fold is bit-identical for all eight selected slots, the
+mask/GQA fixtures and the prope inverse identity pass, and the same-input one-layer output budget is
+2.5e-3/1.9e-3/8.3e-4/7.3e-4/1.7e-3 at L0/L3/L5/L8/L18. The whole 8-token, 7-column, 30-layer run is **not**
+reproducible at the frozen 2^-6 screen: hidden at the retained processed column first exceeds at L8 (2.1e-2),
+maximum L18 (1.56e-1); logits maximum 1.46e-1; 71/210 router selections differ, every one at a captured
+8th/9th margin of 0 or 1–2 BF16 ulps. The original HF gate remains **FAILED** and untouched; the new local
+native-contract screen passes and the new whole-stack screen fails. Removing the HF eager score-BF16
+boundary does not explain the old D' stack failure (D' already used that path; the FP32-score instrument still
+fails), so the stack failure is sub-ulp propagation through the discrete BF16 router, not a demonstrated
+engine defect. No production default, artifact or conversion changes; the route stays **experimental**. The
+remaining qualification step is a router near-tie policy decision (near-tie-aware acceptance or a bit-exact
+router reduction order), not another arithmetic arm. Evidence is under
+`D:/AI/CONVERSION/_evidence/gemma4-26b-text-native-instrument-20261202/`; the addendum §9.23 has the full
+table and caveats.
