@@ -928,9 +928,13 @@ k-norm and the native FP32-angle rotation, and rebuilds V from the captured raw 
 equals V, and the rebuild is bit-identical there). The Q path validates the reconstruction (raw projection
 6.52e-6, native norm+FP32 RoPE 2.27e-5). On those same operands at L0p6: native FP32 attention vs the captured
 operator 2.44e-5; FP64 oracle 2.39e-5; installed HF `eager_attention_forward` 1.174e-2; an arm that only
-rounds the q.k result to BF16 1.183e-2; HF with q.k kept FP32 2.55e-3. The BF16 score therefore accounts for
-95% of the squared HF-vs-native difference (78% in amplitude), and the residual 2.55e-3 is the HF BF16
-softmax-weight/P*V cast that the `weights` factor already reduced. The HF BF16 cos/sin is a separate upstream
+rounds the q.k result to BF16 1.183e-2; HF with q.k kept FP32 2.55e-3. **Metric definition:** with A = HF
+eager, R = the same HF expression with q.k kept FP32, and N = the captured native attention, the one-factor
+counterfactual reduces the error norm by 1 - ||R-N||/||A-N|| = 78.3% and its square by
+1 - (||R-N||/||A-N||)^2 = 95.3%. These are nested-arm counterfactual norm reductions, **not** orthogonal
+causal-variance explained and not an additive partition: only the q.k dtype changes, and the 2.55e-3 R-N
+residual is consistent with the HF BF16 softmax-weight/P*V cast that the `weights` factor already reduced,
+but the two effects are not separated additively. The HF BF16 cos/sin is a separate upstream
 boundary (q/k differ by 2.0e-3) but is second-order on the output (swapping the HF-rope K changes 1.176e-2 to
 1.174e-2).
 
@@ -943,10 +947,12 @@ the p6 per-head range is 3.0e-4..4.24e-2. Q head h reads KV head h//2 on both si
 binding at 7 tokens; `first=max(0,qpos+1-window)` is source-audited. Spot checks at L1p6, L7p3 and L18p6 pass
 the same checks (native-vs-capture 0.0..2.44e-5; the score-only arm reproduces 0.85..1.01 of the HF error).
 
-**Disposition.** No production arithmetic change and no full-stack rerun are justified: the 1.179e-2 is
-inside the frozen 2^-6 envelope, the gate failure is stack amplification, and unchanged code would
-re-measure the same reference boundary. HF-eager-BF16 conformance would be a new 26B-only opt-in semantic and
-needs a separate contract decision. The full audit, tables and evidence hashes are in the addendum §9.22.
+**Disposition.** No production arithmetic change is justified. A rerun of the unchanged original arm is not
+justified: the 1.179e-2 is inside the frozen 2^-6 envelope, the gate failure is stack amplification, and
+unchanged code would re-measure the same reference boundary. A fully matched score-FP32 reference with every
+other boundary frozen is a different instrument and may justify a rerun once it is defined and preregistered;
+it is not approved or run here. HF-eager-BF16 conformance would be a new 26B-only opt-in semantic and needs a
+separate contract decision. The full audit, tables and evidence hashes are in the addendum §9.22.
 
 The original failure is preserved: first exceed at layer 7 (A), maximum at layer 18 (A), argmax 7/7. Router
 near-ties were the local router difference, but the stable-tie arm shows the policy is not sufficient in these
