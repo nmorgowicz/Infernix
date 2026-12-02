@@ -155,9 +155,9 @@ int main() {
             auto model_0 = models::gemma4::plan_model(models::gemma4::plan_load(accounting_reader, base));
             auto model_32 = models::gemma4::plan_model(models::gemma4::plan_load(accounting_reader, host));
             models::gemma4::ProgramOptions accounting;
-            accounting.max_context = 512;
+            accounting.max_context = 2048;
             accounting.prefill_chunk = 128;
-            accounting.kv_capacity_tokens = 512;
+            accounting.kv_capacity_tokens = 2048;
             accounting.kv_cache = KvCacheStorage::BFloat16;
             accounting.sliding_kv_cache = KvCacheStorage::BFloat16;
             const auto plan_0 = models::gemma4::Program::plan_device(
