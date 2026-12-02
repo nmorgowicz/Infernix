@@ -139,7 +139,10 @@ def bank_to_bf16(artifact: Artifact, layer: int, cache: dict) -> tuple[torch.Ten
     return gate_up, down
 
 
-def load_layer(config, source: Shards, artifact: Artifact, layer: int, cache: dict):
+def load_layer(config, source: Shards, artifact: Artifact, layer: int, cache: dict,
+               expert_arm: str = "represented"):
+    """Load one actual HF decoder layer. ``expert_arm`` is ``source`` (the checkpoint's BF16
+    expert tensors) or ``represented`` (the artifact q4_g64 bank dequantized to BF16)."""
     global_layer = config.layer_types[layer] == "full_attention"
     with torch.device("meta"):
         module = Gemma4TextDecoderLayer(config, layer)
@@ -181,10 +184,16 @@ def load_layer(config, source: Shards, artifact: Artifact, layer: int, cache: di
             module.post_feedforward_layernorm_2.weight.copy_(
                 source.tensor(prefix + "post_feedforward_layernorm_2.weight")
             )
-            gate_up, down = bank_to_bf16(artifact, layer, cache)
-            module.experts.gate_up_proj.copy_(gate_up)
-            module.experts.down_proj.copy_(down)
-            del gate_up, down
+            if expert_arm == "source":
+                module.experts.gate_up_proj.copy_(source.tensor(prefix + "experts.gate_up_proj"))
+                module.experts.down_proj.copy_(source.tensor(prefix + "experts.down_proj"))
+            elif expert_arm == "represented":
+                gate_up, down = bank_to_bf16(artifact, layer, cache)
+                module.experts.gate_up_proj.copy_(gate_up)
+                module.experts.down_proj.copy_(down)
+                del gate_up, down
+            else:
+                raise ValueError(f"unknown expert arm: {expert_arm}")
     return module
 
 
