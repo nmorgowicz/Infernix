@@ -600,9 +600,18 @@ def quantize(captures: Path, out: Path) -> dict:
         }
         if result is not None and x_hold is not None and x_hold.shape[0] > 0:
             dequant = result.dequantize()
-            error = eq.projection_errors(source, dequant, x_hold)
-            weight_error = eq.weight_errors(source, dequant)
             per_stream = _per_stream_errors(source, dequant, x_hold, hold_window, hold_meta)
+            sse = sum(v["sse"] for v in per_stream.values())
+            energy = sum(v["energy"] for v in per_stream.values())
+            tokens = sum(v["tokens"] for v in per_stream.values())
+            error = {
+                "relative_frobenius": sse / energy if energy else float("nan"),
+                "mse": sse / (tokens * int(source.shape[0])) if tokens else float("nan"),
+                "sse": sse,
+                "reference_energy": energy,
+                "tokens": tokens,
+            }
+            weight_error = eq.weight_errors(source, dequant)
             row.update({
                 "projection": error,
                 "weight": weight_error,
@@ -616,6 +625,10 @@ def quantize(captures: Path, out: Path) -> dict:
             row["status"] = "missing_zero_matched_heldout"
         else:
             row["status"] = "unmeasured_budget" if unmeasured else "missing"
+        if alias:
+            row["status"] = "fallback_alias"
+        elif unmeasured:
+            row["status"] = "unmeasured_budget"
         projection_rows.append(row)
         dens = denominators.setdefault(corpus, {}).setdefault(method, {"rows": 0, "builds": 0, "solves": 0, "aliases": 0, "unmeasured": 0, "missing": 0})
         dens["rows"] += 1
@@ -701,9 +714,10 @@ def quantize(captures: Path, out: Path) -> dict:
                     # All-token arm: weighted control and GPTQ from that exact scale.
                     importance_all = x_all_cal.pow(2).mean(dim=0).to(torch.float32)
                     all_weighted = eq.weighted_rtn(source, importance_all)
-                    proof = _proof_and_pack(label, all_weighted.codes, all_weighted.scales, all_weighted.rows, k, {"layer": layer, "corpus": corpus, "role": role, "expert": e, "matrix": matrix, "method": "all_token_weighted"})
-                    proof_rows.append(proof)
-                    emit(layer, corpus, role, e, matrix, "all_token_weighted", all_weighted, int(x_all_cal.shape[0]), x_hold, hold_window, hold_meta, source, label)
+                    if role == "sparse":
+                        proof = _proof_and_pack(label, all_weighted.codes, all_weighted.scales, all_weighted.rows, k, {"layer": layer, "corpus": corpus, "role": role, "expert": e, "matrix": matrix, "method": "all_token_weighted"})
+                        proof_rows.append(proof)
+                        emit(layer, corpus, role, e, matrix, "all_token_weighted", all_weighted, int(x_all_cal.shape[0]), x_hold, hold_window, hold_meta, source, label)
                     hessian_all = eq.hessian_from_inputs(x_all_cal)
                     if not eq.hessian_cholesky_ok(hessian_all):
                         raise RuntimeError(f"{label}: all-token Cholesky failed")
