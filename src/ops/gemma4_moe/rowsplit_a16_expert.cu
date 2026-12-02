@@ -482,8 +482,13 @@ void gate_up_launch(const Expert& expert, const Workspace& workspace, GateFuncti
             gate_up_dispatch<Gate, Tr, 32, 5>(expert, workspace, stream);
         }
     };
-    if (gate == GateFunction::kGegluTanh) { launch.template operator()<GateFunction::kGegluTanh>(); }
-    else { launch.template operator()<GateFunction::kSwiglu>(); }
+    switch (gate) {
+    case GateFunction::kGegluTanh: launch.template operator()<GateFunction::kGegluTanh>(); break;
+    case GateFunction::kGegluTanhTwoRound:
+        launch.template operator()<GateFunction::kGegluTanhTwoRound>();
+        break;
+    case GateFunction::kSwiglu: launch.template operator()<GateFunction::kSwiglu>(); break;
+    }
 }
 
 template <Traversal Tr>
@@ -620,8 +625,13 @@ void dispatch_gate(const Expert& expert0, std::uint64_t record_stride, std::uint
                                            expert_input, columns, slots, scratch, stream);
         }
     };
-    if (gate == GateFunction::kGegluTanh) { launch.template operator()<GateFunction::kGegluTanh>(); }
-    else { launch.template operator()<GateFunction::kSwiglu>(); }
+    switch (gate) {
+    case GateFunction::kGegluTanh: launch.template operator()<GateFunction::kGegluTanh>(); break;
+    case GateFunction::kGegluTanhTwoRound:
+        launch.template operator()<GateFunction::kGegluTanhTwoRound>();
+        break;
+    case GateFunction::kSwiglu: launch.template operator()<GateFunction::kSwiglu>(); break;
+    }
 }
 
 } // namespace
