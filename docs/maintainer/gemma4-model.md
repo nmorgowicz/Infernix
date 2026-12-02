@@ -771,28 +771,44 @@ capture; every input, position, KV flag and schedule was the same 8-token prefix
 | D matched kernel | native A16 K64 group dot | native FP32 weights / FP32 angles | L7 1.7637e-2 | L28 1.7090e-1 | 1.2491e-1 | 6/7 |
 
 Arm B exactly reproduces Arm A's retained BF16 numbers when selected, so the harness is faithful. No arm
-passes, and the matched-weight arm is not better at layer 0 (5.593e-3 vs 5.151e-3): BF16 expert-weight
-rounding is **not** the cause of the gate failure.
+passes, and the matched-weight arm is not better at layer 0 (5.593e-3 vs 5.151e-3): expert-weight rounding
+alone is **not sufficient** to explain the gate failure. That does not prove it is irrelevant as one
+contributor; all matched arms still fail and the full-stack attribution is unresolved.
 
-**Stage attribution (layer 0, Arm D vs native, same input/tokens/weights).** `input` and `input_norm` are
-bit-identical; the qkv projection differs by 8.62e-6 relative L2 (production GEMM reduction), the attention
-output by 2.44e-5 with native arithmetic, `o_proj` by 1.12e-4, the post-attention residual by 1.51e-4, router
-ids are exact and router weights differ by 1.12e-7. The largest remaining stage is the routed expert output
-(`moe_out` 3.69e-3, `h2` 2.56e-3, `mixed` 1.81e-3); the dense branch (`dense_out` 1.04e-3) is next. The separately dumped `q_norm_rope` stage reads 2.224e-3 because the stage tracer recomputes HF's BF16-angle
-rotation for that file; the executed matched-attention wrapper uses the native FP32 angles, and its
-`attention` output is the 2.44e-5 row above.
+**Stage attribution and paired replay (layer 0).** The D chain vs native starts from bit-identical
+`input`/`input_norm`; its qkv projection differs 8.62e-6, attention 2.44e-5, and the propagated `o_proj` /
+post-attention residual diverge 1.12e-4 / 1.51e-4 because they consume the drifted attention. The D chain's
+routed expert output is 3.69e-3, but that is **not** an A16 dot error. Feeding the captured native stage
+input to one operator at a time gives:
 
-These are
-reduction-order and BF16 boundary-evaluation differences, not a coherent layout, mask, router or combine bug.
-The native `qkv_prep` rotation uses FP32 angles and the attention kernel keeps FP32 softmax weights; HF eager
-rounds cos/sin to BF16 and casts the weights to BF16 before P*V. A reference must match one side of those two
-boundaries. The retained HF arm matches neither, so the frozen 2^-6 comparison is cross-arithmetic; the gate
-is not a valid native-conformance criterion and is not relaxed.
+| paired local replay on native input | rel L2 |
+|---|---|
+| `o_proj`, post-attention norm+add, router q/logits/ids, pre-FFN norm | 0 (bit-identical) |
+| router weights (FP32) | 9.87e-8 |
+| expert outputs (A16 K64 + one-round FP32 GeGLU) | 0 |
+| combine / `moe_out` (canonical RNE, FP32 weights) | 0 |
+| dense GeGLU (one-round) / dense down from native middle | 3.42e-8 / 0 |
+| dense gate / up | 2.70e-5 / 0 |
+| `h2` norm | 9.33e-5 |
+| `h1`, `mixed`, final norm, final scale | 0 |
+
+The D arm's 3.69e-3 expert/moe difference is therefore its **two-round torch GELU** (expert output 2.51e-3,
+dense middle 5.73e-4) plus propagated input drift; with the native one-round GeGLU and canonical BF16 RNE
+combine, the expert and combine stages are bit-identical. The separately dumped `q_norm_rope` stage reads
+2.224e-3 because the tracer recomputes HF's BF16-angle rotation for that file; the executed wrapper uses the
+native FP32 angles and its `attention` output is the 2.44e-5 row above.
+
+The remaining measured local contributors are the qkv/attention reductions (8.62e-6 / 2.44e-5), dense-gate
+GEMM (2.70e-5) and the `h2` norm (9.33e-5). The retained HF arm also rounds cos/sin to BF16 and casts
+attention weights to BF16; native keeps FP32. That is a cross-arithmetic comparison at those boundaries, but
+it **does not** establish that the frozen envelope is unattainable or that no engine defect exists. All
+matched arms B/C/D still fail; the full-stack attribution is unresolved and the measured partial contributors
+do not yet close the 30-layer gap. The original failure is preserved and is not relaxed.
 
 The original failure is preserved: first exceed at layer 7 (A), maximum at layer 18 (A), argmax 7/7. Later
-router near-ties flip once hidden differences grow (layer 18 routes differ in the retained run), so the
-post-L18 growth is chaotic amplification rather than a second defect. No quality, long-context, or
-all-30-layer conformance claim follows.
+router near-ties flip once hidden differences grow (layer 18 routes differ in the retained run); that is a
+plausible amplification path, not a proven second cause. No quality, long-context, or all-30-layer
+conformance claim follows.
 
 **Unsupported and unqualified:** MTP/assistant, vision, host/streamed experts, FP8/KeyOnly/NVFP4 KV,
 prefix-cache numerical claims, all-30-layer reference conformance at the frozen envelope, long context,
