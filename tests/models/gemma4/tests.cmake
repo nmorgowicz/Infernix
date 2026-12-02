@@ -185,3 +185,21 @@ set_tests_properties(infernix_gemma4_thinking_budget_test PROPERTIES SKIP_RETURN
 infernix_add_test(infernix_gemma4_thinking_budget_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_thinking_budget_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime)
+
+# CPU reference execution of one Gemma 4 26B-A4B MoE block over a packed gemma4_expert_rs_k64_v1
+# bank: the A16 expert arithmetic, the Gemma router/combine and the block composition, plus a
+# NumPy FP64 oracle interop at the real [128,2816,704] geometry. Reference module only: compiled
+# into this test, not into a production library, and no loader/recipe/registry change.
+infernix_add_test(infernix_gemma4_moe_reference_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_reference.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/reference/moe_reference.cpp"
+  LIBRARIES infernix_artifact)
+infernix_op_oracle_options(infernix_gemma4_moe_reference_test)
+if(MSVC)
+  target_compile_options(infernix_gemma4_moe_reference_test PRIVATE /fp:precise)
+endif()
+
+add_test(NAME infernix_gemma4_moe_reference_oracle_test
+  COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/moe_reference_oracle.py"
+    $<TARGET_FILE:infernix_gemma4_moe_reference_test>)
+set_tests_properties(infernix_gemma4_moe_reference_oracle_test PROPERTIES SKIP_RETURN_CODE 77)
