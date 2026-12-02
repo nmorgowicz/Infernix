@@ -1050,3 +1050,47 @@ The next packet, if the parent accepts this limited grid, must be preregistered 
 protocol (held-out prompts, actual attention-produced residuals, separate unchanged-HF and same-arithmetic
 native arms, declared stable-tie policy with the 0/1–2-ulp near-tie caveat, retained 2^-6 envelope and
 per-stage theorem budgets). It is not a quality score and cannot retroactively pass the old gate.
+
+### Bounded representative-fidelity pilot (2026-12-02)
+
+The preregistered pilot in the tooling repository (`docs/plans/20261202-gemma4-26b-fidelity-pilot.md`)
+measures numerical fidelity on four held-out 32-token windows (2 roleplay, 1 post-frontmatter PG-19
+prose, 1 IFEval prompt text), scoring the last eight teacher-forced next-token targets per window (32
+full-vocabulary rows). It is not a quality score, not an HF-conformance pass/fail, and it does not
+rewrite the original failures.
+
+Arms: **S** = the actual installed `Gemma4TextDecoderLayer.forward` streamed one layer at a time with
+source BF16 dense/router/norm/attention/embedding/head and the checkpoint's BF16 experts; **R** = the
+same actual HF layer with the artifact `gemma4_expert_rs_k64_v1` q4_g64 bank dequantized to BF16; **N**
+= the resident native 26B route on the q4_g64 artifact with explicit BF16 K+V, BF16 QK, BF16 logits
+and MTP off. The new test-only producer is
+[`tests/models/gemma4/gemma4_26b_hf_fidelity_rows.py`](../../tests/models/gemma4/gemma4_26b_hf_fidelity_rows.py);
+no production loader, recipe, Program or kernel changed.
+
+All three producers' one-window `rp-a` rows are byte-identical to the first eight rows of the full
+four-window run. Every row is finite, no entry is positive and the maximum FP64 mass error is
+`1.32e-7` (frozen gate `1e-6`); no raw KL is negative. Full-vocabulary F32 natural-log rows were read
+by the existing `common_fidelity.py` reader (FP64 KL(ref||cand), NLL ratio, top-1) with no softmax,
+renormalization, clamp, top-K mask or row filter.
+
+| Pair (32 rows) | mean KL | ref NLL | cand NLL | PPL ratio | top-1 dis. |
+|---|---:|---:|---:|---:|---:|
+| **S vs N** | **0.8226** | 8.9789 | 8.8113 | 0.8457 | 11/32 |
+| S vs R | 0.9047 | 8.9789 | 8.8189 | 0.8521 | 10/32 |
+| R vs N | 0.5411 | 8.8189 | 8.8113 | 0.9924 | 8/32 |
+
+Per-window S-vs-N KL: rp-a 0.1795, rp-b 0.6564, prose 1.0291, instruction 1.4252. The source-HF mean
+NLL is not lower than the native mean NLL on this sample; that is a 32-target numerical observation,
+not a quality or quantization-preference result. KL is not a distance, so the three pairs are reported
+separately and no codec-only or arithmetic-only subtraction is made. Cost: 20.24 s GPU in two serial
+leases (minimum free RAM 43.4/44.1 GiB), about 350 s HF CPU, and 126,025,018 B of retained evidence; no
+full checkpoint materialization and no full source rehash.
+
+**Still not proved:** generated text, instruction following, roleplay preference, capability, long
+context, MTP/assistant, vision, host/streamed experts, incremental decode, cache-on/off equality,
+sampling or human quality. N = 4 windows / 32 positions is exploratory: no population interval or
+significance test is claimed, and no threshold turns this into a pass. The original 2^-6 HF receipt and
+the independent native-instrument screen remain **FAILED**; the resident 26B text route remains
+**experimental runnable**. Evidence:
+`D:/AI/CONVERSION/_evidence/gemma4-26b-fidelity-pilot-20261202/` (`manifest.json` SHA-256
+`067db49e1f82af046a8d50e783c2a98da52e1421efa37bb64693333804c4c8b2`).
