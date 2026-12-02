@@ -860,7 +860,7 @@ two-round reference matches the captured dense middle to at most 1.8e-8 relative
 columns, from CUDA-vs-ATen `tanhf` in the `1+tanh` cancellation band) and the expert outputs to 1.6e-8 at one
 of 210 positions; the whole expert chain is otherwise bit-identical to the reference, which verifies the new
 kernel semantics against the independent reference rather than against itself. The local two-round delta on
-the same captured gates is 1.3e-3..6.2e-3 relative in the dense middle (max at L15) and 2.5e-3..4.7e-3 in the
+the same captured gates is 5.7e-4..6.2e-3 relative in the dense middle (max at L11p0) and 2.3e-3..4.7e-3 in the
 expert outputs (first at L0p0), i.e. a real per-layer perturbation that the stack amplifies. Isolated
 attention replay (native arithmetic) stays <=9.5e-4 with a 2.6e-5 mean; qkv <=2.0e-4. Two remaining measured
 local differences are the router head: with the same captured post-attention residual, HF routing changes the
@@ -873,7 +873,7 @@ A harness defect found during this extension: native global layers (`layer_types
 5/11/17/23/29) keep their attention output in the prope-permuted head order, while the HF wrapper's
 pre-`o_proj` tensor is unpermuted. The first replay pass compared them directly and reported spurious ~1.0
 attention/`o_proj` deltas at exactly those layers; the corrected replay unpermutes (inverse `prope_perm`) and
-reproduces `o_proj` to <=2e-5. The pre-fix JSONs are retained for chronology.
+reproduces `o_proj` to <=1.55e-4. The pre-fix JSONs are retained for chronology.
 
 **26B-only GeGLU disposition.** The two-round boundary is now implemented and verified against the actual HF
 expression, but it remains **diagnostic/experimental**: it improves the same-arithmetic L0/L7 residual and
