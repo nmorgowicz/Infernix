@@ -778,7 +778,11 @@ rounding is **not** the cause of the gate failure.
 bit-identical; the qkv projection differs by 8.62e-6 relative L2 (production GEMM reduction), the attention
 output by 2.44e-5 with native arithmetic, `o_proj` by 1.12e-4, the post-attention residual by 1.51e-4, router
 ids are exact and router weights differ by 1.12e-7. The largest remaining stage is the routed expert output
-(`moe_out` 3.69e-3, `h2` 2.56e-3, `mixed` 1.81e-3); the dense branch (`dense_out` 1.04e-3) is next. These are
+(`moe_out` 3.69e-3, `h2` 2.56e-3, `mixed` 1.81e-3); the dense branch (`dense_out` 1.04e-3) is next. The separately dumped `q_norm_rope` stage reads 2.224e-3 because the stage tracer recomputes HF's BF16-angle
+rotation for that file; the executed matched-attention wrapper uses the native FP32 angles, and its
+`attention` output is the 2.44e-5 row above.
+
+These are
 reduction-order and BF16 boundary-evaluation differences, not a coherent layout, mask, router or combine bug.
 The native `qkv_prep` rotation uses FP32 angles and the attention kernel keeps FP32 softmax weights; HF eager
 rounds cos/sin to BF16 and casts the weights to BF16 before P*V. A reference must match one side of those two
