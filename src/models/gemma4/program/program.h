@@ -208,6 +208,9 @@ struct ProgramDevicePlan {
     std::uint64_t kv = 0, kv_max = 0, workspace = 0, state = 0, io = 0;
     // 26B-A4B only: the shared routed-block scratch prepared for the prompt chunk's columns.
     std::uint64_t moe_workspace = 0;
+    // 26B-A4B dynamic expert-frame tier: the price of its frames and tables (empty frames at startup,
+    // filled by promotions during the run), charged in fixed_bytes.
+    std::uint64_t moe_offload = 0;
     // graph_allowance: the CUDA graphs' memory, plus the FP8 ring's first-launch memory when graph preparation's warm
     // launches take it. ring_launch_allowance: that ring memory when there are no graphs (the first request takes it).
     std::uint64_t prepared_row_scales = 0, graph_allowance = 0, ring_launch_allowance = 0;
@@ -216,7 +219,7 @@ struct ProgramDevicePlan {
     [[nodiscard]] const runtime::SequenceCapacityCurve& capacity_curve() const noexcept { return curve; }
     [[nodiscard]] std::uint64_t fixed_bytes() const noexcept {
         return kv + workspace + state + io + prepared_row_scales + graph_allowance + ring_launch_allowance +
-               moe_workspace;
+               moe_workspace + moe_offload;
     }
 };
 struct ProgramOptions {
@@ -263,6 +266,10 @@ struct ProgramOptions {
     // 26B-A4B experimental host tier: the lowest N experts of every routed bank execute on the CPU,
     // the device bank holds only [N, 128). 0 is the resident route. Requires use_cuda_graph == false.
     std::uint32_t gemma4_host_experts = 0;
+    // 26B-A4B dynamic expert-frame tier (--gemma4-offload-frames N): N device frames over the shared
+    // ExpertResidency; framed experts run on the device, the rest on the CPU host tier. 0 is off, and the
+    // route requires use_cuda_graph == false and no static host prefix or MTP drafts.
+    std::uint32_t gemma4_offload_frames = 0;
 };
 class Program {
 public:

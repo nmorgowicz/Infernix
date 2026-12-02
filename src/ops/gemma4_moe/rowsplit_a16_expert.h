@@ -158,10 +158,18 @@ void encode_a16_slots_launch(const std::uint16_t* values, std::int32_t count, st
 // Their slots receive canonical NaN without setting the column error (the CPU fills them before the
 // combine); ids at or above it address the compact device bank at id - resident_begin. 0 is the
 // resident route, unchanged.
+//
+// `frame_table` (optional, device I32 [experts]) is the dynamic expert-frame route: entry id is the
+// frame index holding that expert's full record, or negative when the CPU host tier executes it.
+// `expert0` must then be the plan of record 0 over the frame arena, and `record_stride` its pitch;
+// resident_begin is unused. A framed id reads exactly the bytes a resident record read, so the two
+// routes are bit-identical. The table is read per routed slot; the caller publishes a coherent
+// snapshot (frame tables change only at round boundaries, never while a round is in flight).
 void dispatch_launch(const Expert& expert0, std::uint64_t record_stride, std::uint32_t experts,
                      const std::uint32_t* ids, std::int32_t* column_error,
                      const std::uint16_t* expert_input, std::int32_t columns, std::int32_t slots,
                      const DispatchScratch& scratch, GateFunction gate, Traversal traversal,
-                     cudaStream_t stream, std::uint32_t resident_begin = 0);
+                     cudaStream_t stream, std::uint32_t resident_begin = 0,
+                     const std::int32_t* frame_table = nullptr);
 
 } // namespace infernix::ops::gemma4_moe

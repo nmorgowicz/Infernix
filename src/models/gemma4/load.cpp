@@ -467,7 +467,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     out->config  = parse_config(reader.directory(), options);
     artifact::Binder binder(reader);
     out->resources = bind_resources(binder);
-    Bindings bindings(binder, options.gemma4_host_experts != 0);
+    Bindings bindings(binder, options.gemma4_host_experts != 0 || options.gemma4_offload_frames != 0);
     out->weights.text = bind_text(bindings, out->config.text);
     if (out->config.mtp) { out->weights.mtp = bind_mtp(bindings, *out->config.mtp); }
     out->pending         = std::move(bindings.weights);

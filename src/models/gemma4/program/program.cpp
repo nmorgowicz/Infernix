@@ -23,6 +23,8 @@
 #include "models/gemma4/program/prefix/state_image.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/prefix_index.h"
+#include "runtime/expert_offload/expert_residency.h"
+#include "runtime/expert_offload/memory_plan.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
 #include <algorithm>
@@ -198,6 +200,25 @@ void validate_options(const Model& model, const ProgramOptions& o, std::uint32_t
                 throw std::invalid_argument("--gemma4-host-experts must be smaller than the expert count");
             }
         }
+        if (o.gemma4_offload_frames != 0) {
+            // The dynamic frame tier has the same per-block D2H handoff and adds round-boundary table
+            // updates and promotion copies: eager, one placement, no drafts, and never beside the
+            // static prefix (one meaning per expert byte).
+            if (o.gemma4_host_experts != 0) {
+                throw std::invalid_argument("--gemma4-offload-frames and --gemma4-host-experts are mutually exclusive");
+            }
+            if (o.use_cuda_graph) {
+                throw std::invalid_argument("--gemma4-offload-frames requires --no-cuda-graph (the frame tier's handoff is eager)");
+            }
+            if (o.draft_tokens != 0) {
+                throw std::invalid_argument("--gemma4-offload-frames does not support speculative drafts");
+            }
+            if (o.gemma4_offload_frames < c.num_hidden_layers ||
+                o.gemma4_offload_frames >
+                    c.num_hidden_layers * static_cast<std::uint64_t>(c.num_experts - 1)) {
+                throw std::invalid_argument("--gemma4-offload-frames must be in [layers, layers * (experts - 1)]");
+            }
+        }
     }
 }
 } // namespace
@@ -272,6 +293,16 @@ ProgramDevicePlan Program::plan_device(const Model& model, const ProgramOptions&
         plan.moe_workspace = gpu::BlockWorkspace::workspace_bytes(
             moe_geometry, static_cast<std::uint64_t>(geometry.layers.front().intermediate),
             static_cast<std::int32_t>(options.prefill_chunk));
+        if (options.gemma4_offload_frames != 0) {
+            const runtime::expert_offload::ExpertLayout layout{
+                static_cast<std::uint32_t>(geometry.layers.size()),
+                static_cast<std::uint32_t>(moe_geometry.experts),
+                static_cast<std::uint32_t>(ops::gemma4_moe::kRouterTopK)};
+            plan.moe_offload =
+                static_cast<std::uint64_t>(options.gemma4_offload_frames) * moe_geometry.record_stride +
+                runtime::expert_offload::ExpertResidency::table_bytes(
+                    layout, static_cast<std::int32_t>(options.prefill_chunk));
+        }
     }
     plan.workspace = aligned(plan.workspace + 4096);
     plan.prepared_row_scales = geometry.derived_device_bytes;
@@ -368,6 +399,11 @@ struct ProgramImpl {
     ops::SamplingConfig sampling_host;
     PinnedHostBuffer host_step{4 * sizeof(std::int32_t)};
     std::unique_ptr<gpu::BlockWorkspace> moe_workspace;
+    // Dynamic 26B expert-frame tier (--gemma4-offload-frames): the shared ExpertResidency owns the
+    // frames, tables and route log; each layer's block call reads one OffloadPlan view. Empty otherwise.
+    std::unique_ptr<runtime::expert_offload::ExpertResidency> offload_residency;
+    std::vector<gpu::OffloadPlan> offload_plans;
+    std::uint32_t offload_frames_backed = 0;
     std::vector<std::int32_t> host_positions;
     std::vector<std::int32_t> host_counts;
     std::vector<std::int32_t> host_prompt_counts;
@@ -597,13 +633,74 @@ struct ProgramImpl {
             moe_workspace = std::make_unique<gpu::BlockWorkspace>();
             moe_workspace->prepare(p.layers.front().moe->geometry,
                                    static_cast<std::uint64_t>(p.layers.front().intermediate),
-                                   static_cast<std::int32_t>(options.prefill_chunk), host_experts);
+                                   static_cast<std::int32_t>(options.prefill_chunk), host_experts,
+                                   options.gemma4_offload_frames != 0);
             const auto actual = gpu::BlockWorkspace::workspace_bytes(
                 p.layers.front().moe->geometry,
                 static_cast<std::uint64_t>(p.layers.front().intermediate),
                 static_cast<std::int32_t>(options.prefill_chunk));
             if (actual != plan.moe_workspace) {
                 throw std::logic_error("Gemma4 MoE workspace pricing disagrees with its allocation");
+            }
+            if (options.gemma4_offload_frames != 0) {
+                // Memory admission: the shared ExpertResidency's own sizing decides, and a grow that
+                // the driver refuses, places in system memory, or stops short of the requested frames
+                // fails the route before any request runs. The plan has already charged the same bytes.
+                const auto& geometry = p.layers.front().moe->geometry;
+                const auto layers = static_cast<std::uint32_t>(p.layers.size());
+                std::vector<const std::uint8_t*> banks;
+                banks.reserve(layers);
+                for (std::uint32_t layer = 0; layer < layers; ++layer) {
+                    if (layer >= p.moe_offload.size() ||
+                        p.moe_offload[layer].bank == nullptr ||
+                        p.moe_offload[layer].experts != geometry.experts ||
+                        p.moe_offload_record_stride != geometry.record_stride) {
+                        throw std::logic_error("Gemma4 offload bank views disagree with the block geometry");
+                    }
+                    banks.push_back(p.moe_offload[layer].bank);
+                }
+                const runtime::expert_offload::ExpertLayout layout{
+                    layers, static_cast<std::uint32_t>(geometry.experts),
+                    static_cast<std::uint32_t>(ops::gemma4_moe::kRouterTopK)};
+                offload_residency = std::make_unique<runtime::expert_offload::ExpertResidency>(
+                    layout, std::move(banks), geometry.record_stride,
+                    static_cast<std::int32_t>(options.prefill_chunk), device.device);
+                auto budget = open_vram_budget_source(device.device, false, false);
+                const runtime::expert_offload::GrowthLimit limit{
+                    .headroom = 512ULL << 20, .reserve = 128ULL << 20};
+                const auto grown = offload_residency->resize(
+                    options.gemma4_offload_frames, stream, *budget, limit);
+                if (grown.refused || grown.short_of_room || grown.spilled != 0 ||
+                    grown.frames != options.gemma4_offload_frames ||
+                    offload_residency->pools() != 1) {
+                    throw std::runtime_error(
+                        "Gemma4 offload: the requested expert frames were not admitted (refused=" +
+                        std::to_string(grown.refused ? 1 : 0) + ", short_of_room=" +
+                        std::to_string(grown.short_of_room ? 1 : 0) + ", spilled=" +
+                        std::to_string(grown.spilled) + ", backed=" +
+                        std::to_string(grown.frames) + " of " +
+                        std::to_string(options.gemma4_offload_frames) + ")");
+                }
+                offload_frames_backed = grown.frames;
+                offload_plans.resize(layers);
+                for (std::uint32_t layer = 0; layer < layers; ++layer) {
+                    auto& view = offload_plans[layer];
+                    view.experts = static_cast<std::uint32_t>(geometry.experts);
+                    view.layer = layer;
+                    view.frame_table = offload_residency->table(layer);
+                    view.frame_base = offload_residency->frame_base(layer);
+                    view.frame_pitch = offload_residency->frame_pitch(layer);
+                    view.frame_count = offload_frames_backed;
+                    view.host_frame_table =
+                        offload_residency->host_table() + static_cast<std::size_t>(layer) * geometry.experts;
+                    view.bindings = p.moe_offload[layer].bindings;
+                    view.workspace = p.moe_offload[layer].workspace;
+                    view.route_log = offload_residency->route_log();
+                    view.route_stride = offload_residency->route_stride();
+                }
+                if (offload_residency->frame_pitch(0) != geometry.record_stride) {
+                    throw std::runtime_error("Gemma4 offload: the frame pitch disagrees with the bank record stride");
+                }
             }
         }
         if (options.prefix_cache) { create_prefix_cache(); }
@@ -729,7 +826,33 @@ struct ProgramImpl {
     }
     Tensor hidden_columns(int first, int n) const { return hidden.slice(1, first, n); }
     Tensor logits(int n) const { return head.slice(1, 0, n); }
+    // The dynamic expert-frame tier's round boundaries. before_round publishes completed promotions
+    // and uploads the frame tables the block calls will read; after_round downloads the round's route
+    // log and runs the shared LFRU policy. Both are eager by construction (this route refuses graphs).
+    void offload_begin_round() {
+        if (offload_residency) { offload_residency->before_round(stream); }
+    }
+    void offload_end_round(std::uint32_t width, bool final_hidden) {
+        if (!offload_residency) { return; }
+        const auto& layers = parameters.layers;
+        if (layers.empty()) { return; }
+        const auto slots = static_cast<std::size_t>(ops::gemma4_moe::kRouterTopK);
+        if (!final_hidden) {
+            // The last layer wrote only K/V this call: its router never ran. Mark its round's route
+            // ids invalid (-1) so the shared policy skips them instead of crediting a stale route.
+            const auto last = static_cast<std::uint32_t>(layers.size() - 1);
+            CUDA_CHECK(cudaMemsetAsync(
+                offload_residency->route_log() + static_cast<std::size_t>(last) * offload_residency->route_stride(),
+                0xFF, static_cast<std::size_t>(width) * slots * sizeof(std::int32_t), stream));
+        }
+        offload_residency->enqueue_route_download(stream, static_cast<std::int32_t>(width));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        // One admission per layer and round: enough to warm frames over repeated reads without
+        // turning a narrow route into a copy storm; the shared policy still ranks and evicts.
+        offload_residency->after_round(stream, static_cast<std::int32_t>(width), 1);
+    }
     void layers_body(std::uint32_t width, bool final_hidden = true, bool force_eager = false) {
+        offload_begin_round();
         workspace.reset();
         auto input = ids.slice(0, 0, static_cast<int>(width));
         auto pos = positions.slice(0, 0, static_cast<int>(width));
@@ -810,7 +933,9 @@ struct ProgramImpl {
         }
         gemma4_layers(input, out, parameters.embedding, parameters.layers, caches, pos,
             gemm, workspace, stream, final_hidden, stage(), moe_workspace.get(), observer_ptr,
-            stage_trace_ptr, hf_two_round_geglu, route_trace_ptr);
+            stage_trace_ptr, hf_two_round_geglu, route_trace_ptr,
+            offload_plans.empty() ? nullptr : offload_plans.data());
+        offload_end_round(width, final_hidden);
         (void)force_eager;
     }
     void head_body(int first, int n, int output_first = 0) {
@@ -2248,24 +2373,48 @@ PhysicalUsageSnapshot Program::physical_usage() const noexcept {
 }
 std::optional<Gemma4HostExpertTotals> Program::gemma4_host_expert_totals() const noexcept {
     const auto& p = *impl_;
-    if (!p.moe_workspace || p.moe_workspace->host_experts() == 0) { return std::nullopt; }
+    if (!p.moe_workspace ||
+        (p.moe_workspace->host_experts() == 0 && !p.moe_workspace->offload())) {
+        return std::nullopt;
+    }
     const auto* transfer = p.moe_workspace->host_transfer();
     if (transfer == nullptr) { return std::nullopt; }
     const auto& stats = transfer->stats();
     Gemma4HostExpertTotals out;
     const auto& layers = p.parameters.layers;
     if (layers.empty() || !layers.front().moe) { return std::nullopt; }
-    out.host_experts = p.moe_workspace->host_experts();
-    out.resident_experts = static_cast<std::uint32_t>(layers.front().moe->geometry.experts) - out.host_experts;
+    const auto& geometry = layers.front().moe->geometry;
+    out.offload = p.moe_workspace->offload();
+    if (out.offload) {
+        if (!p.offload_residency) { return std::nullopt; }
+        const auto& residency = *p.offload_residency;
+        out.frames_requested = p.options.gemma4_offload_frames;
+        out.frames_backed    = p.offload_frames_backed;
+        out.offload_layers   = static_cast<std::uint32_t>(layers.size());
+        out.frame_bytes      = static_cast<std::uint64_t>(p.offload_frames_backed) * geometry.record_stride;
+        out.table_bytes = p.plan.moe_offload > out.frame_bytes
+                              ? p.plan.moe_offload - out.frame_bytes : 0;
+        out.routed      = residency.stats().routed;
+        out.hits        = residency.stats().hits;
+        out.promotions  = residency.stats().promotions;
+        out.promotion_bytes = residency.stats().promotion_bytes;
+        out.host_mapped_bytes = static_cast<std::uint64_t>(layers.size()) *
+                                geometry.experts * geometry.record_stride;
+        out.route_upload_bytes = stats.route_upload_bytes;
+    } else {
+        out.host_experts = p.moe_workspace->host_experts();
+        out.resident_experts =
+            static_cast<std::uint32_t>(geometry.experts) - out.host_experts;
+        for (const auto& layer : layers) {
+            if (!layer.moe) { continue; }
+            const auto& g = layer.moe->geometry;
+            out.host_mapped_bytes += static_cast<std::uint64_t>(out.host_experts) * g.record_stride;
+            out.resident_bank_bytes +=
+                (g.experts - static_cast<std::uint64_t>(out.host_experts)) * g.record_stride;
+        }
+    }
     out.host_slots = stats.host_slots;
     out.resident_slots = stats.resident_slots;
-    for (const auto& layer : layers) {
-        if (!layer.moe) { continue; }
-        const auto& g = layer.moe->geometry;
-        out.host_mapped_bytes += static_cast<std::uint64_t>(out.host_experts) * g.record_stride;
-        out.resident_bank_bytes +=
-            (g.experts - static_cast<std::uint64_t>(out.host_experts)) * g.record_stride;
-    }
     out.prepared_weights_bytes = p.parameters.derived_device_bytes();
     out.d2h_bytes = stats.d2h_bytes;
     out.h2d_bytes = stats.h2d_bytes;

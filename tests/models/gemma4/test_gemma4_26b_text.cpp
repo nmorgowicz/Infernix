@@ -110,11 +110,21 @@ int main() {
             }
             options.gemma4_host_experts = static_cast<std::uint32_t>(count);
         }
+        std::uint32_t requested_offload_frames = 0;
+        if (const char* offload = std::getenv("INFERNIX_GEMMA4_26B_OFFLOAD_FRAMES");
+            offload != nullptr && *offload != '\0') {
+            const long frames = std::strtol(offload, nullptr, 10);
+            if (frames <= 0 || frames > 30L * 127L) {
+                throw std::runtime_error("INFERNIX_GEMMA4_26B_OFFLOAD_FRAMES must be positive");
+            }
+            requested_offload_frames = static_cast<std::uint32_t>(frames);
+        }
         // The Gemma4 head is BF16; scoring's FP32 mode is unsupported for this model.
         options.logits_dtype = LogitsDtype::BF16;
         // Capability admission: every unsupported cache/draft/logits combination must refuse during
         // plan_device, before the resident weights or KV are allocated.
         const auto expect_refused = [&](auto mutate, const char* needle) {
+            std::fprintf(stderr, "check refusal: %s\n", needle); std::fflush(stderr);
             EngineOptions bad = options;
             mutate(bad);
             try {
@@ -143,6 +153,17 @@ int main() {
             bad.speculative.draft_tokens = 1;
             bad.gemma4_host_experts = 32;
         }, "host-experts");
+        expect_refused([](EngineOptions& bad) {
+            bad.gemma4_host_experts = 32;
+            bad.gemma4_offload_frames = 31;
+        }, "mutually exclusive");
+        expect_refused([](EngineOptions& bad) {
+            // Scoring forces the eager path, so exercise the graph refusal on the generation route.
+            bad.purpose = EnginePurpose::Generation;
+            bad.use_cuda_graph = true;
+            bad.gemma4_offload_frames = 30;
+        }, "--no-cuda-graph");
+        expect_refused([](EngineOptions& bad) { bad.gemma4_offload_frames = 1; }, "one frame per routed layer");
         // A text-only artifact has no assistant and refuses the resident route at config parse; a
         // text+mtp artifact (the MTP qualification build) admits it, so only assert the refusal when
         // the component is actually absent.
@@ -151,6 +172,7 @@ int main() {
                 bad.purpose = EnginePurpose::Generation;
                 bad.speculative.backend = SpeculativeBackend::Mtp;
                 bad.speculative.draft_tokens = 1;
+                bad.gemma4_offload_frames = 0; // the absent-assistant refusal, not the offload+MTP one
             }, "MTP component");
         }
         expect_refused([](EngineOptions& bad) { bad.logits_dtype = LogitsDtype::FP32; }, "BF16");
@@ -245,6 +267,83 @@ int main() {
                         static_cast<long long>(static_cast<std::int64_t>(total_32) - static_cast<std::int64_t>(total_0)));
             if (std::getenv("INFERNIX_GEMMA4_ACCOUNTING_ONLY") != nullptr) { return 0; }
         }
+        // One-process resident-vs-offload equality (the preregistered primary gate): two independent
+        // Engine instances/openings, the same tokens, the same BF16 scoring options. The offload arm
+        // scores the identical prefix three times so a later pass reuses the frames the earlier
+        // policy promoted; the resident arm scores once. No tolerance is applied to the comparison.
+        if (const char* compare = std::getenv("INFERNIX_GEMMA4_26B_COMPARE");
+            compare != nullptr && std::strcmp(compare, "1") == 0) {
+            const std::uint32_t frames = requested_offload_frames == 0
+                                             ? 120U : requested_offload_frames;
+            auto make_score = [&] {
+                ScoreOptions out;
+                out.top_k = 8;
+                out.prompt_hidden_states = true;
+                for (std::uint32_t position = 0; position + 1 < tokens.size(); ++position) {
+                    out.logits_positions.push_back(position);
+                }
+                return out;
+            };
+            const auto run = [&](std::uint32_t offload_frames, int passes, ScoreOptions arm_score) {
+                EngineOptions arm_options = options;
+                arm_options.gemma4_offload_frames = offload_frames;
+                Engine arm(arm_options);
+                ScoreResult last;
+                for (int pass = 0; pass < passes; ++pass) {
+                    last = arm.score_tokens(tokens, 1, arm_score);
+                }
+                const auto host = arm.memory_summary().gemma4_host_experts;
+                if (offload_frames != 0) {
+                    if (!host || !host->offload) {
+                        throw std::runtime_error("the offload arm reported no frame-tier counters");
+                    }
+                    if (host->hits == 0 || host->host_slots == 0) {
+                        throw std::runtime_error("the offload arm did not show mixed frame/CPU traffic");
+                    }
+                    std::printf("offload arm: frames %u/%u, routed %llu, hits %llu, promotions %llu "
+                                "(%llu B), CPU slots %llu, device slots %llu, D2H %llu B, H2D %llu B, "
+                                "route %llu B, %llu syncs\n",
+                                host->frames_backed, host->frames_requested,
+                                static_cast<unsigned long long>(host->routed),
+                                static_cast<unsigned long long>(host->hits),
+                                static_cast<unsigned long long>(host->promotions),
+                                static_cast<unsigned long long>(host->promotion_bytes),
+                                static_cast<unsigned long long>(host->host_slots),
+                                static_cast<unsigned long long>(host->resident_slots),
+                                static_cast<unsigned long long>(host->d2h_bytes),
+                                static_cast<unsigned long long>(host->h2d_bytes),
+                                static_cast<unsigned long long>(host->route_upload_bytes),
+                                static_cast<unsigned long long>(host->host_syncs));
+                }
+                return last;
+            };
+            std::fprintf(stderr, "compare: resident arm\n"); std::fflush(stderr);
+            const auto resident = run(0, 1, make_score());
+            std::fprintf(stderr, "compare: offload arm (%u frames)\n", frames); std::fflush(stderr);
+            const auto offloaded = run(frames, 3, make_score());
+            std::fprintf(stderr, "compare: comparing\n"); std::fflush(stderr);
+            const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+                return a.size() == b.size() &&
+                       std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+            };
+            if (!same(resident.logits, offloaded.logits)) {
+                throw std::runtime_error("resident and streamed logits are not bit-identical");
+            }
+            if (!same(resident.hidden_states, offloaded.hidden_states)) {
+                throw std::runtime_error("resident and streamed hidden states are not bit-identical");
+            }
+            if (resident.top_ids != offloaded.top_ids) {
+                throw std::runtime_error("resident and streamed top-k ids differ");
+            }
+            std::printf("compare: resident and streamed logits/hidden/top-k bit-identical "
+                        "(%zu logits, %zu hidden values, %zu top ids; 3 offload passes)\n",
+                        resident.logits.size(), resident.hidden_states.size(),
+                        resident.top_ids.size());
+            return 0;
+        }
+        // The env-selected offload arm (non-compare runs); all refusal and accounting checks above
+        // ran on the exact resident options, so they keep testing their own combinations.
+        options.gemma4_offload_frames = requested_offload_frames;
         Engine engine(options);
         ScoreOptions score;
         score.top_k = 8;
@@ -337,6 +436,7 @@ int main() {
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "26B text: %s\n", error.what());
+        std::fflush(stderr);
         return 1;
     }
 }

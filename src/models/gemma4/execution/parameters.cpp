@@ -62,7 +62,9 @@ struct PreparedProjection {
 class Prepare {
 public:
     explicit Prepare(const Model& model)
-        : model_(model), host_expert_bank_(model.options().gemma4_host_experts != 0) {}
+        : model_(model),
+          host_expert_bank_(model.options().gemma4_host_experts != 0 ||
+                            model.options().gemma4_offload_frames != 0) {}
 
     Weight matrix(const WeightView& view) const {
         return model_.weights_resident() ? device_native_weight(view) : matrix_geometry(view);
@@ -351,7 +353,7 @@ ParameterGeometry Parameters::geometry(const Model& source) {
             const auto& stored_moe = *stored.moe;
             Gemma4MoeWeights moe;
             moe.bank = prepare.expert_bank(stored_moe.expert_bank, moe.geometry);
-            if (prepare.host_expert_bank()) {
+            if (source.options().gemma4_host_experts != 0) {
                 const std::uint32_t host_experts = source.options().gemma4_host_experts;
                 if (host_experts == 0 || host_experts >= moe.geometry.experts) {
                     throw std::invalid_argument(prefix + "experts: the host expert count is not a proper prefix");
@@ -478,6 +480,8 @@ struct Parameters::MoeHostStorage {
     // One prepared binding and reusable host workspace per placed expert (prefix ids [0, experts)).
     std::vector<artifact::Gemma4ExpertBinding> bindings;
     host::Workspace workspace;
+    // Dynamic offload only: the full verified bank's read-only record base.
+    const std::uint8_t* bank = nullptr;
 };
 
 Parameters::~Parameters() = default;
@@ -598,6 +602,80 @@ void Parameters::setup_moe_host_experts(const Model& source, cudaStream_t /*stre
     }
 }
 
+void Parameters::setup_moe_offload(const Model& source, cudaStream_t /*stream*/) {
+    const auto& stream_source = source.stream_source();
+    const auto& files = stream_source.files();
+    const auto& text = source.weights().text;
+    if (text.layers.size() != layers.size()) {
+        throw std::invalid_argument("Gemma4 offload: the text layer plan and weights disagree");
+    }
+    moe_offload.reserve(text.layers.size());
+    moe_host_.reserve(text.layers.size());
+
+    const auto mapped_file = [&](std::uint32_t index) -> const std::byte* {
+        if (index >= files.size()) {
+            throw std::invalid_argument("Gemma4 offload: a streamed segment names an unknown artifact file");
+        }
+        if (index >= moe_mapped_files_.size()) { moe_mapped_files_.resize(index + 1); }
+        if (!moe_mapped_files_[index]) {
+            moe_mapped_files_[index] = std::make_unique<ReadOnlyFile>(files[index]);
+        }
+        const auto mapped = moe_mapped_files_[index]->mapped_bytes();
+        if (mapped.empty()) {
+            throw std::invalid_argument("Gemma4 offload: the artifact file is not mapped for reading");
+        }
+        return mapped.data();
+    };
+
+    for (std::size_t i = 0; i < text.layers.size(); ++i) {
+        const auto& stored_moe = text.layers[i].moe;
+        auto& layer = layers[i];
+        if (!stored_moe || !layer.moe) {
+            throw std::invalid_argument("Gemma4 offload: every text layer must carry a routed bank");
+        }
+        const auto& bound = source.weight(stored_moe->expert_bank);
+        if (bound.source_objects.size() != 1) {
+            throw std::invalid_argument(bound.name + ": the offload bank needs one artifact object");
+        }
+        const auto handle = stream_source.find(bound.source_objects.front());
+        if (!handle) {
+            throw std::invalid_argument(bound.name + ": the bank is not a streamed artifact object");
+        }
+        const auto& geometry = layer.moe->geometry;
+        const auto whole = stream_source.segments(*handle, 0, geometry.payload_bytes());
+        if (whole.size() != 1 || whole.front().at != 0 || whole.front().bytes != geometry.payload_bytes()) {
+            throw std::invalid_argument(bound.name +
+                ": the offload route requires one contiguous single-file bank object (no multipart or cross-segment records)");
+        }
+        const std::byte* bank_bytes = mapped_file(whole.front().file) + whole.front().offset;
+        (void)artifact::verify_gemma4_expert_bank(
+            geometry, std::span<const std::byte>(bank_bytes, static_cast<std::size_t>(geometry.payload_bytes())));
+
+        auto storage = std::make_unique<MoeHostStorage>();
+        storage->bank = reinterpret_cast<const std::uint8_t*>(bank_bytes);
+        storage->bindings.reserve(geometry.experts);
+        const std::span<const std::byte> full_bank(bank_bytes,
+                                                   static_cast<std::size_t>(geometry.payload_bytes()));
+        for (std::uint32_t expert = 0; expert < geometry.experts; ++expert) {
+            storage->bindings.push_back(artifact::gemma4_expert_planes(geometry, full_bank, expert));
+        }
+        storage->workspace.prepare(storage->bindings.front());
+        Parameters::MoeOffloadLayer view;
+        view.bank = storage->bank;
+        view.bindings = storage->bindings.data();
+        view.workspace = &storage->workspace;
+        view.experts = static_cast<std::uint32_t>(geometry.experts);
+        moe_offload.push_back(view);
+        if (moe_offload_record_stride == 0) {
+            moe_offload_record_stride = geometry.record_stride;
+        } else if (moe_offload_record_stride != geometry.record_stride) {
+            throw std::invalid_argument(bound.name + ": offload layers disagree on the record stride");
+        }
+        moe_host_.push_back(std::move(storage));
+        layer.moe->bank = nullptr; // every expert is read through the frame tier or the CPU host tier
+    }
+}
+
 Parameters::Parameters(const Model& source, cudaStream_t stream) : model(source) {
     if (!source.weights_resident()) {
         throw std::invalid_argument("Gemma4 parameters: resident execution requires materialized weights");
@@ -609,6 +687,7 @@ Parameters::Parameters(const Model& source, cudaStream_t stream) : model(source)
         if (layer.moe) { layer.moe->block.host = layer.moe->host.experts != 0 ? &layer.moe->host : nullptr; }
     }
     setup_moe_host_experts(source, stream);
+    if (source.options().gemma4_offload_frames != 0) { setup_moe_offload(source, stream); }
     final_norm = prepared.final_norm;
     output_head = prepared.output_head;
     row_scales_.reserve(layers.size() * 4);

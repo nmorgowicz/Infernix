@@ -844,6 +844,11 @@ struct EngineOptions {
     // bank execute on the CPU host tier (the bank bytes remain read-only in the artifact) and the device
     // holds only the resident [N, 128) records. 0 is the resident route, unchanged.
     std::uint32_t gemma4_host_experts = 0;
+    // Gemma4 26B-A4B only, experimental (--gemma4-offload-frames N): N device expert frames in the shared
+    // ExpertResidency tier, with the expert records read from the artifact on demand; experts without a frame
+    // execute on the CPU host tier. 0 keeps every route unchanged. Opt-in, eager, and refused with MTP/vision/
+    // graphs/static prefixes.
+    std::uint32_t gemma4_offload_frames = 0;
     // Gemma4 only, opt-in (--allow-shared-memory): start even when weights plus runtime do not fit the free resident
     // VRAM; what does not fit is placed in shared GPU memory (system RAM over PCIe) and the Engine reports how much.
     // Off: a startup that would spill is refused. shared_memory_placement says which allocations get the resident
@@ -2174,6 +2179,20 @@ struct Gemma4HostLayerStats {
     std::uint64_t resident_slots = 0;
 };
 struct Gemma4HostExpertTotals {
+    // Offload route only: the dynamic expert-frame tier's placement and copy evidence. The static
+    // prefix leaves these zero. `routed`/`hits`/`promotions` are the shared ExpertResidency's exact
+    // cumulative counters; `promotion_bytes` is the record bytes those promotions issued.
+    bool offload                   = false;
+    std::uint32_t frames_requested = 0;
+    std::uint32_t frames_backed    = 0;
+    std::uint32_t offload_layers   = 0;
+    std::uint64_t frame_bytes      = 0;
+    std::uint64_t table_bytes      = 0;
+    std::uint64_t routed           = 0;
+    std::uint64_t hits             = 0;
+    std::uint64_t promotions       = 0;
+    std::uint64_t promotion_bytes  = 0;
+    std::uint64_t route_upload_bytes = 0;
     std::uint32_t host_experts     = 0;
     std::uint32_t resident_experts = 0;
     // Exact bytes: the host prefix records (mapped read-only, not copied) and the compact resident

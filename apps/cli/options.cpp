@@ -115,6 +115,7 @@ constexpr std::array kCliOptions{
     CliOption{"--gemma4-sliding-kv"},
     CliOption{"--gemma4-q5-prefill"},
     CliOption{"--gemma4-host-experts"},
+    CliOption{"--gemma4-offload-frames"},
     CliOption{"--allow-shared-memory", false},
     CliOption{"--shared-memory-placement"},
     CliOption{"--kv-window-dtype"},
@@ -320,6 +321,10 @@ std::string usage_text(const char* argv0) {
            "                           every routed bank on the CPU from the artifact's mapped bytes;\n"
            "                           the device keeps a compact bank of experts [N,128). Requires\n"
            "                           --no-cuda-graph. 0 (default) is the resident route.\n"
+           "  --gemma4-offload-frames N  experimental 26B-A4B only: N device expert frames in the shared\n"
+           "                           ExpertResidency tier; framed experts run on the GPU, the rest on\n"
+           "                           the CPU host tier from the mapped artifact. Requires --no-cuda-graph;\n"
+           "                           at least one frame per routed layer. 0 (default) is off.\n"
            "  --allow-shared-memory    Gemma4 only: start even when weights plus runtime do not fit the\n"
            "                           free VRAM; the shortfall lives in shared GPU memory (much slower)\n"
            "  --shared-memory-placement P  runtime (default) | blind: which allocations stay resident\n"
@@ -645,6 +650,12 @@ Options parse_options(int argc, char** argv) {
                 throw std::invalid_argument("--gemma4-host-experts is out of range");
             }
             options.gemma4_host_experts = static_cast<std::uint32_t>(count);
+        } else if (arg == "--gemma4-offload-frames") {
+            const std::uint64_t frames = parse_u64(value(arg), "gemma4-offload-frames");
+            if (frames > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("--gemma4-offload-frames is out of range");
+            }
+            options.gemma4_offload_frames = static_cast<std::uint32_t>(frames);
         } else if (arg == "--allow-shared-memory") {
             options.allow_shared_memory = true;
         } else if (arg == "--shared-memory-placement") {

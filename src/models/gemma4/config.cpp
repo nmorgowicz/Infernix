@@ -304,6 +304,29 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         }
         Config out;
         out.text = text(directory.component("text").config);
+        if (options.gemma4_host_experts != 0 && options.gemma4_offload_frames != 0) {
+            throw ArtifactError("--gemma4-host-experts and --gemma4-offload-frames are mutually exclusive");
+        }
+        if (options.gemma4_offload_frames != 0) {
+            // The dynamic frame tier: 26B-A4B text only, an eager route, and no other host/streamed
+            // placement that would give the same expert bytes a second meaning.
+            if (!out.text.enable_moe_block) {
+                throw ArtifactError("--gemma4-offload-frames is implemented only for the Gemma 4 26B-A4B MoE text route");
+            }
+            if (options.embedding_host || options.stream_experts) {
+                throw ArtifactError("--gemma4-offload-frames is exclusive with --embedding-host and --stream-experts");
+            }
+            if (options.mtp()) {
+                throw ArtifactError("26B MoE text does not support the MTP assistant with --gemma4-offload-frames");
+            }
+            if (options.gemma4_offload_frames < out.text.num_hidden_layers) {
+                throw ArtifactError("--gemma4-offload-frames must provide at least one frame per routed layer");
+            }
+            if (options.gemma4_offload_frames >
+                out.text.num_hidden_layers * static_cast<std::uint64_t>(out.text.num_experts - 1)) {
+                throw ArtifactError("--gemma4-offload-frames exceeds every layer's routed experts");
+            }
+        }
         if (options.gemma4_host_experts != 0) {
             // One explicit experimental route: 26B-A4B text only, a proper prefix of each bank, and no
             // other host/streamed placement that would need a second meaning for the same bytes.

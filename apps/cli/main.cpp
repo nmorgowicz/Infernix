@@ -263,18 +263,37 @@ void print_generation_summary(const infernix::GenerationResult& result,
         for (std::uint32_t layer = 0; layer < 30 && layer < host->layers.size(); ++layer) {
             if (host->layers[layer].host_slots != 0 && host->layers[layer].resident_slots != 0) { ++covered; }
         }
-        print_metric("gemma4 host experts",
-                     std::to_string(host->host_experts) + " CPU / " + std::to_string(host->resident_experts) +
-                         " resident per layer");
-        print_metric("gemma4 host bank",
-                     format_bytes(host->host_mapped_bytes) + " mapped host, " +
-                         format_bytes(host->resident_bank_bytes) + " resident device");
-        print_metric("gemma4 host slots",
-                     std::to_string(host->host_slots) + " CPU, " + std::to_string(host->resident_slots) +
-                         " resident; " + std::to_string(covered) + "/30 layers both");
+        if (host->offload) {
+            print_metric("gemma4 expert frames",
+                         std::to_string(host->frames_backed) + " of " +
+                             std::to_string(host->frames_requested) + " backed (" +
+                             format_bytes(host->frame_bytes) + "), " +
+                             std::to_string(host->offload_layers) + " layers");
+            print_metric("gemma4 expert hits",
+                         format_percent(host->hits, host->routed) + " of " +
+                             std::to_string(host->routed) + " routed; " +
+                             std::to_string(host->promotions) + " promotions, " +
+                             format_bytes(host->promotion_bytes));
+            print_metric("gemma4 expert slots",
+                         std::to_string(host->host_slots) + " CPU, " +
+                             std::to_string(host->resident_slots) + " device; " +
+                             std::to_string(covered) + "/30 layers both");
+            print_metric("gemma4 expert tables", format_bytes(host->table_bytes));
+        } else {
+            print_metric("gemma4 host experts",
+                         std::to_string(host->host_experts) + " CPU / " + std::to_string(host->resident_experts) +
+                             " resident per layer");
+            print_metric("gemma4 host bank",
+                         format_bytes(host->host_mapped_bytes) + " mapped host, " +
+                             format_bytes(host->resident_bank_bytes) + " resident device");
+            print_metric("gemma4 host slots",
+                         std::to_string(host->host_slots) + " CPU, " + std::to_string(host->resident_slots) +
+                             " resident; " + std::to_string(covered) + "/30 layers both");
+        }
         print_metric("gemma4 host transfer",
                      format_bytes(host->d2h_bytes) + " D2H, " + format_bytes(host->h2d_bytes) + " H2D, " +
-                         std::to_string(host->host_syncs) + " explicit syncs");
+                         std::to_string(host->host_syncs) + " explicit syncs; " +
+                         format_bytes(host->route_upload_bytes) + " route ids uploaded");
     }
     if (const auto& cache = memory.expert_cache) {
         print_metric("expert cache frames",
@@ -441,6 +460,7 @@ int main(int argc, char** argv) {
         engine_options.gemma4_sliding_kv        = cli.gemma4_sliding_kv;
         engine_options.gemma4_q5_prefill        = cli.gemma4_q5_prefill;
         engine_options.gemma4_host_experts      = cli.gemma4_host_experts;
+        engine_options.gemma4_offload_frames    = cli.gemma4_offload_frames;
         engine_options.allow_shared_memory       = cli.allow_shared_memory;
         engine_options.shared_memory_placement   = cli.shared_memory_placement;
         engine_options.rope_yarn_factor         = cli.rope_yarn_factor;

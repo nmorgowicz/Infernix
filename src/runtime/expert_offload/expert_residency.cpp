@@ -1381,6 +1381,7 @@ void ExpertResidency::issue_loads(cudaStream_t compute) {
                 continue;
             }
             copies.add(destination, source, host_strides_[layer]);
+            stats_.promotion_bytes += host_strides_[layer];
         }
         drain_bounced();
         copies.flush();

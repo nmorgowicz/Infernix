@@ -920,6 +920,51 @@ prefix is mmap only. This is accounting, not measured physical VRAM residency/fi
 process/dedicated-use reading was taken. The Google artifact was not run. Full receipts and hashes are in the tooling
 addendum §9.28.1.
 
+### Experimental 26B dynamic expert-frame tier (2026-12-02)
+
+`infernix --gemma4-offload-frames N` is the first dynamic 26B-A4B expert offload: N device expert
+frames over the **shared** `runtime::expert_offload::ExpertResidency`, the mapped artifact records as
+the host backing, and the existing Gemma CPU host expert for the experts without a frame. It is
+opt-in, requires `--no-cuda-graph`, is exclusive with `--gemma4-host-experts`, MTP drafts, vision and
+`--embedding-host`/`--stream-experts`, and refuses `N` outside `[layers, layers × (experts−1)]`.
+`0` (the default) leaves the resident and static-prefix routes exactly as they were; no Qwen path or
+model artifact changes.
+
+* **Shared pieces used.** Only the record-neutral parts of the tier: frame pools, per-layer frame
+  tables, the round route log, the LFRU/adaptive policy, `resize`/`GrowthLimit` admission and the
+  promotion copy. `ExpertResidency` receives the bank bases and `record_stride`; every record is
+  copied as opaque `record_stride` bytes. The promotion counter records the exact record bytes issued
+  (`Stats::promotion_bytes`). The route log is `I32[layer][columns][8]`; the block uploads its own
+  D2H router ids there. A KV-only last layer is marked `-1` and is never credited.
+* **Pieces refused.** `HostExpertTier`/`ExpertStore`/SSD reads, `ExpertStream` and
+  `ops::offloaded_moe`'s CPU miss service assume Qwen/NVFP4/GGUF headers, block scales or CPU expert
+  kernels; they cannot decode `gemma4_expert_rs_k64_v1` records without a re-quantization or a second
+  contract. The compatible CPU miss path is `host::expert_forward_encoded` (the same A16/group-fold
+  GeGLU contract already used by the static prefix). No Qwen kernel is used for Gemma records.
+* **Block call.** The device router runs; its ids/weights/error and the expert input are copied D2H
+  once (one event, one counted sync). Each column is A16-encoded once for its CPU misses. Framed ids
+  run in the device dispatch from `frame_base(layer) + frame × frame_pitch`; unframed ids receive
+  canonical NaN and are filled by the CPU. Only CPU outputs are copied H2D; the merge count is checked
+  before the combine. Device table entries are validated against the frame run on the host before
+  every launch, and an id outside `[0,128)` still sets the column error word.
+* **Round boundary.** `before_round` publishes promotions whose copies completed and uploads the
+  tables; the block calls read one table snapshot. `after_round` downloads the round's route log and
+  issues evictions/promotions; a promotion's table entry becomes visible only after its copy, so a
+  frame is never read while overwritten. The frame arena and table addresses do not move.
+* **Admission/accounting.** `Program::plan_device` charges frames × stride + tables in
+  `fixed_bytes`. Construction calls `ExpertResidency::resize` with a 512 MiB headroom / 128 MiB
+  reserve and fails closed on a refused, system-memory-spilled or short grow. Runtime stats
+  (`MemorySummary.gemma4_host_experts` with `offload=true`) report requested/backed frames, frame and
+  table bytes, exact residency routed/hits/promotions/promotion bytes, per-layer CPU/device slot
+  counts, D2H/H2D/route-upload bytes and explicit syncs. Hits are round-start residency hits, not a
+  physical-read, latency or throughput measurement.
+
+**Still open.** SSD/streamed host reads for a bank that does not fit RAM, prefetch/route prediction,
+prefill staging, placement tuning, preset/VRAM-class qualification, MTP/vision with a dynamic tier,
+and a throughput claim. The 120-frame demonstration is not a recommended default or a fit
+qualification. Numerical equality with the resident route is established only by the preregistered
+tiny block and 8-token real-artifact gates; broader fidelity/quality coverage remains open.
+
 ### Router route counts (2026-12-02)
 
 `infernix-perplexity --route-counts FILE` is the routing-statistics instrument: after each

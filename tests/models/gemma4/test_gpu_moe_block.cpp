@@ -343,10 +343,51 @@ void upload(DeviceBuffer& buffer, const std::vector<T>& values) {
 class DeviceBlock {
 public:
     DeviceBlock(const Gemma4ExpertBankGeometry& geometry, const std::vector<std::byte>& bank,
-                const HostTensors& tensors, std::int32_t columns, std::uint32_t host_experts = 0)
+                const HostTensors& tensors, std::int32_t columns, std::uint32_t host_experts = 0,
+                std::vector<std::uint32_t> frame_experts = {})
         : geometry_(geometry), tensors_(tensors), columns_(columns), host_experts_(host_experts) {
-        workspace_.prepare(geometry, tensors.dense_intermediate, columns, host_experts);
-        if (host_experts == 0) {
+        const bool offload = !frame_experts.empty();
+        workspace_.prepare(geometry, tensors.dense_intermediate, columns, host_experts, offload);
+        if (offload) {
+            if (host_experts != 0) { fail("the dynamic frame tier and the host prefix are exclusive"); }
+            host_bank_ = bank;
+            host_bindings_.reserve(geometry.experts);
+            const std::span<const std::byte> full_bank(
+                host_bank_.data(), static_cast<std::size_t>(geometry.payload_bytes()));
+            for (std::uint32_t expert = 0; expert < geometry.experts; ++expert) {
+                host_bindings_.push_back(
+                    artifact::gemma4_expert_planes(geometry, full_bank, expert));
+            }
+            host_workspace_.prepare(host_bindings_.front());
+            frame_table_host_.assign(geometry.experts, -1);
+            for (std::size_t frame = 0; frame < frame_experts.size(); ++frame) {
+                frame_table_host_[frame_experts[frame]] = static_cast<std::int32_t>(frame);
+            }
+            upload(frame_table_device_, frame_table_host_);
+            route_log_device_ = DeviceBuffer(
+                static_cast<std::size_t>(columns) * ops::gemma4_moe::kRouterTopK * sizeof(std::int32_t));
+            upload(frames_, std::vector<std::byte>(
+                static_cast<std::size_t>(frame_experts.size()) * geometry.record_stride));
+            for (std::size_t frame = 0; frame < frame_experts.size(); ++frame) {
+                frames_.copy_from_host(bank.data() + static_cast<std::size_t>(frame_experts[frame]) *
+                                                        geometry.record_stride,
+                                       static_cast<std::size_t>(geometry.record_stride),
+                                       frame * geometry.record_stride);
+            }
+            frame_experts_ = std::move(frame_experts);
+            offload_plan_.experts = static_cast<std::uint32_t>(geometry.experts);
+            offload_plan_.layer = 0;
+            offload_plan_.frame_table = static_cast<const std::int32_t*>(frame_table_device_.p);
+            offload_plan_.frame_base = static_cast<const std::uint8_t*>(frames_.p);
+            offload_plan_.frame_pitch = geometry.record_stride;
+            offload_plan_.frame_count = static_cast<std::uint32_t>(frame_experts_.size());
+            offload_plan_.host_frame_table = frame_table_host_.data();
+            offload_plan_.bindings = host_bindings_.data();
+            offload_plan_.workspace = &host_workspace_;
+            offload_plan_.route_log = static_cast<std::int32_t*>(route_log_device_.p);
+            offload_plan_.route_stride =
+                static_cast<std::uint64_t>(columns) * ops::gemma4_moe::kRouterTopK;
+        } else if (host_experts == 0) {
             upload(bank_, bank);
         } else {
             require(host_experts < geometry.experts, "host expert count is not a proper prefix");
@@ -419,7 +460,8 @@ public:
         // dense diagnostic arm explicitly. The production entry defaults to the registered ops.
         gpu::moe_block_forward(geometry_, bank_ptr(), weights_, residual_ptr(), out_ptr(),
                                workspace_, gate, stream_, traversal,
-                               gpu::DenseRoute::kSerialDiagnostic);
+                               gpu::DenseRoute::kSerialDiagnostic, columns_,
+                               offload_plan_.frame_table != nullptr ? &offload_plan_ : nullptr);
         test::cuda_synchronize(stream_);
     }
 
@@ -468,6 +510,39 @@ public:
     [[nodiscard]] const std::byte* bank_ptr() const {
         return static_cast<const std::byte*>(bank_.p);
     }
+    [[nodiscard]] const gpu::OffloadPlan* offload_plan() const noexcept {
+        return offload_plan_.frame_table != nullptr ? &offload_plan_ : nullptr;
+    }
+    // Replaces the whole frame set: each named expert's record is copied into frame i and its table
+    // entry published; every other expert is a CPU miss. Tests eviction/frame lifetime and content.
+    void set_frames(const std::vector<std::byte>& bank, const std::vector<std::uint32_t>& experts) {
+        test::cuda_synchronize(stream_);
+        frame_table_host_.assign(geometry_.experts, -1);
+        for (std::size_t frame = 0; frame < experts.size(); ++frame) {
+            frame_table_host_[experts[frame]] = static_cast<std::int32_t>(frame);
+        }
+        frame_table_device_.copy_from_host(frame_table_host_.data(),
+                                           frame_table_host_.size() * sizeof(std::int32_t));
+        frames_ = DeviceBuffer(experts.size() * geometry_.record_stride);
+        for (std::size_t frame = 0; frame < experts.size(); ++frame) {
+            frames_.copy_from_host(bank.data() + static_cast<std::size_t>(experts[frame]) * geometry_.record_stride,
+                                   static_cast<std::size_t>(geometry_.record_stride),
+                                   frame * geometry_.record_stride);
+        }
+        frame_experts_ = experts;
+        offload_plan_.frame_base = static_cast<const std::uint8_t*>(frames_.p);
+        offload_plan_.frame_count = static_cast<std::uint32_t>(experts.size());
+        offload_plan_.host_frame_table = frame_table_host_.data();
+    }
+    void set_frame_entry(std::uint32_t expert, std::int32_t frame) {
+        require(expert < geometry_.experts, "frame entry expert is outside the bank");
+        frame_table_host_[expert] = frame;
+        frame_table_device_.copy_from_host(&frame, sizeof frame,
+                                           static_cast<std::size_t>(expert) * sizeof(std::int32_t));
+    }
+    [[nodiscard]] const std::vector<std::int32_t>& host_frame_table() const noexcept {
+        return frame_table_host_;
+    }
     [[nodiscard]] const std::uint16_t* residual_ptr() const {
         return static_cast<const std::uint16_t*>(residual_->data());
     }
@@ -510,6 +585,12 @@ private:
     std::unique_ptr<test::GuardedDeviceBuffer> out_;
     gpu::BlockWeights weights_{};
     std::uint32_t host_experts_ = 0;
+    std::vector<std::uint32_t> frame_experts_;
+    std::vector<std::int32_t> frame_table_host_;
+    DeviceBuffer frame_table_device_;
+    DeviceBuffer frames_;
+    DeviceBuffer route_log_device_;
+    gpu::OffloadPlan offload_plan_{};
     std::vector<std::byte> host_bank_;
     std::vector<artifact::Gemma4ExpertBinding> host_bindings_;
     host::Workspace host_workspace_;
@@ -1810,6 +1891,164 @@ void boundary_ops(cudaStream_t stream) {
 // Host expert tier: a forced CPU prefix must equal the all-resident route bit for bit, and the
 // counters must show real CPU work, real D2H/H2D traffic and one explicit synchronization per call.
 
+void offload_frame_cases(cudaStream_t stream) {
+    const auto geometry = gemma4_expert_bank_geometry(QType::Q4_G64_FP16, Shape{128, 128, 192});
+    const auto bank = build_bank(geometry, 1301U);
+    (void)artifact::verify_gemma4_expert_bank(geometry, bank);
+    const auto tensors = make_tensors(geometry.hidden, geometry.intermediate, 96, geometry.experts, 17U);
+    constexpr std::int32_t kColumns = 2;
+
+    const std::vector<std::uint16_t> zero(static_cast<std::size_t>(kColumns) * geometry.hidden, 0U);
+    DeviceBlock resident(geometry, bank, tensors, kColumns);
+    resident.set_stream(stream);
+    resident.run(zero);
+    const auto expected = resident.out();
+    const auto expected_ids = resident.ids();
+    for (std::size_t i = 0; i < 8; ++i) {
+        require(expected_ids[i] == i, "the zero-residual route did not select the lower ids");
+    }
+
+    // Two columns route ids 0..7 twice: frames {0,2,4,6}, CPU {1,3,5,7}.
+    DeviceBlock mixed(geometry, bank, tensors, kColumns, 0U, {0U, 2U, 4U, 6U});
+    mixed.set_stream(stream);
+    mixed.run(zero);
+    require_bits(mixed.out(), expected, "dynamic frame mixed block output");
+    require(mixed.ids() == expected_ids, "the frame tier changed the device route");
+    const auto first = mixed.workspace().host_transfer()->stats();
+    require(first.calls == 1, "the frame tier did not count its call");
+    require(first.routed_slots == static_cast<std::uint64_t>(kColumns) * 8,
+            "the frame tier did not count the routed slots");
+    require(first.host_slots == static_cast<std::uint64_t>(kColumns) * 4,
+            "the frame tier did not execute exactly the unframed slots on the CPU");
+    require(first.resident_slots == static_cast<std::uint64_t>(kColumns) * 4,
+            "the frame tier did not execute exactly the framed slots on the device");
+    require(first.host_syncs == 1, "the frame tier did not perform exactly one handoff sync");
+    require(first.route_upload_bytes == static_cast<std::uint64_t>(kColumns) * 8 * sizeof(std::int32_t),
+            "the frame tier did not upload exactly its routed ids to the route log");
+    require(first.d2h_bytes != 0 && first.h2d_bytes ==
+                static_cast<std::uint64_t>(kColumns) * 4 * geometry.hidden * 2,
+            "the frame tier reported the wrong D2H/H2D traffic");
+
+    // Repeated call with the same table: identical bits and accumulated counters (a repeated read).
+    mixed.run(zero);
+    require_bits(mixed.out(), expected, "repeated dynamic frame block output");
+    const auto repeated = mixed.workspace().host_transfer()->stats();
+    require(repeated.calls == 2 && repeated.host_slots == first.host_slots * 2 &&
+                repeated.resident_slots == first.resident_slots * 2,
+            "a repeated frame call did not accumulate its placement counters");
+
+    // Eviction/frame lifetime: frame of expert 2 is overwritten with expert 5's record and the
+    // table republished. Expert 2 becomes a CPU miss, expert 5 a device hit; the output is still
+    // bit-identical because the CPU expert reads the same record bytes.
+    const auto before_evict = mixed.workspace().host_transfer()->stats();
+    mixed.set_frames(bank, {0U, 5U, 4U, 6U});
+    mixed.run(zero);
+    require_bits(mixed.out(), expected, "evicted-frame block output");
+    const auto after_evict = mixed.workspace().host_transfer()->stats();
+    require(after_evict.host_slots - before_evict.host_slots ==
+                static_cast<std::uint64_t>(kColumns) * 4 &&
+                after_evict.resident_slots - before_evict.resident_slots ==
+                    static_cast<std::uint64_t>(kColumns) * 4,
+            "an equal-size frame swap changed the placement counts");
+    require(mixed.host_frame_table()[2] < 0 && mixed.host_frame_table()[5] >= 0,
+            "the frame table did not publish the eviction");
+    // The replaced frame now holds expert 7's record; its framed output must be 7's, not 2's.
+    mixed.set_frames(bank, {0U, 7U, 4U, 6U});
+    mixed.run(zero);
+    require_bits(mixed.out(), expected, "reused-frame block output with the new record");
+    require(mixed.host_frame_table()[5] < 0 && mixed.host_frame_table()[7] >= 0,
+            "the reused frame kept the old table entry");
+
+    // Tail/limit and failure behavior: an entry equal to the frame count is refused before a launch.
+    const auto plan = *mixed.offload_plan();
+    {
+        auto bad = plan;
+        bad.frame_count = 3;
+        (void)rejection<std::invalid_argument>(
+            [&] {
+                gpu::moe_block_forward(geometry, mixed.bank_ptr(), mixed.weights(), mixed.residual_ptr(),
+                                       mixed.out_ptr(), mixed.workspace(),
+                                       canon::GateFunction::kGegluTanh, stream,
+                                       gpuops::Traversal::k64, gpu::DenseRoute::kSerialDiagnostic,
+                                       kColumns, &bad);
+            },
+            "an out-of-run frame table entry did not fail closed");
+    }
+    // A plan with a job and a workspace prepared for the resident route is refused.
+    {
+        DeviceBlock resident_ws(geometry, bank, tensors, kColumns);
+        resident_ws.set_stream(stream);
+        (void)rejection<std::invalid_argument>(
+            [&] {
+                gpu::moe_block_forward(geometry, resident_ws.bank_ptr(), resident_ws.weights(),
+                                       resident_ws.residual_ptr(), resident_ws.out_ptr(),
+                                       resident_ws.workspace(), canon::GateFunction::kGegluTanh, stream,
+                                       gpuops::Traversal::k64, gpu::DenseRoute::kSerialDiagnostic,
+                                       kColumns, mixed.offload_plan());
+            },
+            "a resident workspace accepted a dynamic frame plan");
+    }
+    // A forged CPU binding fails in the host expert after the D2H handoff, before a combine.
+    {
+        auto bad_plan = plan;
+        artifact::Gemma4ExpertBinding forged = *plan.bindings;
+        forged.gate.codes = nullptr;
+        bad_plan.bindings = &forged;
+        (void)rejection<std::invalid_argument>(
+            [&] {
+                gpu::moe_block_forward(geometry, mixed.bank_ptr(), mixed.weights(), mixed.residual_ptr(),
+                                       mixed.out_ptr(), mixed.workspace(),
+                                       canon::GateFunction::kGegluTanh, stream,
+                                       gpuops::Traversal::k64, gpu::DenseRoute::kSerialDiagnostic,
+                                       kColumns, &bad_plan);
+            },
+            "a malformed frame-tier CPU binding did not fail");
+    }
+    // Consumer-observable recovery: the same workspace still reproduces the untouched block.
+    mixed.run(zero);
+    require_bits(mixed.out(), expected, "dynamic frame block after a failed call");
+
+    // Device dispatch with the frame table: a valid framed id leaves the error word clear; an id
+    // outside the bank sets it. The unframed ids (here 1) receive the canonical NaN placeholder.
+    {
+        const auto scratch = mixed.workspace().dispatch_scratch();
+        const gpuops::Expert expert0 =
+            gpu::device_expert(geometry, reinterpret_cast<const std::byte*>(plan.frame_base), 0);
+        test::GuardedDeviceBuffer ids(8 * sizeof(std::uint32_t));
+        test::GuardedDeviceBuffer error(sizeof(std::int32_t));
+        std::vector<std::uint32_t> valid_ids = {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U};
+        ids.copy_from_host(valid_ids.data(), valid_ids.size() * 4);
+        std::int32_t zero_error = 0;
+        error.copy_from_host(&zero_error, sizeof zero_error);
+        gpuops::dispatch_launch(expert0, plan.frame_pitch, plan.experts,
+                                static_cast<const std::uint32_t*>(ids.data()),
+                                static_cast<std::int32_t*>(error.data()),
+                                mixed.workspace().expert_input(), 1, 8, scratch,
+                                canon::GateFunction::kGegluTanh, gpuops::Traversal::k64, stream, 0,
+                                plan.frame_table);
+        test::cuda_synchronize(stream);
+        require(test::from_device<std::int32_t>(error.data(), 1)[0] == 0,
+                "a valid framed/CPU id set the device dispatch error word");
+        std::vector<std::uint32_t> invalid_ids(8, static_cast<std::uint32_t>(geometry.experts) + 4U);
+        ids.copy_from_host(invalid_ids.data(), invalid_ids.size() * 4);
+        error.copy_from_host(&zero_error, sizeof zero_error);
+        gpuops::dispatch_launch(expert0, plan.frame_pitch, plan.experts,
+                                static_cast<const std::uint32_t*>(ids.data()),
+                                static_cast<std::int32_t*>(error.data()),
+                                mixed.workspace().expert_input(), 1, 8, scratch,
+                                canon::GateFunction::kGegluTanh, gpuops::Traversal::k64, stream, 0,
+                                plan.frame_table);
+        test::cuda_synchronize(stream);
+        require(test::from_device<std::int32_t>(error.data(), 1)[0] == 1,
+                "an id outside the bank did not set the frame-table error word");
+    }
+
+    std::cout << "expert frames: mixed/repeated/evicted block output bit-identical; "
+              << repeated.host_slots << " CPU slots, " << repeated.resident_slots
+              << " framed slots, " << first.route_upload_bytes << " route bytes, "
+              << first.d2h_bytes << " D2H B, " << first.h2d_bytes << " H2D B; bounds and failure checked\n";
+}
+
 void host_tier_cases(cudaStream_t stream) {
     const auto geometry = gemma4_expert_bank_geometry(QType::Q4_G64_FP16, Shape{128, 128, 192});
     const auto bank = build_bank(geometry, 907U);
@@ -1982,6 +2221,7 @@ int main() {
         real_block(QType::Q5_G64_FP16, "q5_g64", 613U, stream);
         real_columns(stream);
         host_tier_cases(stream);
+        offload_frame_cases(stream);
         std::cout << "gemma4 gpu moe block: all checks passed\n";
         return 0;
     } catch (const std::exception& error) {

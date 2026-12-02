@@ -279,13 +279,27 @@ __device__ __forceinline__ Expert shift_expert(const Expert& expert, std::size_t
     return shifted;
 }
 
+// Resolves one routed id to the record it reads: a dynamic frame index from `frame_table`
+// (negative: the CPU host tier fills the slot), or the compact resident-bank offset. An id outside
+// [0, experts) is a device error and reads nothing.
+__device__ __forceinline__ int dispatch_frame(const std::uint32_t id, std::uint32_t experts,
+                                             std::uint32_t resident_begin,
+                                             const std::int32_t* __restrict__ frame_table) {
+    if (id >= experts) { return -2; }
+    if (frame_table != nullptr) { return __ldg(frame_table + id); }
+    if (id < resident_begin) { return -1; }
+    const std::uint32_t slot = id - resident_begin;
+    return slot >= experts ? -2 : static_cast<int>(slot);
+}
+
 template <int G, int Bits, GateFunction Gate, Traversal Tr>
 __global__ __launch_bounds__(kThreads) void dispatch_gate_up_kernel(
     Expert expert0, std::uint64_t record_stride, std::uint32_t experts,
     std::uint32_t resident_begin, const std::uint32_t* __restrict__ ids,
     std::int32_t* __restrict__ column_error,
     std::int32_t slots, const std::int32_t* __restrict__ x_encoded,
-    const std::int32_t* __restrict__ x_exponent, std::uint16_t* __restrict__ middle) {
+    const std::int32_t* __restrict__ x_exponent, std::uint16_t* __restrict__ middle,
+    const std::int32_t* __restrict__ frame_table) {
     const int pair = static_cast<int>(blockIdx.y);
     const int column = pair / slots;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -298,12 +312,12 @@ __global__ __launch_bounds__(kThreads) void dispatch_gate_up_kernel(
         destination[row] = 0x7FC0U;
         return;
     }
-    if (id < resident_begin) { // a host-tier slot: the CPU fills it before the combine
+    const int slot = dispatch_frame(id, experts, resident_begin, frame_table);
+    if (slot == -1) { // a CPU host-tier slot: the CPU fills it before the combine
         destination[row] = 0x7FC0U;
         return;
     }
-    const std::uint32_t slot = id - resident_begin;
-    if (slot >= experts) {
+    if (slot < 0) {
         if (threadIdx.x == 0) { atomicExch(column_error + column, 1); }
         destination[row] = 0x7FC0U;
         return;
@@ -323,7 +337,8 @@ __global__ __launch_bounds__(kThreads) void dispatch_down_kernel(
     std::uint32_t resident_begin, const std::uint32_t* __restrict__ ids,
     std::int32_t* __restrict__ column_error,
     std::int32_t slots, const std::int32_t* __restrict__ middle_encoded,
-    const std::int32_t* __restrict__ middle_exponent, std::uint16_t* __restrict__ outputs) {
+    const std::int32_t* __restrict__ middle_exponent, std::uint16_t* __restrict__ outputs,
+    const std::int32_t* __restrict__ frame_table) {
     const int pair = static_cast<int>(blockIdx.y);
     const int column = pair / slots;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -332,13 +347,13 @@ __global__ __launch_bounds__(kThreads) void dispatch_down_kernel(
     std::uint16_t* destination =
         outputs + static_cast<std::size_t>(pair) * expert0.down.rows;
     const std::uint32_t id = __ldg(ids + pair);
-    if (__ldg(column_error + column) != 0 || id < resident_begin) {
+    if (__ldg(column_error + column) != 0) {
         destination[row] = 0x7FC0U;
         return;
     }
-    const std::uint32_t slot = id - resident_begin;
-    if (slot >= experts) {
-        if (threadIdx.x == 0) { atomicExch(column_error + column, 1); }
+    const int slot = dispatch_frame(id, experts, resident_begin, frame_table);
+    if (slot < 0) {
+        if (slot == -2 && threadIdx.x == 0) { atomicExch(column_error + column, 1); }
         destination[row] = 0x7FC0U;
         return;
     }
@@ -597,7 +612,7 @@ void dispatch_pair(const Expert& expert0, std::uint64_t record_stride, std::uint
                    std::uint32_t resident_begin, const std::uint32_t* ids,
                    std::int32_t* column_error, const std::uint16_t* expert_input,
                    std::int32_t columns, std::int32_t slots, const DispatchScratch& scratch,
-                   cudaStream_t stream) {
+                   cudaStream_t stream, const std::int32_t* frame_table) {
     encode_a16_slots_launch(expert_input, expert0.gate.k, columns, scratch.x_encoded,
                             scratch.x_exponent, stream);
     const unsigned gate_blocks =
@@ -605,7 +620,7 @@ void dispatch_pair(const Expert& expert0, std::uint64_t record_stride, std::uint
     dispatch_gate_up_kernel<G, Bits, Gate, Tr>
         <<<dim3(gate_blocks, static_cast<unsigned>(columns * slots)), kThreads, 0, stream>>>(
             expert0, record_stride, experts, resident_begin, ids, column_error, slots,
-            scratch.x_encoded, scratch.x_exponent, scratch.middle);
+            scratch.x_encoded, scratch.x_exponent, scratch.middle, frame_table);
     CUDA_CHECK(cudaGetLastError());
     encode_a16_slots_launch(scratch.middle, expert0.gate.rows, columns * slots,
                             scratch.middle_encoded, scratch.middle_exponent, stream);
@@ -614,7 +629,7 @@ void dispatch_pair(const Expert& expert0, std::uint64_t record_stride, std::uint
     dispatch_down_kernel<G, Bits, Tr>
         <<<dim3(down_blocks, static_cast<unsigned>(columns * slots)), kThreads, 0, stream>>>(
             expert0, record_stride, experts, resident_begin, ids, column_error, slots,
-            scratch.middle_encoded, scratch.middle_exponent, scratch.expert_outputs);
+            scratch.middle_encoded, scratch.middle_exponent, scratch.expert_outputs, frame_table);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -623,24 +638,24 @@ void dispatch_gate(const Expert& expert0, std::uint64_t record_stride, std::uint
                    std::uint32_t resident_begin, const std::uint32_t* ids,
                    std::int32_t* column_error, const std::uint16_t* expert_input,
                    std::int32_t columns, std::int32_t slots, const DispatchScratch& scratch,
-                   GateFunction gate, cudaStream_t stream) {
+                   GateFunction gate, cudaStream_t stream, const std::int32_t* frame_table) {
     const auto launch = [&]<GateFunction Gate>() {
         if (expert0.gate.group_size == 64 && expert0.gate.bits == 4) {
             dispatch_pair<64, 4, Gate, Tr>(expert0, record_stride, experts, resident_begin, ids,
                                            column_error, expert_input, columns, slots, scratch,
-                                           stream);
+                                           stream, frame_table);
         } else if (expert0.gate.group_size == 64) {
             dispatch_pair<64, 5, Gate, Tr>(expert0, record_stride, experts, resident_begin, ids,
                                            column_error, expert_input, columns, slots, scratch,
-                                           stream);
+                                           stream, frame_table);
         } else if (expert0.gate.bits == 4) {
             dispatch_pair<32, 4, Gate, Tr>(expert0, record_stride, experts, resident_begin, ids,
                                            column_error, expert_input, columns, slots, scratch,
-                                           stream);
+                                           stream, frame_table);
         } else {
             dispatch_pair<32, 5, Gate, Tr>(expert0, record_stride, experts, resident_begin, ids,
                                            column_error, expert_input, columns, slots, scratch,
-                                           stream);
+                                           stream, frame_table);
         }
     };
     switch (gate) {
@@ -658,7 +673,8 @@ void dispatch_launch(const Expert& expert0, std::uint64_t record_stride, std::ui
                      const std::uint32_t* ids, std::int32_t* column_error,
                      const std::uint16_t* expert_input, std::int32_t columns, std::int32_t slots,
                      const DispatchScratch& scratch, GateFunction gate, Traversal traversal,
-                     cudaStream_t stream, std::uint32_t resident_begin) {
+                     cudaStream_t stream, std::uint32_t resident_begin,
+                     const std::int32_t* frame_table) {
     if (ids == nullptr || column_error == nullptr || expert_input == nullptr) {
         reject("dispatch received a null device routing pointer");
     }
@@ -670,7 +686,7 @@ void dispatch_launch(const Expert& expert0, std::uint64_t record_stride, std::ui
     require_dispatch(expert0, record_stride, experts, columns, slots);
     const auto run = [&]<Traversal Tr>() {
         dispatch_gate<Tr>(expert0, record_stride, experts, resident_begin, ids, column_error,
-                          expert_input, columns, slots, scratch, gate, stream);
+                          expert_input, columns, slots, scratch, gate, stream, frame_table);
     };
     if (traversal == Traversal::k64) { run.template operator()<Traversal::k64>(); }
     else { run.template operator()<Traversal::k128>(); }

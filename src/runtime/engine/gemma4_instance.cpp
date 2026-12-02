@@ -58,6 +58,7 @@ ProgramOptions program_options(const EngineOptions& options, std::uint64_t host_
     out.use_cuda_graph = options.use_cuda_graph;
     out.use_cuda_graph = options.use_cuda_graph;
     out.gemma4_host_experts = options.gemma4_host_experts;
+    out.gemma4_offload_frames = options.gemma4_offload_frames;
     out.diagnostics = options.diagnostic_observer;
     out.startup_observer = options.startup_observer;
     return out;

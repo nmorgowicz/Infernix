@@ -52,6 +52,29 @@ struct HostExpertPlan {
     host::Workspace* workspace = nullptr;                     // one per layer/geometry, reused
 };
 
+// The dynamic expert-frame tier of a 26B block. The shared runtime::expert_offload::ExpertResidency
+// owns the frames and the per-layer frame table; this plan is the read-only view one layer's block
+// call needs. Frame table entries are frame indices into the layer's run (frame_base() +
+// frame * frame_pitch), or negative: the CPU host tier executes that expert from `bindings[id]`
+// through `workspace`. The frame arena and both tables change only at round boundaries, so a block
+// call reads one coherent snapshot. `bindings` covers every expert [0, experts); `workspace` is one
+// reusable host workspace per geometry.
+struct OffloadPlan {
+    std::uint32_t experts = 0;
+    std::uint32_t layer   = 0;
+    const std::int32_t* frame_table = nullptr;      // device I32 [experts], -1 = CPU host tier
+    const std::uint8_t* frame_base  = nullptr;      // device start of this layer's frame run
+    std::uint64_t frame_pitch       = 0;            // bytes per frame (record stride)
+    std::uint32_t frame_count       = 0;            // frames in the run; entries are in [0, frame_count)
+    const std::int32_t* host_frame_table = nullptr; // host copy of frame_table for the CPU decision
+    const artifact::Gemma4ExpertBinding* bindings = nullptr; // [experts]
+    host::Workspace* workspace = nullptr;
+    // The residency's device route log and its element stride per layer: this call's [columns][slots]
+    // ids are copied there for the round's after_round policy.
+    std::int32_t* route_log = nullptr;
+    std::uint64_t route_stride = 0;
+};
+
 // The dense-branch execution route. `kRegistered` is the production entry: it runs the registered
 // BF16 Linear problems [2112,2816]/[2816,2112] and the registered GeGLU op (canonical evaluation),
 // so its reduction order is the production kernels', not the CPU reference's. `kSerialDiagnostic`
@@ -77,9 +100,9 @@ struct BlockWeights {
     std::uint64_t dense_intermediate = 0;
     float eps          = 0.0F;
     std::uint16_t layer_scalar = 0; // the checkpoint's BF16 [1] scalar word
-    // Non-null with experts > 0 selects the host tier: router ids/weights and the expert input are
-    // copied D2H on the caller's stream (one explicit synchronize), host experts run on the CPU, and
-    // their outputs are copied H2D before the combine. Null is the resident route, bit for bit.
+    // Non-null with experts > 0 selects the static host tier: router ids/weights and the expert input
+    // are copied D2H on the caller's stream (one explicit synchronize), host experts run on the CPU,
+    // and their outputs are copied H2D before the combine. Null is the resident route, bit for bit.
     const HostExpertPlan* host = nullptr;
 };
 
@@ -112,8 +135,11 @@ public:
         std::uint64_t calls = 0, host_slots = 0, resident_slots = 0;
     };
     struct Stats {
+        // host_slots: CPU-executed slots. resident_slots: slots the device executed (the resident
+        // bank, or a frame on the dynamic route). route_upload_bytes: the dynamic route's ids copied
+        // back into the residency's route log.
         std::uint64_t calls = 0, routed_slots = 0, host_slots = 0, resident_slots = 0;
-        std::uint64_t d2h_bytes = 0, h2d_bytes = 0, host_syncs = 0;
+        std::uint64_t d2h_bytes = 0, h2d_bytes = 0, host_syncs = 0, route_upload_bytes = 0;
         // Indexed by text-layer number; 26B has 30 layers.
         std::array<LayerStats, 128> layers{};
     };
@@ -148,7 +174,7 @@ public:
     BlockWorkspace& operator=(BlockWorkspace&&) noexcept = default;
 
     void prepare(const Gemma4ExpertBankGeometry& geometry, std::uint64_t dense_intermediate,
-                 std::int32_t columns, std::uint32_t host_experts = 0);
+                 std::int32_t columns, std::uint32_t host_experts = 0, bool offload = false);
 
     // Device bytes prepare() allocates for the same geometry and column count, including one guard
     // pair per region. Program::plan_device prices the shared 26B workspace with this; no allocation.
@@ -159,7 +185,7 @@ public:
     [[nodiscard]] bool prepared() const noexcept { return prepared_; }
     [[nodiscard]] bool matches(const Gemma4ExpertBankGeometry& geometry,
                                std::uint64_t dense_intermediate, std::int32_t columns,
-                               std::uint32_t host_experts = 0) const noexcept;
+                               std::uint32_t host_experts = 0, bool offload = false) const noexcept;
     [[nodiscard]] std::uint64_t hidden() const noexcept { return hidden_; }
     [[nodiscard]] std::uint64_t intermediate() const noexcept { return intermediate_; }
     [[nodiscard]] std::uint64_t dense_intermediate() const noexcept { return dense_intermediate_; }
@@ -174,6 +200,7 @@ public:
     [[nodiscard]] HostTransferWorkspace* host_transfer() noexcept { return &host_transfer_; }
     [[nodiscard]] const HostTransferWorkspace* host_transfer() const noexcept { return &host_transfer_; }
     [[nodiscard]] std::uint32_t host_experts() const noexcept { return host_experts_; }
+    [[nodiscard]] bool offload() const noexcept { return offload_; }
 
     // Non-owning device views used by the block and by its tests. All are overwritten in place by
     // the next forward; none may be retained across a call.
@@ -246,6 +273,7 @@ private:
     }
 
     bool prepared_                 = false;
+    bool offload_                  = false;
     std::uint32_t host_experts_    = 0;
     Gemma4ExpertBankGeometry geometry_{};
     std::uint64_t hidden_          = 0;
@@ -298,7 +326,8 @@ private:
     friend void moe_block_forward(const Gemma4ExpertBankGeometry&, const std::byte*,
                                   const BlockWeights&, const std::uint16_t*, std::uint16_t*,
                                   BlockWorkspace&, ops::canon::GateFunction, cudaStream_t,
-                                  ops::gemma4_moe::Traversal, DenseRoute, std::int32_t);
+                                  ops::gemma4_moe::Traversal, DenseRoute, std::int32_t,
+                                  const OffloadPlan*);
 };
 
 // Evaluate the complete block for `workspace.columns()` independent BF16 columns. `residual` and
@@ -315,6 +344,6 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
                        ops::canon::GateFunction expert_gate, cudaStream_t stream,
                        ops::gemma4_moe::Traversal traversal = ops::gemma4_moe::Traversal::k64,
                        DenseRoute dense_route = DenseRoute::kRegistered,
-                       std::int32_t columns = 0);
+                       std::int32_t columns = 0, const OffloadPlan* offload = nullptr);
 
 } // namespace infernix::models::gemma4::gpu

@@ -13,6 +13,8 @@
 #include <vector>
 
 namespace infernix { class ReadOnlyFile; }
+namespace infernix::artifact { struct Gemma4ExpertBinding; }
+namespace infernix::models::gemma4::host { class Workspace; }
 
 namespace infernix::models::gemma4::execution {
 
@@ -49,12 +51,26 @@ public:
     [[nodiscard]] static ParameterGeometry geometry(const Model& model);
     [[nodiscard]] std::size_t derived_device_bytes() const noexcept { return derived_device_bytes_; }
 
+    // One routed layer's dynamic-offload view: the full verified bank's read-only record base, the
+    // per-expert host bindings [experts] and the one reusable CPU workspace. Empty unless
+    // --gemma4-offload-frames is active.
+    struct MoeOffloadLayer {
+        const std::uint8_t* bank = nullptr;
+        const artifact::Gemma4ExpertBinding* bindings = nullptr;
+        host::Workspace* workspace = nullptr;
+        std::uint32_t experts = 0;
+    };
+
     const Model& model;
     Gemma4Embedding embedding;
     std::vector<Gemma4LayerWeights> layers;
     const void* final_norm = nullptr;
     Weight output_head;
     std::optional<Gemma4DraftWeights> draft;
+    // Dynamic 26B expert-frame tier: one view per routed text layer, in layer order. Empty on every
+    // other route. The Program builds the shared ExpertResidency over these bank bases.
+    std::vector<MoeOffloadLayer> moe_offload;
+    std::uint64_t moe_offload_record_stride = 0;
 
 private:
     struct MoeHostStorage;
@@ -67,6 +83,7 @@ private:
     std::size_t derived_device_bytes_ = 0;
 
     void setup_moe_host_experts(const Model& source, cudaStream_t stream);
+    void setup_moe_offload(const Model& source, cudaStream_t stream);
 };
 
 } // namespace infernix::models::gemma4::execution

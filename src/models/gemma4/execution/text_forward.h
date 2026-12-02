@@ -89,7 +89,8 @@ void gemma4_layer(Tensor& x, const Gemma4LayerWeights& weights, const Tensor& po
                   gpu::BlockWorkspace* moe_workspace = nullptr,
                   const Gemma4StageObserver* stage_observer = nullptr,
                   std::uint32_t layer_index = 0, bool hf_two_round_geglu = false,
-                  const Gemma4RouteObserver* route_observer = nullptr);
+                  const Gemma4RouteObserver* route_observer = nullptr,
+                  const gpu::OffloadPlan* offload = nullptr);
 
 // Complete arena capacity for every positive column count up to tokens, including native BF16
 // projection scratch, ready-A8 producer storage and the attention context-split bound. Geometry-only
@@ -137,7 +138,8 @@ void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& tok
                    const Gemma4LayerObserver* observer = nullptr,
                    const Gemma4StageObserver* stage_observer = nullptr,
                    bool hf_two_round_geglu = false,
-                   const Gemma4RouteObserver* route_observer = nullptr);
+                   const Gemma4RouteObserver* route_observer = nullptr,
+                   const gpu::OffloadPlan* offload = nullptr);
 
 // Final norm, A16-only output head and logit softcap for hidden [hidden,C] into logits [vocab,C].
 // hidden is not modified. The Gemma FP8 vocabulary projection writes BF16 logits.
