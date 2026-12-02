@@ -1,4 +1,4 @@
-"""Convert the pinned Google Gemma 4 26B-A4B text checkpoint to a resident text-only v3 artifact.
+"""Convert a pinned Gemma 4 26B-A4B text checkpoint (Google base or finetune) to a resident text-only v3 artifact.
 
 This is the first end-to-end 26B path, not a general recipe framework:
 
@@ -55,7 +55,7 @@ def build_recipe(model, model_dir: Path, *, format: str = "q4_g64_fp16") -> Reci
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint", type=Path, help="pinned Google 26B checkpoint directory")
+    parser.add_argument("checkpoint", type=Path, help="pinned 26B checkpoint directory")
     parser.add_argument("output", type=Path, help="output .ninfer path (must not exist)")
     parser.add_argument("--device", default="cuda", help="conversion device (default cuda)")
     parser.add_argument("--format", default="q4_g64_fp16", help="expert bank format")
@@ -64,17 +64,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--source",
         default="google/gemma-4-26B-A4B-it",
-        help="provenance source name written to the artifact (default: the Google base)",
+        help="provenance source name written to the artifact "
+        "(default: google/gemma-4-26B-A4B-it)",
     )
     parser.add_argument(
         "--revision",
         default="4d7ae4984b7db7de8f8457170b3f1a419ee76d52",
-        help="provenance source revision written to the artifact",
+        help="provenance source revision written to the artifact "
+        "(default: 4d7ae4984b7db7de8f8457170b3f1a419ee76d52)",
     )
     parser.add_argument(
         "--license",
         default="Apache-2.0",
-        help="provenance license note written to the artifact",
+        help="provenance license note written to the artifact (default: Apache-2.0)",
     )
     return parser.parse_args(argv)
 

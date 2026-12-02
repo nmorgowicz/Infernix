@@ -768,21 +768,33 @@ SHA-256 `5c19b0c5c36acba699d8b7c64c68da87d062c3771b3cdcdc0a0112fa7135688a`; all 
 the existing recipe is unchanged.
 
 Selected-weight identity is established for layers 0/1 and the layer-29 dense MLP: the artifact's BF16
-attention and dense MLP bytes equal the finetune source and differ from the Google artifact. The layer-0
-router, seven norms, layer scalar and the repacked expert banks at layers 0/1/15/29 are **unchanged** from
-the Google base; the finetune altered attention and dense MLP, not the router/norms/experts at those
-layers. Expert banks are therefore not a derivative-identity signal for this model, and their equality is
-a source property, not a conversion defect. The full receipt is the tooling addendum
-`docs/plans/20261202-gemma4-26b-finetune-resident-route.md`.
+attention and dense MLP bytes equal the finetune source and differ from the Google artifact. At the sampled
+layers 0/1/15/29 the layer-0 router, seven norms, layer scalar and repacked expert banks are **unchanged**
+from the Google base. This does not generalize: layers outside that sample and the other expert banks were
+not compared, and **all 30 banks may differ at unsampled layers**; no full-model “only attention/MLP
+changed” claim is made. At the sampled layers the router/norm/expert payloads are not a derivative-identity
+signal; the attention/dense payloads are. Expert-bank equality is a source property, not a conversion
+defect. The converter's public entry (`python -m tools.convert.gemma4_26b --help`) lists exactly
+`--source`, `--revision` and `--license` with Google defaults; no other default changed. The full receipt
+is the tooling addendum `docs/plans/20261202-gemma4-26b-finetune-resident-route.md`.
 
 Loadability was observed on the existing native route: the text test passes with BF16 K+V/QK/logits and
 the four capability refusals; two same-schedule runs give byte-identical logits and hidden states; CLI
 greedy generation is non-empty and stops on cap; and a two-turn Program/Engine run restores a real
-`HybridSnapshot` with bit-identical warm/cache-clear rows. This is **experimental loadability, determinism
-and cache-state coverage only** — the banks are uncalibrated RTN q4_g64, no quality/GPTQ/imatrix claim is
-made, and the Google artifact's `2^-6` gate failure and pilot KL values do not transfer. MTP/vision,
-host/streamed experts, FP8/key-only KV, long context, arbitrary-frontier restore and full-reference
-fidelity remain unmeasured. No implicit defaults changed.
+`HybridSnapshot` with bit-identical warm/cache-clear rows. **The multiturn binary exited 1, so this is not a
+closed pass.** Its only failing check is the test's non-preregistered per-fixture natural-stop policy:
+`harbour-letter` hit the 64-token cap on both turns. Every exact cache/content gate passed; the criterion
+is not waived retrospectively and was not retried with a different cap, fixture or setting. This is
+**experimental loadability, determinism and cache-state coverage only** — the banks are uncalibrated RTN
+q4_g64, no quality/GPTQ/imatrix claim is made, and the Google artifact's `2^-6` gate failure and pilot KL
+values do not transfer. MTP/vision, host/streamed experts, FP8/key-only KV, long context,
+arbitrary-frontier restore and full-reference fidelity remain unmeasured. No implicit defaults changed.
+
+Storage/layout debt: the owning camp/model is
+`D:/AI/CONVERSION/ReadyArt__Dark-Craving-26B-A4B-v3.0`, but this artifact and its evidence were written to
+the sibling camp `D:/AI/CONVERSION/ReadyArt__Dark-Craving-26B-A4B-v3.0__resident-20261202/`. That violates
+one-camp-per-model; the files are preserved and must not be moved or deleted without approval, and future
+receipts belong under the actual source camp's `variants/`, `convert/` or `eval/` paths.
 
 ### Reference-conformance diagnosis (2026-12-02)
 
