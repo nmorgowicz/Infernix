@@ -1006,3 +1006,47 @@ error bound 1.63e-4 of half a BF16 ulp; `math.fsum` agrees on the changed rows).
 observed first projection-reduction-tree → residual-drift chain is a single fixture and does not prove all
 layers. No cancellation fixture was needed because the emulator matched and the native did not violate the
 bound.
+
+**Local captured contract grid (2026-12-02).** A separate CPU instrument qualified the resident 26B local
+arithmetic on the already captured stage tensors, one operator at a time and without a new whole-stack arm.
+It uses independent FP64 oracles (BF16 RNE, RMSNorm, RoPE, attention, linear theorem bound, stable-sigmoid
+GeGLU, exact int64 A16 fold) and does not import `text_forward`, `gpu_moe_block`, `moe_reference`,
+`host_expert`, the A16 kernels or the HF decoder layer. The tooling addendum §9.24 has the frozen
+preregistration and §9.24.1 the full table; the receipt is
+`D:/AI/CONVERSION/_evidence/gemma4-26b-text-local-contract-20261202/local-contract-grid.json`
+(SHA-256 `4f6e22f7093242046dbd73577a3e40f7e0e1f0c1392cfa57e78219f1eaaa7b4c`). Runtime 62 s CPU.
+
+*Measured and passing.* 30 layers × 7 processed positions: 1,470 norm-output checks (7 norm stages), 210
+attention FP64-oracle checks, 210 router chains (selection exact from the captured logits 210/210; zero
+FP64-logit flips), 210 dense GeGLU checks, 210 expert-id-order combine checks plus the 1,260 tail checks, 175
+sampled `o_proj` row-position checks on sliding layers, and full-row `o_proj` at the 5 global layers × 7
+positions (the inverse prope composition reproduces the capture; identity and random permutations fail by
+0.996–1.758). Exact-byte identity holds for every layer's q/k/v/o, dense gate/up/down, router
+projection/scale/per-expert scale, seven norms and layer scalar, including the global prope row/column/vector
+transforms and the absent global value binding (K==V). Storage is BF16-valued where declared; `router_ids` are
+valid distinct top-8 ids; `router_weights` are finite FP32. Dense projections were tested on 295 gate / 292 up /
+292 down unique rows across the 30 layers (63,065 / 63,068 / 84,188 row-layer units untested), and experts on
+the minimum and maximum selected id per layer (60/3,840 expert-layer pairs, 168 selected slots: 167
+bit-identical, one within one BF16 ulp). Worst bound utilization was 0.924 (router logits, one BF16 code at a
+large logit); all other local gates were at or below 0.553. Negative controls were consumer-visible: no-self
+mask 0.667, one-future 0.139, wrong GQA 1.249; the HF two-round GeGLU exceeds the one-round bound at 9/210
+sites (max 4.84e-3) and the independent two-round oracle reproduces the retained two-round capture at all 210
+sites (max 4.87e-6); reversed exact ties change membership at 30/210 positions; a one-bit weight corruption is
+caught by bytes and by the theorem bound. No genuine local bug was proved, so no root fix and no engine,
+artifact or default change was made.
+
+*Untested.* Non-sampled dense and sliding `o_proj` rows; 122/128 experts per layer and every expert not
+selected at this prefix; 262,137 embedding/head rows per table; positions beyond 7 tokens, the 1,024 sliding
+window, incremental decode, cache-on/off equality, long context, GPU/host expert execution, MTP/vision,
+streamed/host weights and non-BF16 KV. No full-checkpoint materialization and no full 50 GB rehash.
+
+*Rejected / not promoted.* The local grid does not pass the whole-stack 2^-6 HF gate, does not close native
+whole-stack conformance, and is not a reference-conformance or quality claim. The HF two-round GeGLU remains a
+diagnostic boundary, not the resident 26B contract; no threshold was relaxed and no "no engine bug" or
+"fully qualified" statement is made. The original HF receipt and the native-instrument screen remain
+**FAILED**; representative fidelity is pending.
+
+The next packet, if the parent accepts this limited grid, must be preregistered as a representative-fidelity
+protocol (held-out prompts, actual attention-produced residuals, separate unchanged-HF and same-arithmetic
+native arms, declared stable-tie policy with the 0/1–2-ulp near-tie caveat, retained 2^-6 envelope and
+per-stage theorem budgets). It is not a quality score and cannot retroactively pass the old gate.
