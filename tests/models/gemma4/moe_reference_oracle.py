@@ -261,8 +261,12 @@ def router_fp64(
     residual = widen(residual_words)
     hidden = residual.size
     inverse = 1.0 / math.sqrt(float(np.dot(residual, residual)) / hidden + eps)
-    query = residual * inverse * widen(scale_words) / math.sqrt(hidden)
-    logits = widen(projection_words).reshape(REAL_EXPERTS, hidden) @ query
+    # The pinned HF Gemma4TextRouter stores BF16 tensors at the norm output and after each of
+    # the two scale multiplies; the projection is a BF16 nn.Linear output.
+    query = bf16_values(residual * inverse)
+    query = bf16_values(query * widen(scale_words))
+    query = bf16_values(query / math.sqrt(hidden))
+    logits = bf16_values(widen(projection_words).reshape(REAL_EXPERTS, hidden) @ query)
     shifted = np.exp(logits - logits.max())
     probabilities = shifted / shifted.sum()
     ids = np.argsort(-probabilities, kind="stable")[:8]
@@ -273,7 +277,7 @@ def router_fp64(
     weights = normalized * widen(per_expert_words)[ids]
     if not np.allclose(weights, normalized * widen(per_expert_words)[ids], rtol=0.0, atol=0.0):
         raise AssertionError("the per-expert scale was not applied after renormalization")
-    return logits, probabilities, ids, selected, normalized, weights
+    return logits, probabilities, ids, selected, normalized, weights, query
 
 
 def block_fp64(case, tensors, plans, record_lookup, gate: str = "geglu"):
@@ -300,7 +304,7 @@ def block_fp64(case, tensors, plans, record_lookup, gate: str = "geglu"):
     )
     h1 = rmsnorm_bf16(dense_out, tensors["post_ffn_norm_1"], eps)
 
-    logits, probabilities, ids, selected, normalized, weights = router_fp64(
+    (logits, probabilities, ids, selected, normalized, weights, query) = router_fp64(
         residual_words,
         tensors["router_proj"],
         tensors["router_scale"],
@@ -308,28 +312,38 @@ def block_fp64(case, tensors, plans, record_lookup, gate: str = "geglu"):
         eps,
     )
     expert_input = rmsnorm_bf16(residual_words, tensors["pre_ffn_norm_2"], eps)
-    combine = np.zeros(hidden, dtype=np.float64)
     expert_outputs = []
+    terms = []
     for slot, expert in enumerate(ids):
         output = expert_fp64(record_lookup(int(expert)), plans, expert_input, gate)
         expert_outputs.append(output)
-        combine += weights[slot] * widen(output)
-    moe_out = bf16_words(combine)
+        # HF rounds each weighted expert contribution to BF16 before index_add_.
+        terms.append((int(expert), bf16_words(weights[slot] * widen(output))))
+    # HF's Gemma4TextExperts visits expert_hit in ascending expert-id order and index_add_s each
+    # BF16 contribution into a BF16 tensor, so every add rounds to BF16.
+    combine = np.zeros(hidden, dtype=np.uint16)
+    for _, term in sorted(terms, key=lambda item: item[0]):
+        combine = bf16_words(widen(combine) + widen(term))
+    moe_out = combine
     h2 = rmsnorm_bf16(moe_out, tensors["post_ffn_norm_2"], eps)
-    mixed = widen(h1) + widen(h2)
-    final = rmsnorm_values(mixed, tensors["post_ffn_norm"], eps)
-    out = bf16_words((residual + widen(final)) * LAYER_SCALAR)
+    mixed = bf16_words(widen(h1) + widen(h2))
+    final = rmsnorm_values(widen(mixed), tensors["post_ffn_norm"], eps)
+    scaled = bf16_words(widen(bf16_words(residual + widen(final))) *
+                        bf16_values(np.array([LAYER_SCALAR]))[0])
     return {
         "ids": ids,
         "logits": logits,
         "p": selected,
         "normalized": normalized,
         "weights": weights,
+        "query": query,
         "dense": dense_out,
         "h1": h1,
         "moe": moe_out,
         "h2": h2,
-        "out": out,
+        "mixed": mixed,
+        "final_norm": final,
+        "out": scaled,
         "experts": expert_outputs,
     }
 
@@ -403,7 +417,8 @@ def run_oracle(executable: str) -> int:
                 directory / f"case{index}_normalized.f32", result["normalized"], "<f4"
             )
             write_array(directory / f"case{index}_weights.f32", result["weights"], "<f4")
-            for name in ("dense", "h1", "moe", "h2", "out"):
+            write_array(directory / f"case{index}_q.f32", result["query"], "<f4")
+            for name in ("dense", "h1", "moe", "h2", "mixed", "final_norm", "out"):
                 write_array(directory / f"case{index}_{name}.f32", widen(result[name]), "<f4")
             for slot, output in enumerate(result["experts"]):
                 write_array(directory / f"case{index}_expert{slot}.f32", widen(output), "<f4")

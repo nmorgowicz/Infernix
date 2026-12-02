@@ -183,7 +183,9 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
     if (!(weights.eps > 0.0F) || !std::isfinite(weights.eps)) {
         reject("the block eps is not positive finite");
     }
-    if (!std::isfinite(weights.layer_scalar)) { reject("the block layer scalar is not finite"); }
+    if ((weights.layer_scalar & 0x7F80U) == 0x7F80U) {
+        reject("the block layer scalar is not finite");
+    }
 
     const std::int32_t columns = workspace.columns();
     const std::int32_t slots   = workspace.slots_;
@@ -223,10 +225,11 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
                             workspace.expert_input_view(), columns, slots,
                             workspace.dispatch_scratch_, expert_gate, traversal, stream);
 
-    gpuops::combine_fma_launch(workspace.dispatch_scratch_.expert_outputs, geometry.hidden,
-                               workspace.router_scratch_.weights, slots, columns,
-                               workspace.router_scratch_.error, workspace.moe_out_view(), hidden,
-                               stream);
+    gpuops::combine_bf16_launch(workspace.dispatch_scratch_.expert_outputs, geometry.hidden,
+                                workspace.router_scratch_.weights,
+                                workspace.router_scratch_.ids, slots, columns,
+                                workspace.router_scratch_.error, workspace.moe_out_view(), hidden,
+                                stream);
     gpuops::rmsnorm_bf16_launch(workspace.moe_out_view(), weights.post_ffn_norm_2, weights.eps,
                                 workspace.h2_view(), hidden, columns, stream);
     gpuops::mix_launch(workspace.h1_view(), workspace.h2_view(), workspace.mixed_view(), hidden,

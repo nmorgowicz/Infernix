@@ -70,8 +70,11 @@ constexpr std::uint64_t kRealHidden       = 2816;
 constexpr std::uint64_t kRealIntermediate = 704;
 constexpr std::uint64_t kRealDense        = 2112;
 constexpr float kEps                      = 1e-6F;
-constexpr float kLayerScalar              = 0.5F;
+constexpr std::uint16_t kLayerScalar      = 0x3F00U; // BF16 0.5
 constexpr double kRouterTolerance          = 1e-5;
+// The FP64 arm's exp/softmax is an independent implementation; a one-BF16-ulp logit difference
+// propagates to the combine weight. This remains a small relative bound, not a loose tolerance.
+constexpr double kRouterWeightTolerance     = 1e-4;
 constexpr double kTieBoundaryGap           = 1e-5;
 
 [[noreturn]] void fail(const std::string& detail) {
@@ -239,7 +242,7 @@ struct HostTensors {
     std::vector<std::uint16_t> router_per_expert_scale;
     std::uint64_t dense_intermediate = 0;
     float eps                        = kEps;
-    float layer_scalar               = kLayerScalar;
+    std::uint16_t layer_scalar       = kLayerScalar;
 };
 
 HostTensors make_tensors(std::uint64_t hidden, std::uint64_t intermediate, std::uint64_t dense,
@@ -534,6 +537,28 @@ void require_within_bf16_ulps(std::span<const std::uint16_t> actual,
     }
 }
 
+// Router logits are BF16-valued on both sides, but the serial FP32 dot and the FP64 ideal can
+// straddle a BF16 rounding boundary. One BF16 ulp is the justified limit; the relative tolerance
+// still covers the zero/subnormal region.
+void require_close_bf16_logits(std::span<const float> actual, std::span<const double> ideal,
+                               double tolerance, const std::string& label) {
+    require(actual.size() == ideal.size(), label + ": sizes differ");
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        const double limit = std::max(tolerance * std::max(1.0, std::abs(ideal[i])),
+                                      bf16_ulp(ideal[i]));
+        const double difference = std::abs(static_cast<double>(actual[i]) - ideal[i]);
+        if (!(difference <= limit)) {
+            char detail[320];
+            std::snprintf(detail, sizeof detail,
+                          "%s: first divergence at element %zu actual %.9g ideal %.9g "
+                          "difference %.3g > %.3g",
+                          label.c_str(), i, static_cast<double>(actual[i]), ideal[i], difference,
+                          limit);
+            fail(detail);
+        }
+    }
+}
+
 void require_close(std::span<const float> actual, std::span<const double> ideal, double tolerance,
                    const std::string& label) {
     require(actual.size() == ideal.size(), label + ": sizes differ");
@@ -604,8 +629,14 @@ Fp64Router fp64_router(const HostTensors& tensors, std::span<const std::uint16_t
     const double inverse_sqrt_hidden = 1.0 / std::sqrt(static_cast<double>(hidden));
     std::vector<double> q(hidden);
     for (std::uint64_t h = 0; h < hidden; ++h) {
-        q[h] = bf16_to_double(residual[h]) * inverse *
-               bf16_to_double(tensors.router_scale[h]) * inverse_sqrt_hidden;
+        // Pinned HF router boundaries: BF16 norm output and one BF16 rounding per scale multiply.
+        const double normalized =
+            bf16_to_double(canon::f32_to_bf16_rn(static_cast<float>(
+                bf16_to_double(residual[h]) * inverse)));
+        const double scaled = bf16_to_double(canon::f32_to_bf16_rn(static_cast<float>(
+            normalized * bf16_to_double(tensors.router_scale[h]))));
+        q[h] = bf16_to_double(canon::f32_to_bf16_rn(
+            static_cast<float>(scaled * inverse_sqrt_hidden)));
     }
     Fp64Router result;
     result.logits.resize(experts);
@@ -614,7 +645,9 @@ Fp64Router fp64_router(const HostTensors& tensors, std::span<const std::uint16_t
         for (std::uint64_t h = 0; h < hidden; ++h) {
             accumulator += bf16_to_double(tensors.router_projection[e * hidden + h]) * q[h];
         }
-        result.logits[e] = accumulator;
+        // The projection is a BF16 nn.Linear output.
+        result.logits[e] =
+            bf16_to_double(canon::f32_to_bf16_rn(static_cast<float>(accumulator)));
     }
     const double maximum = *std::max_element(result.logits.begin(), result.logits.end());
     std::vector<double> probability(experts);
@@ -836,28 +869,45 @@ Fp64Trace fp64_block(const Gemma4ExpertBankGeometry& geometry,
 
     const auto expert_input = fp64_rmsnorm(residual, tensors.pre_ffn_norm_2, tensors.eps);
     trace.expert_out.resize(8);
-    std::vector<double> moe(hidden, 0.0);
+    std::vector<std::vector<std::uint16_t>> terms(8);
     for (std::size_t slot = 0; slot < 8; ++slot) {
         const auto y = fp64_expert(geometry, bank, trace.router.ids[slot], expert_input);
         trace.expert_out[slot].resize(hidden);
+        terms[slot].resize(hidden);
         for (std::size_t i = 0; i < hidden; ++i) {
             trace.expert_out[slot][i] = bf16_to_double(y[i]);
-            moe[i] += trace.router.weights[slot] * bf16_to_double(y[i]);
+            terms[slot][i] = canon::f32_to_bf16_rn(static_cast<float>(
+                trace.router.weights[slot] * bf16_to_double(y[i])));
         }
     }
-    std::vector<std::uint16_t> moe_out(hidden);
-    trace.moe_out.resize(hidden);
-    for (std::size_t i = 0; i < hidden; ++i) {
-        moe_out[i] = canon::f32_to_bf16_rn(static_cast<float>(moe[i]));
-        trace.moe_out[i] = bf16_to_double(moe_out[i]);
+    std::vector<std::uint16_t> moe_out(hidden, 0);
+    std::vector<bool> used(8, false);
+    for (std::size_t rank = 0; rank < 8; ++rank) {
+        std::size_t best = 8;
+        std::uint32_t best_id = 0xFFFFFFFFU;
+        for (std::size_t slot = 0; slot < 8; ++slot) {
+            if (!used[slot] && trace.router.ids[slot] < best_id) {
+                best_id = trace.router.ids[slot];
+                best = slot;
+            }
+        }
+        require(best < 8, "fp64 combine could not order experts by id");
+        used[best] = true;
+        for (std::size_t i = 0; i < hidden; ++i) {
+            moe_out[i] = canon::f32_to_bf16_rn(static_cast<float>(
+                bf16_to_double(moe_out[i]) + bf16_to_double(terms[best][i])));
+        }
     }
+    trace.moe_out.resize(hidden);
+    for (std::size_t i = 0; i < hidden; ++i) { trace.moe_out[i] = bf16_to_double(moe_out[i]); }
     const auto h2 = fp64_rmsnorm(moe_out, tensors.post_ffn_norm_2, tensors.eps);
     trace.h2.resize(hidden);
     for (std::size_t i = 0; i < hidden; ++i) { trace.h2[i] = bf16_to_double(h2[i]); }
 
     std::vector<double> mixed(hidden);
     for (std::size_t i = 0; i < hidden; ++i) {
-        mixed[i] = bf16_to_double(h1[i]) + bf16_to_double(h2[i]);
+        mixed[i] = bf16_to_double(canon::f32_to_bf16_rn(static_cast<float>(
+            bf16_to_double(h1[i]) + bf16_to_double(h2[i]))));
     }
     const auto final_norm = [&] {
         double sum_squares = 0.0;
@@ -873,8 +923,9 @@ Fp64Trace fp64_block(const Gemma4ExpertBankGeometry& geometry,
     }();
     trace.out.resize(hidden);
     for (std::size_t i = 0; i < hidden; ++i) {
-        const double value = (bf16_to_double(residual[i]) + bf16_to_double(final_norm[i])) *
-                             static_cast<double>(tensors.layer_scalar);
+        const std::uint16_t summed = canon::f32_to_bf16_rn(static_cast<float>(
+            bf16_to_double(residual[i]) + bf16_to_double(final_norm[i])));
+        const double value = bf16_to_double(summed) * bf16_to_double(tensors.layer_scalar);
         trace.out[i] = static_cast<double>(canon::bf16_to_f32(
             canon::f32_to_bf16_rn(static_cast<float>(value))));
     }
@@ -925,8 +976,8 @@ void require_router_matches_reference(const DeviceBlock& block, const ReferenceB
         }
         std::vector<double> reference_logits(reference.router.logits.begin(),
                                              reference.router.logits.end());
-        require_close(std::span<const float>(logits.data() + column * experts, experts),
-                      reference_logits, kRouterTolerance, label + " logits");
+        require_close_bf16_logits(std::span<const float>(logits.data() + column * experts, experts),
+                                  reference_logits, kRouterTolerance, label + " logits");
         std::vector<double> reference_weights(reference.router.weights.begin(),
                                               reference.router.weights.end());
         require_close(std::span<const float>(weights.data() + column * 8, 8), reference_weights,
@@ -1037,11 +1088,11 @@ void tiny_block_with_fp64(const QType format, const char* name, cudaStream_t str
                           << gap << " < " << kTieBoundaryGap
                           << "; GPU ids equal the FP32 reference (not a kernel error)\n";
             }
-            require_close(std::span<const float>(logits.data() + column * geometry.experts,
-                                                 geometry.experts),
-                          fp64.router.logits, kRouterTolerance, label + " FP64 logits");
+            require_close_bf16_logits(std::span<const float>(logits.data() + column * geometry.experts,
+                                                            geometry.experts),
+                                      fp64.router.logits, kRouterTolerance, label + " FP64 logits");
             require_close(std::span<const float>(weights.data() + column * 8, 8),
-                          fp64.router.weights, kRouterTolerance, label + " FP64 weights");
+                          fp64.router.weights, kRouterWeightTolerance, label + " FP64 weights");
 
             require_within_bf16_ulps(slice(block.out(), geometry.hidden), fp64.out, 1.0,
                                      label + " FP64 out");
@@ -1084,10 +1135,11 @@ void real_block(const QType format, const char* name, std::uint32_t seed, cudaSt
     const auto fp64_route = fp64_router(tensors, residual, geometry.hidden, geometry.experts);
     const auto logits = block.logits();
     const auto weights = block.router_weights();
-    require_close(std::span<const float>(logits.data(), geometry.experts), fp64_route.logits,
-                  kRouterTolerance, std::string(name) + " FP64 router logits");
+    require_close_bf16_logits(std::span<const float>(logits.data(), geometry.experts),
+                              fp64_route.logits, kRouterTolerance,
+                              std::string(name) + " FP64 router logits");
     require_close(std::span<const float>(weights.data(), 8), fp64_route.weights,
-                  kRouterTolerance, std::string(name) + " FP64 router weights");
+                  kRouterWeightTolerance, std::string(name) + " FP64 router weights");
     const auto ids = block.ids();
     for (std::size_t slot = 0; slot < 8; ++slot) {
         require(ids[slot] == reference.router.ids[slot],
@@ -1481,7 +1533,7 @@ void refusals_and_corruption(cudaStream_t stream) {
         [&] { forward(bad_weights, block.residual_ptr(), block.out_ptr()); },
         "zero eps accepted");
     bad_weights = weights;
-    bad_weights.layer_scalar = std::numeric_limits<float>::infinity();
+    bad_weights.layer_scalar = 0x7F80U;
     (void)rejection<std::invalid_argument>(
         [&] { forward(bad_weights, block.residual_ptr(), block.out_ptr()); },
         "non-finite layer scalar accepted");
@@ -1564,18 +1616,22 @@ void refusals_and_corruption(cudaStream_t stream) {
         constexpr std::int64_t kCombineWidth = 128;
         test::GuardedDeviceBuffer outputs(8 * kCombineWidth * 2);
         test::GuardedDeviceBuffer weights(8 * sizeof(float));
+        test::GuardedDeviceBuffer ids(8 * sizeof(std::uint32_t));
         test::GuardedDeviceBuffer output(kCombineWidth * 2);
         test::GuardedDeviceBuffer error(sizeof(std::int32_t));
         std::vector<std::uint16_t> large(8 * kCombineWidth, 0x7F7FU); // finite BF16 maximum
         std::vector<float> combine_weights(8, 0.0F);
         combine_weights[0] = 3.0e38F;
+        std::vector<std::uint32_t> combine_ids{0, 1, 2, 3, 4, 5, 6, 7};
         outputs.copy_from_host(large.data(), large.size() * 2);
         weights.copy_from_host(combine_weights.data(), combine_weights.size() * sizeof(float));
+        ids.copy_from_host(combine_ids.data(), combine_ids.size() * sizeof(std::uint32_t));
         const std::int32_t zero = 0;
         error.copy_from_host(&zero, sizeof zero);
-        gpuops::combine_fma_launch(
+        gpuops::combine_bf16_launch(
             static_cast<const std::uint16_t*>(outputs.data()), kCombineWidth,
-            static_cast<const float*>(weights.data()), 8, 1,
+            static_cast<const float*>(weights.data()),
+            static_cast<const std::uint32_t*>(ids.data()), 8, 1,
             static_cast<std::int32_t*>(error.data()),
             static_cast<std::uint16_t*>(output.data()), static_cast<std::int32_t>(kCombineWidth),
             stream);
@@ -1625,6 +1681,89 @@ void refusals_and_corruption(cudaStream_t stream) {
                  "scale and projection fail closed; guards ok\n";
 }
 
+// Direct operator fixtures for the adopted HF BF16 tensor boundaries: each asserts the new bits
+// and the historical binary32 glue's different bits at the same values.
+void boundary_ops(cudaStream_t stream) {
+    const std::uint16_t one = bf(1.0F);
+    const std::uint16_t half_ulp_at_one = bf(1.0F / 256.0F);
+    const std::uint16_t scalar = bf(0.75F);
+    {
+        constexpr std::int32_t kWidth = 2;
+        test::GuardedDeviceBuffer h1(kWidth * 2), h2(kWidth * 2),
+            mixed(kWidth * sizeof(float));
+        std::vector<std::uint16_t> a{one, one};
+        std::vector<std::uint16_t> b{half_ulp_at_one, half_ulp_at_one};
+        h1.copy_from_host(a.data(), a.size() * 2);
+        h2.copy_from_host(b.data(), b.size() * 2);
+        gpuops::mix_launch(static_cast<const std::uint16_t*>(h1.data()),
+                           static_cast<const std::uint16_t*>(h2.data()),
+                           static_cast<float*>(mixed.data()), kWidth, 1, stream);
+        test::cuda_synchronize(stream);
+        const auto values = test::from_device<float>(mixed.data(), kWidth);
+        const float old = canon::add_rn(canon::bf16_to_f32(one),
+                                        canon::bf16_to_f32(half_ulp_at_one));
+        require(values[0] == canon::bf16_to_f32(one) && values[1] == values[0],
+                "mix_launch did not apply the BF16 h1+h2 tensor add");
+        require(old != values[0], "the mix fixture cannot distinguish old and new casts");
+    }
+    {
+        constexpr std::int32_t kWidth = 1;
+        test::GuardedDeviceBuffer residual(kWidth * 2), norm(kWidth * 2), out(kWidth * 2);
+        std::vector<std::uint16_t> r{one};
+        std::vector<std::uint16_t> n{half_ulp_at_one};
+        residual.copy_from_host(r.data(), r.size() * 2);
+        norm.copy_from_host(n.data(), n.size() * 2);
+        gpuops::final_scale_launch(static_cast<const std::uint16_t*>(residual.data()),
+                                   static_cast<const std::uint16_t*>(norm.data()), scalar,
+                                   static_cast<std::uint16_t*>(out.data()), kWidth, 1, stream);
+        test::cuda_synchronize(stream);
+        const auto values = test::from_device<std::uint16_t>(out.data(), kWidth);
+        const std::uint16_t old = canon::f32_to_bf16_rn(canon::mul_rn(
+            canon::add_rn(canon::bf16_to_f32(one), canon::bf16_to_f32(half_ulp_at_one)),
+            canon::bf16_to_f32(scalar)));
+        require(values[0] == bf(0.75F),
+                "final_scale_launch did not round the residual+norm add before the scalar");
+        require(old != values[0],
+                "the final-scale fixture cannot distinguish old and new casts");
+    }
+    {
+        constexpr std::int32_t kSlots = 3;
+        constexpr std::int32_t kWidth = 1;
+        test::GuardedDeviceBuffer outputs(kSlots * kWidth * 2);
+        test::GuardedDeviceBuffer weights(kSlots * sizeof(float));
+        test::GuardedDeviceBuffer ids(kSlots * sizeof(std::uint32_t));
+        test::GuardedDeviceBuffer out(kWidth * 2);
+        test::GuardedDeviceBuffer error(sizeof(std::int32_t));
+        std::vector<std::uint16_t> y{half_ulp_at_one, one, half_ulp_at_one};
+        std::vector<float> w{1.0F, 1.0F, 1.0F};
+        std::vector<std::uint32_t> id{9, 2, 5};
+        outputs.copy_from_host(y.data(), y.size() * 2);
+        weights.copy_from_host(w.data(), w.size() * sizeof(float));
+        ids.copy_from_host(id.data(), id.size() * sizeof(std::uint32_t));
+        const std::int32_t zero = 0;
+        error.copy_from_host(&zero, sizeof zero);
+        gpuops::combine_bf16_launch(
+            static_cast<const std::uint16_t*>(outputs.data()), kWidth,
+            static_cast<const float*>(weights.data()),
+            static_cast<const std::uint32_t*>(ids.data()), kSlots, 1,
+            static_cast<std::int32_t*>(error.data()),
+            static_cast<std::uint16_t*>(out.data()), kWidth, stream);
+        test::cuda_synchronize(stream);
+        const auto values = test::from_device<std::uint16_t>(out.data(), kWidth);
+        float old_f32 = 0.0F;
+        for (std::int32_t slot = 0; slot < kSlots; ++slot) {
+            old_f32 = canon::fma_rn(w[slot], canon::bf16_to_f32(y[slot]), old_f32);
+        }
+        const std::uint16_t old = canon::f32_to_bf16_rn(old_f32);
+        require(values[0] == bf(1.0F),
+                "combine_bf16_launch did not accumulate in ascending expert-id BF16 order");
+        require(old != values[0],
+                "the combine fixture cannot distinguish old and new casts");
+    }
+    std::cout << "boundaries: BF16 h1+h2, residual+norm pre-scalar and expert-id combine fixtures "
+                 "distinguish the historical FP32 glue; guards ok\n";
+}
+
 } // namespace
 
 int main() {
@@ -1636,6 +1775,7 @@ int main() {
         DeviceContext context;
         const cudaStream_t stream = context.stream;
         refusals_and_corruption(stream);
+        boundary_ops(stream);
         tie_and_near_tie_cases(stream);
         tiny_block_with_fp64(QType::Q4_G32_FP16, "q4_g32", stream);
         tiny_block_with_fp64(QType::Q4_G64_FP16, "q4_g64", stream);

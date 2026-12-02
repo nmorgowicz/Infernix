@@ -139,11 +139,12 @@ scale` with the stored FP16 group scale exactly widened, an ascending binary32 g
 rounding. The K64 contract, a split-integer path and a K128 tile path are bit-identical; physical padding groups,
 plane padding and the record tail are never read. GeGLU goes through `geglu_bf16`; a non-finite activation column
 yields canonical NaNs; a non-finite or negative logical scale fails closed. The router is its own named function
-over the raw post-attention residual (unweighted RMSNorm, `scale[H]`, `H^-1/2`, 128 FP32 logits, FP32 softmax over
-all 128, stable top-8 with lower-ID ties, renormalize, then `per_expert_scale[id]`; no shared expert, no E+1 row,
-no sigmoid gate). The block composes the dense GeGLU branch (`I=2112`), `post_ffn_norm_1`, experts on
-`pre_ffn_norm_2(r)` (a different norm from the dense branch), the ascending-slot combine, `post_ffn_norm_2`, the
-final `post_ffn_norm(h1+h2)` and `layer_scalar`.
+over the raw post-attention residual (unweighted RMSNorm BF16, BF16 `* scale`, BF16 `* H^-1/2`, 128 BF16
+projection logits, FP32 softmax over all 128, stable top-8 with lower-ID ties, FP32 renormalize, then
+`per_expert_scale[id]` with no final BF16 rounding; no shared expert, no E+1 row, no sigmoid gate). The block
+composes the dense GeGLU branch (`I=2112`), `post_ffn_norm_1`, experts on `pre_ffn_norm_2(r)` (a different norm
+from the dense branch), the ascending-expert-id BF16 combine, `post_ffn_norm_2`, the BF16 `h1+h2` add and the
+BF16 `residual + final_norm` add before the BF16 `layer_scalar` multiply.
 
 `infernix_gemma4_moe_reference_oracle_test` (NumPy FP64; skips without NumPy) writes a deterministic
 `[128,2816,704]` q4_g64 bank and BF16 tensors, evaluates the block in float64 with the declared BF16 storage
@@ -250,7 +251,9 @@ when a trace is requested). Every call reuses those device buffers, so steady st
 nothing. `moe_experts_forward()` takes a **host** `expert_ids` array, encodes the activation once, resolves each
 id to bank-record pointers with host arithmetic, launches one expert kernel per slot sequentially on the
 stream into a caller-owned `[count][hidden]` BF16 buffer, and combines
-`m = bf16_rn(sum_slot fl32(w_slot * bf16(y_slot)))` in ascending slot order with one BF16 store. It performs no
+`m = bf16_rn(sum_slot fl32(w_slot * bf16(y_slot)))` in ascending slot order with one BF16 store. This is the
+experiment-grade host-selected **diagnostic** combine, not the device-routed block's production HF boundary;
+the block now rounds each term and each add in ascending expert-id order. The host route performs no
 device->host copy or stream synchronization, but it is **host-ID-selected, not device-routed**: a GPU router
 that leaves its ids on device needs a caller-side readback (and the synchronization that implies) or a future
 device-ID dispatch kernel. The width axis is this selected-expert count sharing one encoded activation column;
@@ -280,23 +283,25 @@ untested use, not a missing implementation; no loader, recipe or Program calls t
 
 **Device-routed MoE block slice, still unwired (2026-12-02).**
 [`src/ops/gemma4_moe/moe_block.{h,cu}`](../../src/ops/gemma4_moe/moe_block.h) adds the device router, the
-block norms, the dense BF16 GeGLU branch and the ascending-slot `fma_rn` combine;
+block norms, the dense BF16 GeGLU branch and the pinned HF BF16 expert-id-order combine;
 [`rowsplit_a16_expert.{h,cu}`](../../src/ops/gemma4_moe/rowsplit_a16_expert.h) adds device-ID expert
 dispatch with a real independent-column axis; and
 [`src/models/gemma4/execution/gpu_moe_block.{h,cpp}`](../../src/models/gemma4/execution/gpu_moe_block.h) is
 the callable block entry point with a prepared, guarded `BlockWorkspace`. This is still unwired: no loader,
 recipe, CLI, Program, registry or admission calls it.
 
-The router consumes the raw post-attention residual and reproduces the contract above: unweighted RMSNorm,
-`scale[H]`, `H^-1/2`, [E] FP32 logits, FP32 softmax over all experts, stable top-8 with lower-ID ties,
-renormalize, then `per_expert_scale[id]`. It writes ids, weights and logits to device memory; the dispatch
+The router consumes the raw post-attention residual and reproduces the pinned HF tensor boundaries:
+unweighted RMSNorm output BF16, `* scale` BF16, `* H^-1/2` BF16, [E] BF16 projection outputs, FP32 softmax
+over all experts, stable top-8 with lower-ID ties, FP32 renormalize, then `per_expert_scale[id]` (no BF16
+rounding of the final weight). It writes ids, weights and logits to device memory; the dispatch
 kernels read those ids directly, form each expert's record pointers on device and guard the id range, so the
 operator performs no device->host copy, no stream synchronization and no host per-selected-expert launch loop.
 `columns` is the independent token/verify-column axis: every column has its own activation and route. The
 block composes the dense GeGLU branch (`I=2112`) from its own pre-FFN norm, the experts from the different
-`pre_ffn_norm_2`, `post_ffn_norm_1`/`_2`, the ascending-slot combine, the binary32 `h1+h2`, the final
-`post_ffn_norm` and `layer_scalar`. A non-finite residual, projection result or per-expert scale sets a device
-error word and makes the column's outputs canonical NaN instead of routing silently.
+`pre_ffn_norm_2`, `post_ffn_norm_1`/`_2`, the BF16 expert contribution added in ascending expert-id order,
+the BF16 `h1+h2` add, the BF16 `residual + final_norm` add, and the BF16 checkpoint `layer_scalar` multiply.
+A non-finite residual, projection result or per-expert scale sets a device error word and makes the column's
+outputs canonical NaN instead of routing silently.
 
 Reuse is limited to `ops/common/canonical_math.h` and the expert's IMAD.WIDE primitive. The existing dense
 `linear`/GeGLU ops are not reused *by this exact-serial arm*: they register neither `[2112,2816]` nor
@@ -307,40 +312,75 @@ the declared native boundary bit for bit, not a production-performance qualifica
 path should use the registered dense ops (or register these two problems) under an independently
 preregistered FP32-reduction envelope; serial bit identity is not required for production compute.
 
-`infernix_gemma4_gpu_moe_block_test` is the synthetic qualification (tooling gate and hashes: addendum §9.14).
-It requires GPU bit identity with the untouched CPU reference for every block tensor (dense output, h1,
-moe_out, h2, block out and each routed expert output), exact router ids, router logits/weights within 1e-5 of
-both the CPU reference and an independent FP64 arm, the device ids naming exactly the dispatched experts
+`infernix_gemma4_gpu_moe_block_test` is the synthetic qualification (tooling gate and hashes: addendum
+§9.14/§9.15). It requires GPU bit identity with the untouched CPU reference for every block tensor (dense
+output, h1, moe_out, h2, block out and each routed expert output), exact router ids, router logits/weights
+within the declared one-BF16-ulp/1e-4 envelopes against an independent FP64 arm, direct operator fixtures
+that distinguish the historical binary32 glue from the adopted BF16 h1+h2, pre-scalar and expert-id combine
+roundings, and the device ids naming exactly the dispatched experts
 (compared with the independent host route), K64 == K128, padding groups/tails never read, workspace guard
 bytes intact, and fail-closed corrupt inputs. Real `[128,2816,704]` q4_g32/q4_g64/q5_g64, tiny
 `[128,128,192]` with a full FP64 block within one BF16 ulp, independent columns 1/2/4/8/16/17/32 with distinct
 activations and routes, exact lower-ID ties, a near-tie case where FP64 reorders at a 5.33e-14 decision gap
 (classified as route instability, not kernel error), and the per-format dispatch/padding/guards checks passed
-in a 13.03 s bounded run. These are synthetic fixture measurements for the declared native boundary, not a
-throughput, serving, real-weight, checkpoint-bit-identity or quality claim.
+in a 13.0 s bounded run. These are synthetic fixture measurements for the declared native boundary, not a
+throughput, serving, real-weight GPU, checkpoint-bit-identity or quality claim.
 
-**Checkpoint semantics and compute boundaries (audit 2026-12-02; qualification pending).** Source checks
-against the pinned transformers implementation and the ninfer-all reference make three distinctions explicit:
+**Pinned HF semantics, adopted 2026-12-02, and the real-checkpoint CPU trace.** The canonical 26B production
+semantics are the pinned transformers implementation's BF16 tensor boundaries, not ninfer-all's historical
+FP32 glue. Audit source: Google checkpoint revision `4d7ae4984b7db7de8f8457170b3f1a419ee76d52`, shards
+`1127684971bbca…` (49,907,246,508 bytes) and `aab47033e1e8…` (1,704,763,408 bytes); transformers 5.15.1,
+`modeling_gemma4.py` SHA-256 `4f874549f79deda4bb9ce7fb7d7b8e7349122be1711f733f7a4157e46ed10cc3`.
 
-- **Norm gain convention.** Gemma 4's `Gemma4RMSNorm` applies `weight` directly, not `1 + weight`
-  (`transformers/models/gemma4/modeling_gemma4.py:197-216`, `normed_output * self.weight.float()`); the
-  converter copies `*.weight` unchanged (`tools/convert/gemma4.py:542-545,621-624,783-786`) and the native
-  31B path calls `ops::rmsnorm(..., unit_offset=false)`. The 26B reference/GPU gain is therefore the raw
-  checkpoint weight, matching Gemma 4 and unlike Gemma 1-3. The router `scale` and `per_expert_scale` are also
-  direct parameters (`modeling_gemma4.py:1320-1356`), with no `1 +`.
-- **Router precision.** The pinned implementation computes `norm -> * scale * hidden^-0.5` from a BF16 norm
-  output (BF16 elementwise storage) and FP32 softmax; this native arm keeps the normalized value in FP32 and
-  the FP32 logits/softmax/top-8, which is a declared higher-precision boundary, not an HF-bit-identical one.
-- **Post-FFN combine boundary.** HF rounds `h1` and `h2` to BF16 and performs `h1 + h2` as a BF16 tensor
-  add before the final norm; the final `residual + normed` is likewise BF16 before `layer_scalar`
-  (`modeling_gemma4.py:1400-1440`). The native arm stores `h1`/`h2` BF16 but sums them in binary32 and rounds
-  `(residual + final_norm) * layer_scalar` once; ninfer-all's native combine instead keeps the norm sums in
-  FP32 (`src/models/gemma4/kernels.cu:1141-1210`, `FfnCombineArgs::h` is `float*`) and its FP64 reference
-  (`tools/reference/gemma4.py:150-196`) applies no BF16 rounding. The native arm therefore resembles
-  ninfer-all's FP32 glue, not HF's BF16 tensor-add boundary. **Real-checkpoint semantic qualification of
-  these boundaries is pending**: it requires an HF-produced activation trace on the converted pack (or an
-  explicit switch to the HF boundaries) before any claim of checkpoint-equivalent block output. The
-  synthetic exactness statement below is bounded to the declared native arm and fixtures.
+- **Norm gain convention.** `Gemma4RMSNorm` applies `weight` directly, not `1 + weight`
+  (`modeling_gemma4.py:197-216`, `normed_output * self.weight.float()`); the converter copies `*.weight`
+  unchanged and the native 31B path calls `ops::rmsnorm(..., unit_offset=false)`. The router `scale` and
+  `per_expert_scale` are direct parameters (`modeling_gemma4.py:1319-1370`), with no `1 +`. The 26B gain is
+  the raw checkpoint BF16 weight.
+- **Router precision.** `Gemma4TextRouter` stores the no-scale norm output, each of the two scale multiplies
+  and the `proj` linear output as BF16 tensors, computes softmax in FP32, and multiplies the renormalized
+  top-k weight by the BF16 `per_expert_scale` (FP32 result). The native router now stores BF16 q and BF16
+  logits and keeps the final weight FP32; it no longer keeps the normalized value or logits in FP32.
+- **Expert combine boundary.** `Gemma4TextExperts` visits `expert_hit` in ascending expert id and
+  `index_add_`s each contribution into a BF16 accumulator: `term = BF16(w * BF16(y))`, then one BF16
+  rounding per add, in expert-id order. The native combine previously used an ascending-router-slot binary32
+  `fma` with one BF16 store; that historical arm is superseded, remains only as a test fixture, and is not a
+  default or alias.
+- **Post-FFN boundary.** HF adds `h1 + h2` as a BF16 tensor before the final norm, then rounds
+  `residual + final_norm` to BF16 before multiplying by the BF16 `layer_scalar`
+  (`modeling_gemma4.py:1388-1450`). The native arm now performs both pre-consumer BF16 roundings.
+- **Dense and expert gates.** The dense branch is the checkpoint's BF16 `gelu_pytorch_tanh` GeGLU with BF16
+  storage of gate/up/middle/down; the routed expert gate is the same canonical GeGLU. The historical
+  binary32 sum-of-groups glue is not the production contract.
+
+**Real weights, bounded CPU block trace (2026-12-02).** `tests/models/gemma4/gemma4_26b_hf_block_trace.py`
+reads only layer 0 and the routed experts selected by two frozen embedding-derived residual columns (tokens
+2028 and 1000). It never constructs a model or loads a whole shard; `safe_open` slices the selected expert
+rows. It packs a real `q4_g64_fp16` bank with only the 16 selected experts nonzero (416,808,960 bytes,
+SHA-256 recorded in the receipt), verifies it natively, and runs three independent HF arms: source BF16
+experts, represented BF16 experts, and the exact FP32 dequantized represented weights with the same BF16
+storage boundaries. The native CPU reference is compared against the FP32-represented arm; source-vs-
+represented distance is the weight-quantization gap, not a kernel error.
+
+Observed on the RTX-5090 host CPU (2 cases, 8 routed experts each, 67.9 s including a full re-hash of both
+immutable shards):
+
+| Stage | Result |
+|---|---|
+| Router q / logits | case 0 bit-identical; case 1 q 9/2816 and logits 26/128 one-ulp flips, rel L2 3.8e-4 / 1.5e-3 |
+| Router ids | exact in both cases; p7-p9 gap 1.16e-3 / 6.97e-4, no near-tie ambiguity |
+| p / normalized / weights | p rel L2 <= 3.9e-4; normalized and weights <= 8e-8 |
+| Dense gate/up/middle/down/h1 | rel L2 <= 1.03e-3; first divergences are one-ulp projection flips |
+| Expert output vs FP32-represented | rel L2 1.2e-3..3.7e-3, one BF16 ulp in a projection amplified by GeGLU and the 704-wide down sum |
+| Source-vs-represented expert | rel L2 0.116..0.221 (q4_g64 quantization gap) |
+| moe / h2 / mixed / final_norm / out | rel L2 1.9e-3..5.0e-3 |
+| Guards/identity | bank verified, shard pins re-hashed, no model/checkpoint copy |
+
+The declared envelopes are one BF16 ulp at a tensor boundary (relative L2 2^-7) and the observed per-stage
+max; they are not a claim that the quantized A16 kernel must equal unquantized HF bit for bit. The trace also
+demonstrates the historical FP32 glue would differ at the fixtures in
+`tests/models/gemma4/test_moe_reference.cpp::boundary_contract` and the direct GPU operator fixtures. The
+independent NumPy FP64 oracle was updated to the same BF16 boundaries and still passes.
 
 **Overflow policy.** Finite BF16 inputs can still overflow the binary32 RMS sum of squares, a router
 `q` product or the routed combine's weighted sum. All three now fail closed: the router/combine set a device
@@ -349,16 +389,21 @@ error word and write canonical NaN (never a silently uniform or infinite route),
 residual and a finite-maximal BF16 combine fixture.
 
 **Not implemented.** A `Program`/residency path, loader/recipe/CLI wiring, `ExpertShape{2816,704}`,
-`gate_admitted` GeGLU admission, real-checkpoint conversion and the resident 26B text path. The block has not
-run on real Google/Dark Craving weights. 26B stays unloadable: `config.cpp::text` still refuses
+`gate_admitted` GeGLU admission, real-checkpoint conversion and the resident 26B text path. The real-weight
+trace above is a bounded CPU reference run; the GPU block has not run on real Google/Dark Craving weights,
+and no production dense op consumes these tensors yet. 26B stays unloadable: `config.cpp::text` still refuses
 `enable_moe_block: true`, no expert shape is registered, GeGLU is still refused, and nothing in production
 calls the binder, host route, GPU expert operator or this block.
 
-**Next integration slice.** Open the real converted pack through the binder on real weights, then add the
-capability-specific resident call site: `gpu::moe_block_forward` behind an admission that remains off until
-the real pack passes the block oracle and a bounded real-model smoke. The dense weights, five norms and
-router tensors must come from the production loader; the block entry point and its prepared workspace are
-already the intended seam.
+**Next integration slice (production dense + resident text, still refused until real).** (1) Register the
+`[2112,2816]` gate/up and `[2816,2112]` down problems and route the block's dense branch through the
+production dense/GeGLU ops under the declared FP32-reduction envelope, keeping the one-thread arm diagnostic;
+the 26B router/norm/combine operators stay the same. (2) Admit `ExpertShape{2816,704}` and GeGLU in
+`gate_admitted`, call `Gemma4MoeLayerBinding` from the production loader, and expose
+`gpu::moe_block_forward` behind a capability admission that is off by default. (3) Run the real layer-0 pack
+(five norms, dense matrices, router tensors, selected expert bank) through the GPU block and a bounded
+real-model text smoke before advertising 26B. Until (1)-(3) exist, `config.cpp::text` keeps refusing
+`enable_moe_block: true` and 26B stays unloadable; no recipe, CLI or default alias may bypass that refusal.
 
 The tooling [initial-gates receipt][T-26-initial] owns the B0 payload/header hashes, revised E0–E7 status,
 bounded B1 scalar FP64/FP32 folding experiment, subsequent file ownership and Qwen nonregression gates.

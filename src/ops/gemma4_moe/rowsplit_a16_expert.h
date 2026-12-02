@@ -153,7 +153,7 @@ void encode_a16_slots_launch(const std::uint16_t* values, std::int32_t count, st
                              std::int32_t* encoded, std::int32_t* exponent, cudaStream_t stream);
 
 // Writes each (column, slot) expert's final BF16 output into `scratch.expert_outputs`. Caller then
-// combines; see combine_fma_launch in ops/gemma4_moe/moe_block.h for the block's combine order.
+// combines; see combine_bf16_launch in ops/gemma4_moe/moe_block.h for the block's combine order.
 void dispatch_launch(const Expert& expert0, std::uint64_t record_stride, std::uint32_t experts,
                      const std::uint32_t* ids, std::int32_t* column_error,
                      const std::uint16_t* expert_input, std::int32_t columns, std::int32_t slots,

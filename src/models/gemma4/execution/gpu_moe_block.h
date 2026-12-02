@@ -9,7 +9,10 @@
 //
 // The router keeps its selected ids and combine weights in device memory and the dispatch kernels
 // consume them directly: this path performs no device->host copy and no stream synchronization, and
-// there is no host per-selected-expert launch loop. `columns` is the independent token/verify-column
+// there is no host per-selected-expert launch loop. The block reproduces the pinned HF Gemma 4
+// tensor boundaries: BF16 router norm/query/projection outputs, BF16 expert products added into a
+// BF16 combine accumulator in ascending expert-id order, a BF16 h1+h2 add, and a BF16
+// residual+norm add before the BF16 layer scalar. `columns` is the independent token/verify-column
 // axis; each column has its own activation, its own top-8 ids and its own combine weights. The
 // caller-owned BlockWorkspace is prepared once and reused; every launch only enqueues kernels.
 //
@@ -48,7 +51,7 @@ struct BlockWeights {
     ops::gemma4_moe::RouterWeights router{};
     std::uint64_t dense_intermediate = 0;
     float eps          = 0.0F;
-    float layer_scalar = 0.0F;
+    std::uint16_t layer_scalar = 0; // the checkpoint's BF16 [1] scalar word
 };
 
 // Caller-owned device scratch for one bank geometry and one column count. prepare() validates and

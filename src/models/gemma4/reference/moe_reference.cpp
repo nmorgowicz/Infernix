@@ -385,13 +385,17 @@ RouterResult router(const RouterWeights& weights, std::span<const std::uint16_t>
     const float inverse_sqrt_hidden =
         static_cast<float>(1.0 / std::sqrt(static_cast<double>(hidden)));
 
-    std::vector<float> normalized(hidden);
+    std::vector<float> query(hidden);
     for (std::size_t h = 0; h < hidden; ++h) {
-        const float value = canon::mul_rn(bf16_value(residual[h]), inverse);
-        normalized[h] = canon::mul_rn(
-            canon::mul_rn(value, bf16_value(weights.scale[h])), inverse_sqrt_hidden);
-        require(std::isfinite(normalized[h]),
-                "router normalized value overflowed with finite inputs");
+        // The pinned HF Gemma4TextRouter produces BF16 tensors at the norm output and after each
+        // of the two scale multiplies.
+        const float normalized =
+            bf16_value(canon::f32_to_bf16_rn(canon::mul_rn(bf16_value(residual[h]), inverse)));
+        const float scaled = bf16_value(
+            canon::f32_to_bf16_rn(canon::mul_rn(normalized, bf16_value(weights.scale[h]))));
+        query[h] = bf16_value(
+            canon::f32_to_bf16_rn(canon::mul_rn(scaled, inverse_sqrt_hidden)));
+        require(std::isfinite(query[h]), "router normalized value overflowed with finite inputs");
     }
 
     std::vector<float> logits(experts);
@@ -399,14 +403,17 @@ RouterResult router(const RouterWeights& weights, std::span<const std::uint16_t>
         float accumulator = 0.0F;
         const std::uint16_t* row = weights.projection.data() + e * hidden;
         for (std::size_t h = 0; h < hidden; ++h) {
-            accumulator = canon::fma_rn(bf16_value(row[h]), normalized[h], accumulator);
+            accumulator = canon::fma_rn(bf16_value(row[h]), query[h], accumulator);
         }
-        logits[e] = accumulator;
+        // The projection is a BF16 nn.Linear: its output tensor is BF16.
+        logits[e] = bf16_value(canon::f32_to_bf16_rn(accumulator));
     }
     for (const float logit : logits) {
         require(std::isfinite(logit), "router logit is not finite");
     }
-    return route_from_logits(logits, weights.per_expert_scale);
+    RouterResult result = route_from_logits(logits, weights.per_expert_scale);
+    result.query = std::move(query);
+    return result;
 }
 
 void moe_block_forward(const MoeBlockWeights& weights, std::span<const std::uint16_t> residual,
@@ -435,7 +442,8 @@ void moe_block_forward(const MoeBlockWeights& weights, std::span<const std::uint
             "block bank byte count differs from the geometry");
     require(std::isfinite(weights.eps) && weights.eps > 0.0F,
             "block eps is not positive finite");
-    require(std::isfinite(weights.layer_scalar), "block layer scalar is not finite");
+    require((weights.layer_scalar & 0x7F80U) != 0x7F80U,
+            "block layer scalar is not finite");
 
     const std::size_t dense_intermediate = weights.dense_intermediate;
     std::vector<std::uint16_t> pre(hidden);
@@ -463,50 +471,72 @@ void moe_block_forward(const MoeBlockWeights& weights, std::span<const std::uint
 
     const RouterResult routed = router(weights.router_weights, residual, weights.eps);
 
-    // Binary32 fma over ascending slots, one BF16 store of the combined vector.
-    std::vector<float> moe_accumulator(hidden, 0.0F);
-    std::vector<std::vector<std::uint16_t>> expert_outputs;
-    if (trace != nullptr) { expert_outputs.resize(kRouterTopK); }
+    std::vector<std::vector<std::uint16_t>> expert_outputs(kRouterTopK);
     for (std::size_t slot = 0; slot < kRouterTopK; ++slot) {
-        std::vector<std::uint16_t> y(hidden);
-        expert_forward(weights.geometry, weights.bank, routed.ids[slot], expert_input, y,
-                       weights.gate);
-        const float weight = routed.weights[slot];
-        for (std::uint64_t h = 0; h < hidden; ++h) {
-            moe_accumulator[h] = canon::fma_rn(weight, bf16_value(y[h]), moe_accumulator[h]);
+        expert_outputs[slot].resize(hidden);
+        expert_forward(weights.geometry, weights.bank, routed.ids[slot], expert_input,
+                       expert_outputs[slot], weights.gate);
+    }
+    // The pinned HF expert loop index_add_s each expert's BF16 contribution into a BF16 tensor in
+    // ascending expert-id order, so both the product and every add round to BF16.
+    std::vector<std::uint16_t> moe_out(hidden, 0);
+    std::vector<bool> used(kRouterTopK, false);
+    for (std::size_t rank = 0; rank < kRouterTopK; ++rank) {
+        std::size_t selected_slot = kRouterTopK;
+        std::uint32_t selected_id = std::numeric_limits<std::uint32_t>::max();
+        for (std::size_t slot = 0; slot < kRouterTopK; ++slot) {
+            if (!used[slot] && routed.ids[slot] < selected_id) {
+                selected_id = routed.ids[slot];
+                selected_slot = slot;
+            }
         }
-        if (trace != nullptr) { expert_outputs[slot] = std::move(y); }
-    }
-    for (std::uint64_t h = 0; h < hidden; ++h) {
-        require(std::isfinite(moe_accumulator[h]),
-                "routed combine overflowed with finite inputs");
-    }
-    std::vector<std::uint16_t> moe_out(hidden);
-    for (std::uint64_t h = 0; h < hidden; ++h) {
-        moe_out[h] = canon::f32_to_bf16_rn(moe_accumulator[h]);
+        require(selected_slot < kRouterTopK, "combine could not order the selected experts");
+        used[selected_slot] = true;
+        for (std::uint64_t h = 0; h < hidden; ++h) {
+            const float product =
+                canon::mul_rn(routed.weights[selected_slot], bf16_value(expert_outputs[selected_slot][h]));
+            require(std::isfinite(product), "routed combine product overflowed with finite inputs");
+            const std::uint16_t term = canon::f32_to_bf16_rn(product);
+            require((term & 0x7F80U) != 0x7F80U,
+                    "routed combine product overflowed BF16 with finite inputs");
+            const float sum = canon::add_rn(bf16_value(moe_out[h]), bf16_value(term));
+            require(std::isfinite(sum), "routed combine overflowed with finite inputs");
+            moe_out[h] = canon::f32_to_bf16_rn(sum);
+            require((moe_out[h] & 0x7F80U) != 0x7F80U,
+                    "routed combine overflowed BF16 with finite inputs");
+        }
     }
 
     std::vector<std::uint16_t> h2(hidden);
     rmsnorm_bf16(moe_out, weights.post_ffn_norm_2, weights.eps, h2);
 
+    // HF adds the two BF16 branch norms as BF16 tensors before the final norm.
     std::vector<float> mixed(hidden);
     for (std::uint64_t h = 0; h < hidden; ++h) {
-        mixed[h] = canon::add_rn(bf16_value(h1[h]), bf16_value(h2[h]));
+        mixed[h] = bf16_value(
+            canon::f32_to_bf16_rn(canon::add_rn(bf16_value(h1[h]), bf16_value(h2[h]))));
     }
     std::vector<std::uint16_t> final_norm(hidden);
     rmsnorm_f32(mixed, weights.post_ffn_norm, weights.eps, final_norm);
     for (std::uint64_t h = 0; h < hidden; ++h) {
-        out[h] = canon::f32_to_bf16_rn(canon::mul_rn(
-            canon::add_rn(bf16_value(residual[h]), bf16_value(final_norm[h])),
-            weights.layer_scalar));
+        // HF rounds the residual + final-norm add to BF16 before the BF16 layer-scalar multiply.
+        const std::uint16_t summed = canon::f32_to_bf16_rn(
+            canon::add_rn(bf16_value(residual[h]), bf16_value(final_norm[h])));
+        out[h] = canon::f32_to_bf16_rn(
+            canon::mul_rn(bf16_value(summed), bf16_value(weights.layer_scalar)));
     }
 
     if (trace != nullptr) {
         trace->router = routed;
+        trace->dense_gate = std::move(gate_values);
+        trace->dense_up = std::move(up_values);
+        trace->dense_middle = std::move(dense_middle);
         trace->dense_out = std::move(dense_out);
         trace->h1 = std::move(h1);
         trace->moe_out = std::move(moe_out);
         trace->h2 = std::move(h2);
+        trace->mixed = std::move(mixed);
+        trace->final_norm = std::move(final_norm);
         trace->expert_out = std::move(expert_outputs);
     }
 }

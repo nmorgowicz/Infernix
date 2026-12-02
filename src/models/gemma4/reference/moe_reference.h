@@ -52,15 +52,19 @@
 // Router contract
 // ---------------------------------------------------------------------------------------------
 // The router consumes the raw post-attention residual r (BF16), never the experts' pre_ffn_norm_2
-// input:
+// input. It reproduces the pinned HF Gemma4TextRouter tensor boundaries (transformers 5.15.1,
+// modeling_gemma4.py:1319-1370): the no-scale norm output is a BF16 tensor, the two scale
+// multiplies each round back to BF16, and the projection is a BF16 nn.Linear output:
 //
 //   ss       = sum_h fl32(r_h * r_h)                    (binary32 fma, ascending h)
 //   inv      = fl32(1 / fl32(sqrt(fl32(ss / H + eps)))) (binary32 division and sqrt)
-//   q_h      = fl32(fl32(fl32(r_h * inv) * scale_h) * fl32(1/sqrt(H)))
-//   logit_e  = sum_h fl32(proj[e,h] * q_h)              (binary32 fma, ascending h; [E] FP32)
+//   n_h      = bf16(r_h * inv)                          (BF16 tensor)
+//   q1_h     = bf16(n_h * scale_h)                      (BF16 tensor; direct BF16 gain)
+//   q_h      = bf16(q1_h * fl32(1/sqrt(H)))             (BF16 tensor)
+//   logit_e  = bf16(sum_h fl32(proj[e,h] * q_h))        (BF16 nn.Linear output)
 //   p        = softmax(logits) over ALL E experts      (binary32 exp_c, ascending-e total)
 //   ids      = top-8 by descending p; on an exact tie the LOWER expert id wins
-//   weights  = (p[id] / sum_slot p) * per_expert_scale[id]   (one division then one multiply)
+//   weights  = (p[id] / sum_slot p) * per_expert_scale[id]   (FP32; no BF16 rounding)
 //
 // There is no shared expert, no E+1 row, no sigmoid gate, no routing bias and no renormalization
 // after the per-expert scale. The selected sum is folded in slot order. 1/sqrt(H) is the binary32
@@ -76,15 +80,19 @@
 //   h1    = post_ffn_norm_1(d)                            -> BF16
 //   ex    = rmsnorm_bf16(r, pre_ffn_norm_2)               -> BF16   (a DIFFERENT norm from pre)
 //   ids,w = router(r, router scale, per_expert_scale)
-//   m_h   = bf16(sum_slot fl32(w_slot * bf16(expert_ids[slot](ex))))  (ascending slot order)
+//   term_slot = bf16(w_slot * bf16(expert_ids[slot](ex)))  (one BF16 product per slot)
+//   m_h   = BF16 accumulation of term_slot in ascending EXPERT-ID order, one BF16 rounding/add
 //   h2    = post_ffn_norm_2(m)                            -> BF16
-//   out_h = bf16((r_h + bf16(rmsnorm_f32(h1 + h2, post_ffn_norm)_h)) * layer_scalar)
+//   sum_h = bf16(r_h + bf16(rmsnorm_bf16(bf16(h1 + h2), post_ffn_norm)_h))
+//   out_h = bf16(sum_h * layer_scalar)                    (layer_scalar is the BF16 checkpoint word)
 //
 // BF16 storage boundaries are explicit: every rmsnorm result, dense gate/up/down result, expert
 // gate/up/down result and the routed combine are stored BF16 before the next consumer, exactly as
-// the production Ops store them. The final norm consumes the binary32 sum h1 + h2 (h1 and h2 are
-// BF16) and its result is BF16. The dense GeGLU branch is BF16 weights with binary32 fma
-// accumulation in ascending K (it is not part of the quantized A16 expert contract).
+// the production Ops store them. The pinned HF expert loop visits expert_hit in ascending expert-id
+// order and index_add_s each BF16-contributed term into a BF16 tensor, so the combine order is by
+// id, not router slot; the h1+h2 and residual+norm adds are BF16 tensor adds. The dense GeGLU
+// branch is BF16 weights with binary32 fma accumulation in ascending K (it is not part of the
+// quantized A16 expert contract).
 
 #include "core/weight_view.h"
 #include "ops/common/canonical_math.h"
@@ -137,7 +145,7 @@ void expert_forward(const Gemma4ExpertBankGeometry& geometry, std::span<const st
 // mirrors.
 void rmsnorm_bf16(std::span<const std::uint16_t> x, std::span<const std::uint16_t> gain,
                   float eps, std::span<std::uint16_t> out);
-// The same norm for the final binary32 h1 + h2 input (no stored BF16 sum exists in the formula).
+// The same norm for the final BF16 h1 + h2 tensor add, widened to binary32 for the reduction.
 void rmsnorm_f32(std::span<const float> x, std::span<const std::uint16_t> gain, float eps,
                  std::span<std::uint16_t> out);
 
@@ -151,7 +159,8 @@ struct RouterResult {
     std::array<std::uint32_t, kRouterTopK> ids{};
     std::array<float, kRouterTopK> softmax{};
     std::array<float, kRouterTopK> weights{};
-    std::vector<float> logits; // [experts]
+    std::vector<float> query;  // [hidden] BF16-valued q after both scale multiplies
+    std::vector<float> logits; // [experts] BF16-valued projection output
 };
 
 // The full router over the raw post-attention residual (contract above). Throws
@@ -183,7 +192,7 @@ struct MoeBlockWeights {
     std::span<const std::byte> bank;
     std::uint64_t dense_intermediate = 0;
     float eps = 0.0F;
-    float layer_scalar = 0.0F;
+    std::uint16_t layer_scalar = 0; // the checkpoint's BF16 [1] word
     // The routed-expert gate. The dense GeGLU branch is always kGegluTanh (the checkpoint's
     // dense FFN), independent of this selector; it exists so the expert gate axis can be
     // exercised.
@@ -192,10 +201,15 @@ struct MoeBlockWeights {
 
 struct BlockTrace {
     RouterResult router;
-    std::vector<std::uint16_t> dense_out; // [hidden] BF16
-    std::vector<std::uint16_t> h1;        // [hidden] BF16 post_ffn_norm_1(dense_out)
-    std::vector<std::uint16_t> moe_out;   // [hidden] BF16 routed combine before post_ffn_norm_2
-    std::vector<std::uint16_t> h2;        // [hidden] BF16 post_ffn_norm_2(moe_out)
+    std::vector<std::uint16_t> dense_gate;   // [dense_intermediate] BF16
+    std::vector<std::uint16_t> dense_up;     // [dense_intermediate] BF16
+    std::vector<std::uint16_t> dense_middle; // [dense_intermediate] BF16 GeGLU product
+    std::vector<std::uint16_t> dense_out;    // [hidden] BF16
+    std::vector<std::uint16_t> h1;           // [hidden] BF16 post_ffn_norm_1(dense_out)
+    std::vector<std::uint16_t> moe_out;      // [hidden] BF16 routed combine before post_ffn_norm_2
+    std::vector<std::uint16_t> h2;           // [hidden] BF16 post_ffn_norm_2(moe_out)
+    std::vector<float> mixed;                // [hidden] BF16 h1+h2, widened
+    std::vector<std::uint16_t> final_norm;   // [hidden] BF16 post_ffn_norm(mixed)
     // One [hidden] BF16 output per selected slot, in the router's slot order.
     std::vector<std::vector<std::uint16_t>> expert_out;
 };
