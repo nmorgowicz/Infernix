@@ -10,6 +10,38 @@ It is evaluation only. It is never calibration text, never part of a conversion,
 substitute for the calibration-disjoint pinned corpora of [Perplexity](perplexity.md). Roleplay text for importance
 matrices is a separate, thread-disjoint selection by its own tool ([Calibration text](#calibration-text)).
 
+## Start here: do I need to collect forum posts?
+
+**No.** If you already have a `.ninfer` file and just want to chat, skip this page: calibration
+happens when weights are built, not when a launcher starts. If you are building from BF16,
+run the helpers below from the infernix checkout with the builder's Python environment.
+
+**31B, building a forum preset:** these two commands prepare the inputs. The first fetches
+the six pinned forum files (about 305 MB); the second makes a separate set of excerpts for
+evaluation. Replace `/path/to/camp` with your model work directory **outside the checkout**.
+
+```bash
+python -m tools.eval.roleplay_heldout fetch --out "/path/to/camp/rp-raw"
+python -m tools.eval.roleplay_heldout build --raw "/path/to/camp/rp-raw" --out "/path/to/camp/rp-eval"
+```
+
+Then follow the [31B build instructions](weight-conversion.md#create-the-smaller-iq3-files-from-hf-bf16)
+for `forum-iq3-16gb` or `forum-iq3-16gb-quality`, adding `--rp-raw "/path/to/camp/rp-raw" --rp-against "/path/to/camp/rp-eval/data"`.
+`--rp-against` tells the builder what to **exclude**, not what to calibrate on. Repeat it for other
+evaluation texts you use. The builder selects separate training-free calibration excerpts and
+computes the importance matrix on **your** fine-tune. Do not pass `--calibration-text` to these presets.
+
+**31B, another size:** the forum presets are specific recipes, not a universal RP switch.
+For a preset accepting custom text, use [`roleplay_calibration build` and `check`](#calibration-text)
+with `--against "/path/to/camp/rp-eval/data"`, then supply the resulting `calibration-source.txt` as the builder's
+`--calibration-text`. Supply source text, not the held-out excerpts or an already chat-prefixed render.
+This is a custom calibration, not a reproduction of the forum preset's measured results.
+For `iq3-xxs-feedback`, follow its separate two-input recipe in the build instructions.
+
+**26B-A4B:** the corpus helpers can prepare data, but the 31B build commands and presets above
+do not apply to MoE. A 26B RP-calibrated sizing recommendation is not yet qualified; don't reuse
+a 31B importance matrix or assume a 31B preset fits the same card.
+
 ## Source, licence and attribution
 
 | | |
