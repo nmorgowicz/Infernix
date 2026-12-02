@@ -769,41 +769,60 @@ capture; every input, position, KV flag and schedule was the same 8-token prefix
 | B matched weights | exact FP32 represented experts | HF eager / BF16 cos-sin | L6 1.7493e-2 | L28 2.1023e-1 | 2.4350e-1 | 6/7 |
 | C matched arithmetic | exact FP32 represented experts | native FP32 weights / FP32 angles | L7 1.7104e-2 | L18 2.1730e-1 | 3.8502e-1 | 6/7 |
 | D matched kernel | native A16 K64 group dot | native FP32 weights / FP32 angles | L7 1.7637e-2 | L28 1.7090e-1 | 1.2491e-1 | 6/7 |
+| D' native-matched diagnostic | native A16 K64 + one-round GeGLU + canonical RNE combine | native FP32 weights / FP32 angles | L7 1.6292e-2 | L18 1.8429e-1 | 1.5175e-1 | 6/7 |
 
 Arm B exactly reproduces Arm A's retained BF16 numbers when selected, so the harness is faithful. No arm
 passes, and the matched-weight arm is not better at layer 0 (5.593e-3 vs 5.151e-3): expert-weight rounding
 alone is **not sufficient** to explain the gate failure. That does not prove it is irrelevant as one
 contributor; all matched arms still fail and the full-stack attribution is unresolved.
 
-**Stage attribution and paired replay (layer 0).** The D chain vs native starts from bit-identical
+**Stage attribution and paired replay.** The D chain vs native starts from bit-identical
 `input`/`input_norm`; its qkv projection differs 8.62e-6, attention 2.44e-5, and the propagated `o_proj` /
 post-attention residual diverge 1.12e-4 / 1.51e-4 because they consume the drifted attention. The D chain's
-routed expert output is 3.69e-3, but that is **not** an A16 dot error. Feeding the captured native stage
-input to one operator at a time gives:
+routed expert output is 3.69e-3, but that is **not** an A16 dot error. Feeding the already-captured native
+stage input to one operator at a time gives (relative L2):
 
-| paired local replay on native input | rel L2 |
-|---|---|
-| `o_proj`, post-attention norm+add, router q/logits/ids, pre-FFN norm | 0 (bit-identical) |
-| router weights (FP32) | 9.87e-8 |
-| expert outputs (A16 K64 + one-round FP32 GeGLU) | 0 |
-| combine / `moe_out` (canonical RNE, FP32 weights) | 0 |
-| dense GeGLU (one-round) / dense down from native middle | 3.42e-8 / 0 |
-| dense gate / up | 2.70e-5 / 0 |
-| `h2` norm | 9.33e-5 |
-| `h1`, `mixed`, final norm, final scale | 0 |
+| paired replay on native input | L0 | L7 | L18 |
+|---|---|---|---|
+| `qkv_projection` | 8.62e-6 | 2.91e-5 | 0 |
+| `attention` (native arithmetic) | 3.16e-5 | 3.11e-5 | 2.05e-5 |
+| `o_proj`, post-attention norm+add | 0 | 0 | 0 |
+| router q/logits/ids/weights | 0 / exact / 9.87e-8 | 0 / exact / 5.28e-8 | 0 / exact / 0 |
+| pre-FFN norm 2, expert outputs, combine | 0 | 0 | 0 |
+| `h2` norm | 9.33e-5 | 0 | 6.28e-5 |
+| pre-FFN norm, dense gate/up/GeGLU/down | 0 / 2.70e-5 / 0 / 3.42e-8 / 0 | 3.05e-5 / 0 / 0 / 0 / 1.49e-6 | 0 / 3.36e-8 / 0 / 0 / 0 |
+| `h1`, `mixed`, final norm, final scale | 0 | 3.54e-5 / 0 / 0 / 0 | 0 |
 
-The D arm's 3.69e-3 expert/moe difference is therefore its **two-round torch GELU** (expert output 2.51e-3,
-dense middle 5.73e-4) plus propagated input drift; with the native one-round GeGLU and canonical BF16 RNE
-combine, the expert and combine stages are bit-identical. The separately dumped `q_norm_rope` stage reads
-2.224e-3 because the tracer recomputes HF's BF16-angle rotation for that file; the executed wrapper uses the
-native FP32 angles and its `attention` output is the 2.44e-5 row above.
+These are local operator replays on the same captured native inputs. At L7 and L18 every local operator is
+bit-identical or within 3.6e-5; the stack failure is therefore propagation/amplification, not a local
+operator defect at those layers.
 
-The remaining measured local contributors are the qkv/attention reductions (8.62e-6 / 2.44e-5), dense-gate
-GEMM (2.70e-5) and the `h2` norm (9.33e-5). The retained HF arm also rounds cos/sin to BF16 and casts
-attention weights to BF16; native keeps FP32. That is a cross-arithmetic comparison at those boundaries, but
-it **does not** establish that the frozen envelope is unattainable or that no engine defect exists. All
-matched arms B/C/D still fail; the full-stack attribution is unresolved and the measured partial contributors
-do not yet close the 30-layer gap. The original failure is preserved and is not relaxed.
+**GeGLU contract.** The pinned HF `Gemma4TextMLP`/`Gemma4TextExperts` compute `act_fn(gate) * up` with two
+BF16 roundings (the activation tensor, then the product). The native canonical `geglu_bf16` computes the
+product in FP32 and rounds once. This is a real semantic difference if the parent's canonical choice is the
+HF BF16 boundary, not an oracle bug. A deterministic case: `gate=-4.625`, `up=1.5`, one-round `0xb67a`,
+two-round HF `0xb679` (one BF16 ulp); `tests/models/gemma4/test_gemma4_geglu_rounding.py` exercises the
+actual HF MLP and asserts the two-round result.
+
+D' is the **native-matched diagnostic** (one-round GeGLU, canonical RNE combine, exact A16 K64). It improves
+L0 (1.678e-3 vs D 1.995e-3) and L7 (1.6292e-2 vs D 1.7637e-2), but L18 is 1.8429e-1 vs D 1.294e-1 and the
+logits maximum is 1.5175e-1 vs D 1.2491e-1; the stack is not monotonic because route choices flip. D' still
+fails the frozen gate. Router ids are exact at L0 and L7 and differ at L18 (native `[4,105,75,123,40,62,73,100]`
+vs D' `[4,105,123,75,40,62,100,93]`), consistent with route-flip amplification. D' therefore does **not**
+close a native contract and does **not** establish HF conformance; A remains the actual HF arm and remains
+FAILED.
+
+The remaining measured local contributors are qkv/attention reductions (<=3.2e-5), dense reductions (<=3.1e-5)
+and the `h2` norm (<=9.4e-5). The retained HF arm also rounds cos/sin to BF16 and casts attention weights to
+BF16; native keeps FP32. That is a cross-arithmetic comparison at those boundaries, but it **does not**
+establish that the frozen envelope is unattainable or that no engine defect exists. All matched arms B/C/D/D'
+still fail; the full-stack attribution is unresolved.
+
+**26B-only GeGLU recommendation.** If the parent contract is HF BF16 semantics, a 26B-only two-round GeGLU
+mode is the evidence-backed candidate, but it must not change the 31B/shared default. The current evidence
+does not justify shipping it: D (two-round, otherwise native arithmetic) also fails, and D vs D' is not a
+monotone improvement. The next step is a 26B-only diagnostic opt-in plus the full-stack paired replay before
+any production semantic change.
 
 The original failure is preserved: first exceed at layer 7 (A), maximum at layer 18 (A), argmax 7/7. Later
 router near-ties flip once hidden differences grow (layer 18 routes differ in the retained run); that is a

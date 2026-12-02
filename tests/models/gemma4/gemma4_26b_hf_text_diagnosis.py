@@ -188,6 +188,40 @@ def a16_quantize(x: torch.Tensor) -> torch.Tensor:
     return torch.ldexp(signed.float(), (emax - 147).float()[:, None])
 
 
+
+def canonical_bits_np(x):
+    if isinstance(x, torch.Tensor):
+        a = x.detach().to(torch.float32).cpu().numpy()
+    else:
+        a = np.asarray(x, dtype=np.float32)
+    u = a.view(np.uint32)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+def bits_to_f32_np(bits):
+    return (bits.astype(np.uint32) << 16).view(np.float32)
+
+
+def canonical_bf16_tensor(x: torch.Tensor) -> torch.Tensor:
+    return torch.from_numpy(canonical_bits_np(x)).view(torch.bfloat16)
+
+
+def one_round_geglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """Native canonical GeGLU boundary: one BF16 rounding of gelu_tanh(gate) * up."""
+    middle = torch.nn.functional.gelu(gate.float(), approximate="tanh") * up.float()
+    return canonical_bf16_tensor(middle)
+
+
+def canonical_combine_token(terms) -> torch.Tensor:
+    """Native combine: FP32 weight times BF16 value, canonical RNE term, ascending expert id."""
+    bits = np.zeros(int(terms[0][1].numel()), dtype=np.uint16)  # +0 BF16
+    for _expert, term in sorted(terms, key=lambda item: item[0]):
+        term_bits = canonical_bits_np(term)
+        bits = canonical_bits_np(bits_to_f32_np(bits) + bits_to_f32_np(term_bits))
+    return torch.from_numpy(bits).view(torch.bfloat16)
+
+
+
 class Fp32Experts(torch.nn.Module):
     """Bounded selected-expert wrapper: exact FP32 represented weights, BF16 boundaries.
 
@@ -197,13 +231,14 @@ class Fp32Experts(torch.nn.Module):
     """
 
     def __init__(self, artifact: Artifact, layer: int, act_fn, a16_activations: bool = False,
-                 exact_kernel: bool = False) -> None:
+                 exact_kernel: bool = False, native_matched: bool = False) -> None:
         super().__init__()
         self.artifact = artifact
         self.layer = layer
         self.act_fn = act_fn
         self.a16_activations = a16_activations
         self.exact_kernel = exact_kernel
+        self.native_matched = native_matched
         self._payload: dict = {}
         self._weights: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._codes: dict[int, list] = {}
@@ -222,6 +257,7 @@ class Fp32Experts(torch.nn.Module):
     def forward(self, hidden_states, top_k_index, top_k_weights):
         final = torch.zeros_like(hidden_states)
         self.last_outputs = {}
+        terms_by_token: dict[int, list] = {}
         for expert in sorted({int(v) for v in top_k_index.reshape(-1).tolist()}):
             mask = top_k_index == expert
             token_index, slot_index = mask.nonzero(as_tuple=True)
@@ -234,14 +270,15 @@ class Fp32Experts(torch.nn.Module):
                 down_codes, down_scales = self.codes(expert)[2]
                 gate = exact_bank_linear(current, gate_codes, gate_scales)
                 up = exact_bank_linear(current, up_codes, up_scales)
-                middle = (self.act_fn(gate) * up).to(torch.bfloat16)
+                middle = (one_round_geglu(gate, up) if self.native_matched
+                          else (self.act_fn(gate) * up).to(torch.bfloat16))
                 output = exact_bank_linear(middle, down_codes, down_scales)
             else:
                 gate_up, down = self.weight(expert)
                 current_f32 = a16_quantize(current) if self.a16_activations else current.float()
                 gate_up_out = torch.nn.functional.linear(current_f32, gate_up).to(torch.bfloat16)
                 gate, up = gate_up_out.chunk(2, dim=-1)
-                middle = self.act_fn(gate) * up
+                middle = one_round_geglu(gate, up) if self.native_matched else self.act_fn(gate) * up
                 if self.a16_activations:
                     middle_f32 = a16_quantize(middle)
                 else:
@@ -250,16 +287,22 @@ class Fp32Experts(torch.nn.Module):
             for position in range(token_index.numel()):
                 token = int(token_index[position])
                 slot = int(slot_index[position])
-                scaled = (output[position].float() * top_k_weights[token, slot].float()).to(
-                    torch.bfloat16
-                )
-                final[token] = (final[token].float() + scaled.float()).to(torch.bfloat16)
+                product = output[position].float() * top_k_weights[token, slot].float()
+                scaled = canonical_bf16_tensor(product) if self.native_matched else product.to(torch.bfloat16)
+                if self.native_matched:
+                    terms_by_token.setdefault(token, []).append((int(expert), scaled))
+                else:
+                    final[token] = (final[token].float() + scaled.float()).to(torch.bfloat16)
                 self.last_outputs[(token, slot)] = output[position].detach()
+        if self.native_matched:
+            for token, terms in terms_by_token.items():
+                final[token] = canonical_combine_token(terms)
         return final
 
 
 def load_layer(config, source: Shards, artifact: Artifact, layer: int, cache: dict,
-               expert_arm: str, a16_activations: bool = False, exact_kernel: bool = False):
+               expert_arm: str, a16_activations: bool = False, exact_kernel: bool = False,
+               native_matched: bool = False):
     global_layer = config.layer_types[layer] == "full_attention"
     with torch.device("meta"):
         module = Gemma4TextDecoderLayer(config, layer)
@@ -303,7 +346,7 @@ def load_layer(config, source: Shards, artifact: Artifact, layer: int, cache: di
             )
             if expert_arm == "repr_fp32":
                 module.experts = Fp32Experts(artifact, layer, module.mlp.act_fn, a16_activations,
-                                             exact_kernel)
+                                             exact_kernel, native_matched)
             else:
                 from gemma4_26b_hf_text_reference import bank_to_bf16
 
@@ -430,7 +473,7 @@ class Trace:
 
 
 def trace_layer(module, hidden, position_embeddings, attention_mask, position_ids, config,
-                layer: int):
+                layer: int, native_matched: bool = False):
     tracer = Trace()
     handles = []
     global_layer = config.layer_types[layer] == "full_attention"
@@ -513,8 +556,12 @@ def trace_layer(module, hidden, position_embeddings, attention_mask, position_id
     post_attn_full = (residual + tracer.full["post_attention_norm"].to(torch.bfloat16)).to(
         torch.bfloat16)
     tracer.full["post_attention_residual"] = post_attn_full
-    dense_middle = (module.mlp.act_fn(tracer.stages["dense_gate"].to(torch.bfloat16))
-                    * tracer.stages["dense_up"].to(torch.bfloat16)).to(torch.bfloat16)
+    if native_matched:
+        dense_middle = one_round_geglu(tracer.stages["dense_gate"].to(torch.bfloat16),
+                                       tracer.stages["dense_up"].to(torch.bfloat16))
+    else:
+        dense_middle = (module.mlp.act_fn(tracer.stages["dense_gate"].to(torch.bfloat16))
+                        * tracer.stages["dense_up"].to(torch.bfloat16)).to(torch.bfloat16)
     tracer.add("dense_middle", dense_middle)
     dense_middle_full = (module.mlp.act_fn(tracer.full["dense_gate"].to(torch.bfloat16))
                          * tracer.full["dense_up"].to(torch.bfloat16)).to(torch.bfloat16)
@@ -605,7 +652,13 @@ def main() -> int:
                         help="quantize expert inputs to the native A16 activation format")
     parser.add_argument("--exact-expert-kernel", action="store_true",
                         help="use the native A16 K64 group-dot expert kernel in Python")
+    parser.add_argument("--native-matched", action="store_true",
+                        help="Dprime native-matched diagnostic: one-round GeGLU, canonical RNE combine; "
+                             "implies native arithmetic and the exact A16 K64 kernel")
     args = parser.parse_args()
+    if args.native_matched:
+        args.native_arithmetic = True
+        args.exact_expert_kernel = True
 
     stage_layers: set[int] = set()
     for part in args.stage_layers.split(","):
@@ -657,12 +710,13 @@ def main() -> int:
     hidden_states = []
     for layer in range(config.num_hidden_layers):
         module = load_layer(config, source, artifact, layer, cache, args.expert_arm,
-                            args.a16_activations, args.exact_expert_kernel)
+                            args.a16_activations, args.exact_expert_kernel, args.native_matched)
         if args.native_arithmetic:
             install_native_arithmetic(module, config, rotary, layer)
         if layer in stage_layers and args.stage_dir is not None:
             tracer = trace_layer(module, hidden, position_embeddings[config.layer_types[layer]],
-                                 masks[config.layer_types[layer]], position_ids, config, layer)
+                                 masks[config.layer_types[layer]], position_ids, config, layer,
+                                 args.native_matched)
             for name, value in tracer.stages.items():
                 np.ascontiguousarray(value.numpy(), dtype=np.float32).tofile(
                     args.stage_dir / f"layer{layer:02d}_{name}.f32")
@@ -722,6 +776,7 @@ def main() -> int:
         "attention_arm": "native-fp32" if args.native_arithmetic else "hf-eager-bf16-weights",
         "expert_activations": "a16" if args.a16_activations else "bf16",
         "expert_kernel": "native-a16-k64" if args.exact_expert_kernel else "torch-linear",
+        "oracle": "native-matched-diagnostic" if args.native_matched else "hf-or-native-arm",
         "hidden_rel_l2": hidden_errors,
         "logits_rel_l2": logits_errors,
         "hidden_rel_l2_max": max(hidden_errors),
@@ -741,6 +796,10 @@ def main() -> int:
             (positions[index] for index, value in enumerate(logits_errors) if value > 2.0 ** -6), None
         ),
         "representation": (
+            "native-matched diagnostic: source BF16 dense/router/norm/attention, exact FP32 represented "
+            "expert weights, native A16 K64 dot, one-round FP32 GeGLU and canonical RNE combine; "
+            "this is not an HF-conformance arm"
+            if args.native_matched else
             "source BF16 dense/router/norm/attention; exact FP32 represented expert weights with "
             "BF16 expert output boundaries (bounded selected-expert functional wrapper)"
             if args.expert_arm == "repr_fp32"
