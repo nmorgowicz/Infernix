@@ -247,9 +247,14 @@ instruction (`mad.wide.s32`) are shared.
 **Workspace and pipeline.** A caller creates one `Workspace` per bank geometry: `prepare()` validates the full
 plan/geometry contract once and allocates the encoded activation, encoded middle and BF16 middle (gate/up only
 when a trace is requested). Every call reuses those device buffers, so steady state allocates and copies
-nothing. `moe_experts_forward()` encodes the activation once, runs every routed expert in slot order into a
-caller-owned `[count][hidden]` BF16 buffer and combines
-`m = bf16_rn(sum_slot fl32(w_slot * bf16(y_slot)))` in ascending slot order with one BF16 store. The bank must
+nothing. `moe_experts_forward()` takes a **host** `expert_ids` array, encodes the activation once, resolves each
+id to bank-record pointers with host arithmetic, launches one expert kernel per slot sequentially on the
+stream into a caller-owned `[count][hidden]` BF16 buffer, and combines
+`m = bf16_rn(sum_slot fl32(w_slot * bf16(y_slot)))` in ascending slot order with one BF16 store. It performs no
+device->host copy or stream synchronization, but it is **host-ID-selected, not device-routed**: a GPU router
+that leaves its ids on device needs a caller-side readback (and the synchronization that implies) or a future
+device-ID dispatch kernel. The width axis is this selected-expert count sharing one encoded activation column;
+it is not a token/column batch, and there is no fused batched-width kernel. The bank must
 already have passed `verify_gemma4_expert_bank` (finite nonnegative scales, zero padding groups/tail), which is
 where a negative/non-finite scale still fails closed; the kernels do not re-scan scales.
 
@@ -259,11 +264,11 @@ decoders, the untouched reference and the host route, and against a test-local r
 boundary fixtures. It passed: real `[128,2816,704]` q4_g32/q4_g64/q5_g64 banks for the router's top-8 plus
 experts 0/127, ordinary/wide-range/tiny/cancellation/non-finite activations, with y/gate/up/middle identical
 and k64 == k128; exhaustive 128-expert tiny `[128,128,192]` coverage for all three formats; selected-expert
-pipeline widths 1/2/4/8/16/32 and rotated slot placement with every expert and the combine bit-identical to the
-CPU oracles; K64 versus an explicitly zero-padded K128 traversal on the same encoded weights; logical terminal
-lanes 639/640/703 and ignored padding lanes 704..767; guard bytes around bank, activation, outputs and combine
+counts 1/2/4/8/16/32 (sequential per-slot launches sharing one activation column, different ids and weights per
+slot) and rotated slot placement with every expert and the combine bit-identical to the CPU oracles; K64
+versus an explicitly zero-padded K128 traversal on the same encoded weights; logical terminal lanes 639/640/703 and ignored padding lanes 704..767; guard bytes around bank, activation, outputs and combine
 buffers intact; and refusals for malformed plans, an out-of-range expert, a null bank and a wrong-geometry
-workspace. Bounded GPU time for one routed selected-8 pipeline (router excluded, synthetic bank) was 0.435 /
+workspace. Bounded GPU time for one host-selected selected-8 pipeline (router excluded, synthetic bank) was 0.435 /
 0.219 / 0.288 ms for q4_g32/q4_g64/q5_g64 on the RTX 5090 host (best of three; single fixture, not a
 throughput or serving claim). The whole GPU qualification took 10.0 s, under the 900 s test ceiling and the
 30-minute packet ceiling. The unchanged NumPy FP64 oracle passed, and the 14-suite narrow CPU regression
@@ -280,9 +285,11 @@ unloadable: `config.cpp::text` still refuses `enable_moe_block: true`, no expert
 still refused, and nothing in production calls the binder, host route or this operator.
 
 **Proposed next integration slice.** GPU router over the same residual, producing the selected ids and combine
-weights on device, then a minimal resident-block call site (router -> selected-expert pipeline -> existing
-combine) behind a capability-specific admission that remains off until the real converted pack passes the
-block oracle and a bounded real-model smoke. The pack must first be opened through the binder on real weights.
+weights on device, plus a **device-ID dispatch kernel** (or an explicitly documented, synchronized readback) so
+the expert pipeline does not hide or relabel a host-ID step. Then a minimal resident-block call site (router ->
+device-dispatched expert pipeline -> existing combine) behind a capability-specific admission that remains off
+until the real converted pack passes the block oracle and a bounded real-model smoke. The pack must first be
+opened through the binder on real weights.
 
 The tooling [initial-gates receipt][T-26-initial] owns the B0 payload/header hashes, revised E0–E7 status,
 bounded B1 scalar FP64/FP32 folding experiment, subsequent file ownership and Qwen nonregression gates.

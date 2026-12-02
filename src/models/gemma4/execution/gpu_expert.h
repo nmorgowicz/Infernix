@@ -13,8 +13,13 @@
 //
 // Steady state allocates and copies nothing. Workspace::prepare() is the only allocating step and
 // validates the whole plan/geometry contract once; each call reuses its device buffers, and the
-// selected-8 pipeline encodes the activation once for all selected experts. All arguments are
-// caller-owned device memory.
+// selected-expert pipeline encodes the activation once for all selected experts. `x`, expert
+// outputs, combine weights and `moe_out` are caller-owned DEVICE memory; `expert_ids` is a HOST
+// array (the router's slot order) and is consumed by host-side bank-record arithmetic. There is no
+// device->host copy or stream synchronization inside this module, but a device-side router cannot
+// feed the pipeline without either an explicit readback of the ids (which forces a synchronization
+// at the call site) or a future device-ID dispatch kernel. This module is host-ID-selected, not a
+// device-routed pipeline.
 //
 // Reachability is deliberately narrow and unchanged. This module is compiled into
 // infernix_model_runtime (which a future resident expert tier links); no production loader, config,
@@ -102,10 +107,15 @@ void expert_forward_encoded(const Gemma4ExpertBankGeometry& geometry,
                             ops::gemma4_moe::Traversal traversal =
                                 ops::gemma4_moe::Traversal::k64);
 
-// One routed block's selected experts: encode x once, execute every id in `expert_ids` (slot order),
-// store each expert's BF16 output contiguously in `expert_outputs` ([count][hidden]) and combine
-// ascending slot order into `moe_out`. `weights` is device binary32 [count] (the router's
-// per-expert combine weights). No allocation or host-device copy happens here.
+// One routed block's selected experts from a HOST id list: encode x once, then dispatch one expert
+// kernel per slot (sequential launches on `stream`, not one fused width-batched kernel), storing
+// each expert's BF16 output contiguously in `expert_outputs` ([count][hidden]) and combining in
+// ascending slot order into `moe_out`. Every slot may name a different expert and carry a different
+// binary32 weight; all slots share the one encoded activation column `x` -- this is a
+// selected-expert-count axis, not a token/column batch. `weights` is device binary32 [count].
+// `expert_ids` is host memory: a device-produced router result must be read back by the caller (or
+// dispatched by a future device-ID kernel) before this call. No allocation, host-device copy or
+// stream synchronization happens inside.
 void moe_experts_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte* device_bank,
                          std::span<const std::uint32_t> expert_ids, const std::uint16_t* x,
                          std::uint16_t* expert_outputs, const float* weights,
