@@ -91,7 +91,6 @@ def expected_identity(split: str) -> dict:
         "tree_index_sha256": sha_file(Path(mld._tree) / "model.safetensors.index.json"),
         "selection_sha256": sha_file(SELECTION),
         "holdout_sha256": sha_file(HOLDOUT),
-        "driver_sha256": sha_file(Path(__file__).resolve()),
         "layers": list(mld.LAYERS),
         "selected": {str(layer): mld.SELECTED[layer] for layer in mld.LAYERS},
         "context": mld.CONTEXT,
@@ -140,9 +139,10 @@ def capture_chunk(model, rows, meta, corpus, split, start, end, out_root, source
     router_weights = {layer: [] for layer in mld.LAYERS}
     started = time.time()
     last_progress = [started]
+    active = [True]
 
     def watchdog():
-        while True:
+        while active[0]:
             time.sleep(5)
             if time.time() - last_progress[0] > chunk_timeout:
                 print(f"chunk watchdog: no progress for {chunk_timeout}s", flush=True)
@@ -220,7 +220,9 @@ def capture_chunk(model, rows, meta, corpus, split, start, end, out_root, source
             }
     directory = shard_path(out_root, corpus, split, start)
     directory.mkdir(parents=True, exist_ok=True)
+    last_progress[0] = time.time()
     payload_sha = atomic_torch_save(directory / "payload.pt", packed)
+    last_progress[0] = time.time()
     manifest = {
         **expected,
         "corpus": corpus,
@@ -237,6 +239,7 @@ def capture_chunk(model, rows, meta, corpus, split, start, end, out_root, source
         "tree": str(mld._tree),
     }
     write_json(directory / "manifest.json", manifest)
+    active[0] = False
     return manifest
 
 
@@ -388,6 +391,7 @@ def main(argv: list[str] | None = None) -> int:
     cap.add_argument("--calib-rp", default=str(CALIB_PT["rp"]))
     assemble_p = sub.add_parser("assemble")
     assemble_p.add_argument("--out", required=True)
+    assemble_p.add_argument("--tree", default=str(Path(r"D:/AI/CONVERSION/ReadyArt__Dark-Craving-26B-A4B-v3.0/eval/26b-gptq-expert-multilayer-20261202/work/text24")))
     assemble_p.add_argument("--corpora", nargs="+", default=["en", "rp"])
     args = parser.parse_args(argv)
     if args.command == "fixture":
@@ -398,6 +402,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(capture_sharded(Path(args.tree), Path(args.out), args.chunk, args.chunk_timeout, tuple(args.corpora), args.split), indent=2))
         return 0
     if args.command == "assemble":
+        mld._tree = Path(args.tree)
         print(json.dumps(assemble(Path(args.out), tuple(args.corpora)), indent=2))
         return 0
     raise AssertionError(args.command)

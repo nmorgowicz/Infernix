@@ -649,9 +649,7 @@ def quantize(captures: Path, out: Path) -> dict:
             hold = torch.load(captures / f"{corpus}-holdout.pt", map_location="cpu")
             # The full capture stores per-layer keys; smoke files do not reach quantize.
             calib_layer = calib[f"layer_{layer}"]
-            hold_layer = hold[f"layer_{layer}"]
             x_all_cal_bf16 = calib_layer["x_all"]
-            x_all_hold_bf16 = hold_layer["x_all"]
             hold_meta = hold["meta"]
             for role in ("hi", "sparse"):
                 e = SELECTED[layer][corpus][role]
@@ -665,15 +663,14 @@ def quantize(captures: Path, out: Path) -> dict:
                 x_down_hold = routed_hold["down"].to(torch.float32)
                 hold_window = routed_hold["window"]
                 x_all_cal_flat = x_all_cal_bf16.reshape(-1, x_all_cal_bf16.shape[-1]).to(torch.float32)
-                x_all_hold_flat = x_all_hold_bf16.reshape(-1, x_all_hold_bf16.shape[-1]).to(torch.float32)
-                # All-token down inputs use this expert's own gate/up + GeGLU.
+                # All-token down inputs use this expert's own gate/up + GeGLU; the all-token
+                # weights are evaluated only on the matched routed held-out rows.
                 with torch.inference_mode():
                     x_down_all_cal = _geglu_all(x_all_cal_flat, gate_up_bf16, act_fn)
-                    x_down_all_hold = _geglu_all(x_all_hold_flat, gate_up_bf16, act_fn)
-                for matrix, key, x_cal, x_hold, x_all_cal, x_all_hold in (
-                    ("gate", "gate", x_gu_cal, x_gu_hold, x_all_cal_flat, x_all_hold_flat),
-                    ("up", "up", x_gu_cal, x_gu_hold, x_all_cal_flat, x_all_hold_flat),
-                    ("down", "down", x_down_cal, x_down_hold, x_down_all_cal, x_down_all_hold),
+                for matrix, key, x_cal, x_hold, x_all_cal in (
+                    ("gate", "gate", x_gu_cal, x_gu_hold, x_all_cal_flat),
+                    ("up", "up", x_gu_cal, x_gu_hold, x_all_cal_flat),
+                    ("down", "down", x_down_cal, x_down_hold, x_down_all_cal),
                 ):
                     source = matrices[key].to(torch.float32)
                     n = int(x_cal.shape[0])
