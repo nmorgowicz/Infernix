@@ -203,3 +203,16 @@ add_test(NAME infernix_gemma4_moe_reference_oracle_test
   COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/moe_reference_oracle.py"
     $<TARGET_FILE:infernix_gemma4_moe_reference_test>)
 set_tests_properties(infernix_gemma4_moe_reference_oracle_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# The experiment-grade MoE open/binder: contract arithmetic and refusals, the production config's
+# enable_moe_block refusal, and the Python packer's tiny two-layer/four-expert artifact opened and
+# compared object by object. The binder is not called by production loading; 26B stays refused.
+infernix_add_test(infernix_gemma4_moe_bind_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_bind.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/config.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/registry.cpp"
+  LIBRARIES infernix_artifact)
+add_test(NAME infernix_gemma4_moe_bind_interop_test
+  COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/moe_bind_interop.py"
+    $<TARGET_FILE:infernix_gemma4_moe_bind_test>)
+set_tests_properties(infernix_gemma4_moe_bind_interop_test PROPERTIES SKIP_RETURN_CODE 77)

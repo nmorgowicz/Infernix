@@ -88,6 +88,17 @@ void require_prope(std::uint32_t rotary_dim, std::uint32_t global_head_dim, floa
 }
 
 TextConfig text(const Json& value) {
+    // The 26B-A4B expert bank, router and combine have no production loader/execution route. This
+    // refusal is the native half of the converter's "Gemma 4 MoE text is not in this adapter": it
+    // fires before Bindings/Binder below, so no experiment-grade MoE binding is ever attempted by
+    // plan_load. An artifact without enable_moe_block (the dense 31B) is unaffected.
+    if (value.contains("enable_moe_block")) {
+        const auto& moe = value.at("enable_moe_block");
+        if (!moe.is_boolean()) {
+            throw ArtifactError("enable_moe_block must be a boolean");
+        }
+        if (moe.get<bool>()) { throw ArtifactError("Gemma 4 MoE text is not in this adapter"); }
+    }
     require_members(
         value,
         {"architectures", "model_type", "hidden_size", "vocab_size", "num_hidden_layers",

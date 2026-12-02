@@ -118,8 +118,10 @@ Router projection/scale and per-expert scale are separate direct BF16 tensors, n
 exact length, record/plane offsets, finite nonnegative FP16 scales, a zero scale hiding no nonzero code, zero
 padding groups and a zero record tail. `infernix_artifact_gemma4_expert_interop_test` has the Python packer write
 tiny `[E,128,64]` Q4-g32, Q4-g64 and Q5-g64 artifacts (down K64 pads to 128) and compares the native reader's
-gate/up/down slices byte-for-byte with the packer's, including the Q5 high plane. **Nothing is loadable:** there is no binder/open path, recipe, CLI wiring
-or kernel, and 26B `text_config`/`build_model` still raise `Gemma 4 MoE text is not in this adapter`. Admission
+gate/up/down slices byte-for-byte with the packer's, including the Q5 high plane. **Nothing is loadable:** there is
+no production binder/open path, recipe, CLI wiring or kernel, and 26B `text_config`/`build_model` still raise
+`Gemma 4 MoE text is not in this adapter`. A test-only experiment-grade binder now opens the bank and its router
+tensors behind that refusal (next paragraph). Admission
 stays fail-closed: I=704 is representable only on the A16 K64 limb-plane path
 (`expert_plane_shape_admitted(ExpertPlanePath::kA16K64, 2816, 704)`); the A4 residual plane path still requires
 128-divisible H/I and refuses I=704 with `A4Planes<G>`'s whole-128 K-tile reason. No `ExpertShape{2816,704}` is
@@ -152,11 +154,30 @@ on 21,822 of 22,528 expert elements and matches its own FP64 arm. The native sui
 7/8 and non-adjacent ties, NaN/Inf fail-closed routing, corrupt scales, padding mutation, wrong shapes and the
 three internal accumulation paths. MSVC 19.44.35207 Release in `build-local-main`: the native test passed; the
 NumPy interop was run with the tooling 3.13.10 venv. The nine CPU MoE suites, `gemma4_expert_bank_test` and
-`artifact_reader_test` pass unmodified. **Still absent:** loader/binder/recipe/CLI wiring, an `ExpertShape{2816,704}`
-registration, any `gate_admitted` change (it still refuses GeGLU), GPU execution/qualification and real-checkpoint
-conversion. `text_config`/`build_model` still raise `Gemma 4 MoE text is not in this adapter`, so 26B stays
+`artifact_reader_test` pass unmodified. **Still absent:** production loader/recipe/CLI wiring (the experiment-grade binder below is not called by any
+production path), an `ExpertShape{2816,704}` registration, any `gate_admitted` change (it still refuses GeGLU), GPU
+execution/qualification and real-checkpoint conversion. `text_config`/`build_model` still raise `Gemma 4 MoE text is not in this adapter`, so 26B stays
 unloadable. GPU kernels must now meet this contract, including K64/K128 bit identity on the same represented
 weights and the A16 group-fold order.
+
+**Experiment-grade MoE open/binder, still unwired (2026-12-02).**
+[`src/artifact/gemma4_moe_binding.{h,cpp}`](../../src/artifact/gemma4_moe_binding.h) is the native side a future
+loader calls, and no production loader calls it. It reads one layer's expert bank plus
+`router.proj.weight`/`router.scale`/`router.per_expert_scale` and the three feed-forward norms through the
+registered `Reader`; checks the artifact's layout, format, shape, record/stride, matrix offsets, group size and byte
+count against a caller contract mirroring `tools/convert/gemma4_experts.py`; verifies each object's SHA-256; runs
+`verify_gemma4_expert_bank` (finite/nonnegative scales, zero padding groups, plane padding, record tail); and
+returns the expert gate/up/down plane pointers (`codes`, Q5 `high`, FP16 `scales`) plus exact BF16 router/norm
+words. Every refusal is an `ArtifactError` naming the object and field/rule, including coarse `q4_g128/q4_g256`,
+a contract/artifact format or hash disagreement, truncation and `A4Planes<G>`'s whole-128 tile at I=704 (the A16
+K64 limb path admits I=704 structurally; this is not a registry or `gate_admitted` change).
+`src/models/gemma4/config.cpp` now refuses a text config with `enable_moe_block: true` with the converter's
+message `Gemma 4 MoE text is not in this adapter` before `plan_load` constructs `Bindings`, so a real 26B artifact
+cannot reach the binder. New suite `infernix_gemma4_moe_bind_test`: its `--interop` mode opens a Python-packed
+tiny two-layer/four-expert artifact (`H=128`, `I=192`; q4_g64 and q5_g64; down K192 pads to 256 as three logical
+g64 groups plus one padding group) with per-object SHA-256 and matches every gate/up/down payload and scale plane
+and every router/norm object; the artifact stays in the campaign directory, never the repo. No recipe, CLI,
+residency plan, expert kernel, `ExpertShape{2816,704}`, GeGLU admission or real-checkpoint load exists.
 
 The tooling [initial-gates receipt][T-26-initial] owns the B0 payload/header hashes, revised E0–E7 status,
 bounded B1 scalar FP64/FP32 folding experiment, subsequent file ownership and Qwen nonregression gates.
