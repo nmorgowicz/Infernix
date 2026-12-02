@@ -1172,10 +1172,13 @@ does not establish cost amortization.
 At the Engine level, Gemma4 generation's prefix cache is **enabled by default when a Host tier resolves**
 (`ContextCacheOptions::enabled`; `--host-context-mib 0` disables it). The 26B artifact has no named
 launcher/serve preset or default public frontend, but it is loadable by the normal explicit artifact path;
-this matrix used a dedicated test Program with explicit chunk/host settings, so **default CLI/serve 26B
-behavior is not established here**. The scoring route never binds the cache, and persistence is refused
-(`attach_prefix_cache_file`; the test asserts that refusal). "Test-only" in this packet means the dedicated
-harness and the absence of a named 26B launcher default, not an Engine-wide off switch.
+this matrix used a dedicated test Program with explicit chunk/host settings. The follow-up generated
+multi-turn packet below does establish the actual Engine default: with `ContextCacheOptions` defaults and
+one explicit Host tier, a first request missed and an identical repeat restored 106 prompt tokens; the serve
+default is the same (enabled, automatic tier), the one-shot CLI disables it, there is no named 26B launcher
+preset, and `Engine::plan` does not report the Gemma4 Host tier. The scoring route never binds the cache, and
+persistence is refused (`attach_prefix_cache_file`; the test asserts that refusal). "Test-only" in this
+packet means the dedicated harness, not an Engine-wide off switch.
 
 GPU cost for the whole matrix was 47.40 s in one wrapper lease (minimum free RAM 39.67 GiB), with
 140,599,131 B of retained evidence over 45 files. The next step is not a broader benchmark: first answer
@@ -1189,3 +1192,118 @@ reinterpreted. This section adds a scheduler/state check only. Evidence:
 `D:/AI/CONVERSION/_evidence/gemma4-26b-decode-cache-20261202/`; `summary.json` SHA-256
 `dc236b66235c1eaf1c0579121036bb2830bd08f3cc8176b2edb144695b553989`, `manifest.json` SHA-256
 `fb87105458b26f542506e438fa64e8b1a385f472c469e6d230392c672d35bd0b`.
+
+### Actual generated multi-turn text and prefix-cache path (2026-12-02)
+
+This is the first **free-running generated** coverage for the 26B text route. The prior packet emitted only
+frozen teacher-forced ids; here the public Program and Engine paths sample real replies with the artifact's own
+chat template and tokenizer, greedy sampling (`temperature 0`, `top_k 20`, `top_p 1`), thinking off, MTP off,
+and at most 64 accepted tokens per turn. It is a scheduler/state and semantic-health check, **not** a quality,
+instruction-following, roleplay-preference or benchmark result: N = 2 fixtures and no population inference.
+
+**Fixtures, predeclared before the run.** `D:/AI/CONVERSION/_evidence/gemma4-26b-multiturn-20261202/fixtures.tsv`
+(SHA-256 `e6cbd6b4eaa623f80bd8bf54a576b4e879bdd8fb1d718c9eadd76987c5e869cb`) holds two three-turn fixtures:
+`keeper-dawn` (roleplay/prose, a short scene in three user turns) and `kettle-order` (instruction/order
+follow-up: list three steps, reverse them, rewrite one). Each fixture's assistant turns are its own first-pass
+greedy replies, frozen and replayed; the user texts, the turn order, the cap and the decoding settings were
+frozen in the test before the run. The exact test is
+[`tests/models/gemma4/test_gemma4_26b_multiturn_real.cpp`](../../tests/models/gemma4/test_gemma4_26b_multiturn_real.cpp)
+(SHA-256 `602676ed71fca9e7a120d62fe7ca8e1a7f68bfaeb15e51772d3993aabd9cc405`). No production loader, recipe,
+Program default, cache policy, launcher or kernel changed; this is a dedicated test Program plus one Engine
+control.
+
+**Lanes (identical frozen histories).** All lanes render the same history with the real template and must produce
+the same prompt token ids and rendered-text hash (FNV-1a bookkeeping over the exact prompt ids and rendered
+bytes, recorded in `prompts.jsonl`; not a cryptographic template identity).
+
+* **A (first pass)** — a fresh cache-on Program, prefill chunk 64, reproducible route (`free_cache_resume` off),
+  explicit BF16 K+V, BF16 QK, BF16 logits. Turn 0 is a cold miss; later turns legitimately reuse the conversation
+  prefix. A's replies are frozen for every other lane.
+* **B (warm replay)** — the same Program and the same frozen histories again.
+* **C (cache-clear)** — a new Program with the same options and an empty cache.
+* **D (cache off)** — a Program with `prefix_cache=false`, so every turn is a full prefill.
+* **B-late** — a targeted second replay of one anomalous history (see the prompt-end grid note).
+
+The golden lines must be bit-identical: B vs A and C vs A at **every** predicting position and in generated
+tokens. D's prefill partition differs in general, so its gate is generated-token equality; its full-row
+comparison is reported, not required. Any divergence would be diagnosed by first position/vocabulary, prompt
+ids, rendered hash and prefill widths, never relaxed.
+
+**Receipts and equality.** Each turn's prompt, generated count, stop reason, warm restore frontier, charged
+counter, and the derived scatter estimate:
+
+| Fixture | Turn | Prompt | Generated | Finish | Warm frontier / reused | Charged (image + blocks) | Derived scatter |
+|---|---:|---:|---:|---|---:|---:|---:|
+| keeper-dawn | 0 | 107 | 64 | output cap | 64 / 64 | 210,821,376 B | 13,107,200 B |
+| keeper-dawn | 1 | 245 | 64 | output cap | 192 / 192 | 213,442,816 B | 39,321,600 B |
+| keeper-dawn | 2 | 376 | 64 | output cap | 320 / 320 | 216,064,256 B | 65,536,000 B |
+| kettle-order | 0 | 104 | 31 | stop token | 64 / 64 | 210,821,376 B | 13,107,200 B |
+| kettle-order | 1 | 192 | 31 | stop token | **64 / 64** (see below) | 210,821,376 B | 13,107,200 B |
+| kettle-order | 2 | 267 | 9 | stop token | 256 / 256 | 214,753,536 B | 52,428,800 B |
+
+Every warm receipt carried `reuse_path=HybridSnapshot`, a snapshot hit, one Host image restore and 1/3/5/1/1/4
+block restores; cold/first-pass and cache-off requests recorded zero reused tokens, zero snapshot hits and zero
+restore bytes. Full-vocabulary rows were **bit-identical** for A vs B and A vs C at all `64/64/64/31/31/9`
+predicting positions of the six turns (the retained raw subset keeps four rows per request and also matches
+4/4). The cache-off lane D's greedy tokens were equal in all six turns, and in this aligned schedule its full
+rows were also observed bit-identical (`0` differing positions, max abs `0`) — an observation, not a
+preregistered gate. Content was non-empty on every request; thinking produced zero reasoning tokens; `keeper-dawn`
+hit the 64-token cap on all three turns and `kettle-order` stopped naturally (`stop_token`) on all three. That is
+non-emptiness/stop-policy health, not a quality judgment.
+
+**Prompt-end grid frontier (diagnosed, not relaxed).** `kettle-order` turn 1 has a 192-token prompt — a whole
+number of 64-token chunks — and its first pass restored only 64. Counters for that request show one new tap,
+`taps_skipped=0`, an image write of 210,821,376 B; a second replay after the request (`B-late`), when the capture
+had certainly landed, still quoted 64. The cause is the matcher's frontier bound, not a race or a failed restore:
+`PrefixCacheIndex::match` caps candidates at `prompt_tokens - 1`, so a snapshot at the full prompt end can never be
+offered; the tap planner's only accepted tap for this prompt (the generation opener near the end) is realized at
+that final call. The warm replay therefore starts at the same 64-token frontier as the first pass and recomputes
+`[64,192)` with the same call widths, which is why rows and tokens stay bit-identical. The evidence-backed next
+step, if the operator wants the last chunk amortized, is a **Flexible tap at the deepest pre-final grid boundary**
+when the prompt ends on the grid, measured by wall time before any default change. No tap, cache or admission
+policy was changed in this packet.
+
+**Wall cost (one run, not a benchmark).** TTFT and total request wall for the same frozen history:
+
+| Fixture/turn | A first-pass TTFT / total | B warm TTFT / total | D cache-off TTFT / total |
+|---|---:|---:|---:|
+| keeper-dawn/0 | 0.410 / 2.354 s | 0.115 / 2.061 s | 0.261 / 2.240 s |
+| keeper-dawn/1 | 0.433 / 2.382 s | 0.136 / 2.084 s | 0.578 / 2.528 s |
+| keeper-dawn/2 | 0.441 / 2.394 s | 0.142 / 2.095 s | 0.887 / 2.841 s |
+| kettle-order/0 | 0.257 / 1.185 s | 0.110 / 1.039 s | 0.255 / 1.184 s |
+| kettle-order/1 | 0.306 / 1.234 s | 0.306 / 1.236 s | 0.453 / 1.383 s |
+| kettle-order/2 | 0.502 / 0.751 s | 0.057 / 0.305 s | 0.651 / 0.898 s |
+
+The restore moves TTFT (prefill) work, not decode; the 64-token `keeper-dawn` replies are decode-dominated
+(about 1.94 s of decode in every lane), so their total barely improves even when TTFT drops from 0.41 to 0.11 s.
+`kettle-order` turn 1 shows no gain because the frontier stayed at 64 (note above); turn 2 gains 0.45 s of TTFT.
+These are single-sample wall stages for N = 2, not throughput or latency generalization.
+
+**Admission and defaults (correction to the earlier scope).** The Engine's `ContextCacheOptions` default is
+`enabled=true`; with one explicit 1 GiB Host tier, a real `Engine::generate` pair on `keeper-dawn` turn 0
+finished its first request with 0 reused prompt tokens and the identical repeat with **106**, both with non-empty
+content. The serve binary leaves those defaults alone (automatic Host tier); the one-shot CLI explicitly disables
+the cache for its single request; there is no named 26B launcher preset. `Engine::plan` does not populate
+`ram.host_context_bytes` for Gemma4 — `construct_gemma4` resolves the automatic tier into the Engine options — so
+an unset plan field must not be read as "cache off." `attach_prefix_cache_file` still refuses persistence. The
+earlier packet's "test-only" wording therefore scoped the dedicated harness, not a runtime off switch.
+
+**Byte accounting (correction).** `host_restore_bytes` is the cache's **charged image reservation plus whole
+block records**, not transferred bytes: the 26B image reserves one full 1023-token sliding-ring window per
+sliding layer (25 layers, BF16 K+V), so it charges ~201 MiB whatever the frontier. The separate
+`scatter_bytes_derived` column above estimates the actual `[window_start, frontier)` ring scatter from the
+layout (204,800 B/token; 13.1 MB at 64, 65.5 MB at 320); it is derived, not measured. Neither figure is latency,
+bandwidth or an admission signal, and no optimization follows from bytes alone.
+
+**Cost and retained evidence.** The matrix ran in 63.42 s in one wrapper lease (exit 0, minimum free RAM
+35.50 GiB). Evidence: `D:/AI/CONVERSION/_evidence/gemma4-26b-multiturn-20261202/` (52,618,470 B over 32 files;
+`summary.json` SHA-256 `0b51add148e2c56e6418ab84f35706699d377658c829e589013c5d5ed1f32d6d`, `manifest.json`
+SHA-256 `491a28d3f236f99fadcce906f49caeaccfefccb96dc2bc248203d3bd458f52d1`). The artifact is the inherited
+18,803,388,674 B q4_g64 text artifact (`333828275827cb530b909a4c6e47d2c78cef8cb8dad41d482e6a2d0473638d5f`),
+read-only; no new artifact, no full rehash.
+
+**Retained.** The original whole-prefix `2^-6` HF gate and the independent native-instrument screen remain
+**FAILED**, and the pilot's `KL(S||N) 0.8226`, `KL(S||R) 0.9047`, `KL(R||N) 0.5411` are unchanged and not
+reinterpreted. This section adds generated-text/scheduler coverage on two fixtures only. Non-greedy sampling,
+long context, arbitrary-frontier/free-cache-resume restore, MTP/assistant, vision, host/streamed experts and human
+or model-judged quality remain unmeasured; nothing here is a benchmark or a capability claim.
