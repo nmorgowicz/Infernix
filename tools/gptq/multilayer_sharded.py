@@ -91,6 +91,8 @@ def expected_identity(split: str) -> dict:
         "tree_index_sha256": sha_file(Path(mld._tree) / "model.safetensors.index.json"),
         "selection_sha256": sha_file(SELECTION),
         "holdout_sha256": sha_file(HOLDOUT),
+        "producer_driver_sha256": sha_file(Path(mld.__file__).resolve()),
+        "producer_sharded_sha256": sha_file(Path(__file__).resolve()),
         "layers": list(mld.LAYERS),
         "selected": {str(layer): mld.SELECTED[layer] for layer in mld.LAYERS},
         "context": mld.CONTEXT,
@@ -267,10 +269,12 @@ def capture_sharded(tree: Path, out: Path, chunk: int, chunk_timeout: float, cor
     return receipt
 
 
-def assemble(out: Path, corpora: tuple[str, ...]) -> dict:
+def assemble(out: Path, corpora: tuple[str, ...], splits: tuple[str, ...] = ("calibration", "heldout")) -> dict:
     receipt = {"assembled": {}, "seconds": time.time()}
+    targets = {"calibration": lambda c: out / f"{c}.pt", "heldout": lambda c: out / f"{c}-holdout.pt"}
     for corpus in corpora:
-        for split, target in (("calibration", out / f"{corpus}.pt"), ("heldout", out / f"{corpus}-holdout.pt")):
+        for split in splits:
+            target = targets[split](corpus)
             rows, meta, source = corpus_rows(corpus, split)
             expected = expected_identity(split)
             shards = []
@@ -393,6 +397,7 @@ def main(argv: list[str] | None = None) -> int:
     assemble_p.add_argument("--out", required=True)
     assemble_p.add_argument("--tree", default=str(Path(r"D:/AI/CONVERSION/ReadyArt__Dark-Craving-26B-A4B-v3.0/eval/26b-gptq-expert-multilayer-20261202/work/text24")))
     assemble_p.add_argument("--corpora", nargs="+", default=["en", "rp"])
+    assemble_p.add_argument("--splits", nargs="+", default=["calibration", "heldout"], choices=["calibration", "heldout"])
     args = parser.parse_args(argv)
     if args.command == "fixture":
         print(json.dumps(fixture(Path(args.tree), Path(args.out), args.chunk_timeout), indent=2))
@@ -403,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "assemble":
         mld._tree = Path(args.tree)
-        print(json.dumps(assemble(Path(args.out), tuple(args.corpora)), indent=2))
+        print(json.dumps(assemble(Path(args.out), tuple(args.corpora), tuple(args.splits)), indent=2))
         return 0
     raise AssertionError(args.command)
 
