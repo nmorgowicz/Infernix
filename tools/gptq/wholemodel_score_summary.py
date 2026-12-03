@@ -23,6 +23,20 @@ def absolute(report: dict) -> dict:
     kl = report["kl"]
     stats = kl["statistics"]["overall"]
     overall = report.get("overall", {})
+    domains = {}
+    for item in kl["statistics"].get("domains", []):
+        domains[item["domain"]] = {
+            "mean_kl": item["mean_kl"],
+            "mean_kl_ci95": item["mean_kl_ci95"],
+            "mean_delta_nll": item["mean_delta_nll"],
+            "mean_delta_nll_ci95": item["mean_delta_nll_ci95"],
+            "median_kl": item["median_kl"],
+            "p95_kl": item["p95_kl"],
+            "p99_kl": item["p99_kl"],
+            "top1_disagreement": item["top1_disagreement"],
+            "positions": item["positions"],
+            "windows": item["windows"],
+        }
     return {
         "mean_kl": stats["mean_kl"],
         "mean_kl_ci95": stats["mean_kl_ci95"],
@@ -39,6 +53,7 @@ def absolute(report: dict) -> dict:
         "candidate_artifact": kl.get("candidate_artifact"),
         "reference_artifact": kl.get("reference_artifact"),
         "reference_cache": kl.get("reference_cache"),
+        "domains": domains,
     }
 
 
@@ -63,7 +78,11 @@ def main(argv: list[str] | None = None) -> int:
         for left, right in (("routed", "stock"), ("alltoken", "stock"), ("alltoken", "routed")):
             pair = {}
             for cluster in ("stream", "window"):
-                pair[cluster] = compare(loaded[left], loaded[right], args.resamples, args.seed, None, cluster)
+                pair[cluster] = compare(loaded[right], loaded[left], args.resamples, args.seed, None, cluster)
+                for group in [pair[cluster]["overall"], *pair[cluster]["domains"]]:
+                    group["mean_kl_difference_candidate_minus_baseline"] = (
+                        group["candidate_mean_kl"] - group["baseline_mean_kl"]
+                    )
             pairs[f"{left}-minus-{right}"] = pair
         receipt["corpora"][corpus] = {"absolute": rows, "pairs": pairs}
     args.out.parent.mkdir(parents=True, exist_ok=True)
