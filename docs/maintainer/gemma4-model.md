@@ -321,6 +321,19 @@ the BF16 `h1+h2` add, the BF16 `residual + final_norm` add, and the BF16 checkpo
 A non-finite residual, projection result or per-expert scale sets a device error word and makes the column's
 outputs canonical NaN instead of routing silently.
 
+**Router data movement (2026-12-03).** The router stages the residual and `q` columns in shared memory,
+checks the finiteness predicates block-wide, streams each expert row with aligned 16-byte loads and a
+prefetch/unroll pipeline, and memoises `exp_c(l[e] − max)` once per expert. The contract folds keep their
+stock element order and `canon` calls: the sum of squares, each projection and the softmax total are still
+one ascending reduction, ids/weights/logits/error and every failure path's observer state are unchanged,
+and `grid.x == columns` still launches one CTA per real column (no invented width, no cross-CTA expert
+reduction). The dev harness `tests/models/gemma4/test_router_candidate_a.cpp` captures the real router
+inputs, compares the old and candidate kernels byte-for-byte, and scores per-position model hashes; the
+26B Candidate A campaign recorded 825/825 replay files byte-identical, all 511 model positions' logit and
+log-probability bits identical, generated ids identical, frozen end-to-end decode 0.53–0.55× and the
+router span 0.20–0.29× of the stock kernel over the paired matrix. This is a data-movement change only;
+the pinned fidelity rows stand unchanged.
+
 **Production dense reuse.** The dense branch has two routes over the same BF16 tensors and the same HF
 boundaries. `kRegistered` calls `ops::linear` on the registered BF16 problems `[2112,2816]` (gate and up) and
 `[2816,2112]` (down) and `ops::geglu(..., GegluVariant::kCanonical)`; the problems select the runtime-shape

@@ -40,9 +40,34 @@ __device__ __forceinline__ float sqrt_rn(float value) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Router: one CTA per independent column. The router's ascending binary32 fold is a contract, so
-// the norm fold, every dot product and the softmax total are folded by one thread in ascending
-// order; the remaining threads only fill element-wise results that do not reduce.
+// Router: one CTA per REAL column (grid.x == columns; no fictitious columns at width one). The
+// router's ascending binary32 fold is a contract, so the norm fold, every dot product and the
+// softmax total are still folded by one thread in ascending order; the other threads stage
+// memory, compute element-wise results that do not reduce, and evaluate block-wide predicates.
+// Shared staging and 16-byte projection loads change data movement only: the element order and
+// every canon::fma_rn/add_rn/mul_rn/div_rn/exp_c call are the stock sequence.
+
+__device__ __forceinline__ float fold8_bf16(uint4 word, const float* q, float accumulator) {
+    // uint4 is four little-endian uint32 words: x holds h and h+1, then y, z, w. Folding in this
+    // order is the stock ascending-h order.
+    accumulator = canon::fma_rn(canon::bf16_to_f32(static_cast<std::uint16_t>(word.x & 0xFFFFU)),
+                                q[0], accumulator);
+    accumulator = canon::fma_rn(canon::bf16_to_f32(static_cast<std::uint16_t>(word.x >> 16)),
+                                q[1], accumulator);
+    accumulator = canon::fma_rn(canon::bf16_to_f32(static_cast<std::uint16_t>(word.y & 0xFFFFU)),
+                                q[2], accumulator);
+    accumulator = canon::fma_rn(canon::bf16_to_f32(static_cast<std::uint16_t>(word.y >> 16)),
+                                q[3], accumulator);
+    accumulator = canon::fma_rn(canon::bf16_to_f32(static_cast<std::uint16_t>(word.z & 0xFFFFU)),
+                                q[4], accumulator);
+    accumulator = canon::fma_rn(canon::bf16_to_f32(static_cast<std::uint16_t>(word.z >> 16)),
+                                q[5], accumulator);
+    accumulator = canon::fma_rn(canon::bf16_to_f32(static_cast<std::uint16_t>(word.w & 0xFFFFU)),
+                                q[6], accumulator);
+    accumulator = canon::fma_rn(canon::bf16_to_f32(static_cast<std::uint16_t>(word.w >> 16)),
+                                q[7], accumulator);
+    return accumulator;
+}
 
 __global__ __launch_bounds__(kBlockThreads) void router_kernel(
     const std::uint16_t* __restrict__ residual, const std::uint16_t* __restrict__ projection,
@@ -58,48 +83,67 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
     std::uint32_t* selected = ids + static_cast<std::size_t>(column) * kRouterTopK;
     float* selected_weights = weights + static_cast<std::size_t>(column) * kRouterTopK;
 
+    // Dynamic shared: staged BF16 residual, staged FP32 q, and one probability per expert. The
+    // residual/q staging keeps the contract folds off the dependent global-load chain; the
+    // probabilities memoise exp_c(l[e] - max).
+    extern __shared__ __align__(16) unsigned char router_shared[];
+    const std::size_t q_offset =
+        (static_cast<std::size_t>(hidden) * sizeof(std::uint16_t) + 15) & ~std::size_t{15};
+    std::uint16_t* staged = reinterpret_cast<std::uint16_t*>(router_shared);
+    float* staged_q = reinterpret_cast<float*>(router_shared + q_offset);
+    float* probabilities = staged_q + static_cast<std::size_t>(hidden);
+
     __shared__ int column_bad;
     __shared__ float column_inverse;
+
+    int local_bad = (!(eps > 0.0F) || !f32_finite(eps)) ? 1 : 0;
+    for (std::int32_t h = tid; h < hidden; h += kBlockThreads) {
+        const std::uint16_t word = r[h];
+        staged[h] = word;
+        if (!bf16_finite(word)) { local_bad = 1; }
+    }
+    for (std::int32_t h = tid; h < hidden; h += kBlockThreads) {
+        if (!bf16_finite(scale[h])) { local_bad = 1; }
+    }
+    for (std::int32_t e = tid; e < experts; e += kBlockThreads) {
+        if (!bf16_finite(per_expert_scale[e])) { local_bad = 1; }
+    }
+    // A predicate OR is not an arithmetic fold: the initial-bad path is the stock fail-closed path.
+    if (__syncthreads_or(local_bad) != 0) {
+        if (tid == 0) {
+            error[column] = 1;
+            for (std::int32_t s = 0; s < kRouterTopK; ++s) {
+                selected[s] = 0;
+                selected_weights[s] = 0.0F;
+            }
+        }
+        for (std::int32_t h = tid; h < hidden; h += kBlockThreads) { q[h] = 0.0F; }
+        for (std::int32_t e = tid; e < experts; e += kBlockThreads) { l[e] = 0.0F; }
+        return;
+    }
     if (tid == 0) {
-        int bad = 0;
-        for (std::int32_t h = 0; h < hidden && bad == 0; ++h) {
-            if (!bf16_finite(r[h])) { bad = 1; }
+        error[column] = 0;
+        float sum_squares = 0.0F;
+        for (std::int32_t h = 0; h < hidden; ++h) {
+            const float value = canon::bf16_to_f32(staged[h]);
+            sum_squares = canon::fma_rn(value, value, sum_squares);
         }
-        for (std::int32_t h = 0; h < hidden && bad == 0; ++h) {
-            if (!bf16_finite(scale[h])) { bad = 1; }
-        }
-        for (std::int32_t e = 0; e < experts && bad == 0; ++e) {
-            if (!bf16_finite(per_expert_scale[e])) { bad = 1; }
-        }
-        if (!(eps > 0.0F) || !f32_finite(eps)) { bad = 1; }
-        column_bad = bad;
-        error[column] = bad;
-        if (bad != 0) {
+        const float mean = canon::div_rn(sum_squares, static_cast<float>(hidden));
+        const float denominator = sqrt_rn(canon::add_rn(mean, eps));
+        const float inverse = canon::div_rn(1.0F, denominator);
+        if (!f32_finite(sum_squares) || !f32_finite(mean) || !f32_finite(denominator) ||
+            !f32_finite(inverse) || !(inverse > 0.0F)) {
+            // Finite inputs can overflow the binary32 sum of squares. Fail closed, as stock does.
+            column_bad = 1;
+            error[column] = 1;
             column_inverse = 0.0F;
-            for (std::int32_t s = 0; s < kRouterTopK; ++s) { selected[s] = 0; selected_weights[s] = 0.0F; }
+            for (std::int32_t s = 0; s < kRouterTopK; ++s) {
+                selected[s] = 0;
+                selected_weights[s] = 0.0F;
+            }
         } else {
-            float sum_squares = 0.0F;
-            for (std::int32_t h = 0; h < hidden; ++h) {
-                const float value = canon::bf16_to_f32(r[h]);
-                sum_squares = canon::fma_rn(value, value, sum_squares);
-            }
-            const float mean = canon::div_rn(sum_squares, static_cast<float>(hidden));
-            const float denominator = sqrt_rn(canon::add_rn(mean, eps));
-            const float inverse = canon::div_rn(1.0F, denominator);
-            if (!f32_finite(sum_squares) || !f32_finite(mean) || !f32_finite(denominator) ||
-                !f32_finite(inverse) || !(inverse > 0.0F)) {
-                // Finite inputs can overflow the binary32 sum of squares. Fail closed: this must
-                // not become inv = 0, q = 0 and a silently uniform route.
-                column_bad = 1;
-                error[column] = 1;
-                column_inverse = 0.0F;
-                for (std::int32_t s = 0; s < kRouterTopK; ++s) {
-                    selected[s] = 0;
-                    selected_weights[s] = 0.0F;
-                }
-            } else {
-                column_inverse = inverse;
-            }
+            column_inverse = inverse;
+            column_bad = 0;
         }
     }
     __syncthreads();
@@ -112,38 +156,60 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
     const float inverse = column_inverse;
     for (std::int32_t h = tid; h < hidden; h += kBlockThreads) {
         // The pinned HF router rounds the no-scale norm output to BF16, then each of the two
-        // multiplies (scale, H^-1/2) back to BF16.
-        const float normalized = canon::bf16_to_f32(
-            canon::f32_to_bf16_rn(canon::mul_rn(canon::bf16_to_f32(r[h]), inverse)));
+        // multiplies (scale, H^-1/2) back to BF16. Same values and same rounding as stock.
+        const float normalized_value = canon::bf16_to_f32(
+            canon::f32_to_bf16_rn(canon::mul_rn(canon::bf16_to_f32(staged[h]), inverse)));
         const float scaled = canon::bf16_to_f32(
-            canon::f32_to_bf16_rn(canon::mul_rn(normalized, canon::bf16_to_f32(scale[h]))));
-        q[h] = canon::bf16_to_f32(
+            canon::f32_to_bf16_rn(canon::mul_rn(normalized_value, canon::bf16_to_f32(scale[h]))));
+        const float value = canon::bf16_to_f32(
             canon::f32_to_bf16_rn(canon::mul_rn(scaled, inverse_sqrt_hidden)));
+        staged_q[h] = value;
+        q[h] = value;
     }
     __syncthreads();
-    if (tid == 0) {
-        for (std::int32_t h = 0; h < hidden; ++h) {
-            if (!f32_finite(q[h])) {
-                column_bad = 1;
-                error[column] = 1;
-                for (std::int32_t s = 0; s < kRouterTopK; ++s) {
-                    selected[s] = 0;
-                    selected_weights[s] = 0.0F;
-                }
-                break;
+    int q_bad = 0;
+    for (std::int32_t h = tid; h < hidden; h += kBlockThreads) {
+        if (!f32_finite(staged_q[h])) { q_bad = 1; }
+    }
+    if (__syncthreads_or(q_bad) != 0) {
+        // Stock leaves q at its computed values on this path and zeroes only logits/ids/weights.
+        if (tid == 0) {
+            error[column] = 1;
+            for (std::int32_t s = 0; s < kRouterTopK; ++s) {
+                selected[s] = 0;
+                selected_weights[s] = 0.0F;
             }
         }
-    }
-    __syncthreads();
-    if (column_bad != 0) {
         for (std::int32_t e = tid; e < experts; e += kBlockThreads) { l[e] = 0.0F; }
         return;
     }
+
+    // Projection: one thread per expert, ascending h. 16-byte loads and a prefetch of the next 8
+    // BF16 words change only how the same values arrive; the fold is the stock fma_rn chain.
+    const bool vector_aligned =
+        (reinterpret_cast<std::uintptr_t>(projection) % 16U == 0U) && (hidden % 8 == 0);
     for (std::int32_t e = tid; e < experts; e += kBlockThreads) {
         const std::uint16_t* row = projection + static_cast<std::size_t>(e) * hidden;
         float accumulator = 0.0F;
-        for (std::int32_t h = 0; h < hidden; ++h) {
-            accumulator = canon::fma_rn(canon::bf16_to_f32(row[h]), q[h], accumulator);
+        if (vector_aligned) {
+            std::int32_t h = 0;
+            if (hidden >= 8) {
+                uint4 current = __ldg(reinterpret_cast<const uint4*>(row));
+                h = 8;
+                for (; h + 8 <= hidden; h += 8) {
+                    const uint4 next = __ldg(reinterpret_cast<const uint4*>(row + h));
+                    accumulator = fold8_bf16(current, staged_q + (h - 8), accumulator);
+                    current = next;
+                }
+                accumulator = fold8_bf16(current, staged_q + (h - 8), accumulator);
+            }
+            for (; h < hidden; ++h) {
+                accumulator = canon::fma_rn(canon::bf16_to_f32(row[h]), staged_q[h], accumulator);
+            }
+        } else {
+            for (std::int32_t h = 0; h < hidden; ++h) {
+                accumulator = canon::fma_rn(canon::bf16_to_f32(row[h]), staged_q[h], accumulator);
+            }
         }
         // The pinned HF projection is a BF16 nn.Linear: its output tensor is BF16.
         l[e] = canon::bf16_to_f32(canon::f32_to_bf16_rn(accumulator));
@@ -154,7 +220,10 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
     for (std::int32_t e = 0; e < experts; ++e) {
         if (!f32_finite(l[e])) {
             error[column] = 1;
-            for (std::int32_t s = 0; s < kRouterTopK; ++s) { selected[s] = 0; selected_weights[s] = 0.0F; }
+            for (std::int32_t s = 0; s < kRouterTopK; ++s) {
+                selected[s] = 0;
+                selected_weights[s] = 0.0F;
+            }
             return;
         }
     }
@@ -163,30 +232,39 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
     for (std::int32_t e = 0; e < experts; ++e) {
         maximum = l[e] > maximum ? l[e] : maximum;
     }
-    // Reference fold: probabilities are exp_c(logit - max), accumulated in ascending e, then each
-    // is divided by that total. The total is recomputed here in the same order for the store.
+    // Reference fold: term = exp_c(l[e] - max), accumulated in ascending e, then each term is
+    // divided by that total. Memoising the term is the same expression evaluated once.
     float total = 0.0F;
     for (std::int32_t e = 0; e < experts; ++e) {
-        total = canon::add_rn(total, canon::exp_c(canon::add_rn(l[e], -maximum)));
+        const float term = canon::exp_c(canon::add_rn(l[e], -maximum));
+        probabilities[e] = term;
+        total = canon::add_rn(total, term);
     }
     if (!f32_finite(total) || !(total > 0.0F)) {
         error[column] = 1;
-        for (std::int32_t s = 0; s < kRouterTopK; ++s) { selected[s] = 0; selected_weights[s] = 0.0F; }
+        for (std::int32_t s = 0; s < kRouterTopK; ++s) {
+            selected[s] = 0;
+            selected_weights[s] = 0.0F;
+        }
         return;
     }
+    for (std::int32_t e = 0; e < experts; ++e) {
+        probabilities[e] = canon::div_rn(probabilities[e], total);
+    }
 
-    float selected_probability[kRouterTopK];
+    // Stable top-8 in slot-major order with the stock strict '>' rule (lower id wins an exact tie).
+    std::uint32_t chosen[kRouterTopK];
+    float chosen_probability[kRouterTopK];
     for (std::int32_t slot = 0; slot < kRouterTopK; ++slot) {
         std::int32_t best = -1;
         float best_probability = -INFINITY;
         for (std::int32_t e = 0; e < experts; ++e) {
             bool used = false;
             for (std::int32_t previous = 0; previous < slot; ++previous) {
-                used = used || static_cast<std::int32_t>(selected[previous]) == e;
+                used = used || chosen[previous] == static_cast<std::uint32_t>(e);
             }
             if (used) { continue; }
-            const float probability =
-                canon::div_rn(canon::exp_c(canon::add_rn(l[e], -maximum)), total);
+            const float probability = probabilities[e];
             if (probability > best_probability) {
                 best_probability = probability;
                 best = e;
@@ -194,26 +272,32 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
         }
         if (best < 0) {
             error[column] = 1;
-            for (std::int32_t s = 0; s < kRouterTopK; ++s) { selected[s] = 0; selected_weights[s] = 0.0F; }
+            for (std::int32_t s = 0; s < kRouterTopK; ++s) {
+                selected[s] = 0;
+                selected_weights[s] = 0.0F;
+            }
             return;
         }
-        selected[slot] = static_cast<std::uint32_t>(best);
-        selected_probability[slot] = best_probability;
+        chosen[slot] = static_cast<std::uint32_t>(best);
+        chosen_probability[slot] = best_probability;
     }
 
     float selected_total = 0.0F;
     for (std::int32_t slot = 0; slot < kRouterTopK; ++slot) {
-        selected_total = canon::add_rn(selected_total, selected_probability[slot]);
+        selected_total = canon::add_rn(selected_total, chosen_probability[slot]);
     }
     if (!f32_finite(selected_total) || !(selected_total > 0.0F)) {
         error[column] = 1;
-        for (std::int32_t s = 0; s < kRouterTopK; ++s) { selected[s] = 0; selected_weights[s] = 0.0F; }
+        for (std::int32_t s = 0; s < kRouterTopK; ++s) {
+            selected[s] = 0;
+            selected_weights[s] = 0.0F;
+        }
         return;
     }
     for (std::int32_t slot = 0; slot < kRouterTopK; ++slot) {
-        const float normalized_weight = canon::div_rn(selected_probability[slot], selected_total);
+        const float normalized_weight = canon::div_rn(chosen_probability[slot], selected_total);
         const float combined = canon::mul_rn(
-            normalized_weight, canon::bf16_to_f32(per_expert_scale[selected[slot]]));
+            normalized_weight, canon::bf16_to_f32(per_expert_scale[chosen[slot]]));
         if (!f32_finite(combined)) {
             error[column] = 1;
             for (std::int32_t s = 0; s < kRouterTopK; ++s) {
@@ -223,6 +307,9 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
             return;
         }
         selected_weights[slot] = combined;
+    }
+    for (std::int32_t slot = 0; slot < kRouterTopK; ++slot) {
+        selected[slot] = chosen[slot];
     }
 }
 
@@ -398,7 +485,17 @@ void router_launch(const RouterWeights& weights, const std::uint16_t* residual,
     if (!(eps > 0.0F) || !std::isfinite(eps)) { reject("router eps is not positive finite"); }
     const float inverse_sqrt_hidden =
         static_cast<float>(1.0 / std::sqrt(static_cast<double>(weights.hidden)));
-    router_kernel<<<static_cast<unsigned>(columns), kBlockThreads, 0, stream>>>(
+    const std::size_t residual_words = static_cast<std::size_t>(weights.hidden);
+    const std::size_t q_offset =
+        (residual_words * sizeof(std::uint16_t) + 15) & ~std::size_t{15};
+    const std::size_t shared_bytes = q_offset + residual_words * sizeof(float) +
+                                     static_cast<std::size_t>(weights.experts) * sizeof(float);
+    if (shared_bytes > 48 * 1024) {
+        CUDA_CHECK(cudaFuncSetAttribute(router_kernel,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(shared_bytes)));
+    }
+    router_kernel<<<static_cast<unsigned>(columns), kBlockThreads, shared_bytes, stream>>>(
         residual, weights.projection, weights.scale, weights.per_expert_scale, eps,
         inverse_sqrt_hidden, weights.hidden, weights.experts, scratch.normalized, scratch.logits,
         scratch.ids, scratch.weights, scratch.error);

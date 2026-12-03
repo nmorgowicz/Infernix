@@ -300,6 +300,20 @@ endif()
 set_tests_properties(infernix_gemma4_gpu_moe_block_test
   PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 900)
 
+# Candidate A dev harness for the 26B router: real router-input capture through the scoring stage
+# observer, per-position full-precision model hashes, old/new byte replay of every router output,
+# deterministic boundary/non-finite/tie fixtures, and CUDA-event kernel spans. No arguments = skip.
+infernix_add_test(infernix_gemma4_router_candidate_a_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_router_candidate_a.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/reference/moe_reference.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+infernix_op_oracle_options(infernix_gemma4_router_candidate_a_test)
+if(MSVC)
+  target_compile_options(infernix_gemma4_router_candidate_a_test PRIVATE /fp:precise)
+endif()
+set_tests_properties(infernix_gemma4_router_candidate_a_test
+  PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;real" TIMEOUT 7200)
+
 # Real-weight qualification of the production 26B-A4B block on the retained Google layer-0 trace
 # (INFERNIX_GEMMA4_26B_TRACE; skips 77 without it). The production dense branch runs the registered
 # [2112,2816]/[2816,2112] BF16 problems and the canonical GeGLU variant; the expert path must be
