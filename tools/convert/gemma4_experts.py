@@ -52,8 +52,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import prod
+import hashlib
+import json
 import operator
 from collections.abc import Mapping
+from pathlib import Path
 
 import torch
 
@@ -538,5 +541,42 @@ def pack_gemma4_expert_bank(request):
                 contract, request.target.format, read_expert, device=request.device
             ),
         )
+
+    return request.job(produce=produce)
+
+
+def import_gemma4_expert_bank(request):
+    """Recipe method: import one prebuilt q4_g64 layer bank byte-for-byte.
+
+    ``request.parameters`` carries ``bank_dir`` (one arm's solver output, e.g.
+    ``layers/routed``) and ``arm`` (``routed`` or ``alltoken``). The per-layer manifest written by
+    the solver is authoritative for the bank SHA and byte count; the bank is structurally verified
+    before it is written into the artifact. No ``quantize_matrix`` call is made.
+    """
+    import re
+
+    name = request.inputs[0].parameter
+    match = re.fullmatch(r"text/layers/(\d+)/experts", name)
+    if match is None:
+        raise ValueError(f"{name}: not a 26B expert-bank parameter")
+    layer = int(match.group(1))
+    contract = expert_bank_contract(request.target.format, request.target.shape)
+    bank_dir = Path(request.parameters["bank_dir"])
+    arm = request.parameters["arm"]
+    manifest_path = bank_dir.parent / f"layer-{layer:02d}.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = manifest["banks"][arm]
+    path = Path(entry["path"])
+    if path.parent != bank_dir or path.name != f"layer-{layer:02d}.bin":
+        raise ValueError(f"layer {layer}: manifest bank path {path} is not {bank_dir}")
+    data = path.read_bytes()
+    if len(data) != contract.layer_bytes or len(data) != entry["bytes"]:
+        raise ValueError(f"layer {layer}: bank bytes {len(data)} != {contract.layer_bytes}")
+    if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+        raise ValueError(f"layer {layer}: bank SHA does not match the manifest")
+    verify_expert_bank(data, contract)
+
+    def produce(output):
+        output.write_bytes(0, data)
 
     return request.job(produce=produce)

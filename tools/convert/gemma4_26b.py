@@ -28,7 +28,7 @@ from pathlib import Path
 import sys
 
 from .gemma4 import build_model
-from .gemma4_experts import BANK_LAYOUT, pack_gemma4_expert_bank
+from .gemma4_experts import BANK_LAYOUT, import_gemma4_expert_bank, pack_gemma4_expert_bank
 from .gemma4_q4 import q4_table_assignment
 from .official_recipes import FP8, fp8_row_maxabs
 from .pipeline import convert
@@ -110,19 +110,30 @@ def build_recipe(
     format: str = "q4_g64_fp16",
     mtp_weights: str | None = None,
     mtp_head: str | None = None,
+    expert_bank_dir: Path | None = None,
+    expert_arm: str | None = None,
 ) -> Recipe:
     recipe = Recipe(model)
     config = model.config
     if not config.get("enable_moe_block"):
         raise ValueError("the model is not a 26B MoE text checkpoint")
     for layer in range(config["num_hidden_layers"]):
-        recipe.assign(
-            f"text/layers/{layer}/experts",
-            format=format,
-            layout=BANK_LAYOUT,
-            method=pack_gemma4_expert_bank,
-            parameters={"model_dir": str(model_dir)},
-        )
+        if expert_bank_dir is not None:
+            recipe.assign(
+                f"text/layers/{layer}/experts",
+                format=format,
+                layout=BANK_LAYOUT,
+                method=import_gemma4_expert_bank,
+                parameters={"bank_dir": str(expert_bank_dir), "arm": expert_arm},
+            )
+        else:
+            recipe.assign(
+                f"text/layers/{layer}/experts",
+                format=format,
+                layout=BANK_LAYOUT,
+                method=pack_gemma4_expert_bank,
+                parameters={"model_dir": str(model_dir)},
+            )
     weights, head = resolve_mtp_encoding("mtp" in model.components, mtp_weights, mtp_head)
     if weights != "bf16":
         # The same generic `Recipe.assign` calls as the 31B route: every assistant layer projection
@@ -147,6 +158,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("output", type=Path, help="output .ninfer path (must not exist)")
     parser.add_argument("--device", default="cuda", help="conversion device (default cuda)")
     parser.add_argument("--format", default="q4_g64_fp16", help="expert bank format")
+    parser.add_argument(
+        "--expert-bank-dir",
+        type=Path,
+        default=None,
+        help="import prebuilt per-layer banks from this solver arm directory instead of packing RTN",
+    )
+    parser.add_argument(
+        "--expert-arm",
+        choices=("routed", "alltoken"),
+        default=None,
+        help="manifest bank arm for --expert-bank-dir",
+    )
+    parser.add_argument(
+        "--expert-method-label",
+        default=None,
+        help="provenance label for the expert method (default: the RTN label or the arm label)",
+    )
     parser.add_argument("--rows-per-chunk", type=int, default=512)
     parser.add_argument("--name", default=None)
     parser.add_argument(
@@ -205,6 +233,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="provenance license note written to the artifact (default: Apache-2.0)",
     )
     args = parser.parse_args(argv)
+    if (args.expert_bank_dir is None) != (args.expert_arm is None):
+        parser.error("--expert-bank-dir and --expert-arm go together")
     if args.mtp_assistant is not None and args.no_mtp:
         parser.error("--mtp-assistant and --no-mtp are mutually exclusive")
     if args.mtp_assistant is None:
@@ -238,6 +268,8 @@ def main(argv: list[str] | None = None) -> int:
         format=args.format,
         mtp_weights=args.mtp_weights,
         mtp_head=args.mtp_head,
+        expert_bank_dir=args.expert_bank_dir,
+        expert_arm=args.expert_arm,
     )
     mtp_weights, mtp_head = resolve_mtp_encoding(
         assistant_source is not None, args.mtp_weights, args.mtp_head
@@ -251,7 +283,9 @@ def main(argv: list[str] | None = None) -> int:
         "config_sha256": sha256_file(config_path),
         "index_sha256": sha256_file(index_path) if index_path.is_file() else None,
         "expert_format": args.format,
-        "expert_method": "rtn_q4_g64_no_imatrix",
+        "expert_method": args.expert_method_label or (
+            f"gptq_q4_g64_{args.expert_arm}" if args.expert_arm else "rtn_q4_g64_no_imatrix"
+        ),
         "mtp_weights": mtp_weights if assistant_source is not None else None,
         "mtp_head": mtp_head if assistant_source is not None else None,
         "artifact": (
