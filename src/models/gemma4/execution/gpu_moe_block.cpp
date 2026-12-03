@@ -199,8 +199,8 @@ std::uint64_t BlockWorkspace::workspace_bytes(const Gemma4ExpertBankGeometry& ge
         2 * hidden_columns + 4 * hidden_columns + 2 * hidden_columns + 4 * hidden_columns +
         4 * c * geometry.experts + 4 * c * slots + 4 * c * slots + 4 * c + 4 * hidden_columns +
         4 * c + 4 * intermediate_columns + 4 * c * slots + 2 * intermediate_columns +
-        2 * hidden_columns * slots;
-    constexpr std::uint64_t kRegions = 22;
+        2 * hidden_columns * slots + 4 * (geometry.experts + 1) + 4 * c * slots;
+    constexpr std::uint64_t kRegions = 24;
     return payload + 2 * 256 * kRegions;
 }
 
@@ -253,6 +253,8 @@ void BlockWorkspace::prepare(const Gemma4ExpertBankGeometry& geometry,
     middle_exponent_.allocate(bytes_of(c * slots, 4));
     middle_.allocate(bytes_of(intermediate_columns, 2));
     expert_outputs_.allocate(bytes_of(hidden_columns * slots, 2));
+    group_offsets_.allocate(bytes_of(geometry.experts + 1, 4));
+    group_pairs_.allocate(bytes_of(c * slots, 4));
 
     router_scratch_.normalized = f32(router_normalized_);
     router_scratch_.logits     = f32(router_logits_);
@@ -266,6 +268,9 @@ void BlockWorkspace::prepare(const Gemma4ExpertBankGeometry& geometry,
     dispatch_scratch_.middle_exponent = i32(middle_exponent_);
     dispatch_scratch_.middle          = bf16(middle_);
     dispatch_scratch_.expert_outputs  = bf16(expert_outputs_);
+
+    group_scratch_.offsets = i32(group_offsets_);
+    group_scratch_.pairs   = i32(group_pairs_);
 
     prepared_ = true;
 }
@@ -295,7 +300,7 @@ bool BlockWorkspace::guards_intact() const {
         &h2_,                &mixed_,            &final_norm_,        &router_normalized_,
         &router_logits_,     &router_ids_,       &router_weights_,    &router_error_,
         &x_encoded_,         &x_exponent_,       &middle_encoded_,    &middle_exponent_,
-        &middle_,            &expert_outputs_,
+        &middle_,            &expert_outputs_,   &group_offsets_,     &group_pairs_,
     };
     for (const Region* region : regions) {
         if (!region->guards_intact()) { return false; }
@@ -439,11 +444,21 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
 
     if (!host_tier && !offload_tier) {
         const gpuops::Expert expert0 = device_expert(geometry, device_bank, 0);
-        gpuops::dispatch_launch(expert0, geometry.record_stride,
-                                static_cast<std::uint32_t>(geometry.experts),
-                                workspace.router_scratch_.ids, workspace.router_scratch_.error,
-                                workspace.expert_input_view(), columns, slots,
-                                workspace.dispatch_scratch_, expert_gate, traversal, stream);
+        if (columns >= kGroupedDispatchMinColumns &&
+            geometry.experts <= gpuops::kGroupedDispatchMaxExperts) {
+            gpuops::dispatch_grouped_launch(
+                expert0, geometry.record_stride, static_cast<std::uint32_t>(geometry.experts),
+                workspace.router_scratch_.ids, workspace.router_scratch_.error,
+                workspace.expert_input_view(), columns, slots, workspace.dispatch_scratch_,
+                workspace.group_scratch_, expert_gate, traversal, stream);
+        } else {
+            gpuops::dispatch_launch(expert0, geometry.record_stride,
+                                    static_cast<std::uint32_t>(geometry.experts),
+                                    workspace.router_scratch_.ids,
+                                    workspace.router_scratch_.error,
+                                    workspace.expert_input_view(), columns, slots,
+                                    workspace.dispatch_scratch_, expert_gate, traversal, stream);
+        }
     } else if (offload_tier) {
         const OffloadPlan& plan = *offload;
         auto& stats = transfer->mutable_stats();

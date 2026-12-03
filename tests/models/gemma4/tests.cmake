@@ -300,6 +300,16 @@ endif()
 set_tests_properties(infernix_gemma4_gpu_moe_block_test
   PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 900)
 
+# Dev-only norm candidate gate: stock vs shared-staged RMSNorm on identical inputs at the real
+# hidden width, widths 1 and 128, BF16 and FP32, random/zero/subnormal/max-finite/nan-inf. Byte
+# comparison of every output word plus same-stream CUDA-event timing. Not a production route.
+infernix_add_test(infernix_gemma4_norm_candidate_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_norm_candidate.cu"
+  LIBRARIES infernix_core)
+infernix_op_oracle_options(infernix_gemma4_norm_candidate_test)
+set_tests_properties(infernix_gemma4_norm_candidate_test
+  PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 900)
+
 # Candidate A dev harness for the 26B router: real router-input capture through the scoring stage
 # observer, per-position full-precision model hashes, old/new byte replay of every router output,
 # deterministic boundary/non-finite/tie fixtures, and CUDA-event kernel spans. No arguments = skip.
@@ -312,6 +322,19 @@ if(MSVC)
   target_compile_options(infernix_gemma4_router_candidate_a_test PRIVATE /fp:precise)
 endif()
 set_tests_properties(infernix_gemma4_router_candidate_a_test
+  PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;real" TIMEOUT 7200)
+
+# Candidate B dev harness for the 26B routed expert prefill: real expert-dispatch capture through
+# the scoring stage/route observers, stock-vs-route-grouped byte replay over the captured routes,
+# and CUDA-event kernel spans. No arguments = skip.
+infernix_add_test(infernix_gemma4_expert_candidate_b_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_candidate_b.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+infernix_op_oracle_options(infernix_gemma4_expert_candidate_b_test)
+if(MSVC)
+  target_compile_options(infernix_gemma4_expert_candidate_b_test PRIVATE /fp:precise)
+endif()
+set_tests_properties(infernix_gemma4_expert_candidate_b_test
   PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;real" TIMEOUT 7200)
 
 # Real-weight qualification of the production 26B-A4B block on the retained Google layer-0 trace

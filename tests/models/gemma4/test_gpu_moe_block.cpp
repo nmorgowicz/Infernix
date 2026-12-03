@@ -1337,6 +1337,194 @@ void real_block(const QType format, const char* name, std::uint32_t seed, cudaSt
                  "verified, k128 equal, padding independent, guards ok\n";
 }
 
+// ---------------------------------------------------------------------------------------------
+// Route-grouped resident dispatch: byte equality with the stock per-column dispatch on the same
+// expert input and routing ids. Exercised directly (the production selection needs >= 64 columns),
+// so the matrix covers the real prefill chunk width, the selection boundary, uneven/concentrated
+// buckets, one-expert concentration, repeated experts in a column, preset router-error columns,
+// out-of-bank ids, and a non-finite activation column.
+
+struct DispatchResult {
+    std::vector<std::uint16_t> middle;
+    std::vector<std::uint16_t> outputs;
+    std::vector<std::int32_t> errors;
+};
+
+std::vector<std::uint16_t> finite_bf16_column(std::size_t count, std::uint32_t seed) {
+    std::vector<std::uint16_t> words(count);
+    std::uint32_t state = seed * 2654435761U + 0x9E3779B9U;
+    for (std::size_t i = 0; i < count; ++i) {
+        state = state * 1664525U + 1013904223U;
+        const std::uint16_t exponent = static_cast<std::uint16_t>(96U + ((state >> 24) % 30U));
+        const std::uint16_t mantissa = static_cast<std::uint16_t>((state >> 9) & 0x7FU);
+        const std::uint16_t sign = static_cast<std::uint16_t>((state >> 7) & 1U);
+        std::uint16_t word = static_cast<std::uint16_t>((sign << 15) | (exponent << 7) | mantissa);
+        if (((state >> 5) % 37U) == 0U) { word = 0; }
+        if (((state >> 6) % 41U) == 0U) { word = static_cast<std::uint16_t>((word & 0x8000U) | 1U); }
+        words[i] = word;
+    }
+    return words;
+}
+
+DispatchResult run_expert_dispatch(const DeviceBlock& block, bool grouped,
+                                   const std::vector<std::uint32_t>& ids,
+                                   const std::vector<std::int32_t>& errors, cudaStream_t stream) {
+    const auto& geometry = block.geometry();
+    const auto& workspace = block.workspace();
+    const auto slots = static_cast<std::int32_t>(ops::gemma4_moe::kRouterTopK);
+    const auto columns = block.columns();
+    const auto scratch = workspace.dispatch_scratch();
+    auto* ids_device = const_cast<std::uint32_t*>(workspace.router_ids());
+    auto* error_device = const_cast<std::int32_t*>(workspace.router_error());
+    test::cuda_check(cudaMemcpy(ids_device, ids.data(), ids.size() * sizeof(std::uint32_t),
+                                cudaMemcpyHostToDevice),
+                     "grouped ids upload");
+    test::cuda_check(cudaMemcpy(error_device, errors.data(),
+                                errors.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice),
+                     "grouped errors upload");
+    const auto expert0 = gpu::device_expert(geometry, block.bank_ptr(), 0);
+    if (grouped) {
+        gpuops::dispatch_grouped_launch(
+            expert0, geometry.record_stride, static_cast<std::uint32_t>(geometry.experts),
+            ids_device, error_device, workspace.expert_input(), columns, slots, scratch,
+            workspace.group_scratch(), canon::GateFunction::kGegluTanh,
+            gpuops::Traversal::k64, stream);
+    } else {
+        gpuops::dispatch_launch(expert0, geometry.record_stride,
+                                static_cast<std::uint32_t>(geometry.experts), ids_device,
+                                error_device, workspace.expert_input(), columns, slots, scratch,
+                                canon::GateFunction::kGegluTanh, gpuops::Traversal::k64, stream);
+    }
+    test::cuda_synchronize(stream);
+    DispatchResult result;
+    result.middle = test::from_device<std::uint16_t>(
+        scratch.middle,
+        static_cast<std::size_t>(columns) * slots * geometry.intermediate);
+    result.outputs = test::from_device<std::uint16_t>(
+        scratch.expert_outputs, static_cast<std::size_t>(columns) * slots * geometry.hidden);
+    result.errors = test::from_device<std::int32_t>(error_device, static_cast<std::size_t>(columns));
+    return result;
+}
+
+enum class RoutePattern { kDistinct, kConcentrated, kSingle, kRepeated };
+
+const char* pattern_name(RoutePattern pattern) {
+    switch (pattern) {
+    case RoutePattern::kDistinct: return "distinct";
+    case RoutePattern::kConcentrated: return "concentrated-4";
+    case RoutePattern::kSingle: return "single-expert";
+    case RoutePattern::kRepeated: return "repeated-in-column";
+    }
+    return "?";
+}
+
+std::vector<std::uint32_t> routed_ids(RoutePattern pattern, std::int32_t columns,
+                                      std::uint64_t experts) {
+    std::vector<std::uint32_t> ids(static_cast<std::size_t>(columns) * 8);
+    for (std::int32_t column = 0; column < columns; ++column) {
+        for (std::int32_t slot = 0; slot < 8; ++slot) {
+            std::uint32_t id = 0;
+            switch (pattern) {
+            case RoutePattern::kDistinct:
+                id = static_cast<std::uint32_t>((column * 5 + slot * 17 + 3) % experts);
+                break;
+            case RoutePattern::kConcentrated:
+                id = static_cast<std::uint32_t>((column + slot) % 4);
+                break;
+            case RoutePattern::kSingle: id = 0; break;
+            case RoutePattern::kRepeated: id = static_cast<std::uint32_t>(column % experts); break;
+            }
+            ids[static_cast<std::size_t>(column) * 8 + slot] = id;
+        }
+    }
+    return ids;
+}
+
+void grouped_dispatch_case(DeviceBlock& block, std::int32_t columns, RoutePattern pattern,
+                           const std::string& label, cudaStream_t stream) {
+    const auto& geometry = block.geometry();
+    auto input = finite_bf16_column(static_cast<std::size_t>(columns) * geometry.hidden,
+                                    0x1234U + static_cast<std::uint32_t>(pattern));
+    auto* input_device = const_cast<std::uint16_t*>(block.workspace().expert_input());
+    test::cuda_check(cudaMemcpy(input_device, input.data(), input.size() * sizeof(std::uint16_t),
+                                cudaMemcpyHostToDevice),
+                     (label + " expert input").c_str());
+    const auto ids = routed_ids(pattern, columns, geometry.experts);
+    const std::vector<std::int32_t> errors(static_cast<std::size_t>(columns), 0);
+    const auto stock = run_expert_dispatch(block, false, ids, errors, stream);
+    const auto grouped = run_expert_dispatch(block, true, ids, errors, stream);
+    const auto again = run_expert_dispatch(block, true, ids, errors, stream);
+    require_bits(grouped.middle, stock.middle, label + " middle");
+    require_bits(grouped.outputs, stock.outputs, label + " expert outputs");
+    require_bits(again.middle, stock.middle, label + " repeated middle");
+    require_bits(again.outputs, stock.outputs, label + " repeated expert outputs");
+    require(stock.errors == grouped.errors, label + ": the error word differs");
+    require(stock.errors == again.errors, label + ": repeated error word differs");
+    require(block.verify_guards(label) == 0, label + ": a device guard was overwritten");
+    std::cout << "grouped dispatch " << label << " (" << pattern_name(pattern) << "): stock == "
+              << "grouped bit for bit\n";
+}
+
+void grouped_dispatch_failures(DeviceBlock& block, std::int32_t columns, cudaStream_t stream) {
+    const auto& geometry = block.geometry();
+    // Finite input everywhere except one non-finite column (emax -1 without a column error).
+    auto input = finite_bf16_column(static_cast<std::size_t>(columns) * geometry.hidden, 0xBEEFU);
+    input[static_cast<std::size_t>(7) * geometry.hidden] = 0x7F80U; // +inf
+    input[static_cast<std::size_t>(9) * geometry.hidden + 3] = 0x7FC0U; // canonical NaN
+    auto* input_device = const_cast<std::uint16_t*>(block.workspace().expert_input());
+    test::cuda_check(cudaMemcpy(input_device, input.data(), input.size() * sizeof(std::uint16_t),
+                                cudaMemcpyHostToDevice),
+                     "grouped failure input");
+    auto ids = routed_ids(RoutePattern::kDistinct, columns, geometry.experts);
+    std::vector<std::int32_t> errors(static_cast<std::size_t>(columns), 0);
+    errors[3] = 1; // a fail-closed router column: every slot is canonical NaN
+    for (std::int32_t slot = 0; slot < 8; ++slot) {
+        // One column with every slot outside the bank: stock and grouped both write NaN rows.
+        ids[static_cast<std::size_t>(5) * 8 + slot] = static_cast<std::uint32_t>(geometry.experts);
+    }
+    const auto stock = run_expert_dispatch(block, false, ids, errors, stream);
+    const auto grouped = run_expert_dispatch(block, true, ids, errors, stream);
+    require_bits(grouped.middle, stock.middle, "grouped failure middle");
+    require_bits(grouped.outputs, stock.outputs, "grouped failure expert outputs");
+    require(stock.errors == grouped.errors, "grouped failure: the error word differs");
+    require(grouped.errors[3] == 1 && grouped.errors[5] == 1,
+            "grouped failure: a failing column did not raise the error word");
+    require(block.verify_guards("grouped failure") == 0,
+            "grouped failure: a device guard was overwritten");
+    std::cout << "grouped dispatch failures (router error, out-of-bank ids, non-finite column): "
+              << "stock == grouped bit for bit\n";
+}
+
+void grouped_dispatch_geometry(QType format, const char* name, std::uint64_t experts,
+                               std::uint64_t hidden, std::uint64_t intermediate, std::uint32_t seed,
+                               const std::vector<std::int32_t>& widths, cudaStream_t stream) {
+    const auto geometry = gemma4_expert_bank_geometry(format, Shape{experts, hidden, intermediate});
+    const auto bank = build_bank(geometry, seed);
+    (void)artifact::verify_gemma4_expert_bank(geometry, bank);
+    const auto tensors = make_tensors(hidden, intermediate, 96, experts, seed + 1U);
+    for (const std::int32_t columns : widths) {
+        DeviceBlock block(geometry, bank, tensors, columns);
+        block.set_stream(stream);
+        for (const RoutePattern pattern : {RoutePattern::kDistinct, RoutePattern::kConcentrated,
+                                           RoutePattern::kSingle, RoutePattern::kRepeated}) {
+            grouped_dispatch_case(block, columns, pattern,
+                                  std::string(name) + " " + std::to_string(columns) + " cols",
+                                  stream);
+        }
+        grouped_dispatch_failures(block, columns, stream);
+    }
+}
+
+void grouped_dispatch_matrix(cudaStream_t stream) {
+    grouped_dispatch_geometry(QType::Q4_G64_FP16, "real q4_g64", kRealExperts, kRealHidden,
+                              kRealIntermediate, 617U, {64, 128}, stream);
+    // The selection boundary and a bucket-tail width are both exercised (65 columns = 520 pairs).
+    grouped_dispatch_geometry(QType::Q4_G64_FP16, "real q4_g64", kRealExperts, kRealHidden,
+                              kRealIntermediate, 619U, {65}, stream);
+    grouped_dispatch_geometry(QType::Q4_G32_FP16, "tiny q4_g32", 8, 128, 192, 623U, {64}, stream);
+    grouped_dispatch_geometry(QType::Q5_G64_FP16, "tiny q5_g64", 8, 128, 192, 629U, {64}, stream);
+}
+
 void real_columns(cudaStream_t stream) {
     const auto geometry =
         gemma4_expert_bank_geometry(QType::Q4_G64_FP16, Shape{kRealExperts, kRealHidden,
@@ -1346,7 +1534,7 @@ void real_columns(cudaStream_t stream) {
     const auto tensors =
         make_tensors(geometry.hidden, geometry.intermediate, kRealDense, geometry.experts, 71U);
 
-    for (const std::int32_t columns : {2, 4, 8, 16}) {
+    for (const std::int32_t columns : {2, 4, 8, 16, 64}) {
         DeviceBlock block(geometry, bank, tensors, columns);
         block.set_stream(stream);
         const auto residual = make_columns(geometry.hidden, columns, 300U + columns);
@@ -2220,6 +2408,7 @@ int main() {
         real_block(QType::Q4_G64_FP16, "q4_g64", 607U, stream);
         real_block(QType::Q5_G64_FP16, "q5_g64", 613U, stream);
         real_columns(stream);
+        grouped_dispatch_matrix(stream);
         host_tier_cases(stream);
         offload_frame_cases(stream);
         std::cout << "gemma4 gpu moe block: all checks passed\n";

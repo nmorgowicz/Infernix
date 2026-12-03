@@ -160,6 +160,12 @@ private:
     Stats stats_{};
 };
 
+// The plain resident route dispatches wide calls (a prompt prefill chunk) through the route-grouped
+// expert GEMM and keeps the stock per-column dispatch for narrow calls, where grouping has no
+// partner columns to reuse an expert's planes and decode would only pay extra launches. The
+// host/offload tiers always keep the stock dispatch.
+inline constexpr std::int32_t kGroupedDispatchMinColumns = 64;
+
 // Caller-owned device scratch for one bank geometry and one column count. prepare() validates and
 // allocates once; every device region carries guard bytes that guards_intact() verifies.
 class BlockWorkspace {
@@ -196,6 +202,9 @@ public:
     }
     [[nodiscard]] const ops::gemma4_moe::DispatchScratch& dispatch_scratch() const noexcept {
         return dispatch_scratch_;
+    }
+    [[nodiscard]] const ops::gemma4_moe::GroupScratch& group_scratch() const noexcept {
+        return group_scratch_;
     }
     [[nodiscard]] HostTransferWorkspace* host_transfer() noexcept { return &host_transfer_; }
     [[nodiscard]] const HostTransferWorkspace* host_transfer() const noexcept { return &host_transfer_; }
@@ -304,9 +313,12 @@ private:
     Region middle_exponent_;
     Region middle_;
     Region expert_outputs_;
+    Region group_offsets_;
+    Region group_pairs_;
 
     ops::gemma4_moe::RouterScratch router_scratch_{};
     ops::gemma4_moe::DispatchScratch dispatch_scratch_{};
+    ops::gemma4_moe::GroupScratch group_scratch_{};
     HostTransferWorkspace host_transfer_;
 
     [[nodiscard]] std::uint16_t* pre_norm_view() noexcept { return bf16(pre_norm_); }

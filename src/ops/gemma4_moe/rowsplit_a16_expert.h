@@ -172,4 +172,52 @@ void dispatch_launch(const Expert& expert0, std::uint64_t record_stride, std::ui
                      cudaStream_t stream, std::uint32_t resident_begin = 0,
                      const std::int32_t* frame_table = nullptr);
 
+// ---------------------------------------------------------------------------------------------
+// Route-grouped resident dispatch (prefill)
+//
+// The stock dispatch above launches one CTA per (column, slot, row tile), so one expert's bank
+// planes are streamed once per routed column. At prefill widths the same expert is usually routed
+// by several columns; this route counts the routed ids on the device, sorts the (column, slot)
+// pairs by expert id into the caller's GroupScratch, and computes each expert's whole bucket with
+// one tiled exact-integer GEMM per row tile: a warp owns one pair, its 32 lanes own 32 matrix
+// rows, and the expert's code bytes are decoded once per (row, logical group) and reused for every
+// pair in the bucket. The activation column is staged in shared memory per logical group and read
+// as a broadcast. The arithmetic is the same contract as project_row, per output element:
+//
+//   X_j     = canon::a16_value(v_j, emax) (already encoded per column/pair)
+//   P_g     = sum_{j in group g} signed_code_j * X_j, exact int64 (an integer sum is
+//             order-independent; |code| <= 16 and |X| < 2^21 bound every partial and every group
+//             sum by 2^31, so no int64 accumulation can overflow)
+//   c_g     = fl32(P_g) * 2^(emax - 147) * scale_g (group_contribution, unchanged)
+//   acc     = (((c_0 + c_1) + ...)) ascending logical group, add_rn, one bf16_rn at the end
+//
+// so every expert output is byte-identical to the stock dispatch. Padding groups, per-column emax,
+// the GeGLU boundary, the canonical NaN of a non-finite column, and a nonzero column error (the
+// whole column's slots are canonical NaN) are preserved. Bucket order is not observable: each pair
+// writes its own destination.
+//
+// This route is the resident bank only (resident_begin == 0, no frame table, no host tier); the
+// host/offload routes keep dispatch_launch. Callers select it for wide calls; a narrow call (decode)
+// stays on the stock per-column dispatch so no launch or scratch traffic is added there.
+struct GroupScratch {
+    std::int32_t* offsets = nullptr; // [experts + 1] device: bucket starts, offsets[experts] = routed pairs
+    std::int32_t* pairs   = nullptr; // [columns * slots] device: pair index (column * slots + slot)
+};
+
+// The bucketing kernel counts into shared memory; a bank wider than this keeps the stock dispatch.
+inline constexpr std::uint32_t kGroupedDispatchMaxExperts = 12288;
+
+void require_group(const Expert& expert0, std::uint64_t record_stride, std::uint32_t experts,
+                   std::int32_t columns, std::int32_t slots, const GroupScratch& group);
+
+// Equivalent output to dispatch_launch(..., resident_begin = 0, frame_table = nullptr) on the same
+// inputs. `traversal` is accepted for call compatibility: both stock tilings walk the same logical
+// groups in ascending order, so this route's per-group fold is identical for either value.
+void dispatch_grouped_launch(const Expert& expert0, std::uint64_t record_stride,
+                             std::uint32_t experts, const std::uint32_t* ids,
+                             std::int32_t* column_error, const std::uint16_t* expert_input,
+                             std::int32_t columns, std::int32_t slots,
+                             const DispatchScratch& scratch, const GroupScratch& group,
+                             GateFunction gate, Traversal traversal, cudaStream_t stream);
+
 } // namespace infernix::ops::gemma4_moe

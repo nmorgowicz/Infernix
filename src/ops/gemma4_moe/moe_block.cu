@@ -7,6 +7,7 @@
 #include "ops/gemma4_moe/moe_block.h"
 
 #include "core/device.h"
+#include "ops/gemma4_moe/norm_columns.cuh"
 
 #include <cuda_bf16.h>
 
@@ -314,48 +315,6 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Norms. One CTA per column; the sum of squares is the reference's ascending fma fold.
-
-template <class Value>
-__device__ __forceinline__ float element_value(Value value);
-template <>
-__device__ __forceinline__ float element_value<std::uint16_t>(std::uint16_t value) {
-    return canon::bf16_to_f32(value);
-}
-template <>
-__device__ __forceinline__ float element_value<float>(float value) {
-    return value;
-}
-
-template <class Value>
-__global__ __launch_bounds__(kBlockThreads) void rmsnorm_columns_kernel(
-    const Value* __restrict__ x, const std::uint16_t* __restrict__ gain, float eps,
-    std::uint16_t* __restrict__ out, std::int32_t hidden) {
-    const int column = static_cast<int>(blockIdx.x);
-    const int tid    = static_cast<int>(threadIdx.x);
-    const Value* source = x + static_cast<std::size_t>(column) * hidden;
-    std::uint16_t* destination = out + static_cast<std::size_t>(column) * hidden;
-    __shared__ float inverse;
-    if (tid == 0) {
-        float sum_squares = 0.0F;
-        for (std::int32_t h = 0; h < hidden; ++h) {
-            const float value = element_value<Value>(source[h]);
-            sum_squares = canon::fma_rn(value, value, sum_squares);
-        }
-        const float mean = canon::div_rn(sum_squares, static_cast<float>(hidden));
-        const float denominator = sqrt_rn(canon::add_rn(mean, eps));
-        inverse = canon::div_rn(1.0F, denominator);
-    }
-    __syncthreads();
-    const float inv = inverse;
-    for (std::int32_t h = tid; h < hidden; h += kBlockThreads) {
-        const float value = canon::mul_rn(element_value<Value>(source[h]), inv);
-        destination[h] = canon::f32_to_bf16_rn(
-            canon::mul_rn(value, canon::bf16_to_f32(gain[h])));
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
 // Dense BF16 branch: one thread per output element, ascending K fma.
 
 __global__ __launch_bounds__(kDenseThreads) void dense_kernel(
@@ -510,8 +469,16 @@ void rmsnorm_bf16_launch(const std::uint16_t* x, const std::uint16_t* gain, floa
     }
     if (hidden <= 0 || columns <= 0) { reject("rmsnorm has an empty dimension"); }
     if (!(eps > 0.0F) || !std::isfinite(eps)) { reject("rmsnorm eps is not positive finite"); }
-    rmsnorm_columns_kernel<std::uint16_t>
-        <<<static_cast<unsigned>(columns), kBlockThreads, 0, stream>>>(x, gain, eps, out, hidden);
+    const std::size_t shared_bytes = static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
+    if (shared_bytes <= 48 * 1024) {
+        norm::rmsnorm_columns_staged_kernel<std::uint16_t>
+            <<<static_cast<unsigned>(columns), norm::kBlockThreads, shared_bytes, stream>>>(
+                x, gain, eps, out, hidden);
+    } else {
+        norm::rmsnorm_columns_kernel<std::uint16_t>
+            <<<static_cast<unsigned>(columns), norm::kBlockThreads, 0, stream>>>(
+                x, gain, eps, out, hidden);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -522,8 +489,16 @@ void rmsnorm_f32_launch(const float* x, const std::uint16_t* gain, float eps, st
     }
     if (hidden <= 0 || columns <= 0) { reject("rmsnorm_f32 has an empty dimension"); }
     if (!(eps > 0.0F) || !std::isfinite(eps)) { reject("rmsnorm_f32 eps is not positive finite"); }
-    rmsnorm_columns_kernel<float>
-        <<<static_cast<unsigned>(columns), kBlockThreads, 0, stream>>>(x, gain, eps, out, hidden);
+    const std::size_t shared_bytes = static_cast<std::size_t>(hidden) * sizeof(float);
+    if (shared_bytes <= 48 * 1024) {
+        norm::rmsnorm_columns_staged_kernel<float>
+            <<<static_cast<unsigned>(columns), norm::kBlockThreads, shared_bytes, stream>>>(
+                x, gain, eps, out, hidden);
+    } else {
+        norm::rmsnorm_columns_kernel<float>
+            <<<static_cast<unsigned>(columns), norm::kBlockThreads, 0, stream>>>(
+                x, gain, eps, out, hidden);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -334,6 +334,32 @@ log-probability bits identical, generated ids identical, frozen end-to-end decod
 router span 0.20–0.29× of the stock kernel over the paired matrix. This is a data-movement change only;
 the pinned fidelity rows stand unchanged.
 
+**Staged block RMSNorm and route-grouped resident expert prefill (2026-12-03).** The block's five
+RMSNorm launches now copy the column into dynamic shared memory and run the **same** ascending
+`fma_rn` sum of squares and the same `mul_rn`/BF16 epilogue over the staged values; if the staged
+buffer would exceed the 48 KiB default shared limit the stock global-memory kernel is used. The
+plain resident expert route additionally takes a route-grouped dispatch for wide calls
+(`columns >= 64`; the workspace appends the offsets/pairs regions and keeps every existing region
+offset). A one-CTA device pass counts the routed ids per expert, writes the exclusive offsets and a
+pair list grouped by expert, and raises the column error for an id outside the bank exactly as the
+stock gate/up CTA does. The grouped gate/up and down kernels tile 32 matrix rows per CTA: one warp
+owns one routed pair and its lanes own the rows, so each output element's logical group is
+accumulated by one lane with exact int64 partial sums (|code| ≤ 16 and |X| < 2^21 bound a 64-lane
+group sum below 2^31, far inside int64), the expert's code bytes are decoded once per (row, group)
+and reused for every pair of the bucket, and the activation group is staged in shared memory. The
+stored FP16 group scale, the two exact power-of-two steps, the ascending binary32 group fold and the
+single BF16 rounding are `group_contribution` and `project_row`'s contract per output element, so
+grouped outputs are byte-identical to the stock dispatch. Padding groups are never read; a nonzero
+column error or an out-of-bank id makes that column's expert outputs canonical NaN. Narrow calls
+(decode and verification widths) keep the stock per-column dispatch, and the host-prefix, dynamic
+frame and offload tiers are unchanged. The grouped kernels live in their own translation unit
+(`ops/gemma4_moe/grouped_dispatch.cu`) so the stock expert TU's code is unchanged; the unit matrix
+covers real 64/128/65-column routes, uneven/concentrated/repeated buckets, router-error,
+out-of-bank and non-finite-column fixtures, and the production 64-column block path against the CPU
+reference bit for bit, while `tests/models/gemma4/test_norm_candidate.cu` covers the staged norm at
+hidden 2816 for BF16/FP32. No default, preset or quantization setting changes; the tooling
+integration packet records the combined build against accepted A and the norm-only candidate.
+
 **Production dense reuse.** The dense branch has two routes over the same BF16 tensors and the same HF
 boundaries. `kRegistered` calls `ops::linear` on the registered BF16 problems `[2112,2816]` (gate and up) and
 `[2816,2112]` (down) and `ops::geglu(..., GegluVariant::kCanonical)`; the problems select the runtime-shape
