@@ -849,6 +849,13 @@ struct EngineOptions {
     // execute on the CPU host tier. 0 keeps every route unchanged. Opt-in, eager, and refused with MTP/vision/
     // graphs/static prefixes.
     std::uint32_t gemma4_offload_frames = 0;
+    // Gemma4 26B-A4B only, experimental (--gemma4-prefill-cold FILE), with --gemma4-offload-frames: the prefill
+    // turns copy every layer's non-resident experts to the device as a double-buffered layer bank on a copy
+    // stream and run them on the GPU, so a prompt hands nothing to the CPU and admits/evicts no frame. FILE
+    // lists each layer's cold experts (one `layer <index> <count> <id>...` line per routed layer); its
+    // complement is the home (decode) set the frames are seeded with, and the frames must number
+    // layers * (experts - cold). Empty (default) keeps the per-call host handoff. Requires --no-cuda-graph.
+    std::filesystem::path gemma4_prefill_cold;
     // Gemma4 only, opt-in (--allow-shared-memory): start even when weights plus runtime do not fit the free resident
     // VRAM; what does not fit is placed in shared GPU memory (system RAM over PCIe) and the Engine reports how much.
     // Off: a startup that would spill is refused. shared_memory_placement says which allocations get the resident
@@ -2206,6 +2213,25 @@ struct Gemma4HostExpertTotals {
     std::uint64_t d2h_bytes        = 0;
     std::uint64_t h2d_bytes        = 0;
     std::uint64_t host_syncs       = 0;
+    // Prefill layer bank (--gemma4-prefill-cold), diagnostic counters. `bank_cold` is the cold experts
+    // per layer, `bank_slab_bytes` one device slab (two are doubled-buffered), `bank_device_bytes`
+    // both slabs and the slot table, and `bank_pinned_bytes` the pinned host copy. `bank_copies`,
+    // `bank_copy_bytes`, `bank_copy_us` and `bank_exposed_wait_us` measure the schedule: the copy
+    // engine's busy time and the compute stalls before a layer's experts. `prefill_device_calls` is
+    // the number of block calls that ran entirely on the device from a bank. These describe this
+    // feature's traffic; rate claims use the engine's phase timings.
+    std::uint32_t bank_cold = 0;
+    std::uint64_t bank_slab_bytes = 0;
+    std::uint64_t bank_device_bytes = 0;
+    std::uint64_t bank_pinned_bytes = 0;
+    std::uint64_t bank_refresh_bytes = 0;
+    std::uint64_t bank_copies = 0;
+    std::uint64_t bank_copy_bytes = 0;
+    std::uint64_t bank_copy_us = 0;
+    std::uint64_t bank_exposed_wait_us = 0;
+    std::uint64_t bank_waits = 0;
+    std::uint64_t prefill_device_calls = 0;
+    std::uint64_t bank_rounds_unserved = 0;
     std::array<Gemma4HostLayerStats, 128> layers{};
 };
 

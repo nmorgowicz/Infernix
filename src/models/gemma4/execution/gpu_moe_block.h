@@ -52,13 +52,34 @@ struct HostExpertPlan {
     host::Workspace* workspace = nullptr;                     // one per layer/geometry, reused
 };
 
+// The prefill layer bank of the dynamic frame tier: one layer's non-resident expert records in a
+// device slab, supplied by the owner's double-buffered copy schedule. The owner (execution::
+// LayerBank) enqueues layer L+2's copies behind layer L's expert kernels and copies them while
+// layer L+1 computes, so a block call only waits and releases. `slots()[id]` is the record index in
+// the slab (`pitch()` apart, equal to the bank record stride) or negative when the expert is
+// resident in a frame. A prefill call with a bank performs no device-to-host handoff and executes
+// every routed expert on the device, through the same kernels the resident route uses.
+class PrefillBank {
+public:
+    virtual ~PrefillBank() = default;
+    // Before this layer's expert dispatch: `compute` waits for the layer's records. The wait is
+    // timed (diagnostic counters live in the owner).
+    virtual void acquire(std::uint32_t layer, cudaStream_t compute) = 0;
+    // After the layer's expert kernels are enqueued: the slab may be refilled for layer + 2.
+    virtual void release(std::uint32_t layer, cudaStream_t compute) = 0;
+    [[nodiscard]] virtual const std::uint8_t* slab(std::uint32_t layer) const noexcept = 0;
+    [[nodiscard]] virtual const std::int32_t* slots(std::uint32_t layer) const noexcept = 0;
+    [[nodiscard]] virtual std::uint64_t pitch() const noexcept = 0;
+};
+
 // The dynamic expert-frame tier of a 26B block. The shared runtime::expert_offload::ExpertResidency
 // owns the frames and the per-layer frame table; this plan is the read-only view one layer's block
 // call needs. Frame table entries are frame indices into the layer's run (frame_base() +
-// frame * frame_pitch), or negative: the CPU host tier executes that expert from `bindings[id]`
-// through `workspace`. The frame arena and both tables change only at round boundaries, so a block
-// call reads one coherent snapshot. `bindings` covers every expert [0, experts); `workspace` is one
-// reusable host workspace per geometry.
+// frame * frame_pitch), or negative: with `bank`, the layer bank's slot table decides (a negative
+// slot is a CPU host-tier expert); without it, the CPU host tier executes that expert from
+// `bindings[id]` through `workspace`. The frame arena and both tables change only at round
+// boundaries, so a block call reads one coherent snapshot. `bindings` covers every expert
+// [0, experts); `workspace` is one reusable host workspace per geometry.
 struct OffloadPlan {
     std::uint32_t experts = 0;
     std::uint32_t layer   = 0;
@@ -73,6 +94,9 @@ struct OffloadPlan {
     // ids are copied there for the round's after_round policy.
     std::int32_t* route_log = nullptr;
     std::uint64_t route_stride = 0;
+    // Non-null for a prefill call that runs every routed expert on the device from the streamed
+    // layer bank (see PrefillBank). Null keeps the per-call host handoff, unchanged.
+    PrefillBank* bank = nullptr;
 };
 
 // The dense-branch execution route. `kRegistered` is the production entry: it runs the registered
@@ -137,9 +161,11 @@ public:
     struct Stats {
         // host_slots: CPU-executed slots. resident_slots: slots the device executed (the resident
         // bank, or a frame on the dynamic route). route_upload_bytes: the dynamic route's ids copied
-        // back into the residency's route log.
+        // back into the residency's route log. prefill_calls: dynamic-tier calls that ran every
+        // routed expert on the device from a streamed layer bank (no handoff, no host sync).
         std::uint64_t calls = 0, routed_slots = 0, host_slots = 0, resident_slots = 0;
         std::uint64_t d2h_bytes = 0, h2d_bytes = 0, host_syncs = 0, route_upload_bytes = 0;
+        std::uint64_t prefill_calls = 0;
         // Indexed by text-layer number; 26B has 30 layers.
         std::array<LayerStats, 128> layers{};
     };

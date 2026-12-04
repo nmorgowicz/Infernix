@@ -28,3 +28,11 @@ target_sources(infernix_model_runtime PRIVATE
 target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/execution/gpu_moe_block.cpp"
 )
+
+# The prefill layer bank of the 26B dynamic expert-frame tier (--gemma4-prefill-cold): each layer's
+# non-resident expert records copied to the device as one contiguous bank, double-buffered on a copy
+# stream, with the pinned host copy and the slot table the block's kernels read. Record-neutral bytes;
+# it owns no numeric kernel.
+target_sources(infernix_model_runtime PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/execution/layer_bank.cpp"
+)

@@ -368,7 +368,6 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
             plan.workspace == nullptr || plan.frame_table == nullptr ||
             plan.host_frame_table == nullptr || plan.frame_base == nullptr ||
             plan.route_log == nullptr || plan.frame_count == 0 ||
-            plan.frame_count > geometry.experts ||
             plan.frame_pitch < geometry.record_stride ||
             plan.route_stride < static_cast<std::uint64_t>(columns) * slots) {
             reject("the dynamic frame plan is incomplete or disagrees with the geometry");
@@ -463,104 +462,137 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
         const OffloadPlan& plan = *offload;
         auto& stats = transfer->mutable_stats();
         ++stats.calls;
+        if (plan.bank != nullptr) {
+            // Device-only prefill turn: the frames hold the resident set, the layer bank holds the
+            // rest, and this call waits for the slab's copies instead of handing anything to the
+            // CPU. Both arenas are read by the resident route's own kernels, so the outputs are the
+            // resident route's bits.
+            if (plan.bank->pitch() != plan.frame_pitch) {
+                reject("the prefill layer bank's pitch disagrees with the frame pitch");
+            }
+            plan.bank->acquire(plan.layer, stream);
+            const gpuops::Expert expert0 = device_expert(
+                geometry, reinterpret_cast<const std::byte*>(plan.frame_base), 0);
+            const gpuops::Expert bank0 = device_expert(
+                geometry, reinterpret_cast<const std::byte*>(plan.bank->slab(plan.layer)), 0);
+            const gpuops::StreamedBank bank{&bank0, plan.bank->slots(plan.layer)};
+            if (columns >= kGroupedDispatchMinColumns &&
+                geometry.experts <= gpuops::kGroupedDispatchMaxExperts) {
+                gpuops::dispatch_grouped_launch(
+                    expert0, plan.frame_pitch, plan.experts,
+                    workspace.router_scratch_.ids, workspace.router_scratch_.error,
+                    workspace.expert_input_view(), columns, slots, workspace.dispatch_scratch_,
+                    workspace.group_scratch_, expert_gate, traversal, stream, plan.frame_table,
+                    &bank);
+            } else {
+                gpuops::dispatch_launch(
+                    expert0, plan.frame_pitch, plan.experts,
+                    workspace.router_scratch_.ids, workspace.router_scratch_.error,
+                    workspace.expert_input_view(), columns, slots, workspace.dispatch_scratch_,
+                    expert_gate, traversal, stream, 0, plan.frame_table, &bank);
+            }
+            plan.bank->release(plan.layer, stream);
+            ++stats.prefill_calls;
+            if (plan.layer < stats.layers.size()) { ++stats.layers[plan.layer].calls; }
+        } else {
+            // The dynamic tier needs the same bounded D2H handoff as the static CPU prefix: the router's
+            // ids/weights/error and the expert input decide which experts are framed and which the CPU
+            // executes. One event orders the copies; no later kernel observes a half copy.
+            const std::size_t input_bytes =
+                static_cast<std::size_t>(columns) * static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
+            const std::size_t slots_bytes =
+                static_cast<std::size_t>(columns) * static_cast<std::size_t>(slots) * sizeof(std::uint32_t);
+            const std::size_t route_bytes =
+                static_cast<std::size_t>(columns) * static_cast<std::size_t>(slots) * sizeof(float);
+            const std::size_t error_bytes = static_cast<std::size_t>(columns) * sizeof(std::int32_t);
+            CUDA_CHECK(cudaMemcpyAsync(transfer->input(), workspace.expert_input_view(), input_bytes,
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(transfer->ids(), workspace.router_scratch_.ids, slots_bytes,
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(transfer->weights(), workspace.router_scratch_.weights, route_bytes,
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(transfer->errors(), workspace.router_scratch_.error, error_bytes,
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaEventRecord(transfer->event(), stream));
+            CUDA_CHECK(cudaEventSynchronize(transfer->event()));
+            ++stats.host_syncs;
+            stats.d2h_bytes += input_bytes + slots_bytes + route_bytes + error_bytes;
 
-        // The dynamic tier needs the same bounded D2H handoff as the static CPU prefix: the router's
-        // ids/weights/error and the expert input decide which experts are framed and which the CPU
-        // executes. One event orders the copies; no later kernel observes a half copy.
-        const std::size_t input_bytes =
-            static_cast<std::size_t>(columns) * static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
-        const std::size_t slots_bytes =
-            static_cast<std::size_t>(columns) * static_cast<std::size_t>(slots) * sizeof(std::uint32_t);
-        const std::size_t route_bytes =
-            static_cast<std::size_t>(columns) * static_cast<std::size_t>(slots) * sizeof(float);
-        const std::size_t error_bytes = static_cast<std::size_t>(columns) * sizeof(std::int32_t);
-        CUDA_CHECK(cudaMemcpyAsync(transfer->input(), workspace.expert_input_view(), input_bytes,
-                                   cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(transfer->ids(), workspace.router_scratch_.ids, slots_bytes,
-                                   cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(transfer->weights(), workspace.router_scratch_.weights, route_bytes,
-                                   cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(transfer->errors(), workspace.router_scratch_.error, error_bytes,
-                                   cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaEventRecord(transfer->event(), stream));
-        CUDA_CHECK(cudaEventSynchronize(transfer->event()));
-        ++stats.host_syncs;
-        stats.d2h_bytes += input_bytes + slots_bytes + route_bytes + error_bytes;
-
-        const std::uint16_t* input = transfer->input();
-        const std::uint32_t* routed_ids = transfer->ids();
-        const std::int32_t* routed_errors = transfer->errors();
-        std::uint16_t* outputs = transfer->outputs();
-        std::uint64_t host_slots = 0, resident_slots = 0;
-        for (std::int32_t column = 0; column < columns; ++column) {
-            if (routed_errors[column] != 0) { continue; } // the device route fails the whole column
-            const std::uint16_t* x = input + static_cast<std::size_t>(column) * hidden;
-            bool encoded = false;
-            for (std::int32_t slot = 0; slot < slots; ++slot) {
-                const std::size_t pair = static_cast<std::size_t>(column) * slots + slot;
-                const std::uint32_t id = routed_ids[pair];
-                if (id >= geometry.experts) { continue; } // the device dispatch sets the error word
-                if (plan.host_frame_table[id] < 0) {
-                    if (!encoded) {
-                        host::encode_activation(std::span<const std::uint16_t>(x, hidden),
-                                                *plan.workspace);
-                        encoded = true;
+            const std::uint16_t* input = transfer->input();
+            const std::uint32_t* routed_ids = transfer->ids();
+            const std::int32_t* routed_errors = transfer->errors();
+            std::uint16_t* outputs = transfer->outputs();
+            std::uint64_t host_slots = 0, resident_slots = 0;
+            for (std::int32_t column = 0; column < columns; ++column) {
+                if (routed_errors[column] != 0) { continue; } // the device route fails the whole column
+                const std::uint16_t* x = input + static_cast<std::size_t>(column) * hidden;
+                bool encoded = false;
+                for (std::int32_t slot = 0; slot < slots; ++slot) {
+                    const std::size_t pair = static_cast<std::size_t>(column) * slots + slot;
+                    const std::uint32_t id = routed_ids[pair];
+                    if (id >= geometry.experts) { continue; } // the device dispatch sets the error word
+                    if (plan.host_frame_table[id] < 0) {
+                        if (!encoded) {
+                            host::encode_activation(std::span<const std::uint16_t>(x, hidden),
+                                                    *plan.workspace);
+                            encoded = true;
+                        }
+                        std::uint16_t* y = outputs + pair * hidden;
+                        host::expert_forward_encoded(plan.bindings[id], expert_gate,
+                                                     std::span<std::uint16_t>(y, hidden),
+                                                     *plan.workspace);
+                        ++host_slots;
+                    } else {
+                        ++resident_slots;
                     }
-                    std::uint16_t* y = outputs + pair * hidden;
-                    host::expert_forward_encoded(plan.bindings[id], expert_gate,
-                                                 std::span<std::uint16_t>(y, hidden),
-                                                 *plan.workspace);
-                    ++host_slots;
-                } else {
-                    ++resident_slots;
                 }
             }
-        }
-        stats.routed_slots += static_cast<std::uint64_t>(columns) * slots;
-        stats.host_slots += host_slots;
-        stats.resident_slots += resident_slots;
-        if (plan.layer < stats.layers.size()) {
-            auto& layer_stats = stats.layers[plan.layer];
-            ++layer_stats.calls;
-            layer_stats.host_slots += host_slots;
-            layer_stats.resident_slots += resident_slots;
-        }
-
-        // This call's routed ids feed the round's residency policy. The copy is on the caller's
-        // stream; after the forward the Program downloads the whole log and runs after_round.
-        const std::size_t routed_count = static_cast<std::size_t>(columns) * slots;
-        CUDA_CHECK(cudaMemcpyAsync(plan.route_log + plan.layer * plan.route_stride, routed_ids,
-                                   routed_count * sizeof(std::int32_t), cudaMemcpyHostToDevice,
-                                   stream));
-        stats.route_upload_bytes += routed_count * sizeof(std::int32_t);
-
-        // Framed experts read their frame records; unframed slots receive canonical NaN and the CPU
-        // results below fill them before the combine (the same fail-closed merge as the prefix).
-        const gpuops::Expert expert0 = device_expert(
-            geometry, reinterpret_cast<const std::byte*>(plan.frame_base), 0);
-        gpuops::dispatch_launch(expert0, plan.frame_pitch, plan.experts,
-                                workspace.router_scratch_.ids, workspace.router_scratch_.error,
-                                workspace.expert_input_view(), columns, slots,
-                                workspace.dispatch_scratch_, expert_gate, traversal, stream,
-                                0, plan.frame_table);
-
-        const std::size_t output_bytes = static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
-        std::uint64_t uploaded = 0;
-        for (std::int32_t column = 0; column < columns; ++column) {
-            if (routed_errors[column] != 0) { continue; }
-            for (std::int32_t slot = 0; slot < slots; ++slot) {
-                const std::size_t pair = static_cast<std::size_t>(column) * slots + slot;
-                const std::uint32_t id = routed_ids[pair];
-                if (id >= geometry.experts || plan.host_frame_table[id] >= 0) { continue; }
-                CUDA_CHECK(cudaMemcpyAsync(
-                    workspace.dispatch_scratch_.expert_outputs + pair * hidden,
-                    outputs + pair * hidden, output_bytes, cudaMemcpyHostToDevice, stream));
-                stats.h2d_bytes += output_bytes;
-                ++uploaded;
+            stats.routed_slots += static_cast<std::uint64_t>(columns) * slots;
+            stats.host_slots += host_slots;
+            stats.resident_slots += resident_slots;
+            if (plan.layer < stats.layers.size()) {
+                auto& layer_stats = stats.layers[plan.layer];
+                ++layer_stats.calls;
+                layer_stats.host_slots += host_slots;
+                layer_stats.resident_slots += resident_slots;
             }
-        }
-        if (uploaded != host_slots) {
-            reject("a host-routed expert output was not merged into its slot");
+
+            // This call's routed ids feed the round's residency policy. The copy is on the caller's
+            // stream; after the forward the Program downloads the whole log and runs after_round.
+            const std::size_t routed_count = static_cast<std::size_t>(columns) * slots;
+            CUDA_CHECK(cudaMemcpyAsync(plan.route_log + plan.layer * plan.route_stride, routed_ids,
+                                       routed_count * sizeof(std::int32_t), cudaMemcpyHostToDevice,
+                                       stream));
+            stats.route_upload_bytes += routed_count * sizeof(std::int32_t);
+
+            // Framed experts read their frame records; unframed slots receive canonical NaN and the CPU
+            // results below fill them before the combine (the same fail-closed merge as the prefix).
+            const gpuops::Expert expert0 = device_expert(
+                geometry, reinterpret_cast<const std::byte*>(plan.frame_base), 0);
+            gpuops::dispatch_launch(expert0, plan.frame_pitch, plan.experts,
+                                    workspace.router_scratch_.ids, workspace.router_scratch_.error,
+                                    workspace.expert_input_view(), columns, slots,
+                                    workspace.dispatch_scratch_, expert_gate, traversal, stream,
+                                    0, plan.frame_table);
+
+            const std::size_t output_bytes = static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
+            std::uint64_t uploaded = 0;
+            for (std::int32_t column = 0; column < columns; ++column) {
+                if (routed_errors[column] != 0) { continue; }
+                for (std::int32_t slot = 0; slot < slots; ++slot) {
+                    const std::size_t pair = static_cast<std::size_t>(column) * slots + slot;
+                    const std::uint32_t id = routed_ids[pair];
+                    if (id >= geometry.experts || plan.host_frame_table[id] >= 0) { continue; }
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        workspace.dispatch_scratch_.expert_outputs + pair * hidden,
+                        outputs + pair * hidden, output_bytes, cudaMemcpyHostToDevice, stream));
+                    stats.h2d_bytes += output_bytes;
+                    ++uploaded;
+                }
+            }
+            if (uploaded != host_slots) {
+                reject("a host-routed expert output was not merged into its slot");
+            }
         }
     } else {
         const HostExpertPlan& plan = *weights.host;

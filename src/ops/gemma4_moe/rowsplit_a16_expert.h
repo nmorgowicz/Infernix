@@ -144,6 +144,16 @@ struct DispatchScratch {
     std::uint16_t* expert_outputs = nullptr; // [columns][slots][hidden]
 };
 
+// The streamed prefill layer bank, read only beside a `frame_table`: `slots[id]` is the record index
+// in `expert0` (`record_stride` apart) that holds expert `id`, or negative. An id first resolves
+// through the frame table, then through this bank; an id in neither is a CPU host-tier slot (NaN
+// without a column error), as a negative frame table entry is. A banked record is read exactly as a
+// framed one, so the route is bit-identical to the resident bank.
+struct StreamedBank {
+    const Expert* expert0 = nullptr;     // record 0 of the bank (same record layout, same pitch)
+    const std::int32_t* slots = nullptr; // device I32 [experts]
+};
+
 void require_dispatch(const Expert& expert0, std::uint64_t record_stride, std::uint32_t experts,
                       std::int32_t columns, std::int32_t slots);
 
@@ -165,12 +175,17 @@ void encode_a16_slots_launch(const std::uint16_t* values, std::int32_t count, st
 // resident_begin is unused. A framed id reads exactly the bytes a resident record read, so the two
 // routes are bit-identical. The table is read per routed slot; the caller publishes a coherent
 // snapshot (frame tables change only at round boundaries, never while a round is in flight).
+//
+// `bank` (optional, only with `frame_table`) is the streamed prefill layer bank: an id whose frame
+// entry is negative resolves through `bank->slots` instead of falling to the CPU host tier. The
+// prefill turn's resident experts keep their frames; its non-resident experts are read from the
+// bank, so the whole call runs on the device with no per-call handoff.
 void dispatch_launch(const Expert& expert0, std::uint64_t record_stride, std::uint32_t experts,
                      const std::uint32_t* ids, std::int32_t* column_error,
                      const std::uint16_t* expert_input, std::int32_t columns, std::int32_t slots,
                      const DispatchScratch& scratch, GateFunction gate, Traversal traversal,
                      cudaStream_t stream, std::uint32_t resident_begin = 0,
-                     const std::int32_t* frame_table = nullptr);
+                     const std::int32_t* frame_table = nullptr, const StreamedBank* bank = nullptr);
 
 // ---------------------------------------------------------------------------------------------
 // Route-grouped resident dispatch (prefill)
@@ -196,9 +211,11 @@ void dispatch_launch(const Expert& expert0, std::uint64_t record_stride, std::ui
 // whole column's slots are canonical NaN) are preserved. Bucket order is not observable: each pair
 // writes its own destination.
 //
-// This route is the resident bank only (resident_begin == 0, no frame table, no host tier); the
-// host/offload routes keep dispatch_launch. Callers select it for wide calls; a narrow call (decode)
-// stays on the stock per-column dispatch so no launch or scratch traffic is added there.
+// This route is the resident bank (resident_begin == 0) and, with `frame_table` and/or `bank`, the
+// dynamic frame tier's prefill call: every routed id resolves to a frame, a streamed-bank record, or
+// (the old CPU handoff) nothing, exactly as dispatch_launch resolves it. Callers select it for wide
+// calls; a narrow call (decode) stays on the stock per-column dispatch so no launch or scratch
+// traffic is added there.
 struct GroupScratch {
     std::int32_t* offsets = nullptr; // [experts + 1] device: bucket starts, offsets[experts] = routed pairs
     std::int32_t* pairs   = nullptr; // [columns * slots] device: pair index (column * slots + slot)
@@ -210,7 +227,7 @@ inline constexpr std::uint32_t kGroupedDispatchMaxExperts = 12288;
 void require_group(const Expert& expert0, std::uint64_t record_stride, std::uint32_t experts,
                    std::int32_t columns, std::int32_t slots, const GroupScratch& group);
 
-// Equivalent output to dispatch_launch(..., resident_begin = 0, frame_table = nullptr) on the same
+// Equivalent output to dispatch_launch(..., resident_begin = 0, frame_table, bank) on the same
 // inputs. `traversal` is accepted for call compatibility: both stock tilings walk the same logical
 // groups in ascending order, so this route's per-group fold is identical for either value.
 void dispatch_grouped_launch(const Expert& expert0, std::uint64_t record_stride,
@@ -218,6 +235,8 @@ void dispatch_grouped_launch(const Expert& expert0, std::uint64_t record_stride,
                              std::int32_t* column_error, const std::uint16_t* expert_input,
                              std::int32_t columns, std::int32_t slots,
                              const DispatchScratch& scratch, const GroupScratch& group,
-                             GateFunction gate, Traversal traversal, cudaStream_t stream);
+                             GateFunction gate, Traversal traversal, cudaStream_t stream,
+                             const std::int32_t* frame_table = nullptr,
+                             const StreamedBank* bank = nullptr);
 
 } // namespace infernix::ops::gemma4_moe

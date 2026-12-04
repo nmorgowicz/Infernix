@@ -279,6 +279,21 @@ void print_generation_summary(const infernix::GenerationResult& result,
                              std::to_string(host->resident_slots) + " device; " +
                              std::to_string(covered) + "/30 layers both");
             print_metric("gemma4 expert tables", format_bytes(host->table_bytes));
+            if (host->bank_cold != 0) {
+                print_metric("gemma4 prefill bank",
+                             std::to_string(host->bank_cold) + " cold/layer; " +
+                                 std::to_string(host->bank_slab_bytes) + " slab bytes x2, " +
+                                 std::to_string(host->bank_pinned_bytes) + " pinned bytes");
+                print_metric("gemma4 prefill copies",
+                             std::to_string(host->bank_copies) + " copies, " +
+                                 std::to_string(host->bank_copy_bytes) + " bytes, " +
+                                 std::to_string(host->bank_copy_us) + " us copy-engine busy, " +
+                                 std::to_string(host->bank_exposed_wait_us) +
+                                 " us exposed wait over " + std::to_string(host->bank_waits) + " layer waits");
+                print_metric("gemma4 prefill calls",
+                             std::to_string(host->prefill_device_calls) + " device-only block calls; " +
+                                 std::to_string(host->bank_rounds_unserved) + " rounds kept the host handoff");
+            }
         } else {
             print_metric("gemma4 host experts",
                          std::to_string(host->host_experts) + " CPU / " + std::to_string(host->resident_experts) +
@@ -461,6 +476,7 @@ int main(int argc, char** argv) {
         engine_options.gemma4_q5_prefill        = cli.gemma4_q5_prefill;
         engine_options.gemma4_host_experts      = cli.gemma4_host_experts;
         engine_options.gemma4_offload_frames    = cli.gemma4_offload_frames;
+        engine_options.gemma4_prefill_cold      = cli.gemma4_prefill_cold;
         engine_options.allow_shared_memory       = cli.allow_shared_memory;
         engine_options.shared_memory_placement   = cli.shared_memory_placement;
         engine_options.rope_yarn_factor         = cli.rope_yarn_factor;

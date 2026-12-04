@@ -55,6 +55,47 @@ __device__ __forceinline__ Expert shift_expert(const Expert& expert, std::size_t
     return shifted;
 }
 
+// A bucket's record: the frame table first, then the streamed prefill bank. Both resolve to the
+// same bytes the stock route reads, so a grouped output equals the stock dispatch's bit for bit.
+struct BucketRecord {
+    Expert expert;
+    bool valid = false;
+};
+
+__device__ __forceinline__ BucketRecord resolve_bucket(const Expert& frames, const Expert& bank0,
+                                                      std::uint64_t record_stride,
+                                                      const std::int32_t* __restrict__ frame_table,
+                                                      const std::int32_t* __restrict__ bank_slots,
+                                                      std::uint32_t expert_id) {
+    if (frame_table != nullptr) {
+        const int frame = __ldg(frame_table + expert_id);
+        if (frame >= 0) {
+            return BucketRecord{shift_expert(frames, static_cast<std::size_t>(frame) * record_stride),
+                                true};
+        }
+        if (bank_slots != nullptr) {
+            const int slot = __ldg(bank_slots + expert_id);
+            if (slot >= 0) {
+                return BucketRecord{
+                    shift_expert(bank0, static_cast<std::size_t>(slot) * record_stride), true};
+            }
+        }
+        return BucketRecord{frames, false};
+    }
+    return BucketRecord{shift_expert(frames, static_cast<std::size_t>(expert_id) * record_stride),
+                        true};
+}
+
+__device__ __forceinline__ bool bucket_record_exists(const std::uint32_t id,
+                                                     const std::int32_t* __restrict__ frame_table,
+                                                     const std::int32_t* __restrict__ bank_slots) {
+    if (frame_table != nullptr) {
+        if (__ldg(frame_table + id) >= 0) { return true; }
+        return bank_slots != nullptr && __ldg(bank_slots + id) >= 0;
+    }
+    return true;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------------------------
@@ -124,7 +165,8 @@ struct GroupCodeWords {
 __global__ __launch_bounds__(kGroupedThreads) void grouped_route_kernel(
     const std::uint32_t* __restrict__ ids, std::int32_t* __restrict__ column_error,
     std::uint32_t experts, std::int32_t columns, std::int32_t slots,
-    std::int32_t* __restrict__ offsets, std::int32_t* __restrict__ pairs) {
+    std::int32_t* __restrict__ offsets, std::int32_t* __restrict__ pairs,
+    const std::int32_t* __restrict__ frame_table, const std::int32_t* __restrict__ bank_slots) {
     extern __shared__ int counts[]; // [experts], then reused as the placement cursor
     const int tid = static_cast<int>(threadIdx.x);
     const int total = columns * slots;
@@ -135,10 +177,10 @@ __global__ __launch_bounds__(kGroupedThreads) void grouped_route_kernel(
     __syncthreads();
     for (int p = tid; p < total; p += blockDim.x) {
         const std::uint32_t id = ids[p];
-        if (id < experts) {
-            atomicAdd(&counts[id], 1);
-        } else {
+        if (id >= experts) {
             atomicExch(column_error + p / slots, 1);
+        } else if (bucket_record_exists(id, frame_table, bank_slots)) {
+            atomicAdd(&counts[id], 1);
         }
     }
     __syncthreads();
@@ -158,7 +200,7 @@ __global__ __launch_bounds__(kGroupedThreads) void grouped_route_kernel(
     __syncthreads();
     for (int p = tid; p < total; p += blockDim.x) {
         const std::uint32_t id = ids[p];
-        if (id < experts) {
+        if (id < experts && bucket_record_exists(id, frame_table, bank_slots)) {
             const int position = atomicAdd(&counts[id], 1);
             pairs[position]   = p;
         }
@@ -171,9 +213,11 @@ __global__ __launch_bounds__(kGroupedThreads) void grouped_route_kernel(
 __global__ __launch_bounds__(kGroupedThreads) void grouped_invalid_kernel(
     const std::uint32_t* __restrict__ ids, std::uint32_t experts,
     std::int32_t intermediate, std::int32_t hidden, std::uint16_t* __restrict__ middle,
-    std::uint16_t* __restrict__ outputs) {
+    std::uint16_t* __restrict__ outputs, const std::int32_t* __restrict__ frame_table,
+    const std::int32_t* __restrict__ bank_slots) {
     const int pair = static_cast<int>(blockIdx.x);
-    if (ids[pair] < experts) { return; }
+    const std::uint32_t id = ids[pair];
+    if (id < experts && bucket_record_exists(id, frame_table, bank_slots)) { return; }
     for (int i = static_cast<int>(threadIdx.x); i < intermediate; i += kGroupedThreads) {
         middle[static_cast<std::size_t>(pair) * intermediate + i] = 0x7FC0U;
     }
@@ -186,12 +230,13 @@ __global__ __launch_bounds__(kGroupedThreads) void grouped_invalid_kernel(
 // the ascending binary32 fold and the one BF16 rounding are project_row's.
 template <int G, int Bits, GateFunction Gate>
 __global__ __launch_bounds__(kGroupedThreads) void grouped_gate_up_kernel(
-    Expert expert0, std::uint64_t record_stride,
+    Expert expert0, Expert bank0, std::uint64_t record_stride,
     const std::int32_t* __restrict__ column_error,
     const std::int32_t* __restrict__ x_encoded, const std::int32_t* __restrict__ x_exponent,
     std::uint16_t* __restrict__ middle, const std::int32_t* __restrict__ group_offsets,
     const std::int32_t* __restrict__ group_pairs, std::int32_t rows, std::int32_t k,
-    std::int32_t slots) {
+    std::int32_t slots, const std::int32_t* __restrict__ frame_table,
+    const std::int32_t* __restrict__ bank_slots) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int row  = static_cast<int>(blockIdx.x) * kGroupedRowsPerTile + lane;
@@ -199,8 +244,11 @@ __global__ __launch_bounds__(kGroupedThreads) void grouped_gate_up_kernel(
     const std::int32_t begin = group_offsets[expert_id];
     const std::int32_t end   = group_offsets[expert_id + 1];
     if (begin == end) { return; }
-    const Expert expert =
-        shift_expert(expert0, static_cast<std::size_t>(expert_id) * record_stride);
+    const BucketRecord bucket =
+        resolve_bucket(expert0, bank0, record_stride, frame_table, bank_slots,
+                       static_cast<std::uint32_t>(expert_id));
+    if (!bucket.valid) { return; } // grouped_invalid_kernel already wrote its canonical NaN
+    const Expert& expert = bucket.expert;
     const std::int32_t groups = k / G;
     const int chunks = (end - begin + kGroupedWarps - 1) / kGroupedWarps;
 
@@ -316,11 +364,13 @@ __global__ __launch_bounds__(kGroupedThreads) void grouped_gate_up_kernel(
 // down of one bucket chunk: the same lane-per-row group sum, one matrix.
 template <int G, int Bits>
 __global__ __launch_bounds__(kGroupedThreads) void grouped_down_kernel(
-    Expert expert0, std::uint64_t record_stride,
+    Expert expert0, Expert bank0, std::uint64_t record_stride,
     const std::int32_t* __restrict__ column_error, const std::int32_t* __restrict__ middle_encoded,
     const std::int32_t* __restrict__ middle_exponent, std::uint16_t* __restrict__ outputs,
     const std::int32_t* __restrict__ group_offsets, const std::int32_t* __restrict__ group_pairs,
-    std::int32_t rows, std::int32_t k, std::int32_t slots) {
+    std::int32_t rows, std::int32_t k, std::int32_t slots,
+    const std::int32_t* __restrict__ frame_table,
+    const std::int32_t* __restrict__ bank_slots) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int row  = static_cast<int>(blockIdx.x) * kGroupedRowsPerTile + lane;
@@ -328,8 +378,11 @@ __global__ __launch_bounds__(kGroupedThreads) void grouped_down_kernel(
     const std::int32_t begin = group_offsets[expert_id];
     const std::int32_t end   = group_offsets[expert_id + 1];
     if (begin == end) { return; }
-    const Expert expert =
-        shift_expert(expert0, static_cast<std::size_t>(expert_id) * record_stride);
+    const BucketRecord bucket =
+        resolve_bucket(expert0, bank0, record_stride, frame_table, bank_slots,
+                       static_cast<std::uint32_t>(expert_id));
+    if (!bucket.valid) { return; }
+    const Expert& expert = bucket.expert;
     const std::int32_t groups = k / G;
     const int chunks = (end - begin + kGroupedWarps - 1) / kGroupedWarps;
 
@@ -411,30 +464,31 @@ __global__ __launch_bounds__(kGroupedThreads) void grouped_down_kernel(
 }
 
 template <int G, int Bits, GateFunction Gate>
-void grouped_pair_launch(const Expert& expert0, std::uint64_t record_stride, std::uint32_t experts,
-                         const std::uint32_t* ids, std::int32_t* column_error,
-                         const std::uint16_t* expert_input, std::int32_t columns,
-                         std::int32_t slots, const DispatchScratch& scratch,
-                         const GroupScratch& group, cudaStream_t stream) {
+void grouped_pair_launch(const Expert& expert0, const Expert& bank0, std::uint64_t record_stride,
+                         std::uint32_t experts, const std::uint32_t* ids,
+                         std::int32_t* column_error, const std::uint16_t* expert_input,
+                         std::int32_t columns, std::int32_t slots, const DispatchScratch& scratch,
+                         const GroupScratch& group, cudaStream_t stream,
+                         const std::int32_t* frame_table, const std::int32_t* bank_slots) {
     encode_a16_slots_launch(expert_input, expert0.gate.k, columns, scratch.x_encoded,
                             scratch.x_exponent, stream);
     grouped_route_kernel<<<1, kGroupedThreads, static_cast<std::size_t>(experts) * sizeof(int),
                            stream>>>(ids, column_error, experts, columns, slots,
-                                     group.offsets, group.pairs);
+                                     group.offsets, group.pairs, frame_table, bank_slots);
     CUDA_CHECK(cudaGetLastError());
     const unsigned pairs = static_cast<unsigned>(columns * slots);
     grouped_invalid_kernel<<<pairs, kGroupedThreads, 0, stream>>>(
         ids, experts, expert0.gate.rows, expert0.down.rows, scratch.middle,
-        scratch.expert_outputs);
+        scratch.expert_outputs, frame_table, bank_slots);
     CUDA_CHECK(cudaGetLastError());
     const unsigned gate_blocks =
         static_cast<unsigned>((expert0.gate.rows + kGroupedRowsPerTile - 1) /
                               kGroupedRowsPerTile);
     grouped_gate_up_kernel<G, Bits, Gate>
         <<<dim3(gate_blocks, experts, kGroupedPairSplit), kGroupedThreads, 0, stream>>>(
-            expert0, record_stride, column_error, scratch.x_encoded,
+            expert0, bank0, record_stride, column_error, scratch.x_encoded,
             scratch.x_exponent, scratch.middle, group.offsets, group.pairs, expert0.gate.rows,
-            expert0.gate.k, slots);
+            expert0.gate.k, slots, frame_table, bank_slots);
     CUDA_CHECK(cudaGetLastError());
     encode_a16_slots_launch(scratch.middle, expert0.gate.rows, columns * slots,
                             scratch.middle_encoded, scratch.middle_exponent, stream);
@@ -443,31 +497,36 @@ void grouped_pair_launch(const Expert& expert0, std::uint64_t record_stride, std
                               kGroupedRowsPerTile);
     grouped_down_kernel<G, Bits>
         <<<dim3(down_blocks, experts, kGroupedPairSplit), kGroupedThreads, 0, stream>>>(
-            expert0, record_stride, column_error, scratch.middle_encoded,
+            expert0, bank0, record_stride, column_error, scratch.middle_encoded,
             scratch.middle_exponent, scratch.expert_outputs, group.offsets, group.pairs,
-            expert0.down.rows, expert0.down.k, slots);
+            expert0.down.rows, expert0.down.k, slots, frame_table, bank_slots);
     CUDA_CHECK(cudaGetLastError());
 }
 
 template <GateFunction Gate>
-void grouped_gate_launch(const Expert& expert0, std::uint64_t record_stride,
+void grouped_gate_launch(const Expert& expert0, const Expert& bank0, std::uint64_t record_stride,
                          std::uint32_t experts, const std::uint32_t* ids,
                          std::int32_t* column_error, const std::uint16_t* expert_input,
                          std::int32_t columns, std::int32_t slots,
                          const DispatchScratch& scratch, const GroupScratch& group,
-                         cudaStream_t stream) {
+                         cudaStream_t stream, const std::int32_t* frame_table,
+                         const std::int32_t* bank_slots) {
     if (expert0.gate.group_size == 64 && expert0.gate.bits == 4) {
-        grouped_pair_launch<64, 4, Gate>(expert0, record_stride, experts, ids, column_error,
-                                         expert_input, columns, slots, scratch, group, stream);
+        grouped_pair_launch<64, 4, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
+                                         expert_input, columns, slots, scratch, group, stream,
+                                         frame_table, bank_slots);
     } else if (expert0.gate.group_size == 64) {
-        grouped_pair_launch<64, 5, Gate>(expert0, record_stride, experts, ids, column_error,
-                                         expert_input, columns, slots, scratch, group, stream);
+        grouped_pair_launch<64, 5, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
+                                         expert_input, columns, slots, scratch, group, stream,
+                                         frame_table, bank_slots);
     } else if (expert0.gate.bits == 4) {
-        grouped_pair_launch<32, 4, Gate>(expert0, record_stride, experts, ids, column_error,
-                                         expert_input, columns, slots, scratch, group, stream);
+        grouped_pair_launch<32, 4, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
+                                         expert_input, columns, slots, scratch, group, stream,
+                                         frame_table, bank_slots);
     } else {
-        grouped_pair_launch<32, 5, Gate>(expert0, record_stride, experts, ids, column_error,
-                                         expert_input, columns, slots, scratch, group, stream);
+        grouped_pair_launch<32, 5, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
+                                         expert_input, columns, slots, scratch, group, stream,
+                                         frame_table, bank_slots);
     }
 }
 
@@ -489,7 +548,8 @@ void dispatch_grouped_launch(const Expert& expert0, std::uint64_t record_stride,
                              std::int32_t* column_error, const std::uint16_t* expert_input,
                              std::int32_t columns, std::int32_t slots,
                              const DispatchScratch& scratch, const GroupScratch& group,
-                             GateFunction gate, Traversal traversal, cudaStream_t stream) {
+                             GateFunction gate, Traversal traversal, cudaStream_t stream,
+                             const std::int32_t* frame_table, const StreamedBank* bank) {
     if (ids == nullptr || column_error == nullptr || expert_input == nullptr) {
         reject("grouped dispatch received a null device routing pointer");
     }
@@ -499,22 +559,33 @@ void dispatch_grouped_launch(const Expert& expert0, std::uint64_t record_stride,
         reject("grouped dispatch received a missing device scratch pointer");
     }
     require_group(expert0, record_stride, experts, columns, slots, group);
+    if (bank != nullptr) {
+        if (frame_table == nullptr || bank->expert0 == nullptr || bank->slots == nullptr) {
+            reject("a streamed bank needs its frame table, a record plan and a slot table");
+        }
+        require_geometry(*bank->expert0);
+    }
+    const Expert bank0 = bank != nullptr ? *bank->expert0 : expert0;
+    const std::int32_t* bank_slots = bank != nullptr ? bank->slots : nullptr;
     (void)traversal; // both stock tilings fold the same logical groups in ascending order
     switch (gate) {
     case GateFunction::kGegluTanh:
-        grouped_gate_launch<GateFunction::kGegluTanh>(expert0, record_stride, experts, ids,
+        grouped_gate_launch<GateFunction::kGegluTanh>(expert0, bank0, record_stride, experts, ids,
                                                       column_error, expert_input, columns, slots,
-                                                      scratch, group, stream);
+                                                      scratch, group, stream, frame_table,
+                                                      bank_slots);
         break;
     case GateFunction::kGegluTanhTwoRound:
-        grouped_gate_launch<GateFunction::kGegluTanhTwoRound>(expert0, record_stride, experts, ids,
-                                                              column_error, expert_input, columns,
-                                                              slots, scratch, group, stream);
+        grouped_gate_launch<GateFunction::kGegluTanhTwoRound>(expert0, bank0, record_stride, experts,
+                                                              ids, column_error, expert_input,
+                                                              columns, slots, scratch, group,
+                                                              stream, frame_table, bank_slots);
         break;
     case GateFunction::kSwiglu:
-        grouped_gate_launch<GateFunction::kSwiglu>(expert0, record_stride, experts, ids,
+        grouped_gate_launch<GateFunction::kSwiglu>(expert0, bank0, record_stride, experts, ids,
                                                    column_error, expert_input, columns, slots,
-                                                   scratch, group, stream);
+                                                   scratch, group, stream, frame_table,
+                                                   bank_slots);
         break;
     }
 }

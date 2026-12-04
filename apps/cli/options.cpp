@@ -116,6 +116,7 @@ constexpr std::array kCliOptions{
     CliOption{"--gemma4-q5-prefill"},
     CliOption{"--gemma4-host-experts"},
     CliOption{"--gemma4-offload-frames"},
+    CliOption{"--gemma4-prefill-cold"},
     CliOption{"--allow-shared-memory", false},
     CliOption{"--shared-memory-placement"},
     CliOption{"--kv-window-dtype"},
@@ -325,6 +326,10 @@ std::string usage_text(const char* argv0) {
            "                           ExpertResidency tier; framed experts run on the GPU, the rest on\n"
            "                           the CPU host tier from the mapped artifact. Requires --no-cuda-graph;\n"
            "                           at least one frame per routed layer. 0 (default) is off.\n"
+           "  --gemma4-prefill-cold F  experimental 26B-A4B only, with --gemma4-offload-frames: the\n"
+           "                           prompt turn copies each layer's non-resident experts as one\n"
+           "                           double-buffered device bank and runs them on the GPU. F lists\n"
+           "                           each layer's cold experts; the rest seed the decode frames.\n"
            "  --allow-shared-memory    Gemma4 only: start even when weights plus runtime do not fit the\n"
            "                           free VRAM; the shortfall lives in shared GPU memory (much slower)\n"
            "  --shared-memory-placement P  runtime (default) | blind: which allocations stay resident\n"
@@ -656,6 +661,8 @@ Options parse_options(int argc, char** argv) {
                 throw std::invalid_argument("--gemma4-offload-frames is out of range");
             }
             options.gemma4_offload_frames = static_cast<std::uint32_t>(frames);
+        } else if (arg == "--gemma4-prefill-cold") {
+            options.gemma4_prefill_cold = std::filesystem::path(value(arg));
         } else if (arg == "--allow-shared-memory") {
             options.allow_shared_memory = true;
         } else if (arg == "--shared-memory-placement") {

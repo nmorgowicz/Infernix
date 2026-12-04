@@ -110,6 +110,13 @@ int main() {
             }
             options.gemma4_host_experts = static_cast<std::uint32_t>(count);
         }
+        // The prefill-bank profile is applied only to the arms that ask for it (the refusal checks
+        // below keep the exact resident options).
+        std::filesystem::path cold_profile;
+        if (const char* profile = std::getenv("INFERNIX_GEMMA4_26B_COLD_PROFILE");
+            profile != nullptr && *profile != '\0') {
+            cold_profile = std::filesystem::path(profile);
+        }
         std::uint32_t requested_offload_frames = 0;
         if (const char* offload = std::getenv("INFERNIX_GEMMA4_26B_OFFLOAD_FRAMES");
             offload != nullptr && *offload != '\0') {
@@ -279,7 +286,12 @@ int main() {
                 ScoreOptions out;
                 out.top_k = 8;
                 out.prompt_hidden_states = true;
-                for (std::uint32_t position = 0; position + 1 < tokens.size(); ++position) {
+                // One call returns at most kMaximumScoreLogitPositions logits; the score covers the
+                // last positions of a 512-token prefix (every hidden state is still compared).
+                const std::uint32_t scored = static_cast<std::uint32_t>(tokens.size()) - 1;
+                const std::uint32_t first = scored > kMaximumScoreLogitPositions
+                                                ? scored - kMaximumScoreLogitPositions : 0;
+                for (std::uint32_t position = first; position + 1 < tokens.size(); ++position) {
                     out.logits_positions.push_back(position);
                 }
                 return out;
@@ -287,6 +299,7 @@ int main() {
             const auto run = [&](std::uint32_t offload_frames, int passes, ScoreOptions arm_score) {
                 EngineOptions arm_options = options;
                 arm_options.gemma4_offload_frames = offload_frames;
+                if (offload_frames != 0) { arm_options.gemma4_prefill_cold = cold_profile; }
                 Engine arm(arm_options);
                 ScoreResult last;
                 for (int pass = 0; pass < passes; ++pass) {
@@ -297,8 +310,24 @@ int main() {
                     if (!host || !host->offload) {
                         throw std::runtime_error("the offload arm reported no frame-tier counters");
                     }
-                    if (host->hits == 0 || host->host_slots == 0) {
-                        throw std::runtime_error("the offload arm did not show mixed frame/CPU traffic");
+                    if (arm_options.gemma4_prefill_cold.empty()) {
+                        if (host->hits == 0 || host->host_slots == 0) {
+                            throw std::runtime_error("the offload arm did not show mixed frame/CPU traffic");
+                        }
+                    } else {
+                        if (host->prefill_device_calls == 0 || host->bank_copies == 0 ||
+                            host->bank_copy_bytes == 0) {
+                            throw std::runtime_error("the prefill bank arm ran no device-only block call");
+                        }
+                        std::printf("prefill bank arm: %u cold/layer, %llu device calls, %llu copies, "
+                                    "%llu bytes, %llu us copy, %llu us exposed wait, %llu pinned B\n",
+                                    host->bank_cold,
+                                    static_cast<unsigned long long>(host->prefill_device_calls),
+                                    static_cast<unsigned long long>(host->bank_copies),
+                                    static_cast<unsigned long long>(host->bank_copy_bytes),
+                                    static_cast<unsigned long long>(host->bank_copy_us),
+                                    static_cast<unsigned long long>(host->bank_exposed_wait_us),
+                                    static_cast<unsigned long long>(host->bank_pinned_bytes));
                     }
                     std::printf("offload arm: frames %u/%u, routed %llu, hits %llu, promotions %llu "
                                 "(%llu B), CPU slots %llu, device slots %llu, D2H %llu B, H2D %llu B, "
@@ -320,7 +349,7 @@ int main() {
             std::fprintf(stderr, "compare: resident arm\n"); std::fflush(stderr);
             const auto resident = run(0, 1, make_score());
             std::fprintf(stderr, "compare: offload arm (%u frames)\n", frames); std::fflush(stderr);
-            const auto offloaded = run(frames, 3, make_score());
+            const auto offloaded = run(frames, cold_profile.empty() ? 3 : 1, make_score());
             std::fprintf(stderr, "compare: comparing\n"); std::fflush(stderr);
             const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
                 return a.size() == b.size() &&
@@ -344,6 +373,7 @@ int main() {
         // The env-selected offload arm (non-compare runs); all refusal and accounting checks above
         // ran on the exact resident options, so they keep testing their own combinations.
         options.gemma4_offload_frames = requested_offload_frames;
+        if (requested_offload_frames != 0) { options.gemma4_prefill_cold = cold_profile; }
         Engine engine(options);
         ScoreOptions score;
         score.top_k = 8;

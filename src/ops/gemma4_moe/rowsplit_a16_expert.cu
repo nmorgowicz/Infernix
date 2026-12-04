@@ -280,26 +280,53 @@ __device__ __forceinline__ Expert shift_expert(const Expert& expert, std::size_t
 }
 
 // Resolves one routed id to the record it reads: a dynamic frame index from `frame_table`
-// (negative: the CPU host tier fills the slot), or the compact resident-bank offset. An id outside
-// [0, experts) is a device error and reads nothing.
-__device__ __forceinline__ int dispatch_frame(const std::uint32_t id, std::uint32_t experts,
-                                             std::uint32_t resident_begin,
-                                             const std::int32_t* __restrict__ frame_table) {
-    if (id >= experts) { return -2; }
-    if (frame_table != nullptr) { return __ldg(frame_table + id); }
-    if (id < resident_begin) { return -1; }
+// (negative: try the streamed bank, then the CPU host tier fills the slot), a streamed-bank record,
+// or the compact resident-bank offset. An id outside [0, experts) is a device error and reads
+// nothing. The frame entry wins over the bank, so a promoted expert always reads its frame.
+struct Resolved {
+    Expert expert;
+    int slot   = -2; // >= 0: the record's index; -1: nothing holds it (NaN, no error); -2: bad id
+    int error  = -2;
+};
+
+__device__ __forceinline__ Resolved resolve_record(const std::uint32_t id, std::uint32_t experts,
+                                                   std::uint32_t resident_begin,
+                                                   const std::int32_t* __restrict__ frame_table,
+                                                   const Expert& frames, const Expert& bank0,
+                                                   const std::int32_t* __restrict__ bank_slots,
+                                                   std::uint64_t record_stride) {
+    if (id >= experts) { return Resolved{frames, -2, -2}; }
+    if (frame_table != nullptr) {
+        const int frame = __ldg(frame_table + id);
+        if (frame >= 0) {
+            return Resolved{shift_expert(frames, static_cast<std::size_t>(frame) * record_stride),
+                            frame, 0};
+        }
+        if (bank_slots != nullptr) {
+            const int slot = __ldg(bank_slots + id);
+            if (slot >= 0) {
+                return Resolved{shift_expert(bank0, static_cast<std::size_t>(slot) * record_stride),
+                                slot, 0};
+            }
+        }
+        return Resolved{frames, -1, -1}; // a CPU host-tier slot: the CPU fills it before the combine
+    }
+    if (id < resident_begin) { return Resolved{frames, -1, -1}; }
     const std::uint32_t slot = id - resident_begin;
-    return slot >= experts ? -2 : static_cast<int>(slot);
+    if (slot >= experts) { return Resolved{frames, -2, -2}; }
+    return Resolved{shift_expert(frames, static_cast<std::size_t>(slot) * record_stride),
+                    static_cast<int>(slot), 0};
 }
 
 template <int G, int Bits, GateFunction Gate, Traversal Tr>
 __global__ __launch_bounds__(kThreads) void dispatch_gate_up_kernel(
-    Expert expert0, std::uint64_t record_stride, std::uint32_t experts,
+    Expert expert0, Expert bank0, std::uint64_t record_stride, std::uint32_t experts,
     std::uint32_t resident_begin, const std::uint32_t* __restrict__ ids,
     std::int32_t* __restrict__ column_error,
     std::int32_t slots, const std::int32_t* __restrict__ x_encoded,
     const std::int32_t* __restrict__ x_exponent, std::uint16_t* __restrict__ middle,
-    const std::int32_t* __restrict__ frame_table) {
+    const std::int32_t* __restrict__ frame_table,
+    const std::int32_t* __restrict__ bank_slots) {
     const int pair = static_cast<int>(blockIdx.y);
     const int column = pair / slots;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -312,17 +339,18 @@ __global__ __launch_bounds__(kThreads) void dispatch_gate_up_kernel(
         destination[row] = 0x7FC0U;
         return;
     }
-    const int slot = dispatch_frame(id, experts, resident_begin, frame_table);
-    if (slot == -1) { // a CPU host-tier slot: the CPU fills it before the combine
+    const Resolved record = resolve_record(id, experts, resident_begin, frame_table, expert0,
+                                           bank0, bank_slots, record_stride);
+    if (record.error == -1) { // a CPU host-tier slot: the CPU fills it before the combine
         destination[row] = 0x7FC0U;
         return;
     }
-    if (slot < 0) {
+    if (record.error < 0) {
         if (threadIdx.x == 0) { atomicExch(column_error + column, 1); }
         destination[row] = 0x7FC0U;
         return;
     }
-    const Expert expert = shift_expert(expert0, static_cast<std::size_t>(slot) * record_stride);
+    const Expert& expert = record.expert;
     const int emax = __ldg(x_exponent + column);
     const std::int32_t* encoded =
         x_encoded + static_cast<std::size_t>(column) * expert.gate.k;
@@ -333,12 +361,13 @@ __global__ __launch_bounds__(kThreads) void dispatch_gate_up_kernel(
 
 template <int G, int Bits, Traversal Tr>
 __global__ __launch_bounds__(kThreads) void dispatch_down_kernel(
-    Expert expert0, std::uint64_t record_stride, std::uint32_t experts,
+    Expert expert0, Expert bank0, std::uint64_t record_stride, std::uint32_t experts,
     std::uint32_t resident_begin, const std::uint32_t* __restrict__ ids,
     std::int32_t* __restrict__ column_error,
     std::int32_t slots, const std::int32_t* __restrict__ middle_encoded,
     const std::int32_t* __restrict__ middle_exponent, std::uint16_t* __restrict__ outputs,
-    const std::int32_t* __restrict__ frame_table) {
+    const std::int32_t* __restrict__ frame_table,
+    const std::int32_t* __restrict__ bank_slots) {
     const int pair = static_cast<int>(blockIdx.y);
     const int column = pair / slots;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -351,13 +380,14 @@ __global__ __launch_bounds__(kThreads) void dispatch_down_kernel(
         destination[row] = 0x7FC0U;
         return;
     }
-    const int slot = dispatch_frame(id, experts, resident_begin, frame_table);
-    if (slot < 0) {
-        if (slot == -2 && threadIdx.x == 0) { atomicExch(column_error + column, 1); }
+    const Resolved record = resolve_record(id, experts, resident_begin, frame_table, expert0,
+                                           bank0, bank_slots, record_stride);
+    if (record.error < 0) {
+        if (record.error == -2 && threadIdx.x == 0) { atomicExch(column_error + column, 1); }
         destination[row] = 0x7FC0U;
         return;
     }
-    const Expert expert = shift_expert(expert0, static_cast<std::size_t>(slot) * record_stride);
+    const Expert& expert = record.expert;
     const std::int32_t* encoded =
         middle_encoded + static_cast<std::size_t>(pair) * expert.down.k;
     destination[row] =
@@ -608,19 +638,20 @@ void require_dispatch(const Expert& expert0, std::uint64_t record_stride, std::u
 namespace {
 
 template <int G, int Bits, GateFunction Gate, Traversal Tr>
-void dispatch_pair(const Expert& expert0, std::uint64_t record_stride, std::uint32_t experts,
-                   std::uint32_t resident_begin, const std::uint32_t* ids,
+void dispatch_pair(const Expert& expert0, const Expert& bank0, std::uint64_t record_stride,
+                   std::uint32_t experts, std::uint32_t resident_begin, const std::uint32_t* ids,
                    std::int32_t* column_error, const std::uint16_t* expert_input,
                    std::int32_t columns, std::int32_t slots, const DispatchScratch& scratch,
-                   cudaStream_t stream, const std::int32_t* frame_table) {
+                   cudaStream_t stream, const std::int32_t* frame_table,
+                   const std::int32_t* bank_slots) {
     encode_a16_slots_launch(expert_input, expert0.gate.k, columns, scratch.x_encoded,
                             scratch.x_exponent, stream);
     const unsigned gate_blocks =
         static_cast<unsigned>((expert0.gate.rows + kRowsPerBlock - 1) / kRowsPerBlock);
     dispatch_gate_up_kernel<G, Bits, Gate, Tr>
         <<<dim3(gate_blocks, static_cast<unsigned>(columns * slots)), kThreads, 0, stream>>>(
-            expert0, record_stride, experts, resident_begin, ids, column_error, slots,
-            scratch.x_encoded, scratch.x_exponent, scratch.middle, frame_table);
+            expert0, bank0, record_stride, experts, resident_begin, ids, column_error, slots,
+            scratch.x_encoded, scratch.x_exponent, scratch.middle, frame_table, bank_slots);
     CUDA_CHECK(cudaGetLastError());
     encode_a16_slots_launch(scratch.middle, expert0.gate.rows, columns * slots,
                             scratch.middle_encoded, scratch.middle_exponent, stream);
@@ -628,34 +659,36 @@ void dispatch_pair(const Expert& expert0, std::uint64_t record_stride, std::uint
         static_cast<unsigned>((expert0.down.rows + kRowsPerBlock - 1) / kRowsPerBlock);
     dispatch_down_kernel<G, Bits, Tr>
         <<<dim3(down_blocks, static_cast<unsigned>(columns * slots)), kThreads, 0, stream>>>(
-            expert0, record_stride, experts, resident_begin, ids, column_error, slots,
-            scratch.middle_encoded, scratch.middle_exponent, scratch.expert_outputs, frame_table);
+            expert0, bank0, record_stride, experts, resident_begin, ids, column_error, slots,
+            scratch.middle_encoded, scratch.middle_exponent, scratch.expert_outputs, frame_table,
+            bank_slots);
     CUDA_CHECK(cudaGetLastError());
 }
 
 template <Traversal Tr>
-void dispatch_gate(const Expert& expert0, std::uint64_t record_stride, std::uint32_t experts,
-                   std::uint32_t resident_begin, const std::uint32_t* ids,
+void dispatch_gate(const Expert& expert0, const Expert& bank0, std::uint64_t record_stride,
+                   std::uint32_t experts, std::uint32_t resident_begin, const std::uint32_t* ids,
                    std::int32_t* column_error, const std::uint16_t* expert_input,
                    std::int32_t columns, std::int32_t slots, const DispatchScratch& scratch,
-                   GateFunction gate, cudaStream_t stream, const std::int32_t* frame_table) {
+                   GateFunction gate, cudaStream_t stream, const std::int32_t* frame_table,
+                   const std::int32_t* bank_slots) {
     const auto launch = [&]<GateFunction Gate>() {
         if (expert0.gate.group_size == 64 && expert0.gate.bits == 4) {
-            dispatch_pair<64, 4, Gate, Tr>(expert0, record_stride, experts, resident_begin, ids,
-                                           column_error, expert_input, columns, slots, scratch,
-                                           stream, frame_table);
+            dispatch_pair<64, 4, Gate, Tr>(expert0, bank0, record_stride, experts, resident_begin,
+                                           ids, column_error, expert_input, columns, slots,
+                                           scratch, stream, frame_table, bank_slots);
         } else if (expert0.gate.group_size == 64) {
-            dispatch_pair<64, 5, Gate, Tr>(expert0, record_stride, experts, resident_begin, ids,
-                                           column_error, expert_input, columns, slots, scratch,
-                                           stream, frame_table);
+            dispatch_pair<64, 5, Gate, Tr>(expert0, bank0, record_stride, experts, resident_begin,
+                                           ids, column_error, expert_input, columns, slots,
+                                           scratch, stream, frame_table, bank_slots);
         } else if (expert0.gate.bits == 4) {
-            dispatch_pair<32, 4, Gate, Tr>(expert0, record_stride, experts, resident_begin, ids,
-                                           column_error, expert_input, columns, slots, scratch,
-                                           stream, frame_table);
+            dispatch_pair<32, 4, Gate, Tr>(expert0, bank0, record_stride, experts, resident_begin,
+                                           ids, column_error, expert_input, columns, slots,
+                                           scratch, stream, frame_table, bank_slots);
         } else {
-            dispatch_pair<32, 5, Gate, Tr>(expert0, record_stride, experts, resident_begin, ids,
-                                           column_error, expert_input, columns, slots, scratch,
-                                           stream, frame_table);
+            dispatch_pair<32, 5, Gate, Tr>(expert0, bank0, record_stride, experts, resident_begin,
+                                           ids, column_error, expert_input, columns, slots,
+                                           scratch, stream, frame_table, bank_slots);
         }
     };
     switch (gate) {
@@ -674,7 +707,7 @@ void dispatch_launch(const Expert& expert0, std::uint64_t record_stride, std::ui
                      const std::uint16_t* expert_input, std::int32_t columns, std::int32_t slots,
                      const DispatchScratch& scratch, GateFunction gate, Traversal traversal,
                      cudaStream_t stream, std::uint32_t resident_begin,
-                     const std::int32_t* frame_table) {
+                     const std::int32_t* frame_table, const StreamedBank* bank) {
     if (ids == nullptr || column_error == nullptr || expert_input == nullptr) {
         reject("dispatch received a null device routing pointer");
     }
@@ -684,9 +717,18 @@ void dispatch_launch(const Expert& expert0, std::uint64_t record_stride, std::ui
         reject("dispatch received a missing device scratch pointer");
     }
     require_dispatch(expert0, record_stride, experts, columns, slots);
+    if (bank != nullptr) {
+        if (frame_table == nullptr || bank->expert0 == nullptr || bank->slots == nullptr) {
+            reject("a streamed bank needs its frame table, a record plan and a slot table");
+        }
+        require_geometry(*bank->expert0);
+    }
+    const Expert bank0 = bank != nullptr ? *bank->expert0 : expert0;
+    const std::int32_t* bank_slots = bank != nullptr ? bank->slots : nullptr;
     const auto run = [&]<Traversal Tr>() {
-        dispatch_gate<Tr>(expert0, record_stride, experts, resident_begin, ids, column_error,
-                          expert_input, columns, slots, scratch, gate, stream, frame_table);
+        dispatch_gate<Tr>(expert0, bank0, record_stride, experts, resident_begin, ids,
+                          column_error, expert_input, columns, slots, scratch, gate, stream,
+                          frame_table, bank_slots);
     };
     if (traversal == Traversal::k64) { run.template operator()<Traversal::k64>(); }
     else { run.template operator()<Traversal::k128>(); }

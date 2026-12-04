@@ -84,6 +84,9 @@ struct LoadOptions {
     // ExpertResidency tier, dynamic promotions from the artifact's host records, unframed experts on the
     // CPU host tier. 0 keeps both existing routes unchanged.
     std::uint32_t gemma4_offload_frames = 0;
+    // Gemma4 26B-A4B only (EngineOptions::gemma4_prefill_cold): the prefill layer bank's cold-expert
+    // profile; empty keeps the per-call host handoff.
+    std::filesystem::path gemma4_prefill_cold;
     // Inkling 2 --q8-weights (EngineOptions::q8_weights): the fused attention input projections and the head become
     // Q8 at load (models/q8_weights.h), and the head is not packed.
     bool q8_weights = false;
@@ -193,6 +196,8 @@ struct LoadOptions {
             .gemma4_q5_prefill = architecture == Architecture::Gemma4 ? options.gemma4_q5_prefill : Gemma4Q5Prefill::A16,
             .gemma4_host_experts = architecture == Architecture::Gemma4 ? options.gemma4_host_experts : 0,
             .gemma4_offload_frames = architecture == Architecture::Gemma4 ? options.gemma4_offload_frames : 0,
+            .gemma4_prefill_cold =
+                architecture == Architecture::Gemma4 ? options.gemma4_prefill_cold : std::filesystem::path{},
             .q8_weights = architecture == Architecture::Inkling2Loop && options.q8_weights && !options.lossless &&
                           options.fast_paths};
 }

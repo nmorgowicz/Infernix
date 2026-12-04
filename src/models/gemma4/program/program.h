@@ -270,6 +270,10 @@ struct ProgramOptions {
     // ExpertResidency; framed experts run on the device, the rest on the CPU host tier. 0 is off, and the
     // route requires use_cuda_graph == false and no static host prefix or MTP drafts.
     std::uint32_t gemma4_offload_frames = 0;
+    // 26B-A4B prefill layer bank (--gemma4-prefill-cold FILE): with gemma4_offload_frames, each prompt
+    // turn copies the layer's non-resident experts to the device (double-buffered, one copy stream) and
+    // runs them on the GPU; the file's cold experts are held out of the seeded home set. Empty is off.
+    std::filesystem::path gemma4_prefill_cold;
 };
 class Program {
 public:

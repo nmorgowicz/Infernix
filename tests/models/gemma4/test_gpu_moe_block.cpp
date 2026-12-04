@@ -35,6 +35,7 @@
 #include "models/gemma4/execution/gpu_expert.h"
 #include "models/gemma4/execution/gpu_moe_block.h"
 #include "models/gemma4/execution/host_expert.h"
+#include "models/gemma4/execution/layer_bank.h"
 #include "models/gemma4/reference/moe_reference.h"
 #include "ops/common/canonical_math.h"
 #include "ops/gemma4_moe/moe_block.h"
@@ -48,6 +49,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -340,11 +343,27 @@ void upload(DeviceBuffer& buffer, const std::vector<T>& values) {
     if (!values.empty()) { buffer.copy_from_host(values.data(), values.size() * sizeof(T)); }
 }
 
+// A one-layer prefill bank for the block tests: the slab is filled synchronously before the call,
+// so acquire()/release() have nothing to schedule.
+class TestPrefillBank final : public gpu::PrefillBank {
+public:
+    const std::uint8_t* slab_a = nullptr;
+    const std::int32_t* slot_table = nullptr;
+    std::uint64_t stride = 0;
+
+    void acquire(std::uint32_t, cudaStream_t) override {}
+    void release(std::uint32_t, cudaStream_t) override {}
+    [[nodiscard]] const std::uint8_t* slab(std::uint32_t) const noexcept override { return slab_a; }
+    [[nodiscard]] const std::int32_t* slots(std::uint32_t) const noexcept override { return slot_table; }
+    [[nodiscard]] std::uint64_t pitch() const noexcept override { return stride; }
+};
+
 class DeviceBlock {
 public:
     DeviceBlock(const Gemma4ExpertBankGeometry& geometry, const std::vector<std::byte>& bank,
                 const HostTensors& tensors, std::int32_t columns, std::uint32_t host_experts = 0,
-                std::vector<std::uint32_t> frame_experts = {})
+                std::vector<std::uint32_t> frame_experts = {},
+                std::vector<std::uint32_t> cold_experts = {})
         : geometry_(geometry), tensors_(tensors), columns_(columns), host_experts_(host_experts) {
         const bool offload = !frame_experts.empty();
         workspace_.prepare(geometry, tensors.dense_intermediate, columns, host_experts, offload);
@@ -387,6 +406,33 @@ public:
             offload_plan_.route_log = static_cast<std::int32_t*>(route_log_device_.p);
             offload_plan_.route_stride =
                 static_cast<std::uint64_t>(columns) * ops::gemma4_moe::kRouterTopK;
+            if (!cold_experts.empty()) {
+                for (const auto expert : cold_experts) {
+                    if (expert >= static_cast<std::uint32_t>(geometry.experts) ||
+                        frame_table_host_[expert] >= 0) {
+                        fail("a cold expert is outside the bank or also framed");
+                    }
+                }
+                cold_experts_ = std::move(cold_experts);
+                slab_ = DeviceBuffer(cold_experts_.size() *
+                                     static_cast<std::size_t>(geometry.record_stride));
+                for (std::size_t slot = 0; slot < cold_experts_.size(); ++slot) {
+                    slab_.copy_from_host(
+                        bank.data() + static_cast<std::size_t>(cold_experts_[slot]) *
+                                          geometry.record_stride,
+                        static_cast<std::size_t>(geometry.record_stride),
+                        slot * geometry.record_stride);
+                }
+                slot_host_.assign(geometry.experts, -1);
+                for (std::size_t slot = 0; slot < cold_experts_.size(); ++slot) {
+                    slot_host_[cold_experts_[slot]] = static_cast<std::int32_t>(slot);
+                }
+                upload(slot_table_, slot_host_);
+                bank_view_.slab_a = static_cast<const std::uint8_t*>(slab_.p);
+                bank_view_.slot_table = static_cast<const std::int32_t*>(slot_table_.p);
+                bank_view_.stride = geometry.record_stride;
+                offload_plan_.bank = &bank_view_;
+            }
         } else if (host_experts == 0) {
             upload(bank_, bank);
         } else {
@@ -586,6 +632,11 @@ private:
     gpu::BlockWeights weights_{};
     std::uint32_t host_experts_ = 0;
     std::vector<std::uint32_t> frame_experts_;
+    std::vector<std::uint32_t> cold_experts_;
+    std::vector<std::int32_t> slot_host_;
+    DeviceBuffer slab_;
+    DeviceBuffer slot_table_;
+    TestPrefillBank bank_view_;
     std::vector<std::int32_t> frame_table_host_;
     DeviceBuffer frame_table_device_;
     DeviceBuffer frames_;
@@ -2237,6 +2288,138 @@ void offload_frame_cases(cudaStream_t stream) {
               << first.d2h_bytes << " D2H B, " << first.h2d_bytes << " H2D B; bounds and failure checked\n";
 }
 
+void prefill_bank_cases(cudaStream_t stream) {
+    // The cold-expert profile's admission rules (host-only).
+    {
+        const auto directory = std::filesystem::temp_directory_path();
+        const auto write = [&](const std::string& name, const std::string& text) {
+            const auto path = directory / name;
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out << text;
+            out.close();
+            return path;
+        };
+        const auto good = write("infernix-cold-good.txt",
+                                "gemma4-prefill-cold 1\nlayer 0 2 0 1\nlayer 1 2 5 7\n");
+        const auto profile = execution::read_cold_profile(good, 2, 8);
+        require(profile.per_layer() == 2 && profile.cold[1][1] == 7,
+                "the cold profile did not parse its layers");
+        for (const auto& [name, text] :
+             std::vector<std::pair<std::string, std::string>>{
+                 {"infernix-cold-noheader.txt", "layer 0 1 0\n"},
+                 {"infernix-cold-count.txt", "gemma4-prefill-cold 1\nlayer 0 2 0\n"},
+                 {"infernix-cold-order.txt", "gemma4-prefill-cold 1\nlayer 0 2 2 1\n"},
+                 {"infernix-cold-dup.txt", "gemma4-prefill-cold 1\nlayer 0 2 1 1\n"},
+                 {"infernix-cold-short.txt", "gemma4-prefill-cold 1\nlayer 0 1 0\n"}}) {
+            const auto path = write(name, text);
+            bool threw = false;
+            try {
+                (void)execution::read_cold_profile(path, 2, 8);
+            } catch (const std::invalid_argument&) { threw = true; }
+            require(threw, "a malformed cold profile was accepted: " + name);
+        }
+    }
+    const auto geometry = gemma4_expert_bank_geometry(QType::Q4_G64_FP16, Shape{128, 128, 192});
+    const auto bank = build_bank(geometry, 1313U);
+    (void)artifact::verify_gemma4_expert_bank(geometry, bank);
+    const auto tensors = make_tensors(geometry.hidden, geometry.intermediate, 96, geometry.experts, 19U);
+    // The zero residual routes experts 0..7 twice; experts 0, 2, 4, 6 are held out of the frames and
+    // live only in the bank, so both arenas are read in every call.
+    const std::vector<std::uint32_t> cold = {0U, 2U, 4U, 6U};
+    std::vector<std::uint32_t> home;
+    for (std::uint32_t expert = 0; expert < geometry.experts; ++expert) {
+        if (expert != 0U && expert != 2U && expert != 4U && expert != 6U) { home.push_back(expert); }
+    }
+
+    // Wide call (>= 64 columns): the route-grouped prefill dispatch reads frames and the bank.
+    constexpr std::int32_t kWide = 96;
+    const std::vector<std::uint16_t> zero_wide(static_cast<std::size_t>(kWide) * geometry.hidden, 0U);
+    DeviceBlock resident_wide(geometry, bank, tensors, kWide);
+    resident_wide.set_stream(stream);
+    resident_wide.run(zero_wide);
+    const auto expected_wide = resident_wide.out();
+    DeviceBlock banked_wide(geometry, bank, tensors, kWide, 0U, home, cold);
+    banked_wide.set_stream(stream);
+    banked_wide.run(zero_wide);
+    require_bits(banked_wide.out(), expected_wide, "prefill bank wide block output");
+    require(banked_wide.ids() == resident_wide.ids(), "the prefill bank changed the device route");
+    const auto wide = banked_wide.workspace().host_transfer()->stats();
+    require(wide.calls == 1 && wide.prefill_calls == 1,
+            "the prefill bank did not run its call on the device");
+    require(wide.host_syncs == 0 && wide.d2h_bytes == 0 && wide.h2d_bytes == 0 &&
+                wide.route_upload_bytes == 0,
+            "a prefill bank call handed work to the host");
+    require(wide.host_slots == 0 && wide.resident_slots == 0,
+            "a prefill bank call counted a host-tier slot");
+
+    // Narrow call (below the grouped threshold): the stock per-column dispatch, same arenas.
+    constexpr std::int32_t kNarrow = 32;
+    const std::vector<std::uint16_t> zero_narrow(static_cast<std::size_t>(kNarrow) * geometry.hidden, 0U);
+    DeviceBlock resident_narrow(geometry, bank, tensors, kNarrow);
+    resident_narrow.set_stream(stream);
+    resident_narrow.run(zero_narrow);
+    DeviceBlock banked_narrow(geometry, bank, tensors, kNarrow, 0U, home, cold);
+    banked_narrow.set_stream(stream);
+    banked_narrow.run(zero_narrow);
+    require_bits(banked_narrow.out(), resident_narrow.out(), "prefill bank narrow block output");
+    require(banked_narrow.workspace().host_transfer()->stats().prefill_calls == 1,
+            "the narrow prefill bank call did not run on the device");
+
+    // The grouped bank route equals the resident grouped route on the same ids and scratch.
+    {
+        const auto expert0 = gpu::device_expert(geometry, reinterpret_cast<const std::byte*>(
+                                                             resident_wide.bank_ptr()), 0);
+        const auto banked_plan = *banked_wide.offload_plan();
+        const auto bank0 = gpu::device_expert(
+            geometry, reinterpret_cast<const std::byte*>(banked_plan.bank->slab(0)), 0);
+        const gpuops::StreamedBank streamed{&bank0, banked_plan.bank->slots(0)};
+        const std::vector<std::uint32_t> ids = {0U, 2U, 4U, 6U, 1U, 3U, 5U, 7U};
+        test::GuardedDeviceBuffer ids_device(ids.size() * sizeof(std::uint32_t));
+        ids_device.copy_from_host(ids.data(), ids.size() * sizeof(std::uint32_t));
+        test::GuardedDeviceBuffer error(2 * sizeof(std::int32_t));
+        const std::vector<std::int32_t> zero_error = {0, 0};
+        error.copy_from_host(zero_error.data(), zero_error.size() * sizeof(std::int32_t));
+        auto& workspace = banked_wide.workspace();
+        gpuops::dispatch_grouped_launch(
+            expert0, geometry.record_stride, static_cast<std::uint32_t>(geometry.experts),
+            static_cast<const std::uint32_t*>(ids_device.data()),
+            static_cast<std::int32_t*>(error.data()), workspace.expert_input(), 1, 8,
+            workspace.dispatch_scratch(), workspace.group_scratch(), canon::GateFunction::kGegluTanh,
+            gpuops::Traversal::k64, stream);
+        test::cuda_synchronize(stream);
+        const auto with_bank = test::from_device<std::uint16_t>(workspace.expert_outputs(),
+                                                                static_cast<std::size_t>(8) * geometry.hidden);
+        gpuops::dispatch_grouped_launch(
+            expert0, geometry.record_stride, static_cast<std::uint32_t>(geometry.experts),
+            static_cast<const std::uint32_t*>(ids_device.data()),
+            static_cast<std::int32_t*>(error.data()), workspace.expert_input(), 1, 8,
+            workspace.dispatch_scratch(), workspace.group_scratch(), canon::GateFunction::kGegluTanh,
+            gpuops::Traversal::k64, stream, banked_plan.frame_table, &streamed);
+        test::cuda_synchronize(stream);
+        const auto with_tables = test::from_device<std::uint16_t>(workspace.expert_outputs(),
+                                                                  static_cast<std::size_t>(8) * geometry.hidden);
+        require_bits(with_tables, with_bank, "grouped dispatch with the frame/bank tables");
+    }
+
+    // Fail closed: an expert in neither a frame nor the bank leaves canonical NaN in the block
+    // output, never a silent partial sum.
+    {
+        std::vector<std::uint32_t> partial_cold = {2U, 4U, 6U};
+        DeviceBlock gap(geometry, bank, tensors, kNarrow, 0U, home, partial_cold);
+        gap.set_stream(stream);
+        gap.run(zero_narrow);
+        const auto out = gap.out();
+        bool non_finite = false;
+        for (const auto word : out) {
+            if ((word & 0x7F80U) == 0x7F80U && (word & 0x007FU) != 0U) { non_finite = true; break; }
+        }
+        require(non_finite, "an uncovered expert did not leave canonical NaN in the block output");
+    }
+
+    std::cout << "prefill bank: wide/narrow block output bit-identical to resident, grouped "
+                 "frame+bank dispatch equal, no host handoff; uncovered expert fails closed\n";
+}
+
 void host_tier_cases(cudaStream_t stream) {
     const auto geometry = gemma4_expert_bank_geometry(QType::Q4_G64_FP16, Shape{128, 128, 192});
     const auto bank = build_bank(geometry, 907U);
@@ -2411,6 +2594,7 @@ int main() {
         grouped_dispatch_matrix(stream);
         host_tier_cases(stream);
         offload_frame_cases(stream);
+        prefill_bank_cases(stream);
         std::cout << "gemma4 gpu moe block: all checks passed\n";
         return 0;
     } catch (const std::exception& error) {

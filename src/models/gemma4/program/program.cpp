@@ -1,5 +1,7 @@
 #include "models/gemma4/program/program.h"
 
+#include "models/gemma4/execution/layer_bank.h"
+
 #include "core/arena.h"
 #include "core/decode_graph.h"
 #include "core/startup.h"
@@ -219,6 +221,26 @@ void validate_options(const Model& model, const ProgramOptions& o, std::uint32_t
                 throw std::invalid_argument("--gemma4-offload-frames must be in [layers, layers * (experts - 1)]");
             }
         }
+        if (!o.gemma4_prefill_cold.empty()) {
+            // The prefill layer bank holds the profile's cold experts out of the frames: the home set
+            // is the complement, one uniform frame count per routed layer.
+            if (o.gemma4_offload_frames == 0) {
+                throw std::invalid_argument("--gemma4-prefill-cold requires --gemma4-offload-frames");
+            }
+            const auto profile = execution::read_cold_profile(
+                o.gemma4_prefill_cold, static_cast<std::uint32_t>(c.num_hidden_layers),
+                static_cast<std::uint32_t>(c.num_experts));
+            const std::uint64_t home =
+                static_cast<std::uint64_t>(c.num_experts) - profile.per_layer();
+            if (o.gemma4_offload_frames !=
+                static_cast<std::uint64_t>(c.num_hidden_layers) * home) {
+                throw std::invalid_argument(
+                    "--gemma4-offload-frames must equal layers * (experts - cold experts) for "
+                    "--gemma4-prefill-cold (" + std::to_string(c.num_hidden_layers) + " * (" +
+                    std::to_string(c.num_experts) + " - " +
+                    std::to_string(profile.per_layer()) + "))");
+            }
+        }
     }
 }
 } // namespace
@@ -302,6 +324,17 @@ ProgramDevicePlan Program::plan_device(const Model& model, const ProgramOptions&
                 static_cast<std::uint64_t>(options.gemma4_offload_frames) * moe_geometry.record_stride +
                 runtime::expert_offload::ExpertResidency::table_bytes(
                     layout, static_cast<std::int32_t>(options.prefill_chunk));
+            if (!options.gemma4_prefill_cold.empty()) {
+                // The prefill layer bank's device footprint: both slabs and the slot table. Its
+                // pinned host pool is host memory and is not charged here.
+                const auto profile = execution::read_cold_profile(
+                    options.gemma4_prefill_cold, static_cast<std::uint32_t>(geometry.layers.size()),
+                    static_cast<std::uint32_t>(moe_geometry.experts));
+                plan.moe_offload +=
+                    2 * static_cast<std::uint64_t>(profile.per_layer()) * moe_geometry.record_stride +
+                    static_cast<std::uint64_t>(geometry.layers.size()) * moe_geometry.experts *
+                        sizeof(std::int32_t);
+            }
         }
     }
     plan.workspace = aligned(plan.workspace + 4096);
@@ -404,6 +437,9 @@ struct ProgramImpl {
     std::unique_ptr<runtime::expert_offload::ExpertResidency> offload_residency;
     std::vector<gpu::OffloadPlan> offload_plans;
     std::uint32_t offload_frames_backed = 0;
+    // The prefill layer bank (--gemma4-prefill-cold): a prompt turn's non-resident experts copied to
+    // the device double-buffered and run on the GPU; null when the profile is absent.
+    std::unique_ptr<execution::LayerBank> prefill_bank;
     std::vector<std::int32_t> host_positions;
     std::vector<std::int32_t> host_counts;
     std::vector<std::int32_t> host_prompt_counts;
@@ -701,6 +737,43 @@ struct ProgramImpl {
                 if (offload_residency->frame_pitch(0) != geometry.record_stride) {
                     throw std::runtime_error("Gemma4 offload: the frame pitch disagrees with the bank record stride");
                 }
+                if (!options.gemma4_prefill_cold.empty()) {
+                    // Seed the home set: every expert the profile does not hold out becomes a frame,
+                    // so the bank and the frame table partition every expert before the first call.
+                    const auto profile = execution::read_cold_profile(
+                        options.gemma4_prefill_cold, layers,
+                        static_cast<std::uint32_t>(geometry.experts));
+                    runtime::expert_offload::ExpertResidency::SavedState state;
+                    state.counts.assign(
+                        static_cast<std::size_t>(layers) * static_cast<std::size_t>(geometry.experts), 0);
+                    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+                        const auto& cold = profile.cold[layer];
+                        std::size_t next_cold = 0;
+                        for (std::uint32_t expert = 0; expert < geometry.experts; ++expert) {
+                            if (next_cold < cold.size() && cold[next_cold] == expert) { ++next_cold; continue; }
+                            const auto key = static_cast<std::size_t>(layer) * geometry.experts + expert;
+                            state.counts[key] = 1;
+                            state.ranked.push_back(static_cast<std::uint32_t>(key));
+                        }
+                    }
+                    const auto seeded =
+                        offload_residency->warm_start(state, 1, offload_frames_backed, stream);
+                    if (seeded != offload_frames_backed) {
+                        throw std::runtime_error(
+                            "Gemma4 prefill layer bank: seeded " + std::to_string(seeded) + " of " +
+                            std::to_string(offload_frames_backed) + " frames");
+                    }
+                    std::vector<const std::uint8_t*> bank_views;
+                    bank_views.reserve(layers);
+                    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+                        bank_views.push_back(p.moe_offload[layer].bank);
+                    }
+                    prefill_bank = std::make_unique<execution::LayerBank>(
+                        execution::LayerBank::Config{layers,
+                                                     static_cast<std::uint32_t>(geometry.experts),
+                                                     geometry.record_stride},
+                        std::move(bank_views), profile);
+                }
             }
         }
         if (options.prefix_cache) { create_prefix_cache(); }
@@ -832,8 +905,18 @@ struct ProgramImpl {
     void offload_begin_round() {
         if (offload_residency) { offload_residency->before_round(stream); }
     }
-    void offload_end_round(std::uint32_t width, bool final_hidden) {
+    void offload_end_round(std::uint32_t width, bool final_hidden, bool prefill, bool banked) {
         if (!offload_residency) { return; }
+        if (prefill) {
+            // A prompt turn admits, evicts and promotes nothing: the frame table is the decode
+            // working set and stays untouched until the next decode round, and the route log is not
+            // credited (the seeded route counts rank the decode set). The stream is synchronized so
+            // the round's diagnostic copy/wait times are complete, as the eager handoff already
+            // requires for its own rounds.
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (banked && prefill_bank) { prefill_bank->finish_chunk(); }
+            return;
+        }
         const auto& layers = parameters.layers;
         if (layers.empty()) { return; }
         const auto slots = static_cast<std::size_t>(ops::gemma4_moe::kRouterTopK);
@@ -931,11 +1014,16 @@ struct ProgramImpl {
             };
             stage_trace_ptr = &stage_trace;
         }
+        const bool banked =
+            prefill_bank && width > 1 &&
+            width >= static_cast<std::uint32_t>(gpu::kGroupedDispatchMinColumns) &&
+            prefill_bank->begin_chunk(offload_residency->host_table(), stream);
+        for (auto& view : offload_plans) { view.bank = banked ? prefill_bank.get() : nullptr; }
         gemma4_layers(input, out, parameters.embedding, parameters.layers, caches, pos,
             gemm, workspace, stream, final_hidden, stage(), moe_workspace.get(), observer_ptr,
             stage_trace_ptr, hf_two_round_geglu, route_trace_ptr,
             offload_plans.empty() ? nullptr : offload_plans.data());
-        offload_end_round(width, final_hidden);
+        offload_end_round(width, final_hidden, width > 1, banked);
         (void)force_eager;
     }
     void head_body(int first, int n, int output_first = 0) {
@@ -2401,6 +2489,20 @@ std::optional<Gemma4HostExpertTotals> Program::gemma4_host_expert_totals() const
         out.host_mapped_bytes = static_cast<std::uint64_t>(layers.size()) *
                                 geometry.experts * geometry.record_stride;
         out.route_upload_bytes = stats.route_upload_bytes;
+        if (p.prefill_bank) {
+            const auto& bank = p.prefill_bank->stats();
+            out.bank_cold = p.prefill_bank->cold_per_layer();
+            out.bank_slab_bytes = p.prefill_bank->slab_bytes();
+            out.bank_device_bytes = p.prefill_bank->device_bytes();
+            out.bank_pinned_bytes = p.prefill_bank->pinned_bytes();
+            out.bank_refresh_bytes = bank.refresh_bytes;
+            out.bank_copies = bank.copies;
+            out.bank_copy_bytes = bank.bytes;
+            out.bank_copy_us = bank.copy_us;
+            out.bank_exposed_wait_us = bank.exposed_wait_us;
+            out.bank_waits = bank.waits;
+            out.bank_rounds_unserved = bank.rounds_unserved;
+        }
     } else {
         out.host_experts = p.moe_workspace->host_experts();
         out.resident_experts =
@@ -2419,6 +2521,7 @@ std::optional<Gemma4HostExpertTotals> Program::gemma4_host_expert_totals() const
     out.d2h_bytes = stats.d2h_bytes;
     out.h2d_bytes = stats.h2d_bytes;
     out.host_syncs = stats.host_syncs;
+    out.prefill_device_calls = stats.prefill_calls;
     for (std::size_t i = 0; i < out.layers.size(); ++i) {
         out.layers[i].calls        = stats.layers[i].calls;
         out.layers[i].host_slots   = stats.layers[i].host_slots;
