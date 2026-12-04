@@ -99,6 +99,7 @@ struct Options {
     bool a8_activations                 = false; // EngineOptions::a8_activations
     bool q8_weights                     = false; // EngineOptions::q8_weights
     bool fast_paths                     = true;
+    bool embedding_host                = false; // EngineOptions::embedding_host
     std::vector<infernix::FastPath> fast_path_candidates;
     std::vector<infernix::FastPath> fast_path_exclusions;
     std::optional<std::filesystem::path> ngram_volume;
@@ -149,6 +150,8 @@ std::string usage_text() {
            "        not on the reproducible or lossless route)\n"
            "       [--q8-weights] (8-bit weights where infernix-serve's option takes them: Inkling 2;\n"
            "        not on the reproducible or lossless route)\n"
+           "       [--embedding-host] (Qwen3.5-family, Inkling 2 and Gemma 4: the token embedding\n"
+           "        stays in pinned host memory, gathered zero-copy; the scoring arithmetic is unchanged)\n"
            "       [--reproducible] (score the reproducible route; by default the qualified fast\n"
            "        paths run, as in infernix-serve)\n"
            "       [--fast-path NAME]... (qualification: also run this fast path, qualified or\n"
@@ -244,6 +247,8 @@ Options parse_options(int argc, char** argv) {
             out.a8_activations = true;
         } else if (option == "--q8-weights") {
             out.q8_weights = true;
+        } else if (option == "--embedding-host") {
+            out.embedding_host = true;
         } else if (option == "--ngram-volume") {
             out.ngram_volume = std::filesystem::path(value("--ngram-volume"));
         } else if (option == "--lora") {
@@ -947,6 +952,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.expert_a16_activations        = options.expert_a16_activations;
     engine_options.a8_activations                = options.a8_activations;
     engine_options.q8_weights                    = options.q8_weights;
+    engine_options.embedding_host                = options.embedding_host;
     // The lossless route runs no fast path.
     engine_options.fast_paths           = options.fast_paths && !options.lossless;
     engine_options.fast_path_candidates = options.fast_path_candidates;
