@@ -60,6 +60,11 @@ ProgramOptions program_options(const EngineOptions& options, std::uint64_t host_
     out.gemma4_host_experts = options.gemma4_host_experts;
     out.gemma4_offload_frames = options.gemma4_offload_frames;
     out.gemma4_prefill_cold = options.gemma4_prefill_cold;
+    out.gemma4_decode_assist = options.gemma4_decode_assist;
+    out.gemma4_decode_stage = options.gemma4_decode_stage;
+    out.gemma4_decode_threads = options.gemma4_decode_threads;
+    out.gemma4_decode_share = options.gemma4_decode_share;
+    out.gemma4_decode_promote = options.gemma4_decode_promote;
     out.diagnostics = options.diagnostic_observer;
     out.startup_observer = options.startup_observer;
     return out;

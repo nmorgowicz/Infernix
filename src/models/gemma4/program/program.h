@@ -23,6 +23,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -274,6 +275,14 @@ struct ProgramOptions {
     // turn copies the layer's non-resident experts to the device (double-buffered, one copy stream) and
     // runs them on the GPU; the file's cold experts are held out of the seeded home set. Empty is off.
     std::filesystem::path gemma4_prefill_cold;
+    // 26B-A4B frame tier decode/verify miss assist: split narrow calls between the pinned CPU team and
+    // the staged device records. Staging records, worker threads, the split override ("auto", "cpu",
+    // "device" or a [0,1] fraction) and the between-token promotion switch.
+    bool gemma4_decode_assist = true;
+    std::uint32_t gemma4_decode_stage = 16;
+    std::uint32_t gemma4_decode_threads = 0;
+    std::string gemma4_decode_share = "auto";
+    bool gemma4_decode_promote = true;
 };
 class Program {
 public:

@@ -92,6 +92,10 @@ public:
     [[nodiscard]] const std::uint8_t* slab(std::uint32_t layer) const noexcept override;
     [[nodiscard]] const std::int32_t* slots(std::uint32_t layer) const noexcept override;
     [[nodiscard]] std::uint64_t pitch() const noexcept override { return config_.record_stride; }
+    // The pinned record of `expert` in `layer`'s cold pool, or null when the profile does not hold
+    // that expert out (its record is then a frame or the artifact bank's).
+    [[nodiscard]] const std::uint8_t* pinned_record(std::uint32_t layer,
+                                                    std::uint32_t expert) const noexcept override;
 
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
     [[nodiscard]] std::uint32_t cold_per_layer() const noexcept { return cold_; }

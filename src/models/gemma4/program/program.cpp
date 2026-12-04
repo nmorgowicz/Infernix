@@ -1,5 +1,6 @@
 #include "models/gemma4/program/program.h"
 
+#include "artifact/gemma4_moe_binding.h"
 #include "models/gemma4/execution/layer_bank.h"
 
 #include "core/arena.h"
@@ -212,9 +213,6 @@ void validate_options(const Model& model, const ProgramOptions& o, std::uint32_t
             if (o.use_cuda_graph) {
                 throw std::invalid_argument("--gemma4-offload-frames requires --no-cuda-graph (the frame tier's handoff is eager)");
             }
-            if (o.draft_tokens != 0) {
-                throw std::invalid_argument("--gemma4-offload-frames does not support speculative drafts");
-            }
             if (o.gemma4_offload_frames < c.num_hidden_layers ||
                 o.gemma4_offload_frames >
                     c.num_hidden_layers * static_cast<std::uint64_t>(c.num_experts - 1)) {
@@ -335,6 +333,16 @@ ProgramDevicePlan Program::plan_device(const Model& model, const ProgramOptions&
                     static_cast<std::uint64_t>(geometry.layers.size()) * moe_geometry.experts *
                         sizeof(std::int32_t);
             }
+            if (options.gemma4_decode_assist) {
+                // The decode miss assist's one shared staging buffer and its per-layer slot tables.
+                const std::uint32_t stage =
+                    std::min(options.gemma4_decode_stage != 0 ? options.gemma4_decode_stage
+                                                             : gpu::kDecodeAssistDefaultStage,
+                             static_cast<std::uint32_t>(moe_geometry.experts));
+                plan.moe_offload += static_cast<std::uint64_t>(stage) * moe_geometry.record_stride +
+                                    static_cast<std::uint64_t>(geometry.layers.size()) *
+                                        moe_geometry.experts * sizeof(std::int32_t);
+            }
         }
     }
     plan.workspace = aligned(plan.workspace + 4096);
@@ -440,6 +448,9 @@ struct ProgramImpl {
     // The prefill layer bank (--gemma4-prefill-cold): a prompt turn's non-resident experts copied to
     // the device double-buffered and run on the GPU; null when the profile is absent.
     std::unique_ptr<execution::LayerBank> prefill_bank;
+    // The frame tier's decode/verify miss assist (--gemma4-decode-assist): the narrow-call split between
+    // the pinned CPU team and the staged device records. Null when disabled.
+    std::unique_ptr<gpu::DecodeMissAssist> decode_assist;
     std::vector<std::int32_t> host_positions;
     std::vector<std::int32_t> host_counts;
     std::vector<std::int32_t> host_prompt_counts;
@@ -774,6 +785,42 @@ struct ProgramImpl {
                                                      geometry.record_stride},
                         std::move(bank_views), profile);
                 }
+                if (options.gemma4_decode_assist) {
+                    gpu::DecodeMissAssist::Config assist;
+                    assist.layers = layers;
+                    assist.experts = static_cast<std::uint32_t>(geometry.experts);
+                    assist.stage_slots = options.gemma4_decode_stage;
+                    assist.threads = options.gemma4_decode_threads;
+                    assist.record_stride = geometry.record_stride;
+                    assist.pinned_bank = prefill_bank.get();
+                    const std::string& share = options.gemma4_decode_share;
+                    if (share == "cpu") {
+                        assist.share = gpu::DecodeMissAssist::Share::kCpu;
+                    } else if (share == "device") {
+                        assist.share = gpu::DecodeMissAssist::Share::kDevice;
+                    } else if (share != "auto") {
+                        assist.share = gpu::DecodeMissAssist::Share::kFraction;
+                        try {
+                            assist.fraction = std::stod(share);
+                        } catch (const std::exception&) {
+                            throw std::invalid_argument(
+                                "--gemma4-decode-share must be auto, cpu, device or a fraction in [0,1]");
+                        }
+                        if (!(assist.fraction >= 0.0 && assist.fraction <= 1.0)) {
+                            throw std::invalid_argument("--gemma4-decode-share's fraction must be in [0,1]");
+                        }
+                    }
+                    assist.artifact_banks.reserve(layers);
+                    assist.bindings.reserve(static_cast<std::size_t>(layers) * geometry.experts);
+                    for (std::uint32_t layer = 0; layer < layers; ++layer) {
+                        assist.artifact_banks.push_back(p.moe_offload[layer].bank);
+                        for (std::uint32_t expert = 0; expert < geometry.experts; ++expert) {
+                            assist.bindings.push_back(&p.moe_offload[layer].bindings[expert]);
+                        }
+                    }
+                    decode_assist = std::make_unique<gpu::DecodeMissAssist>(std::move(assist));
+                    for (auto& view : offload_plans) { view.assist = decode_assist.get(); }
+                }
             }
         }
         if (options.prefix_cache) { create_prefix_cache(); }
@@ -915,6 +962,7 @@ struct ProgramImpl {
             // requires for its own rounds.
             CUDA_CHECK(cudaStreamSynchronize(stream));
             if (banked && prefill_bank) { prefill_bank->finish_chunk(); }
+            if (decode_assist) { decode_assist->finish_round(); }
             return;
         }
         const auto& layers = parameters.layers;
@@ -930,9 +978,12 @@ struct ProgramImpl {
         }
         offload_residency->enqueue_route_download(stream, static_cast<std::int32_t>(width));
         CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (decode_assist) { decode_assist->finish_round(); }
         // One admission per layer and round: enough to warm frames over repeated reads without
         // turning a narrow route into a copy storm; the shared policy still ranks and evicts.
-        offload_residency->after_round(stream, static_cast<std::int32_t>(width), 1);
+        // --gemma4-decode-promote off sets the budget to zero (the optional between-token switch).
+        offload_residency->after_round(stream, static_cast<std::int32_t>(width),
+                                       options.gemma4_decode_promote ? 1 : 0);
     }
     void layers_body(std::uint32_t width, bool final_hidden = true, bool force_eager = false) {
         offload_begin_round();
@@ -1087,8 +1138,14 @@ struct ProgramImpl {
         const Tensor verify_ids(slots + kRoundIds, DType::I32, {width});
         const Tensor verify_positions(slots + kRoundVerify, DType::I32, {width});
         auto columns = hidden_columns(0, width);
+        // A verification round is a narrow decode round for the dynamic frame tier: no prefill bank,
+        // the assist serves the misses, and the round boundary still runs the residency's policy.
+        offload_begin_round();
+        for (auto& view : offload_plans) { view.bank = nullptr; }
         gemma4_layers(verify_ids, columns, parameters.embedding, parameters.layers, caches, verify_positions, gemm,
-            workspace, stream, true, nullptr, moe_workspace.get());
+            workspace, stream, true, nullptr, moe_workspace.get(), nullptr, nullptr, hf_two_round_geglu,
+            nullptr, offload_plans.empty() ? nullptr : offload_plans.data());
+        offload_end_round(static_cast<std::uint32_t>(width), true, false, false);
         head_body(0, width);
         const auto vocab = static_cast<std::int32_t>(config().vocab_size);
         const Tensor targets(slots + kRoundTargets, DType::I32, {width, 1});
@@ -2503,6 +2560,26 @@ std::optional<Gemma4HostExpertTotals> Program::gemma4_host_expert_totals() const
             out.bank_waits = bank.waits;
             out.bank_rounds_unserved = bank.rounds_unserved;
         }
+        if (p.decode_assist) {
+            const auto& assist = p.decode_assist->stats();
+            out.assist_calls = assist.calls;
+            out.assist_pairs = assist.pairs;
+            out.assist_cpu_pairs = assist.cpu_pairs;
+            out.assist_device_pairs = assist.device_pairs;
+            out.assist_device_experts = assist.device_experts;
+            out.assist_copy_bytes = assist.copy_bytes;
+            out.assist_copy_us = assist.copy_us;
+            out.assist_cpu_us = assist.cpu_us;
+            out.assist_cpu_wall_us = assist.cpu_wall_us;
+            out.assist_threads = assist.threads;
+            out.assist_calls_cpu_only = assist.calls_cpu_only;
+            out.assist_calls_partial = assist.calls_partial;
+            out.assist_calls_device_all = assist.calls_device_all;
+            out.assist_stage_bytes = p.decode_assist->stage_bytes();
+            out.assist_dma_bytes_per_second = assist.dma_bytes_per_second;
+            out.assist_cpu_task_us = assist.cpu_task_us;
+        }
+        out.staged_slots = stats.staged_slots;
     } else {
         out.host_experts = p.moe_workspace->host_experts();
         out.resident_experts =

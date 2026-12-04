@@ -846,8 +846,9 @@ struct EngineOptions {
     std::uint32_t gemma4_host_experts = 0;
     // Gemma4 26B-A4B only, experimental (--gemma4-offload-frames N): N device expert frames in the shared
     // ExpertResidency tier, with the expert records read from the artifact on demand; experts without a frame
-    // execute on the CPU host tier. 0 keeps every route unchanged. Opt-in, eager, and refused with MTP/vision/
-    // graphs/static prefixes.
+    // execute on the CPU host tier. 0 keeps every route unchanged. Opt-in, eager, and refused with vision/
+    // graphs/static prefixes. MTP drafts run (the assistant is dense; the verification call takes the miss
+    // assist).
     std::uint32_t gemma4_offload_frames = 0;
     // Gemma4 26B-A4B only, experimental (--gemma4-prefill-cold FILE), with --gemma4-offload-frames: the prefill
     // turns copy every layer's non-resident experts to the device as a double-buffered layer bank on a copy
@@ -856,6 +857,22 @@ struct EngineOptions {
     // complement is the home (decode) set the frames are seeded with, and the frames must number
     // layers * (experts - cold). Empty (default) keeps the per-call host handoff. Requires --no-cuda-graph.
     std::filesystem::path gemma4_prefill_cold;
+    // Gemma4 26B-A4B only, experimental (--gemma4-decode-assist off): the dynamic frame tier's decode and
+    // verification miss assist. On, a narrow call's missing experts are split by a measured rule between a
+    // pinned CPU team (bit-exact host arithmetic) and a shared device staging area read by the resident
+    // kernels, with the copies running while the CPU computes. Off keeps the per-call serial host handoff.
+    bool gemma4_decode_assist = true;
+    // Staging records of the decode assist (one shared buffer; layers run serially). 0 selects the engine
+    // default (16).
+    std::uint32_t gemma4_decode_stage = 16;
+    // Host worker threads of the assist's CPU team. 0 selects physical cores - 1, at most 16.
+    std::uint32_t gemma4_decode_threads = 0;
+    // Device share of the assist's miss pairs: "auto" (measured split), "cpu" (none), "device" (all, up to
+    // the staging records), or a fraction in [0, 1].
+    std::string gemma4_decode_share = "auto";
+    // Route-count-driven LFRU promotion at decode round boundaries (the frame tier's existing policy).
+    // Off sets the per-layer admission budget to 0.
+    bool gemma4_decode_promote = true;
     // Gemma4 only, opt-in (--allow-shared-memory): start even when weights plus runtime do not fit the free resident
     // VRAM; what does not fit is placed in shared GPU memory (system RAM over PCIe) and the Engine reports how much.
     // Off: a startup that would spill is refused. shared_memory_placement says which allocations get the resident
@@ -2232,6 +2249,30 @@ struct Gemma4HostExpertTotals {
     std::uint64_t bank_waits = 0;
     std::uint64_t prefill_device_calls = 0;
     std::uint64_t bank_rounds_unserved = 0;
+    // Decode/verification miss assist (--gemma4-decode-assist; with --gemma4-offload-frames). `assist_pairs`
+    // counts the narrow calls' host-miss (column, slot) pairs; `assist_cpu_pairs` ran on the pinned CPU team,
+    // `assist_device_pairs` on staged device records (`assist_device_experts` unique copies). `assist_copy_us`
+    // is copy-engine busy time between stream events, `assist_cpu_us` the summed per-pair CPU service time,
+    // `assist_cpu_wall_us` the phase's wall time and `assist_threads` the team size. `assist_cpu_only`,
+    // `assist_partial` and `assist_device_all` are call counts by split shape; `assist_stage_bytes` is the
+    // staging allocation. These describe the assist's traffic; results do not depend on the split.
+    std::uint64_t assist_calls = 0;
+    std::uint64_t assist_pairs = 0;
+    std::uint64_t assist_cpu_pairs = 0;
+    std::uint64_t assist_device_pairs = 0;
+    std::uint64_t assist_device_experts = 0;
+    std::uint64_t assist_copy_bytes = 0;
+    std::uint64_t assist_copy_us = 0;
+    std::uint64_t assist_cpu_us = 0;
+    std::uint64_t assist_cpu_wall_us = 0;
+    std::uint64_t assist_threads = 0;
+    std::uint64_t assist_calls_cpu_only = 0;
+    std::uint64_t assist_calls_partial = 0;
+    std::uint64_t assist_calls_device_all = 0;
+    std::uint64_t assist_stage_bytes = 0;
+    double assist_dma_bytes_per_second = 0.0;
+    double assist_cpu_task_us = 0.0;
+    std::uint64_t staged_slots = 0;
     std::array<Gemma4HostLayerStats, 128> layers{};
 };
 

@@ -324,6 +324,17 @@ const std::uint8_t* LayerBank::slab(std::uint32_t layer) const noexcept {
     return layer < config_.layers ? slab_base(layer) : nullptr;
 }
 
+const std::uint8_t* LayerBank::pinned_record(std::uint32_t layer, std::uint32_t expert) const noexcept {
+    if (layer >= config_.layers || expert >= config_.experts) { return nullptr; }
+    const auto& pool = pool_expert_[layer];
+    for (std::uint32_t slot = 0; slot < cold_; ++slot) {
+        if (pool[slot] == expert) {
+            return pinned(layer) + static_cast<std::size_t>(slot) * config_.record_stride;
+        }
+    }
+    return nullptr;
+}
+
 const std::int32_t* LayerBank::slots(std::uint32_t layer) const noexcept {
     return layer < config_.layers
                ? static_cast<const std::int32_t*>(slots_.p) +

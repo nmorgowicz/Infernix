@@ -34,6 +34,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace infernix::artifact { struct Gemma4ExpertBinding; }
 
@@ -70,6 +71,106 @@ public:
     [[nodiscard]] virtual const std::uint8_t* slab(std::uint32_t layer) const noexcept = 0;
     [[nodiscard]] virtual const std::int32_t* slots(std::uint32_t layer) const noexcept = 0;
     [[nodiscard]] virtual std::uint64_t pitch() const noexcept = 0;
+    // The pinned host record of `expert` in `layer`'s cold set (its DMA source for a decode miss), or
+    // null when the profile does not hold that expert out. Bounds-checked, never allocates.
+    [[nodiscard]] virtual const std::uint8_t* pinned_record(std::uint32_t /*layer*/,
+                                                           std::uint32_t /*expert*/) const noexcept {
+        return nullptr;
+    }
+};
+
+// The decode/verification miss service of the dynamic frame tier (no prefill bank): the missing
+// experts of one narrow call are split by a measured rule between a pinned CPU worker team (the
+// bit-exact host A16 contract) and a small shared device staging area read by the resident kernels
+// through a per-layer slot table. The staged records are copied while the CPU team computes, and the
+// device dispatch is enqueued before the host work, so the copy engine, the SMs and the CPU overlap.
+// Outputs do not depend on the split: an expert runs the same record bytes and the same arithmetic
+// on either side. The object owns the staging device buffer, the slot tables, the worker threads and
+// their host workspaces, and the diagnostic counters; a call only enqueues copies/kernels and
+// dispatches host work. Construct once, before the first call; copy is disabled.
+// The assist staging's default record count when its option is 0 (one shared device buffer).
+inline constexpr std::uint32_t kDecodeAssistDefaultStage = 16;
+
+class DecodeMissAssist {
+public:
+    enum class Share : std::uint8_t { kAuto, kCpu, kDevice, kFraction };
+    struct Config {
+        std::uint32_t layers = 0;
+        std::uint32_t experts = 0;
+        std::uint32_t stage_slots = 0; // shared staging records (0: the caller's default)
+        std::uint32_t threads = 0;     // worker threads (0: physical cores - 1, at most 16)
+        std::uint64_t record_stride = 0;
+        Share share = Share::kAuto;
+        double fraction = 0.0;         // Share::kFraction: device share of the miss pairs
+        double dma_bytes_per_second = 0.0; // 0: startup probe (pinned pool or mapped bank)
+        const PrefillBank* pinned_bank = nullptr; // cold records' pinned host pool, if any
+        std::vector<const std::uint8_t*> artifact_banks; // [layers] mapped record bases
+        std::vector<const artifact::Gemma4ExpertBinding*> bindings; // [layers][experts], flattened
+    };
+    struct Stats {
+        std::uint64_t calls = 0;
+        std::uint64_t pairs = 0;          // host-miss (column, slot) pairs routed
+        std::uint64_t resident_pairs = 0; // routed pairs the frame table served
+        std::uint64_t cpu_pairs = 0;      // pairs the CPU team executed
+        std::uint64_t device_pairs = 0;   // pairs the staged device dispatch executed
+        std::uint64_t device_experts = 0; // staged records copied (unique experts)
+        std::uint64_t copy_bytes = 0;
+        std::uint64_t copy_us = 0;        // copy-engine busy time, measured between stream events
+        std::uint64_t cpu_us = 0;         // summed per-pair CPU service time over the team
+        std::uint64_t cpu_wall_us = 0;    // wall time of the CPU phase
+        std::uint64_t calls_cpu_only = 0;
+        std::uint64_t calls_partial = 0;
+        std::uint64_t calls_device_all = 0;
+        std::uint64_t threads = 0;
+        double dma_bytes_per_second = 0.0;
+        double cpu_task_us = 0.0;         // EWMA per-pair CPU service time
+    };
+    // The block's narrow-call expert stage. The host arrays are the downloaded router data; the
+    // device pointers are the block workspace's own regions.
+    struct Call {
+        const Gemma4ExpertBankGeometry* geometry = nullptr;
+        std::uint32_t layer = 0;
+        std::int32_t columns = 0;
+        std::int32_t slots = 0;
+        std::uint64_t hidden = 0;
+        const std::uint16_t* input_host = nullptr;   // pinned [columns][hidden]
+        std::uint16_t* outputs_host = nullptr;       // pinned [columns][slots][hidden]
+        const std::uint32_t* ids_host = nullptr;     // pinned [columns][slots]
+        const std::int32_t* errors_host = nullptr;   // pinned [columns]
+        const std::int32_t* host_frame_table = nullptr; // host image [experts], frame or -1
+        const std::uint16_t* input_device = nullptr;
+        const std::uint32_t* ids_device = nullptr;
+        std::int32_t* errors_device = nullptr;
+        const std::int32_t* frame_table_device = nullptr;
+        const std::uint8_t* frame_base = nullptr;
+        std::uint64_t frame_pitch = 0;
+        std::uint16_t* outputs_device = nullptr;
+        const ops::gemma4_moe::DispatchScratch* scratch = nullptr;
+        ops::gemma4_moe::GateFunction gate{};
+        ops::gemma4_moe::Traversal traversal = ops::gemma4_moe::Traversal::k128;
+        cudaStream_t stream = nullptr;
+    };
+    explicit DecodeMissAssist(Config config);
+    ~DecodeMissAssist();
+    DecodeMissAssist(const DecodeMissAssist&)            = delete;
+    DecodeMissAssist& operator=(const DecodeMissAssist&) = delete;
+
+    // Serves one narrow call's host misses. Enqueues the staged copies and the device dispatch, runs
+    // the CPU share concurrently, then enqueues the CPU outputs' H2D. The caller combines afterwards.
+    void execute(const Call& call);
+
+    // Call with the compute stream idle (the Program's round boundary): folds this round's measured
+    // copy-event intervals into the counters and the link-rate estimate.
+    void finish_round();
+
+    [[nodiscard]] const Stats& stats() const noexcept;
+    [[nodiscard]] std::uint32_t stage_slots() const noexcept;
+    [[nodiscard]] std::uint64_t stage_bytes() const noexcept;
+    [[nodiscard]] std::uint64_t table_bytes() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 // The dynamic expert-frame tier of a 26B block. The shared runtime::expert_offload::ExpertResidency
@@ -97,6 +198,9 @@ struct OffloadPlan {
     // Non-null for a prefill call that runs every routed expert on the device from the streamed
     // layer bank (see PrefillBank). Null keeps the per-call host handoff, unchanged.
     PrefillBank* bank = nullptr;
+    // Non-null for a narrow call (no prefill bank) served by the decode miss assist. Null keeps the
+    // parent packet's serial per-call host handoff.
+    DecodeMissAssist* assist = nullptr;
 };
 
 // The dense-branch execution route. `kRegistered` is the production entry: it runs the registered
@@ -156,14 +260,14 @@ public:
     // Cumulative since prepare(): CPU expert executions, routed slots across all calls, the routed
     // slots the CPU executed, the D2H/H2D bytes actually copied, and the host synchronizations.
     struct LayerStats {
-        std::uint64_t calls = 0, host_slots = 0, resident_slots = 0;
+        std::uint64_t calls = 0, host_slots = 0, resident_slots = 0, staged_slots = 0;
     };
     struct Stats {
         // host_slots: CPU-executed slots. resident_slots: slots the device executed (the resident
         // bank, or a frame on the dynamic route). route_upload_bytes: the dynamic route's ids copied
         // back into the residency's route log. prefill_calls: dynamic-tier calls that ran every
         // routed expert on the device from a streamed layer bank (no handoff, no host sync).
-        std::uint64_t calls = 0, routed_slots = 0, host_slots = 0, resident_slots = 0;
+        std::uint64_t calls = 0, routed_slots = 0, host_slots = 0, resident_slots = 0, staged_slots = 0;
         std::uint64_t d2h_bytes = 0, h2d_bytes = 0, host_syncs = 0, route_upload_bytes = 0;
         std::uint64_t prefill_calls = 0;
         // Indexed by text-layer number; 26B has 30 layers.

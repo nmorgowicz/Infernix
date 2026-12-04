@@ -494,6 +494,74 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
             plan.bank->release(plan.layer, stream);
             ++stats.prefill_calls;
             if (plan.layer < stats.layers.size()) { ++stats.layers[plan.layer].calls; }
+        } else if (plan.assist != nullptr && columns < kGroupedDispatchMinColumns) {
+            // Narrow (decode/verification) call: download the router data, then let the assist split
+            // the host misses between its CPU team and the staged device records. It enqueues the
+            // copies and the device dispatch before the host work, so the three sides overlap.
+            const std::size_t input_bytes =
+                static_cast<std::size_t>(columns) * static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
+            const std::size_t slots_bytes =
+                static_cast<std::size_t>(columns) * static_cast<std::size_t>(slots) * sizeof(std::uint32_t);
+            const std::size_t error_bytes = static_cast<std::size_t>(columns) * sizeof(std::int32_t);
+            CUDA_CHECK(cudaMemcpyAsync(transfer->input(), workspace.expert_input_view(), input_bytes,
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(transfer->ids(), workspace.router_scratch_.ids, slots_bytes,
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(transfer->errors(), workspace.router_scratch_.error, error_bytes,
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaEventRecord(transfer->event(), stream));
+            CUDA_CHECK(cudaEventSynchronize(transfer->event()));
+            ++stats.host_syncs;
+            stats.d2h_bytes += input_bytes + slots_bytes + error_bytes;
+
+            const auto before = plan.assist->stats();
+            DecodeMissAssist::Call call;
+            call.geometry = &geometry;
+            call.layer = plan.layer;
+            call.columns = columns;
+            call.slots = slots;
+            call.hidden = geometry.hidden;
+            call.input_host = transfer->input();
+            call.outputs_host = transfer->outputs();
+            call.ids_host = transfer->ids();
+            call.errors_host = transfer->errors();
+            call.host_frame_table = plan.host_frame_table;
+            call.input_device = workspace.expert_input_view();
+            call.ids_device = workspace.router_scratch_.ids;
+            call.errors_device = workspace.router_scratch_.error;
+            call.frame_table_device = plan.frame_table;
+            call.frame_base = plan.frame_base;
+            call.frame_pitch = plan.frame_pitch;
+            call.outputs_device = workspace.dispatch_scratch_.expert_outputs;
+            call.scratch = &workspace.dispatch_scratch_;
+            call.gate = expert_gate;
+            call.traversal = traversal;
+            call.stream = stream;
+            plan.assist->execute(call);
+            const auto& after = plan.assist->stats();
+            const std::uint64_t cpu_pairs = after.cpu_pairs - before.cpu_pairs;
+            const std::uint64_t staged_pairs = after.device_pairs - before.device_pairs;
+            const std::uint64_t resident_pairs = after.resident_pairs - before.resident_pairs;
+
+            // This call's routed ids feed the round's residency policy (the same upload as the
+            // serial handoff).
+            const std::size_t routed_count = static_cast<std::size_t>(columns) * slots;
+            CUDA_CHECK(cudaMemcpyAsync(plan.route_log + plan.layer * plan.route_stride, transfer->ids(),
+                                       routed_count * sizeof(std::uint32_t), cudaMemcpyHostToDevice,
+                                       stream));
+            stats.route_upload_bytes += routed_count * sizeof(std::uint32_t);
+            stats.routed_slots += static_cast<std::uint64_t>(columns) * slots;
+            stats.host_slots += cpu_pairs;
+            stats.staged_slots += staged_pairs;
+            stats.resident_slots += resident_pairs;
+            stats.h2d_bytes += cpu_pairs * static_cast<std::uint64_t>(hidden) * sizeof(std::uint16_t);
+            if (plan.layer < stats.layers.size()) {
+                auto& layer_stats = stats.layers[plan.layer];
+                ++layer_stats.calls;
+                layer_stats.host_slots += cpu_pairs;
+                layer_stats.staged_slots += staged_pairs;
+                layer_stats.resident_slots += resident_pairs;
+            }
         } else {
             // The dynamic tier needs the same bounded D2H handoff as the static CPU prefix: the router's
             // ids/weights/error and the expert input decide which experts are framed and which the CPU

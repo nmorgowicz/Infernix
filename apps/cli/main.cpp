@@ -276,7 +276,8 @@ void print_generation_summary(const infernix::GenerationResult& result,
                              format_bytes(host->promotion_bytes));
             print_metric("gemma4 expert slots",
                          std::to_string(host->host_slots) + " CPU, " +
-                             std::to_string(host->resident_slots) + " device; " +
+                             std::to_string(host->resident_slots) + " frame, " +
+                             std::to_string(host->staged_slots) + " staged; " +
                              std::to_string(covered) + "/30 layers both");
             print_metric("gemma4 expert tables", format_bytes(host->table_bytes));
             if (host->bank_cold != 0) {
@@ -293,6 +294,23 @@ void print_generation_summary(const infernix::GenerationResult& result,
                 print_metric("gemma4 prefill calls",
                              std::to_string(host->prefill_device_calls) + " device-only block calls; " +
                                  std::to_string(host->bank_rounds_unserved) + " rounds kept the host handoff");
+            }
+            if (host->assist_calls != 0) {
+                print_metric("gemma4 decode assist",
+                             std::to_string(host->assist_calls) + " calls, " +
+                                 std::to_string(host->assist_pairs) + " miss pairs, " +
+                                 std::to_string(host->assist_cpu_pairs) + " CPU, " +
+                                 std::to_string(host->assist_device_pairs) + " staged; " +
+                                 std::to_string(host->assist_copy_bytes) + " bytes, " +
+                                 std::to_string(host->assist_copy_us) + " us copy-engine, " +
+                                 std::to_string(host->assist_cpu_us) + " us CPU busy, " +
+                                 std::to_string(host->assist_cpu_wall_us) + " us wall, " +
+                                 std::to_string(host->assist_threads) + " threads");
+                print_metric("gemma4 decode split",
+                             std::to_string(host->assist_calls_cpu_only) + " CPU-only, " +
+                                 std::to_string(host->assist_calls_partial) + " partial, " +
+                                 std::to_string(host->assist_calls_device_all) + " device-only; " +
+                                 std::to_string(host->assist_stage_bytes) + " staging bytes");
             }
         } else {
             print_metric("gemma4 host experts",
@@ -477,6 +495,11 @@ int main(int argc, char** argv) {
         engine_options.gemma4_host_experts      = cli.gemma4_host_experts;
         engine_options.gemma4_offload_frames    = cli.gemma4_offload_frames;
         engine_options.gemma4_prefill_cold      = cli.gemma4_prefill_cold;
+        engine_options.gemma4_decode_assist     = cli.gemma4_decode_assist;
+        engine_options.gemma4_decode_stage      = cli.gemma4_decode_stage;
+        engine_options.gemma4_decode_threads    = cli.gemma4_decode_threads;
+        engine_options.gemma4_decode_share      = cli.gemma4_decode_share;
+        engine_options.gemma4_decode_promote    = cli.gemma4_decode_promote;
         engine_options.allow_shared_memory       = cli.allow_shared_memory;
         engine_options.shared_memory_placement   = cli.shared_memory_placement;
         engine_options.rope_yarn_factor         = cli.rope_yarn_factor;

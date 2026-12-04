@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -117,6 +118,11 @@ constexpr std::array kCliOptions{
     CliOption{"--gemma4-host-experts"},
     CliOption{"--gemma4-offload-frames"},
     CliOption{"--gemma4-prefill-cold"},
+    CliOption{"--gemma4-decode-assist"},
+    CliOption{"--gemma4-decode-stage"},
+    CliOption{"--gemma4-decode-threads"},
+    CliOption{"--gemma4-decode-share"},
+    CliOption{"--gemma4-decode-promote"},
     CliOption{"--allow-shared-memory", false},
     CliOption{"--shared-memory-placement"},
     CliOption{"--kv-window-dtype"},
@@ -330,6 +336,14 @@ std::string usage_text(const char* argv0) {
            "                           prompt turn copies each layer's non-resident experts as one\n"
            "                           double-buffered device bank and runs them on the GPU. F lists\n"
            "                           each layer's cold experts; the rest seed the decode frames.\n"
+           "  --gemma4-decode-assist on|off  experimental 26B-A4B only, with --gemma4-offload-frames:\n"
+           "                           a narrow call's missing experts split between the pinned CPU\n"
+           "                           team and a shared device staging area read by the resident\n"
+           "                           kernels, copies overlapping the host work. on (default).\n"
+           "  --gemma4-decode-share S  auto (default: measured split) | cpu | device | F in [0,1]\n"
+           "  --gemma4-decode-stage N  staging records (default 16); --gemma4-decode-threads N CPU\n"
+           "                           workers (default physical cores - 1, max 16)\n"
+           "  --gemma4-decode-promote on|off  between-token LFRU promotion (default on)\n"
            "  --allow-shared-memory    Gemma4 only: start even when weights plus runtime do not fit the\n"
            "                           free VRAM; the shortfall lives in shared GPU memory (much slower)\n"
            "  --shared-memory-placement P  runtime (default) | blind: which allocations stay resident\n"
@@ -663,6 +677,49 @@ Options parse_options(int argc, char** argv) {
             options.gemma4_offload_frames = static_cast<std::uint32_t>(frames);
         } else if (arg == "--gemma4-prefill-cold") {
             options.gemma4_prefill_cold = std::filesystem::path(value(arg));
+        } else if (arg == "--gemma4-decode-assist") {
+            const std::string mode = value(arg);
+            if (mode == "on" || mode == "auto") {
+                options.gemma4_decode_assist = true;
+            } else if (mode == "off") {
+                options.gemma4_decode_assist = false;
+            } else {
+                throw std::invalid_argument("--gemma4-decode-assist must be on or off");
+            }
+        } else if (arg == "--gemma4-decode-stage") {
+            const std::uint64_t count = parse_u64(value(arg), "gemma4-decode-stage");
+            if (count > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("--gemma4-decode-stage is out of range");
+            }
+            options.gemma4_decode_stage = static_cast<std::uint32_t>(count);
+        } else if (arg == "--gemma4-decode-threads") {
+            const std::uint64_t count = parse_u64(value(arg), "gemma4-decode-threads");
+            if (count > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("--gemma4-decode-threads is out of range");
+            }
+            options.gemma4_decode_threads = static_cast<std::uint32_t>(count);
+        } else if (arg == "--gemma4-decode-share") {
+            const std::string mode = value(arg);
+            if (mode != "auto" && mode != "cpu" && mode != "device") {
+                bool numeric = !mode.empty();
+                for (const char c : mode) {
+                    if (!(std::isdigit(static_cast<unsigned char>(c)) || c == '.')) { numeric = false; }
+                }
+                if (!numeric) {
+                    throw std::invalid_argument(
+                        "--gemma4-decode-share must be auto, cpu, device or a fraction in [0,1]");
+                }
+            }
+            options.gemma4_decode_share = mode;
+        } else if (arg == "--gemma4-decode-promote") {
+            const std::string mode = value(arg);
+            if (mode == "on") {
+                options.gemma4_decode_promote = true;
+            } else if (mode == "off") {
+                options.gemma4_decode_promote = false;
+            } else {
+                throw std::invalid_argument("--gemma4-decode-promote must be on or off");
+            }
         } else if (arg == "--allow-shared-memory") {
             options.allow_shared_memory = true;
         } else if (arg == "--shared-memory-placement") {

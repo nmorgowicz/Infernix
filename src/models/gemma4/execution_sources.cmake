@@ -36,3 +36,10 @@ target_sources(infernix_model_runtime PRIVATE
 target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/execution/layer_bank.cpp"
 )
+
+# The dynamic frame tier's decode/verification miss assist (--gemma4-decode-assist): a narrow call's
+# missing experts split by a measured rule between a pinned CPU team (the host A16 contract) and a
+# shared device staging area read by the resident dispatch, with the copies overlapping the host work.
+target_sources(infernix_model_runtime PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/execution/decode_assist.cpp"
+)

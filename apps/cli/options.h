@@ -47,6 +47,11 @@ struct Options {
     std::uint32_t gemma4_host_experts = 0; // experimental 26B-A4B CPU host tier; 0 = resident route
     std::uint32_t gemma4_offload_frames = 0; // experimental 26B-A4B dynamic frame tier; 0 = off
     std::filesystem::path gemma4_prefill_cold; // experimental 26B-A4B prefill layer bank; empty = off
+    bool gemma4_decode_assist = true;          // experimental 26B-A4B decode/verify miss assist
+    std::uint32_t gemma4_decode_stage = 16;    // assist staging records (shared device buffer)
+    std::uint32_t gemma4_decode_threads = 0;   // assist CPU workers; 0 = physical cores - 1, max 16
+    std::string gemma4_decode_share = "auto";  // assist split: auto | cpu | device | [0,1]
+    bool gemma4_decode_promote = true;         // between-token LFRU promotion (existing policy)
     bool allow_shared_memory = false; // Gemma4 only: start with the shortfall in shared GPU memory
     SharedMemoryPlacement shared_memory_placement = SharedMemoryPlacement::RuntimeResident;
     KvCapacityPolicy kv_capacity = KvCapacityPolicy::explicit_capacity(2048);

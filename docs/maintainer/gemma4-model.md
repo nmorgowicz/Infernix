@@ -964,10 +964,11 @@ addendum §9.28.1.
 `infernix --gemma4-offload-frames N` is the first dynamic 26B-A4B expert offload: N device expert
 frames over the **shared** `runtime::expert_offload::ExpertResidency`, the mapped artifact records as
 the host backing, and the existing Gemma CPU host expert for the experts without a frame. It is
-opt-in, requires `--no-cuda-graph`, is exclusive with `--gemma4-host-experts`, MTP drafts, vision and
+opt-in, requires `--no-cuda-graph`, is exclusive with `--gemma4-host-experts`, vision and
 `--embedding-host`/`--stream-experts`, and refuses `N` outside `[layers, layers × (experts−1)]`.
-`0` (the default) leaves the resident and static-prefix routes exactly as they were; no Qwen path or
-model artifact changes.
+MTP drafts are allowed on this tier: the assistant's own layers are dense, and its verification
+call (width `drafts + 1`) is a narrow round the miss assist serves. `0` (the default) leaves the
+resident and static-prefix routes exactly as they were; no Qwen path or model artifact changes.
 
 * **Shared pieces used.** Only the record-neutral parts of the tier: frame pools, per-layer frame
   tables, the round route log, the LFRU/adaptive policy, `resize`/`GrowthLimit` admission and the
@@ -986,6 +987,25 @@ model artifact changes.
   canonical NaN and are filled by the CPU. Only CPU outputs are copied H2D; the merge count is checked
   before the combine. Device table entries are validated against the frame run on the host before
   every launch, and an id outside `[0,128)` still sets the column error word.
+* **Decode/verify miss assist (`--gemma4-decode-assist`, default on; `off` restores the serial
+  handoff above).** A narrow call (`columns < 64`, i.e. no prefill layer bank) groups its host misses
+  by expert id and splits them by a measured rule: `t_cpu = pairs_left × measured per-pair service
+  time / team size` against `t_dev = staged records × stride / measured pinned H2D rate`; the split
+  minimises the later side, ties to fewer bytes (`--gemma4-decode-share auto|cpu|device|F` overrides,
+  `--gemma4-decode-threads` sizes the team, default physical cores − 1 up to 16,
+  `--gemma4-decode-stage` sizes the one shared staging buffer, default 16 records). The staged
+  records are copied on the compute stream into that buffer, a per-layer `I32[experts]` slot table is
+  uploaded (512 B), and the *existing* dispatch resolves each id through the frame table and then the
+  staged bank, so a staged expert runs the resident kernels on the same record bytes. The dispatch is
+  enqueued before the host work and the CPU team (one pinned worker per physical core, one
+  `host::Workspace` each, the engine thread taking a share) runs the rest concurrently; its outputs
+  are H2D'd after the dispatch, before the combine. The source is the prefill layer bank's pinned
+  cold pool when that profile is present (~28 GB/s), else the mapped artifact. Counters
+  (`assist_calls/pairs/cpu_pairs/device_pairs/device_experts/copy_bytes/copy_us/cpu_us/cpu_wall_us`,
+  split shapes, measured rates) are diagnostic; the split changes no output bits.
+* **Promotion between tokens (`--gemma4-decode-promote`, default on).** The residency's LFRU still
+  decides at decode/verification round boundaries (one admission per layer per round); `off` sets
+  that budget to 0. A promoted expert becomes visible at the next `before_round`, as before.
 * **Round boundary.** `before_round` publishes promotions whose copies completed and uploads the
   tables; the block calls read one table snapshot. `after_round` downloads the round's route log and
   issues evictions/promotions; a promotion's table entry becomes visible only after its copy, so a
@@ -999,10 +1019,12 @@ model artifact changes.
   physical-read, latency or throughput measurement.
 
 **Still open.** SSD/streamed host reads for a bank that does not fit RAM, prefetch/route prediction,
-prefill staging, placement tuning, preset/VRAM-class qualification, MTP/vision with a dynamic tier,
-and a throughput claim. The 120-frame demonstration is not a recommended default or a fit
-qualification. Numerical equality with the resident route is established only by the preregistered
-tiny block and 8-token real-artifact gates; broader fidelity/quality coverage remains open.
+placement tuning, preset/VRAM-class qualification, vision with a dynamic tier, and a throughput
+claim. The 120-frame demonstration is not a recommended default or a fit qualification. Numerical
+equality with the resident route is established only by the preregistered tiny block and
+8-token real-artifact gates; broader fidelity/quality coverage remains open. MTP and the decode miss
+assist are implemented here but their measured evidence lives in the tooling packets
+(`20261203-dc-26b-decode-miss-assist.md`), not as a default recommendation.
 
 ### Router route counts (2026-12-02)
 

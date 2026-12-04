@@ -316,9 +316,6 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             if (options.embedding_host || options.stream_experts) {
                 throw ArtifactError("--gemma4-offload-frames is exclusive with --embedding-host and --stream-experts");
             }
-            if (options.mtp()) {
-                throw ArtifactError("26B MoE text does not support the MTP assistant with --gemma4-offload-frames");
-            }
             if (options.gemma4_offload_frames < out.text.num_hidden_layers) {
                 throw ArtifactError("--gemma4-offload-frames must provide at least one frame per routed layer");
             }

@@ -2401,6 +2401,47 @@ void prefill_bank_cases(cudaStream_t stream) {
         require_bits(with_tables, with_bank, "grouped dispatch with the frame/bank tables");
     }
 
+    // The narrow (stock per-column) dispatch with the frame table and a StreamedBank is the assist's
+    // exact device path: a staged record must produce the resident bank's bits. It runs on the same
+    // ids and scratch as the resident stock dispatch.
+    {
+        const auto expert0 = gpu::device_expert(geometry, reinterpret_cast<const std::byte*>(
+                                                             resident_narrow.bank_ptr()), 0);
+        auto& workspace = resident_narrow.workspace();
+        const std::vector<std::uint32_t> ids = {0U, 2U, 4U, 6U, 1U, 3U, 5U, 7U};
+        test::GuardedDeviceBuffer ids_device(ids.size() * sizeof(std::uint32_t));
+        ids_device.copy_from_host(ids.data(), ids.size() * sizeof(std::uint32_t));
+        test::GuardedDeviceBuffer error(sizeof(std::int32_t));
+        const std::int32_t zero_error = 0;
+        error.copy_from_host(&zero_error, sizeof(std::int32_t));
+        gpuops::dispatch_launch(
+            expert0, geometry.record_stride, static_cast<std::uint32_t>(geometry.experts),
+            static_cast<const std::uint32_t*>(ids_device.data()),
+            static_cast<std::int32_t*>(error.data()), workspace.expert_input(), 1, 8,
+            workspace.dispatch_scratch(), canon::GateFunction::kGegluTanh, gpuops::Traversal::k64,
+            stream);
+        test::cuda_synchronize(stream);
+        const auto expected = test::from_device<std::uint16_t>(
+            workspace.expert_outputs(), static_cast<std::size_t>(8) * geometry.hidden);
+
+        const auto plan = *banked_narrow.offload_plan();
+        const auto frame0 = gpu::device_expert(
+            geometry, reinterpret_cast<const std::byte*>(plan.frame_base), 0);
+        const auto bank0 = gpu::device_expert(
+            geometry, reinterpret_cast<const std::byte*>(plan.bank->slab(0)), 0);
+        const gpuops::StreamedBank streamed{&bank0, plan.bank->slots(0)};
+        gpuops::dispatch_launch(
+            frame0, plan.frame_pitch, plan.experts,
+            static_cast<const std::uint32_t*>(ids_device.data()),
+            static_cast<std::int32_t*>(error.data()), workspace.expert_input(), 1, 8,
+            workspace.dispatch_scratch(), canon::GateFunction::kGegluTanh, gpuops::Traversal::k64,
+            stream, 0, plan.frame_table, &streamed);
+        test::cuda_synchronize(stream);
+        const auto staged = test::from_device<std::uint16_t>(
+            workspace.expert_outputs(), static_cast<std::size_t>(8) * geometry.hidden);
+        require_bits(staged, expected, "stock dispatch with the frame/staging tables");
+    }
+
     // Fail closed: an expert in neither a frame nor the bank leaves canonical NaN in the block
     // output, never a silent partial sum.
     {
@@ -2416,8 +2457,8 @@ void prefill_bank_cases(cudaStream_t stream) {
         require(non_finite, "an uncovered expert did not leave canonical NaN in the block output");
     }
 
-    std::cout << "prefill bank: wide/narrow block output bit-identical to resident, grouped "
-                 "frame+bank dispatch equal, no host handoff; uncovered expert fails closed\n";
+    std::cout << "prefill bank: wide/narrow block output bit-identical to resident, grouped and "
+                 "stock frame+bank dispatches equal, no host handoff; uncovered expert fails closed\n";
 }
 
 void host_tier_cases(cudaStream_t stream) {

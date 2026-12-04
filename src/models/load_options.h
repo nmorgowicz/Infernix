@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <string>
 #include <string_view>
 
 namespace infernix::models {
@@ -87,6 +88,13 @@ struct LoadOptions {
     // Gemma4 26B-A4B only (EngineOptions::gemma4_prefill_cold): the prefill layer bank's cold-expert
     // profile; empty keeps the per-call host handoff.
     std::filesystem::path gemma4_prefill_cold;
+    // Gemma4 26B-A4B only (EngineOptions::gemma4_decode_assist): the frame tier's decode/verify miss
+    // assist; its staging records, CPU team size, split override and between-token promotion switch.
+    bool gemma4_decode_assist = true;
+    std::uint32_t gemma4_decode_stage = 16;
+    std::uint32_t gemma4_decode_threads = 0;
+    std::string gemma4_decode_share = "auto";
+    bool gemma4_decode_promote = true;
     // Inkling 2 --q8-weights (EngineOptions::q8_weights): the fused attention input projections and the head become
     // Q8 at load (models/q8_weights.h), and the head is not packed.
     bool q8_weights = false;
@@ -198,6 +206,14 @@ struct LoadOptions {
             .gemma4_offload_frames = architecture == Architecture::Gemma4 ? options.gemma4_offload_frames : 0,
             .gemma4_prefill_cold =
                 architecture == Architecture::Gemma4 ? options.gemma4_prefill_cold : std::filesystem::path{},
+            .gemma4_decode_assist =
+                architecture == Architecture::Gemma4 ? options.gemma4_decode_assist : false,
+            .gemma4_decode_stage = architecture == Architecture::Gemma4 ? options.gemma4_decode_stage : 0,
+            .gemma4_decode_threads = architecture == Architecture::Gemma4 ? options.gemma4_decode_threads : 0,
+            .gemma4_decode_share =
+                architecture == Architecture::Gemma4 ? options.gemma4_decode_share : std::string{"auto"},
+            .gemma4_decode_promote =
+                architecture == Architecture::Gemma4 ? options.gemma4_decode_promote : false,
             .q8_weights = architecture == Architecture::Inkling2Loop && options.q8_weights && !options.lossless &&
                           options.fast_paths};
 }
