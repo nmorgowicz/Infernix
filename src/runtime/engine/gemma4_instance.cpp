@@ -212,13 +212,13 @@ void validate_gemma4_options(const EngineOptions& options) {
     if (options.enable_vision || options.vision_offload == VisionOffload::On) {
         throw std::invalid_argument("Gemma4 vision and audio input are not supported by the text route");
     }
-    if (options.rope_yarn_factor != 1.0F || options.embedding_host || options.a8_activations || options.q8_weights ||
+    if (options.rope_yarn_factor != 1.0F || options.a8_activations || options.q8_weights ||
         options.expert_a4_activations || options.expert_a16_activations || options.expert_csf ||
         !options.fast_path_candidates.empty() ||
         std::any_of(options.fast_path_exclusions.begin(), options.fast_path_exclusions.end(),
                     [](FastPath path) { return path != FastPath::FreeCacheResume; })) {
         throw std::invalid_argument("Gemma4 runs its artifact-declared projection policies; activation, Q8-weight, "
-                                    "fast-path (other than --no-fast-path free-cache-resume), embedding-host and "
+                                    "fast-path (other than --no-fast-path free-cache-resume) and "
                                     "YaRN overrides are unsupported");
     }
     if (options.logits_dtype != LogitsDtype::BF16) {

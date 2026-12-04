@@ -18,7 +18,10 @@ const std::array kShapes{&kFp8N14336K5120, &kFp8N16384K5120, &kFp8N34816K5120, &
                          &kFp8N1024K10752,  &kFp8N5376K1024,   &kFp8N8192K1024,  &kFp8N16384K1024,
                          &kFp8N1024K8192,   &kFp8N1024K16384,
                          // Gemma 4 26B-A4B assistant (hidden 1,024).
-                         &kFp8N4096K1024,   &kFp8N1024K4096};
+                         &kFp8N4096K1024,   &kFp8N1024K4096,
+                         // Gemma 4 26B-A4B text attention and head (hidden 2,816).
+                         &kFp8N8192K2816,   &kFp8N9216K2816,
+                         &kFp8N2816K4096,   &kFp8N2816K8192, &kFp8N262144K2816};
 const std::array kF32Shapes{&kFp8F32N3072K1024, &kFp8F32N248320K3072};
 
 const Fp8LinearShape* find_shape(QType qtype, std::int32_t n, std::int32_t k) noexcept {

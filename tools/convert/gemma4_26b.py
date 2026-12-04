@@ -112,11 +112,17 @@ def build_recipe(
     mtp_head: str | None = None,
     expert_bank_dir: Path | None = None,
     expert_arm: str | None = None,
+    text_projections: str = "bf16",
+    text_head: str = "bf16",
 ) -> Recipe:
     recipe = Recipe(model)
     config = model.config
     if not config.get("enable_moe_block"):
         raise ValueError("the model is not a 26B MoE text checkpoint")
+    if text_projections not in ("bf16", "fp8"):
+        raise ValueError("--text-projections must be bf16 or fp8")
+    if text_head not in ("bf16", "fp8"):
+        raise ValueError("--text-head must be bf16 or fp8")
     for layer in range(config["num_hidden_layers"]):
         if expert_bank_dir is not None:
             recipe.assign(
@@ -134,6 +140,19 @@ def build_recipe(
                 method=pack_gemma4_expert_bank,
                 parameters={"model_dir": str(model_dir)},
             )
+    if text_projections == "fp8":
+        # Only the attention projections take the row-scaled FP8 table: the fused q/k/v, the fused
+        # q/k and the attention output. The 26B-A4B block consumes the dense MLP's gate, up and
+        # down as direct BF16 pointers in its fused GeGLU kernel, so an FP8 dense MLP would make
+        # the artifact unloadable; it stays BF16 in this measurement variant.
+        for name, parameter in model.parameters.items():
+            if not name.startswith("text/layers/") or not parameter.projection:
+                continue
+            if "/attention/" not in name or name.endswith("_norm"):
+                continue
+            recipe.assign(name, format=FP8, method=fp8_row_maxabs)
+    if text_head == "fp8":
+        recipe.assign("text/output_head", format=FP8, method=fp8_row_maxabs)
     weights, head = resolve_mtp_encoding("mtp" in model.components, mtp_weights, mtp_head)
     if weights != "bf16":
         # The same generic `Recipe.assign` calls as the 31B route: every assistant layer projection
@@ -196,6 +215,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "fp8 (FP8 per-row; the default), bf16 (the old layout) or q4_g32 (native q4_g32_fp16). "
         "They run on 16-bit activations; the assistant's outer projection and norms are unchanged "
         "and its head follows --mtp-head. Draft quality, not target output, is at risk",
+    )
+    parser.add_argument(
+        "--text-projections",
+        choices=("bf16", "fp8"),
+        default="bf16",
+        help="storage of the text trunk's fused q/k/v, fused q/k and attention output "
+        "projections: bf16 (the checkpoint's bits, the default) or fp8 (row-scaled "
+        "FP8_E4M3FN; lossy, for a measurement variant). The dense MLP stays BF16: the 26B-A4B "
+        "block reads its gate, up and down as direct BF16 pointers",
+    )
+    parser.add_argument(
+        "--text-head",
+        choices=("bf16", "fp8"),
+        default="bf16",
+        help="storage of the text vocabulary head: bf16 (the checkpoint's bits, the default) or "
+        "fp8 (row-scaled FP8_E4M3FN; lossy, for a measurement variant)",
     )
     parser.add_argument(
         "--mtp-head",
@@ -270,6 +305,8 @@ def main(argv: list[str] | None = None) -> int:
         mtp_head=args.mtp_head,
         expert_bank_dir=args.expert_bank_dir,
         expert_arm=args.expert_arm,
+        text_projections=args.text_projections,
+        text_head=args.text_head,
     )
     mtp_weights, mtp_head = resolve_mtp_encoding(
         assistant_source is not None, args.mtp_weights, args.mtp_head
@@ -286,6 +323,8 @@ def main(argv: list[str] | None = None) -> int:
         "expert_method": args.expert_method_label or (
             f"gptq_q4_g64_{args.expert_arm}" if args.expert_arm else "rtn_q4_g64_no_imatrix"
         ),
+        "text_projections": args.text_projections,
+        "text_head": args.text_head,
         "mtp_weights": mtp_weights if assistant_source is not None else None,
         "mtp_head": mtp_head if assistant_source is not None else None,
         "artifact": (

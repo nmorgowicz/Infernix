@@ -913,8 +913,8 @@ default, recipe or preset changes.
   canonical NaN). A CPU/validation failure throws to the caller; the GPU work already enqueued is the
   layer's earlier router/dense/norm work, not a combine over placeholders.
 * **Capability boundaries.** The route refuses CUDA graphs (`--no-cuda-graph` is mandatory: the D2H
-  handoff is eager), MTP/vision, FP8/key-only/NVFP4 KV, `--embedding-host` and the generic
-  `--stream-experts`, and non-26B-MoE artifacts. `N == 128` (all experts on the CPU) is not implemented
+  handoff is eager), MTP/vision, FP8/key-only/NVFP4 KV and the generic `--stream-experts`, and
+  non-26B-MoE artifacts; `--embedding-host` may be combined. `N == 128` (all experts on the CPU) is not implemented
   in this slice: the compact resident dispatch and its device-ID path are exercised by this route, so
   its contract requires a nonempty resident suffix. That is a bounded bring-up choice, not a
   fundamental limit; an all-host variant would skip the dispatch and its placeholder rule and needs its
@@ -965,7 +965,8 @@ addendum §9.28.1.
 frames over the **shared** `runtime::expert_offload::ExpertResidency`, the mapped artifact records as
 the host backing, and the existing Gemma CPU host expert for the experts without a frame. It is
 opt-in, requires `--no-cuda-graph`, is exclusive with `--gemma4-host-experts`, vision and
-`--embedding-host`/`--stream-experts`, and refuses `N` outside `[layers, layers × (experts−1)]`.
+`--stream-experts`, may be combined with `--embedding-host`, and refuses `N` outside
+`[layers, layers × (experts−1)]`.
 MTP drafts are allowed on this tier: the assistant's own layers are dense, and its verification
 call (width `drafts + 1`) is a narrow round the miss assist serves. `0` (the default) leaves the
 resident and static-prefix routes exactly as they were; no Qwen path or model artifact changes.

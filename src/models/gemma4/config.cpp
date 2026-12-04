@@ -299,8 +299,8 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         if (options.lossless || options.reference) {
             throw ArtifactError("the lossless route is not supported");
         }
-        if (options.embedding_host || options.stream_experts) {
-            throw ArtifactError("the token embedding and weights are device-resident");
+        if (options.stream_experts) {
+            throw ArtifactError("the weights are device-resident");
         }
         Config out;
         out.text = text(directory.component("text").config);
@@ -313,8 +313,8 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             if (!out.text.enable_moe_block) {
                 throw ArtifactError("--gemma4-offload-frames is implemented only for the Gemma 4 26B-A4B MoE text route");
             }
-            if (options.embedding_host || options.stream_experts) {
-                throw ArtifactError("--gemma4-offload-frames is exclusive with --embedding-host and --stream-experts");
+            if (options.stream_experts) {
+                throw ArtifactError("--gemma4-offload-frames is exclusive with --stream-experts");
             }
             if (options.gemma4_offload_frames < out.text.num_hidden_layers) {
                 throw ArtifactError("--gemma4-offload-frames must provide at least one frame per routed layer");
@@ -330,8 +330,8 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             if (!out.text.enable_moe_block) {
                 throw ArtifactError("--gemma4-host-experts is implemented only for the Gemma 4 26B-A4B MoE text route");
             }
-            if (options.embedding_host || options.stream_experts) {
-                throw ArtifactError("--gemma4-host-experts is exclusive with --embedding-host and --stream-experts");
+            if (options.stream_experts) {
+                throw ArtifactError("--gemma4-host-experts is exclusive with --stream-experts");
             }
             if (options.gemma4_host_experts >= out.text.num_experts) {
                 throw ArtifactError("--gemma4-host-experts must be smaller than the 128-experts bank");

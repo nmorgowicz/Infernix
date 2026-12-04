@@ -73,10 +73,11 @@ public:
     // projections also admit Q5 group64 RowSplit with A16Only/AllowA8 Uses, or kGgmlFormats in ggml_rows_v1.
     // `inputs` are the Uses the artifact declares for it (activation policy, no auxiliaries).
     WeightId matrix(std::string name, Shape shape, std::vector<std::string> inputs = {},
-                    bool grouped = false, bool text_projection = false) {
+                    bool grouped = false, bool text_projection = false,
+                    Residency residency = Residency::Device) {
         if (shape.size() != 2) { throw ArtifactError(name + ": a matrix parameter is two-dimensional"); }
         PendingWeight pending;
-        pending.reference = binder.parameter(name, shape);
+        pending.reference = binder.parameter(name, shape, residency);
         const auto& reader = binder.reader();
         bool native_q5 = false;
         for (const auto& part : pending.reference.binding.parts) {
@@ -271,16 +272,21 @@ bool same_object(const artifact::Binding& a, const artifact::Binding& b) {
            a.parts[0].begin == b.parts[0].begin && a.parts[0].end == b.parts[0].end;
 }
 
-TextWeights bind_text(Bindings& b, const TextConfig& c) {
+TextWeights bind_text(Bindings& b, const TextConfig& c, bool embedding_host) {
     const std::uint64_t h = c.hidden_size, v = c.vocab_size, inter = c.intermediate_size;
     TextWeights out;
-    out.token_embedding = b.matrix("text/token_embedding", {v, h});
+    out.token_embedding = b.matrix("text/token_embedding", {v, h}, {}, false, false,
+                                   embedding_host ? Residency::HostPinned : Residency::Device);
     out.output_head     = b.matrix("text/output_head", {v, h}, {"text/final_hidden"});
     out.final_norm      = b.direct("text/final_norm", {h});
     out.output_head_use = b.use(out.output_head, "text/final_hidden");
     b.require_a16(out.output_head);
     out.embedding_shared = same_object(b.at(out.token_embedding).reference.binding,
                                        b.at(out.output_head).reference.binding);
+    if (embedding_host && out.embedding_shared) {
+        // A tied table is one stored object; the head must stay device-resident for the projection.
+        throw ArtifactError("--embedding-host needs a token embedding stored apart from the output head");
+    }
     out.layers.reserve(c.num_hidden_layers);
     for (std::uint32_t i = 0; i < c.num_hidden_layers; ++i) {
         const LayerKind kind      = c.layer_types[i];
@@ -468,7 +474,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     artifact::Binder binder(reader);
     out->resources = bind_resources(binder);
     Bindings bindings(binder, options.gemma4_host_experts != 0 || options.gemma4_offload_frames != 0);
-    out->weights.text = bind_text(bindings, out->config.text);
+    out->weights.text = bind_text(bindings, out->config.text, options.embedding_host);
     if (out->config.mtp) { out->weights.mtp = bind_mtp(bindings, *out->config.mtp); }
     out->pending         = std::move(bindings.weights);
     out->materialization = std::move(binder).finish();

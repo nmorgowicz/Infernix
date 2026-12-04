@@ -36,4 +36,11 @@ const Fp8LinearShape kFp8N1024K16384  = fp8_dense::shape<1024, 16384>();
 // 16 x 256 = 4,096). Query and output are the same projection transposed.
 const Fp8LinearShape kFp8N4096K1024   = fp8_dense::shape<4096, 1024>();
 const Fp8LinearShape kFp8N1024K4096   = fp8_dense::shape<1024, 4096>();
+// 26B-A4B text attention and head: the fused sliding q/k/v, the fused global q/k, the
+// attention outputs and the vocabulary head.
+const Fp8LinearShape kFp8N8192K2816   = fp8_dense::shape<8192, 2816>();
+const Fp8LinearShape kFp8N9216K2816   = fp8_dense::shape<9216, 2816>();
+const Fp8LinearShape kFp8N2816K4096   = fp8_dense::shape<2816, 4096>();
+const Fp8LinearShape kFp8N2816K8192   = fp8_dense::shape<2816, 8192>();
+const Fp8LinearShape kFp8N262144K2816 = fp8_dense::shape<262144, 2816>();
 } // namespace infernix::ops::detail

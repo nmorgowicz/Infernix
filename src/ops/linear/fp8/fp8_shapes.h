@@ -73,4 +73,13 @@ extern const Fp8LinearShape kFp8N1024K16384;
 // Gemma 4 26B-A4B assistant: sliding query [4096, 1024] and output [1024, 4096].
 extern const Fp8LinearShape kFp8N4096K1024;
 extern const Fp8LinearShape kFp8N1024K4096;
+// Gemma 4 26B-A4B text trunk and vocabulary head (hidden 2,816): the sliding fused q/k/v
+// [8192, 2816], the global fused q/k [9216, 2816], the two attention outputs, and the
+// 262,144-row head. The dense MLP is not here: the 26B-A4B block reads gate/up/down as direct
+// BF16 pointers, and the down projection's K has no K-split group even if it were projected.
+extern const Fp8LinearShape kFp8N8192K2816;
+extern const Fp8LinearShape kFp8N9216K2816;
+extern const Fp8LinearShape kFp8N2816K4096;
+extern const Fp8LinearShape kFp8N2816K8192;
+extern const Fp8LinearShape kFp8N262144K2816;
 } // namespace infernix::ops::detail

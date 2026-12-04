@@ -996,7 +996,7 @@ struct EngineOptions {
     // Every route stays column- and request-invariant. Other artifacts, the reproducible route and the lossless route
     // refuse it.
     bool q8_weights                    = false;
-    // Qwen3.5-family artifacts (--embedding-host): keep the token embedding in pinned host memory and
+    // Qwen3.5-family, Inkling 2 and Gemma 4 artifacts (--embedding-host): keep the token embedding in pinned host memory and
     // gather its rows zero-copy, as artifacts with offloaded experts already do, so its VRAM (1.18 GiB on
     // the 27B) goes to the KV and prefix caches. Same bits; a prefill chunk reads its rows over the link.
     bool embedding_host                = false;
