@@ -150,11 +150,12 @@ public:
         return declare(std::move(name), std::move(pending));
     }
 
-    // One layer's gemma4_expert_rs_k64_v1 bank. The capability-specific 26B route admits only the
-    // tested q4_g64 format on an exact [128,hidden,moe_intermediate] object; the bank is Device-
-    // resident and is never reinterpreted as a dense matrix. Structural verification of the bytes is
-    // the converter's and the artifact test's job; this checks the registered geometry and format
-    // before any allocation or kernel launch.
+    // One layer's gemma4_expert_rs_k64_v1 bank. The 26B route admits the three registered fine-group
+    // formats (q4_g32, q4_g64, q5_g64) on an exact [128,hidden,moe_intermediate] object; one record
+    // still has one format for gate, up and down. The bank is Device-resident and is never
+    // reinterpreted as a dense matrix. Structural verification of the bytes is the converter's and
+    // the artifact test's job; this checks the registered geometry and format before any allocation
+    // or kernel launch. Program::plan requires every layer's bank to share one format.
     WeightId expert_bank(std::string name, Shape shape, const TextConfig& config) {
         if (shape.size() != 3) { throw ArtifactError(name + ": an expert bank is three-dimensional"); }
         PendingWeight pending;
@@ -171,8 +172,10 @@ public:
         if (geometry.layout != QuantLayout::Gemma4ExpertRsK64) {
             throw ArtifactError(name + ": expert bank layout must be gemma4_expert_rs_k64_v1");
         }
-        if (geometry.format != QType::Q4_G64_FP16) {
-            throw ArtifactError(name + ": the implemented 26B route admits only q4_g64_fp16 expert banks");
+        if (geometry.format != QType::Q4_G32_FP16 && geometry.format != QType::Q4_G64_FP16 &&
+            geometry.format != QType::Q5_G64_FP16) {
+            throw ArtifactError(name + ": the 26B route admits q4_g32_fp16, q4_g64_fp16 or "
+                                "q5_g64_fp16 expert banks (one format for gate/up/down and every expert)");
         }
         const auto bank = gemma4_expert_bank_geometry(geometry.format, geometry.shape);
         if (bank.experts != shape[0] || bank.hidden != shape[1] || bank.intermediate != shape[2]) {

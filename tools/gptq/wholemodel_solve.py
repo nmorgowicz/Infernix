@@ -1,4 +1,8 @@
-"""Per-layer whole-model q4_g64 GPTQ solve for the DC 26B-A4B comparison.
+"""Per-layer whole-model GPTQ solve for the DC 26B-A4B comparison.
+
+``--format`` selects the registered bank format (default ``q4_g64_fp16``; ``q4_g32_fp16`` and
+``q5_g64_fp16`` use the same scale search and stock LLM Compressor block solve with that group
+size/code width). The layer manifest records the format, group size and bits.
 
 This is the production path after the parent accepted the same-route remedy. Down inputs for BOTH
 routed and all-token Hessians are produced by ``wholemodel_producer`` on the GPU in BF16 eager
@@ -44,7 +48,7 @@ THRESHOLD_GATE_UP = 2 * HIDDEN
 THRESHOLD_DOWN = 2 * INTERMEDIATE
 CONTEXT = 512
 WINDOWS = 320
-FORMAT = "q4_g64_fp16"
+DEFAULT_FORMAT = "q4_g64_fp16"
 
 
 def sha_file(path: Path) -> str:
@@ -172,15 +176,21 @@ def gptq_or_fallback(weight, weighted, hessian, n: int, fallbacks: list, label: 
         fallbacks.append({"matrix": label, "n": n, "reason": "cholesky_failed"})
         return eq.fallback_to_weighted(weighted, "cholesky_failed", n)
     try:
-        return eq.gptq(weight, weighted.scales, hessian)
+        return eq.gptq(weight, weighted.scales, hessian, format=weighted.format)
     except Exception as error:
         raise RuntimeError(f"{label}: GPTQ solve failed after a passing Cholesky check: {error}") from error
 
 
 def pack_record(contract, gate_q, up_q, down_q) -> bytes:
-    gate, _, _ = eq.pack_matrix(INTERMEDIATE, HIDDEN, gate_q.codes, gate_q.scales)
-    up, _, _ = eq.pack_matrix(INTERMEDIATE, HIDDEN, up_q.codes, up_q.scales)
-    down, _, _ = eq.pack_matrix(HIDDEN, INTERMEDIATE, down_q.codes, down_q.scales)
+    gate, _, _ = eq.pack_matrix(
+        INTERMEDIATE, HIDDEN, gate_q.codes, gate_q.scales, format=contract.format
+    )
+    up, _, _ = eq.pack_matrix(
+        INTERMEDIATE, HIDDEN, up_q.codes, up_q.scales, format=contract.format
+    )
+    down, _, _ = eq.pack_matrix(
+        HIDDEN, INTERMEDIATE, down_q.codes, down_q.scales, format=contract.format
+    )
     record = bytearray(contract.record_bytes)
     record[contract.gate_offset : contract.gate_offset + len(gate)] = gate
     record[contract.up_offset : contract.up_offset + len(up)] = up
@@ -211,11 +221,19 @@ def solve_layer(
     gemma4_experts_sha: str,
     threads: int,
     gpu_cap_gib: float,
+    format: str = DEFAULT_FORMAT,
 ) -> dict:
     torch.set_num_threads(threads)
     device = "cuda"
     started = time.time()
-    contract = expert_bank_contract(FORMAT, (EXPERTS, HIDDEN, INTERMEDIATE))
+    contract = expert_bank_contract(format, (EXPERTS, HIDDEN, INTERMEDIATE))
+
+    def rtn(weight):
+        return eq.quantize_rtn_abs(weight, format=format)
+
+    def weighted(weight, importance):
+        return eq.weighted_rtn(weight, importance, format=format)
+
     x_all, router = load_layer_capture(capture, layer)
     counts = torch.bincount(router.flatten().to(torch.int64), minlength=EXPERTS).tolist()
     if counts != expected_counts:
@@ -244,14 +262,14 @@ def solve_layer(
         down_e = down[expert].to(torch.float32)
         gate_up_gpu = gate_up_e.to(device, torch.bfloat16)
         if n == 0:
-            rtn_gate = eq.quantize_rtn_abs(gate)
-            rtn_up = eq.quantize_rtn_abs(up)
-            rtn_down = eq.quantize_rtn_abs(down_e)
+            rtn_gate = rtn(gate)
+            rtn_up = rtn(up)
+            rtn_down = rtn(down_e)
             gate_r = up_r = down_r = None
             gate_r, up_r, down_r = rtn_gate, rtn_up, rtn_down
             down_h_all, down_imp_all = all_token_down_stats(x_all, gate_up_gpu, device)
-            gate_a, up_a = eq.weighted_rtn(gate, gu_all[1]), eq.weighted_rtn(up, gu_all[1])
-            down_a = eq.weighted_rtn(down_e, down_imp_all)
+            gate_a, up_a = weighted(gate, gu_all[1]), weighted(up, gu_all[1])
+            down_a = weighted(down_e, down_imp_all)
             solves["weighted_searches"] += 3
             gate_a = gptq_or_fallback(gate, gate_a, gu_all[0], WINDOWS * CONTEXT, fallbacks, f"L{layer}E{expert}/gate/all")
             up_a = gptq_or_fallback(up, up_a, gu_all[0], WINDOWS * CONTEXT, fallbacks, f"L{layer}E{expert}/up/all")
@@ -262,9 +280,9 @@ def solve_layer(
             h_gu, h_down, imp_gu, imp_down, rows = routed_stats(x_all, router, expert, gate_up_gpu, device)
             if rows != n:
                 raise RuntimeError(f"layer {layer} expert {expert}: rows {rows} != counts {n}")
-            wg = eq.weighted_rtn(gate, imp_gu)
-            wu = eq.weighted_rtn(up, imp_gu)
-            wd = eq.weighted_rtn(down_e, imp_down)
+            wg = weighted(gate, imp_gu)
+            wu = weighted(up, imp_gu)
+            wd = weighted(down_e, imp_down)
             solves["weighted_searches"] += 3
             if n >= THRESHOLD_GATE_UP:
                 gate_r = gptq_or_fallback(gate, wg, h_gu, n, fallbacks, f"L{layer}E{expert}/gate")
@@ -278,8 +296,8 @@ def solve_layer(
             else:
                 down_r = wd
             if n < THRESHOLD_GATE_UP:
-                gate_a = gptq_or_fallback(gate, eq.weighted_rtn(gate, gu_all[1]), gu_all[0], WINDOWS * CONTEXT, fallbacks, f"L{layer}E{expert}/gate/all")
-                up_a = gptq_or_fallback(up, eq.weighted_rtn(up, gu_all[1]), gu_all[0], WINDOWS * CONTEXT, fallbacks, f"L{layer}E{expert}/up/all")
+                gate_a = gptq_or_fallback(gate, weighted(gate, gu_all[1]), gu_all[0], WINDOWS * CONTEXT, fallbacks, f"L{layer}E{expert}/gate/all")
+                up_a = gptq_or_fallback(up, weighted(up, gu_all[1]), gu_all[0], WINDOWS * CONTEXT, fallbacks, f"L{layer}E{expert}/up/all")
                 solves["gptq_gate_up"] += 2
                 solves["weighted_searches"] += 2
             else:
@@ -287,7 +305,7 @@ def solve_layer(
                 solves["shared_records"] += 2
             if n < THRESHOLD_DOWN:
                 h_all, imp_all = all_token_down_stats(x_all, gate_up_gpu, device)
-                down_a = gptq_or_fallback(down_e, eq.weighted_rtn(down_e, imp_all), h_all, WINDOWS * CONTEXT, fallbacks, f"L{layer}E{expert}/down/all")
+                down_a = gptq_or_fallback(down_e, weighted(down_e, imp_all), h_all, WINDOWS * CONTEXT, fallbacks, f"L{layer}E{expert}/down/all")
                 solves["gptq_down"] += 1
                 solves["weighted_searches"] += 1
             else:
@@ -325,6 +343,9 @@ def solve_layer(
     manifest = {
         "schema": "dc26b-gptq-wholemodel-layer/1",
         "layer": layer,
+        "format": contract.format,
+        "group_size": contract.group_size,
+        "bits": contract.bits,
         "producer_sha256": producer,
         "proof_sha256": proof_sha,
         "driver_sha256": driver_sha,
@@ -350,12 +371,23 @@ def solve_layer(
     return manifest
 
 
-def validate_layer(out: Path, layer: int, producer: str, proof_sha: str, driver_sha: str, expert_quant_sha: str, gemma4_experts_sha: str) -> dict | None:
+def validate_layer(
+    out: Path,
+    layer: int,
+    producer: str,
+    proof_sha: str,
+    driver_sha: str,
+    expert_quant_sha: str,
+    gemma4_experts_sha: str,
+    format: str = DEFAULT_FORMAT,
+) -> dict | None:
     manifest_path = out / f"layer-{layer:02d}.json"
     if not manifest_path.exists():
         return None
     manifest = read_json(manifest_path)
     if manifest.get("complete") is not True:
+        return None
+    if manifest.get("format", DEFAULT_FORMAT) != format:
         return None
     for key, value in (("producer_sha256", producer), ("proof_sha256", proof_sha), ("driver_sha256", driver_sha), ("expert_quant_sha256", expert_quant_sha), ("gemma4_experts_sha256", gemma4_experts_sha)):
         if manifest.get(key) != value:
@@ -379,6 +411,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--threads", type=int, default=16)
     parser.add_argument("--layers", default="0-29", help="inclusive layer range, e.g. 0-29")
     parser.add_argument("--gpu-cap-gib", type=float, default=28.5)
+    parser.add_argument(
+        "--format",
+        choices=eq.BANK_FORMAT_NAMES,
+        default=DEFAULT_FORMAT,
+        help="expert-bank format (bits and group size encoded in the name; default q4_g64_fp16)",
+    )
     args = parser.parse_args(argv)
 
     proof = read_json(args.proof)
@@ -398,7 +436,10 @@ def main(argv: list[str] | None = None) -> int:
     results = []
     first = None
     for layer in range(start_layer, end_layer + 1):
-        existing = validate_layer(args.out, layer, producer, proof_sha, driver_sha, expert_quant_sha, gemma4_experts_sha)
+        existing = validate_layer(
+            args.out, layer, producer, proof_sha, driver_sha, expert_quant_sha,
+            gemma4_experts_sha, args.format,
+        )
         if existing is not None:
             results.append({"layer": layer, "reused": True, "seconds": existing.get("seconds"), "banks": existing["banks"]})
             print(f"layer {layer}: reused", flush=True)
@@ -406,6 +447,7 @@ def main(argv: list[str] | None = None) -> int:
         manifest = solve_layer(
             layer, args.tree, args.capture, args.out, args.results, expected[layer], proof_sha,
             producer, driver_sha, expert_quant_sha, gemma4_experts_sha, args.threads, args.gpu_cap_gib,
+            args.format,
         )
         results.append({"layer": layer, "reused": False, "seconds": manifest["seconds"], "banks": manifest["banks"]})
         print(f"layer {layer}: {manifest['seconds']:.1f}s", flush=True)
@@ -415,6 +457,7 @@ def main(argv: list[str] | None = None) -> int:
             receipt = {
                 "schema": "dc26b-gptq-wholemodel-first-layer/1",
                 "layer": layer,
+                "format": manifest["format"],
                 "seconds": manifest["seconds"],
                 "banks": manifest["banks"],
                 "class_counts": manifest["class_counts"],
@@ -427,6 +470,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(receipt, indent=2), flush=True)
     summary = {
         "schema": "dc26b-gptq-wholemodel-solve/1",
+        "format": args.format,
         "layers": results,
         "producer_sha256": producer,
         "proof_sha256": proof_sha,

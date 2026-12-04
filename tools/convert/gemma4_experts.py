@@ -565,6 +565,19 @@ def import_gemma4_expert_bank(request):
     arm = request.parameters["arm"]
     manifest_path = bank_dir.parent / f"layer-{layer:02d}.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_format = manifest.get("format")
+    if manifest_format is None:
+        # Manifests written before formats were parameterized can only hold q4_g64 banks.
+        if contract.format != "q4_g64_fp16":
+            raise ValueError(
+                f"layer {layer}: the solver manifest has no format; refusing to import a "
+                f"{contract.format} bank"
+            )
+    elif manifest_format != contract.format:
+        raise ValueError(
+            f"layer {layer}: solver manifest format {manifest_format!r} != requested "
+            f"{contract.format!r}"
+        )
     entry = manifest["banks"][arm]
     path = Path(entry["path"])
     if path.parent != bank_dir or path.name != f"layer-{layer:02d}.bin":

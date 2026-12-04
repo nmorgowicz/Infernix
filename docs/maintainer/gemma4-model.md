@@ -128,6 +128,11 @@ record per expert -- gate `[I,H]`, up `[I,H]` and down `[H,I]` as `row_split_k12
 then zero bytes to the stride; `[128,2816,704]` gives the same record/stride/layer bytes as the converter. Only
 `q4_g32`, `q4_g64` and `q5_g64` are admitted. Coarse `q4_g128/q4_g256` are refused because down's logical K is
 I=704, which is not a group multiple; a direct or FP8 format and `H`/`I` not multiples of 64 are refused too.
+The 26B text loader (`src/models/gemma4/load.cpp`) admits those same three formats, and
+`Program::plan` requires one format and record geometry for every layer because it prepares one
+`BlockWorkspace` for the model. Mixed formats across roles or experts inside a layer are not
+representable by the record; mixed formats across layers are refused at plan time. The converter's
+`--expert-format-recipe` validates both rules before a build.
 Router projection/scale and per-expert scale are separate direct BF16 tensors, never bank bytes.
 [`src/artifact/gemma4_expert_bank.cpp`](../../src/artifact/gemma4_expert_bank.cpp) verifies a packed bank:
 exact length, record/plane offsets, finite nonnegative FP16 scales, a zero scale hiding no nonzero code, zero
@@ -805,8 +810,9 @@ qualification. `TextConfig`/`LayerWeights` carry the MoE fields, `config.cpp::te
 only for this route (explicit `attention_k_eq_v`, `top_k_experts == 8`, `hidden_size` and
 `moe_intermediate_size` divisible by 64, explicit BF16 K+V; resident MTP d1 is admitted by the separate
 MTP route above, while `--gemma4-host-experts` + MTP is refused), the loader binds a
-`gemma4_expert_rs_k64_v1` q4_g64 bank plus the router projection/scale/per-expert scale and the three extra
-norms, `Parameters` prepares `gpu::BlockWeights` and the bank's device base, and `text_forward` calls
+`gemma4_expert_rs_k64_v1` bank (q4_g32/q4_g64/q5_g64, one format for all layers) plus the router
+projection/scale/per-expert scale and the three extra norms, `Parameters` prepares `gpu::BlockWeights`
+and the bank's device base, and `text_forward` calls
 `gpu::moe_block_forward` (production registered dense branch) on the post-attention residual. `Program` prices
 and owns one shared `BlockWorkspace` for the prompt chunk; narrower calls reuse it. The dense 31B schema and
 paths are unchanged when `enable_moe_block` is absent.

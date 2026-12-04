@@ -4,10 +4,12 @@ This is the first end-to-end 26B path, not a general recipe framework:
 
 * BF16 attention, dense MLP, router, norms and tied vocabulary/head (exactly the checkpoint's
   source bits where the store is BF16);
-* one ``gemma4_expert_rs_k64_v1`` q4_g64 bank per layer, built by the existing streaming packer
-  (``tools.convert.gemma4_experts.pack_gemma4_expert_bank``);
-* no GPTQ/imatrix calibration: the expert banks are RTN q4_g64 bring-up, and no quality claim is
-  implied;
+* one ``gemma4_expert_rs_k64_v1`` bank per layer, built by the existing streaming packer
+  (``tools.convert.gemma4_experts.pack_gemma4_expert_bank``), at q4_g64 by default or at a format
+  chosen by ``--format`` / an ``--expert-format-recipe`` JSON (q4_g32, q4_g64, q5_g64; the recipe
+  resolves to one format for every layer because the engine prepares one bank geometry);
+* no GPTQ/imatrix calibration in this path: RTN expert banks are bring-up, and no quality claim is
+  implied (the whole-model solver supplies calibrated banks through ``--expert-bank-dir``);
 * optional ``--mtp-assistant`` embeds the agent ``Gemma4AssistantForCausalLM`` checkpoint as the
   ``mtp`` component, stored like the 31B route: FP8 per-row layer projections and FP8 per-row head by
   default (``--mtp-weights``/``--mtp-head``), with ``bf16`` as the test-only opt-out and ``q4_g32`` as
@@ -28,6 +30,12 @@ from pathlib import Path
 import sys
 
 from .gemma4 import build_model
+from .gemma4_expert_recipe import (
+    ENGINE_EXPERT_FORMATS,
+    load_recipe,
+    recipe_receipt,
+    resolve_expert_formats,
+)
 from .gemma4_experts import BANK_LAYOUT, import_gemma4_expert_bank, pack_gemma4_expert_bank
 from .gemma4_q4 import q4_table_assignment
 from .official_recipes import FP8, fp8_row_maxabs
@@ -93,13 +101,16 @@ def resolve_mtp_encoding(
     return weights, head
 
 
-def artifact_name(has_assistant: bool, mtp_weights: str, mtp_head: str) -> str:
+def artifact_name(
+    has_assistant: bool, mtp_weights: str, mtp_head: str, expert_format: str = "q4_g64_fp16"
+) -> str:
     """The receipt name: it states the text recipe and, when present, the assistant's storage."""
+    experts = expert_format.removesuffix("_fp16")
     if not has_assistant:
-        return "Gemma 4 26B-A4B text (q4_g64 experts, BF16 rest)"
+        return f"Gemma 4 26B-A4B text ({experts} experts, BF16 rest)"
     return (
         f"Gemma 4 26B-A4B text + MTP assistant (layers {mtp_weights}, head {mtp_head}; "
-        "q4_g64 experts)"
+        f"{experts} experts)"
     )
 
 
@@ -108,6 +119,7 @@ def build_recipe(
     model_dir: Path | None,
     *,
     format: str = "q4_g64_fp16",
+    expert_formats: dict[int, str] | None = None,
     mtp_weights: str | None = None,
     mtp_head: str | None = None,
     expert_bank_dir: Path | None = None,
@@ -124,10 +136,13 @@ def build_recipe(
     if text_head not in ("bf16", "fp8"):
         raise ValueError("--text-head must be bf16 or fp8")
     for layer in range(config["num_hidden_layers"]):
+        layer_format = (
+            expert_formats[layer] if expert_formats is not None else format
+        )
         if expert_bank_dir is not None:
             recipe.assign(
                 f"text/layers/{layer}/experts",
-                format=format,
+                format=layer_format,
                 layout=BANK_LAYOUT,
                 method=import_gemma4_expert_bank,
                 parameters={"bank_dir": str(expert_bank_dir), "arm": expert_arm},
@@ -135,7 +150,7 @@ def build_recipe(
         else:
             recipe.assign(
                 f"text/layers/{layer}/experts",
-                format=format,
+                format=layer_format,
                 layout=BANK_LAYOUT,
                 method=pack_gemma4_expert_bank,
                 parameters={"model_dir": str(model_dir)},
@@ -176,7 +191,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("checkpoint", type=Path, help="pinned 26B checkpoint directory")
     parser.add_argument("output", type=Path, help="output .ninfer path (must not exist)")
     parser.add_argument("--device", default="cuda", help="conversion device (default cuda)")
-    parser.add_argument("--format", default="q4_g64_fp16", help="expert bank format")
+    parser.add_argument(
+        "--format",
+        choices=ENGINE_EXPERT_FORMATS,
+        default=None,
+        help="expert bank format for every layer (default q4_g64_fp16); "
+        "mutually exclusive with --expert-format-recipe",
+    )
+    parser.add_argument(
+        "--expert-format-recipe",
+        type=Path,
+        default=None,
+        help="JSON recipe selecting the expert-bank format per layer/role/expert; must resolve "
+        "to one engine-loadable format for all layers. Mutually exclusive with --format",
+    )
     parser.add_argument(
         "--expert-bank-dir",
         type=Path,
@@ -270,6 +298,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if (args.expert_bank_dir is None) != (args.expert_arm is None):
         parser.error("--expert-bank-dir and --expert-arm go together")
+    if args.format is not None and args.expert_format_recipe is not None:
+        parser.error("--format and --expert-format-recipe are mutually exclusive")
+    if args.expert_format_recipe is not None and not args.expert_format_recipe.is_file():
+        parser.error(f"--expert-format-recipe is not a file: {args.expert_format_recipe}")
     if args.mtp_assistant is not None and args.no_mtp:
         parser.error("--mtp-assistant and --no-mtp are mutually exclusive")
     if args.mtp_assistant is None:
@@ -297,10 +329,32 @@ def main(argv: list[str] | None = None) -> int:
         components=("text", "mtp") if assistant_source is not None else ("text",),
         companions={"mtp": assistant_source} if assistant_source is not None else None,
     )
+    config = model.config
+    expert_format = args.format or "q4_g64_fp16"
+    expert_formats = None
+    recipe_document = None
+    if args.expert_format_recipe is not None:
+        recipe_document = load_recipe(
+            args.expert_format_recipe,
+            layers=config["num_hidden_layers"],
+            experts=config["num_experts"],
+        )
+        expert_formats = resolve_expert_formats(
+            recipe_document,
+            layers=config["num_hidden_layers"],
+            experts=config["num_experts"],
+            hidden=config["hidden_size"],
+            intermediate=config["moe_intermediate_size"],
+        )
+        resolved = set(expert_formats.values())
+        if len(resolved) != 1:
+            raise AssertionError("resolve_expert_formats returned mixed layers")
+        expert_format = resolved.pop()
     recipe = build_recipe(
         model,
         args.checkpoint,
-        format=args.format,
+        format=expert_format,
+        expert_formats=expert_formats,
         mtp_weights=args.mtp_weights,
         mtp_head=args.mtp_head,
         expert_bank_dir=args.expert_bank_dir,
@@ -319,9 +373,20 @@ def main(argv: list[str] | None = None) -> int:
         "license": args.license,
         "config_sha256": sha256_file(config_path),
         "index_sha256": sha256_file(index_path) if index_path.is_file() else None,
-        "expert_format": args.format,
+        "expert_format": expert_format,
+        "expert_format_recipe": (
+            {
+                "path": str(args.expert_format_recipe.resolve()),
+                "sha256": sha256_file(args.expert_format_recipe),
+                "resolved": recipe_receipt(recipe_document, expert_formats),
+            }
+            if recipe_document is not None
+            else None
+        ),
         "expert_method": args.expert_method_label or (
-            f"gptq_q4_g64_{args.expert_arm}" if args.expert_arm else "rtn_q4_g64_no_imatrix"
+            f"gptq_{expert_format.removesuffix('_fp16')}_{args.expert_arm}"
+            if args.expert_arm
+            else f"rtn_{expert_format.removesuffix('_fp16')}_no_imatrix"
         ),
         "text_projections": args.text_projections,
         "text_head": args.text_head,
@@ -343,7 +408,9 @@ def main(argv: list[str] | None = None) -> int:
         recipe,
         args.output,
         name=args.name
-        or artifact_name(assistant_source is not None, mtp_weights, mtp_head),
+        or artifact_name(
+            assistant_source is not None, mtp_weights, mtp_head, expert_format
+        ),
         provenance=provenance,
         device=args.device,
         rows_per_chunk=args.rows_per_chunk,

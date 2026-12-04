@@ -85,8 +85,7 @@ def test_oracle_refuses_nonzero_padding_and_wrong_length():
     )
     broken = bytearray(payload)
     # The padding group's scale is the last fp16 word of row 0's scale row.
-    groups = eq._geometry(rows, k)[1]
-    scale_offset = eq._geometry(rows, k)[4]
+    _, groups, _, _, _, scale_offset, _ = eq._geometry(rows, k)
     padding_word = scale_offset + (groups - 1) * 2
     broken[padding_word : padding_word + 2] = (1).to_bytes(2, "little")
     with pytest.raises(ValueError, match="padding"):

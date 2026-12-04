@@ -303,11 +303,20 @@ ProgramDevicePlan Program::plan_device(const Model& model, const ProgramOptions&
         }
         const auto& moe_geometry = geometry.layers.front().moe->geometry;
         for (const auto& layer : geometry.layers) {
-            if (!layer.moe || layer.moe->geometry.experts != moe_geometry.experts ||
+            if (!layer.moe ||
+                layer.moe->geometry.format != moe_geometry.format ||
+                layer.moe->geometry.group_size != moe_geometry.group_size ||
+                layer.moe->geometry.bits != moe_geometry.bits ||
+                layer.moe->geometry.experts != moe_geometry.experts ||
                 layer.moe->geometry.hidden != moe_geometry.hidden ||
                 layer.moe->geometry.intermediate != moe_geometry.intermediate ||
+                layer.moe->geometry.record_bytes != moe_geometry.record_bytes ||
+                layer.moe->geometry.record_stride != moe_geometry.record_stride ||
                 layer.intermediate != geometry.layers.front().intermediate) {
-                throw std::invalid_argument("26B MoE text requires one expert-bank geometry for every layer");
+                throw std::invalid_argument(
+                    "26B MoE text requires one expert-bank format and geometry for every layer: one "
+                    "BlockWorkspace is prepared for the whole model, so per-layer expert format changes "
+                    "are not loadable");
             }
         }
         plan.moe_workspace = gpu::BlockWorkspace::workspace_bytes(

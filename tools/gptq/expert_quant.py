@@ -1,47 +1,141 @@
-"""Bounded native q4_g64 quantization controls for Gemma 4 MoE experts.
+"""Native grouped quantization controls for Gemma 4 26B-A4B MoE experts.
 
-This module is the pure, testable core of the bounded Dark Craving 26B expert-calibration packet
+This module is the pure, testable core of the Dark Craving 26B expert-calibration packet
 (``docs/plans/20261202-dc-26b-gptq-expert-calibration.md`` in llama-local-tooling). It has no
-model or corpus dependency:
+model or corpus dependency and accepts every format the ``gemma4_expert_rs_k64_v1`` bank
+registers -- ``q4_g32_fp16``, ``q4_g64_fp16`` and ``q5_g64_fp16`` (``expert_format``/``bank_format``):
 
-* ``rtn_abs`` is the converter's native q4_g64 RTN (max-abs scale, fp16, signed codes).
+* ``rtn_abs`` is the converter's native RTN (max-abs scale, fp16, signed codes).
 * ``weighted_rtn`` is the same storage formula with the pinned ``imatrix_mse`` weighted grid scale.
 * ``gptq`` is the pinned LLM Compressor GPTQ block solve started from that exact fp16 scale.
 * ``pack_matrix`` writes the registered RowSplit payload without re-quantizing.
-* ``independent_row_split_oracle`` parses the payload with a separate NumPy implementation.
+* ``independent_row_split_oracle`` parses the payload with a separate NumPy implementation,
+  including the Q5 high-bit plane.
 
-The default 31B recipe and ``tools/gptq/run_gptq.py`` are untouched; this is an additive,
-opt-in proof tool.
+The default 31B recipe and ``tools/gptq/run_gptq.py`` are untouched; the no-argument calls keep
+the original q4_g64 arithmetic byte for byte.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from math import ceil
+from types import MappingProxyType
 
 import numpy as np
 import torch
 
+@dataclass(frozen=True, slots=True)
+class ExpertQuantFormat:
+    """One registered grouped-integer expert-bank format and its code arithmetic."""
+
+    name: str
+    bits: int
+    group_size: int
+    qmin: int
+    qmax: int
+
+    @property
+    def bytes_per_group(self) -> int:
+        return self.group_size // 2
+
+    @property
+    def high_bits(self) -> int:
+        return self.bits - 4
+
+
+# The three formats `gemma4_expert_rs_k64_v1` registers and the engine loads. The coarse Q4
+# formats are kept in the registry (and can be packed as whole-group payloads) but are refused by
+# default: down's logical K (intermediate = 704 for 26B) is a partial final group, the native
+# loader refuses coarse groups, and the expert kernels loop over `k / group_size` logical groups.
+# Flip `ALLOW_COARSE_BANK_GROUPS` together with the engine/contract work described in the tooling
+# plan; nothing else in this module hard-codes 32/64.
+BANK_FORMATS = MappingProxyType(
+    {
+        spec.name: spec
+        for spec in (
+            ExpertQuantFormat("q4_g32_fp16", 4, 32, -8, 7),
+            ExpertQuantFormat("q4_g64_fp16", 4, 64, -8, 7),
+            ExpertQuantFormat("q5_g64_fp16", 5, 64, -16, 15),
+        )
+    }
+)
+COARSE_BANK_FORMATS = MappingProxyType(
+    {
+        spec.name: spec
+        for spec in (
+            ExpertQuantFormat("q4_g128_fp16", 4, 128, -8, 7),
+            ExpertQuantFormat("q4_g256_fp16", 4, 256, -8, 7),
+        )
+    }
+)
+ALL_BANK_FORMATS = MappingProxyType({**BANK_FORMATS, **COARSE_BANK_FORMATS})
+BANK_FORMAT_NAMES = tuple(BANK_FORMATS)
+ALL_BANK_FORMAT_NAMES = tuple(ALL_BANK_FORMATS)
+ALLOW_COARSE_BANK_GROUPS = False
+
 FORMAT = "q4_g64_fp16"
-GROUP_SIZE = 64
-BITS = 4
-QMIN = -8
-QMAX = 7
+QMAX = 7  # the default q4 format's code maximum (canonical_max_abs_scales)
 K_ALIGNMENT = 128
 PLANE_ALIGNMENT = 256
-BYTES_PER_GROUP = GROUP_SIZE // 2
 FP16_MIN_SUBNORMAL = np.float16(2.0**-24)
 _TINY = np.float32(1.1754944e-38)
 
 
+def expert_format(format: str | ExpertQuantFormat = FORMAT) -> ExpertQuantFormat:
+    """Resolve one bank format name; coarse groups are refused until the engine supports them."""
+    if isinstance(format, ExpertQuantFormat):
+        registered = ALL_BANK_FORMATS.get(format.name)
+        if registered != format:
+            raise ValueError(f"unregistered expert format {format.name!r}")
+        spec = format
+    else:
+        try:
+            spec = ALL_BANK_FORMATS[format]
+        except (KeyError, TypeError):
+            raise ValueError(
+                f"{format!r}: a Gemma 4 26B expert bank accepts "
+                f"{', '.join(ALL_BANK_FORMAT_NAMES)}"
+            ) from None
+    if spec.group_size >= 128 and not ALLOW_COARSE_BANK_GROUPS:
+        raise ValueError(
+            f"{spec.name}: coarse-group Q4 is not loadable for the 26B-A4B bank yet; "
+            "down_proj's logical K is intermediate=704 (a partial final group), the native "
+            "RowSplit loader refuses a coarse group that does not divide K, and the expert "
+            "kernels iterate k/group_size logical groups. Use "
+            f"{', '.join(BANK_FORMAT_NAMES)} until the engine work lands"
+        )
+    return spec
+
+
+def bank_format(bits: int, group_size: int) -> str:
+    """The bank format name for a (bits, group size) request; coarse is gated by the switch."""
+    if isinstance(bits, bool) or isinstance(group_size, bool):
+        raise ValueError("bits and group size must be integers")
+    for spec in ALL_BANK_FORMATS.values():
+        if (spec.bits, spec.group_size) == (bits, group_size):
+            if spec.group_size >= 128 and not ALLOW_COARSE_BANK_GROUPS:
+                raise ValueError(
+                    f"{spec.name}: coarse-group Q4 is not loadable for the 26B-A4B bank yet "
+                    "(down_proj's K=704 is a partial final group); set "
+                    "ALLOW_COARSE_BANK_GROUPS only with the engine support"
+                )
+            return spec.name
+    raise ValueError(
+        f"bits={bits}, group_size={group_size}: a 26B-A4B expert bank accepts "
+        f"{', '.join(ALL_BANK_FORMAT_NAMES)}"
+    )
+
+
 @dataclass
 class QuantizedMatrix:
-    """Logical q4_g64 codes/scales plus the control that produced them."""
+    """Logical expert-bank codes/scales plus the control that produced them."""
 
     codes: torch.Tensor  # int8 [N, K // group_size, group_size], logical K only
     scales: torch.Tensor  # float16 [N, K // group_size], logical K only
     method: str
     n: int
+    format: str = FORMAT
     loss: float | None = None
     fallback: str | None = None
 
@@ -62,6 +156,7 @@ class QuantizedMatrix:
     def to_dict(self) -> dict:
         return {
             "method": self.method,
+            "format": self.format,
             "n": int(self.n),
             "loss": None if self.loss is None else float(self.loss),
             "fallback": self.fallback,
@@ -86,11 +181,11 @@ def _as_fp16_scales(values: np.ndarray) -> torch.Tensor:
     return torch.from_numpy(raw)
 
 
-def canonical_max_abs_scales(max_abs: torch.Tensor) -> torch.Tensor:
-    """``max_abs / 7`` rounded through binary32 to binary16, zero for a zero group."""
+def canonical_max_abs_scales(max_abs: torch.Tensor, *, qmax: int = QMAX) -> torch.Tensor:
+    """``max_abs / qmax`` rounded through binary32 to binary16, zero for a zero group."""
     host = max_abs.detach().cpu().numpy().astype(np.float64)
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        raw = (host / float(QMAX)).astype(np.float32)
+        raw = (host / float(qmax)).astype(np.float32)
     scales = raw.astype(np.float16)
     underflow = (scales == 0) & (host > 0)
     if underflow.any():
@@ -99,37 +194,57 @@ def canonical_max_abs_scales(max_abs: torch.Tensor) -> torch.Tensor:
     return torch.from_numpy(scales)
 
 
-def codes_from_scale(weight: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+def codes_from_scale(
+    weight: torch.Tensor,
+    scales: torch.Tensor,
+    *,
+    format: str | ExpertQuantFormat = FORMAT,
+) -> torch.Tensor:
     """Signed native codes for an exact fp16 scale: ``round(w * float32(1/scale))``, clamped."""
+    spec = expert_format(format)
     weight = weight.detach().to(torch.float32)
+    if weight.dim() != 2 or weight.shape[1] % spec.group_size:
+        raise ValueError(
+            f"{spec.name} needs a rank-2 matrix whose K is a multiple of {spec.group_size}"
+        )
+    if tuple(scales.shape) != (weight.shape[0], weight.shape[1] // spec.group_size):
+        raise ValueError("scale shape does not match the logical groups")
     host_scales = scales.detach().to(torch.float16).cpu().numpy()
     reciprocal = np.zeros(host_scales.shape, dtype=np.float32)
     positive = host_scales != 0
     reciprocal[positive] = (1.0 / host_scales[positive].astype(np.float64)).astype(
         np.float32
     )
-    grouped = weight.reshape(weight.shape[0], weight.shape[1] // GROUP_SIZE, GROUP_SIZE)
+    grouped = weight.reshape(
+        weight.shape[0], weight.shape[1] // spec.group_size, spec.group_size
+    )
     codes = np.clip(
         np.rint(grouped.cpu().numpy().astype(np.float32) * reciprocal[:, :, None]),
-        QMIN,
-        QMAX,
+        spec.qmin,
+        spec.qmax,
     ).astype(np.int8)
     return torch.from_numpy(codes)
 
 
-def quantize_rtn_abs(weight: torch.Tensor) -> QuantizedMatrix:
-    """The converter's native q4_g64 RTN, logical groups only (padding is added by ``pack_matrix``)."""
+def quantize_rtn_abs(
+    weight: torch.Tensor, *, format: str | ExpertQuantFormat = FORMAT
+) -> QuantizedMatrix:
+    """The converter's native grouped RTN, logical groups only (padding is added by ``pack_matrix``)."""
     from tools.convert.quantization.groupwise import quantize_matrix
 
-    if weight.dim() != 2 or weight.shape[1] % GROUP_SIZE:
-        raise ValueError("RTN q4_g64 needs a rank-2 matrix whose K is a multiple of 64")
-    encoded = quantize_matrix(weight, FORMAT, device="cpu")
-    logical_groups = weight.shape[1] // GROUP_SIZE
+    spec = expert_format(format)
+    if weight.dim() != 2 or weight.shape[1] % spec.group_size:
+        raise ValueError(
+            f"RTN {spec.name} needs a rank-2 matrix whose K is a multiple of {spec.group_size}"
+        )
+    encoded = quantize_matrix(weight, spec.name, device="cpu")
+    logical_groups = weight.shape[1] // spec.group_size
     return QuantizedMatrix(
         codes=encoded.codes[:, :logical_groups].to(torch.int8).clone(),
         scales=encoded.scales[:, :logical_groups].to(torch.float16).clone(),
         method="rtn_abs",
         n=int(weight.shape[0]),
+        format=spec.name,
     )
 
 
@@ -137,6 +252,7 @@ def _grid_scales(
     weight: torch.Tensor,
     importance: torch.Tensor,
     *,
+    format: str | ExpertQuantFormat = FORMAT,
     grid: int = 20,
     maxshrink: float = 0.95,
     patience: int = 5,
@@ -150,23 +266,33 @@ def _grid_scales(
     """
     from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy, fake_quantize
 
+    spec = expert_format(format)
     if importance.numel() != weight.shape[1]:
         raise ValueError("importance must have one value per input channel")
     rows, cols = weight.shape
-    groups = cols // GROUP_SIZE
+    if cols % spec.group_size:
+        raise ValueError(
+            f"{spec.name} needs a matrix whose K is a multiple of {spec.group_size}"
+        )
+    groups = cols // spec.group_size
+    shrink_denominator = (float(2**spec.bits) - 1.0) / 2.0
     args = QuantizationArgs(
-        num_bits=BITS,
+        num_bits=spec.bits,
         type="int",
         symmetric=True,
         strategy=QuantizationStrategy.GROUP,
-        group_size=GROUP_SIZE,
+        group_size=spec.group_size,
         actorder=None,
         observer="imatrix_mse",
     )
-    observed = weight.detach().to(torch.float32).reshape(1, rows, groups, GROUP_SIZE)
+    observed = weight.detach().to(torch.float32).reshape(
+        1, rows, groups, spec.group_size
+    )
     imp = importance.detach().to(torch.float32).reshape(cols)
     imp = imp / (imp.mean() + _TINY)
-    weights = imp.reshape(1, 1, groups, GROUP_SIZE).expand(1, rows, groups, GROUP_SIZE)
+    weights = imp.reshape(1, 1, groups, spec.group_size).expand(
+        1, rows, groups, spec.group_size
+    )
 
     min_val = observed.amin(dim=(0, -1))
     max_val = observed.amax(dim=(0, -1))
@@ -177,7 +303,7 @@ def _grid_scales(
     best_max = max_val.clone()
     no_improve = 0
     token_args = QuantizationArgs(
-        num_bits=BITS,
+        num_bits=spec.bits,
         type="int",
         symmetric=True,
         strategy=QuantizationStrategy.TOKEN,
@@ -188,7 +314,7 @@ def _grid_scales(
         p = 1 - index / grid
         shrink_min = p * min_val
         shrink_max = p * max_val
-        scales = torch.maximum(shrink_min.abs(), shrink_max.abs()) / (15.0 / 2.0)
+        scales = torch.maximum(shrink_min.abs(), shrink_max.abs()) / shrink_denominator
         zero_points = torch.zeros(scales.shape, dtype=torch.int8)
         q = fake_quantize(
             observed, scales.unsqueeze(-1), zero_points.unsqueeze(-1), token_args
@@ -205,29 +331,43 @@ def _grid_scales(
             if patience > 0 and no_improve >= patience:
                 break
     max_abs = torch.maximum(best_min.abs(), best_max.abs())
-    return canonical_max_abs_scales(max_abs * (float(QMAX) / (15.0 / 2.0)))
+    return canonical_max_abs_scales(
+        max_abs * (float(spec.qmax) / shrink_denominator), qmax=spec.qmax
+    )
 
 
 def weighted_rtn(
     weight: torch.Tensor,
     importance: torch.Tensor,
     *,
+    format: str | ExpertQuantFormat = FORMAT,
     grid: int = 20,
     maxshrink: float = 0.95,
     patience: int = 5,
     norm: float = 3.0,
 ) -> QuantizedMatrix:
     """Weighted RTN with the pinned imatrix_mse scale search and exact fp16 code selection."""
-    if weight.dim() != 2 or weight.shape[1] % GROUP_SIZE:
-        raise ValueError("weighted RTN needs a rank-2 matrix whose K is a multiple of 64")
+    spec = expert_format(format)
+    if weight.dim() != 2 or weight.shape[1] % spec.group_size:
+        raise ValueError(
+            f"weighted RTN {spec.name} needs a rank-2 matrix whose K is a multiple of "
+            f"{spec.group_size}"
+        )
     scales = _grid_scales(
-        weight, importance, grid=grid, maxshrink=maxshrink, patience=patience, norm=norm
+        weight,
+        importance,
+        format=spec,
+        grid=grid,
+        maxshrink=maxshrink,
+        patience=patience,
+        norm=norm,
     )
     return QuantizedMatrix(
-        codes=codes_from_scale(weight, scales),
+        codes=codes_from_scale(weight, scales, format=spec),
         scales=scales,
         method="rtn_weighted",
         n=int(weight.shape[0]),
+        format=spec.name,
     )
 
 
@@ -288,6 +428,7 @@ def gptq(
     scale: torch.Tensor,
     hessian: torch.Tensor,
     *,
+    format: str | ExpertQuantFormat = FORMAT,
     blocksize: int = 128,
     percdamp: float = 0.01,
 ) -> QuantizedMatrix:
@@ -300,16 +441,20 @@ def gptq(
     from llmcompressor.modifiers.gptq.gptq_quantize import quantize_weight
     from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy
 
-    if weight.dim() != 2 or weight.shape[1] % GROUP_SIZE:
-        raise ValueError("GPTQ q4_g64 needs a rank-2 matrix whose K is a multiple of 64")
-    if scale.shape != (weight.shape[0], weight.shape[1] // GROUP_SIZE):
+    spec = expert_format(format)
+    if weight.dim() != 2 or weight.shape[1] % spec.group_size:
+        raise ValueError(
+            f"GPTQ {spec.name} needs a rank-2 matrix whose K is a multiple of "
+            f"{spec.group_size}"
+        )
+    if scale.shape != (weight.shape[0], weight.shape[1] // spec.group_size):
         raise ValueError("scale shape does not match the logical groups")
     args = QuantizationArgs(
-        num_bits=BITS,
+        num_bits=spec.bits,
         type="int",
         symmetric=True,
         strategy=QuantizationStrategy.GROUP,
-        group_size=GROUP_SIZE,
+        group_size=spec.group_size,
         actorder=None,
     )
     module = _StubModule(weight, scale)
@@ -317,7 +462,7 @@ def gptq(
         module, args, hessian.detach().clone(), blocksize=blocksize, percdamp=percdamp
     )
     solved = qdict["weight"].detach().to(torch.float32).reshape(weight.shape)
-    codes = codes_from_scale(solved, scale)
+    codes = codes_from_scale(solved, scale, format=spec)
     reconstructed = (
         codes.to(torch.float32) * scale.to(torch.float32).unsqueeze(-1)
     ).reshape(weight.shape)
@@ -327,7 +472,12 @@ def gptq(
             "refusing to store a second quantization"
         )
     return QuantizedMatrix(
-        codes=codes, scales=scale.to(torch.float16), method="gptq", n=int(weight.shape[0]), loss=float(loss)
+        codes=codes,
+        scales=scale.to(torch.float16),
+        method="gptq",
+        n=int(weight.shape[0]),
+        format=spec.name,
+        loss=float(loss),
     )
 
 
@@ -340,28 +490,50 @@ def fallback_to_weighted(
         scales=weighted.scales.clone(),
         method="gptq",
         n=n,
+        format=weighted.format,
         loss=None,
         fallback=reason,
     )
 
 
-def _geometry(rows: int, k: int) -> tuple[int, int, int, int, int, int]:
-    """Independent q4_g64 RowSplit geometry: (k_pad, groups, base_bytes, high_offset, scale_offset, payload)."""
+def _geometry(
+    rows: int, k: int, format: str | ExpertQuantFormat = FORMAT
+) -> tuple[int, int, int, int, int, int, int]:
+    """Independent RowSplit geometry: (k_pad, groups, base, high_offset, high, scale_offset, payload)."""
+    spec = expert_format(format)
     k_pad = int(ceil(k / K_ALIGNMENT) * K_ALIGNMENT)
-    if k_pad % GROUP_SIZE:
-        raise ValueError("q4_g64 requires a 128-aligned K that is a multiple of 64")
-    groups = k_pad // GROUP_SIZE
-    base_row = groups * BYTES_PER_GROUP
+    if k_pad % spec.group_size:
+        raise ValueError(
+            f"{spec.name} requires a 128-aligned K that is a multiple of {spec.group_size}"
+        )
+    groups = k_pad // spec.group_size
+    base_row = groups * spec.bytes_per_group
     base_bytes = rows * base_row
-    high_bytes = 0
+    high_bytes_per_group = spec.group_size * spec.high_bits // 8
+    high_bytes = rows * groups * high_bytes_per_group
     high_offset = int(ceil(base_bytes / PLANE_ALIGNMENT) * PLANE_ALIGNMENT)
-    scale_offset = high_offset + int(ceil(high_bytes / PLANE_ALIGNMENT) * PLANE_ALIGNMENT)
+    scale_offset = high_offset + int(
+        ceil(high_bytes / PLANE_ALIGNMENT) * PLANE_ALIGNMENT
+    )
     scale_bytes = rows * groups * 2
-    return k_pad, groups, base_bytes, high_offset, scale_offset, scale_offset + scale_bytes
+    return (
+        k_pad,
+        groups,
+        base_bytes,
+        high_offset,
+        high_bytes,
+        scale_offset,
+        scale_offset + scale_bytes,
+    )
 
 
 def pack_matrix(
-    rows: int, logical_k: int, codes: torch.Tensor, scales: torch.Tensor
+    rows: int,
+    logical_k: int,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    *,
+    format: str | ExpertQuantFormat = FORMAT,
 ) -> tuple[bytes, torch.Tensor, torch.Tensor]:
     """Write the registered RowSplit payload, adding the registered zero padding group if needed.
 
@@ -371,12 +543,22 @@ def pack_matrix(
     from tools.artifact.codecs.row_split import encode_row_split
     from tools.artifact.layouts import row_split_geometry
 
-    geometry = row_split_geometry(FORMAT, (rows, logical_k))
-    logical_groups = logical_k // GROUP_SIZE
-    if tuple(codes.shape) != (rows, logical_groups, GROUP_SIZE):
-        raise TypeError(f"codes shape {tuple(codes.shape)} != {(rows, logical_groups, GROUP_SIZE)}")
+    spec = expert_format(format)
+    if logical_k % spec.group_size:
+        raise ValueError(
+            f"{spec.name}: logical K={logical_k} is not a whole number of {spec.group_size}-wide "
+            "groups (the 26B down_proj's K=704 is the coarse-group partial-final-group case); "
+            "packing it needs the engine's partial-group contract"
+        )
+    geometry = row_split_geometry(spec.name, (rows, logical_k))
+    logical_groups = logical_k // spec.group_size
+    expected = (rows, logical_groups, spec.group_size)
+    if tuple(codes.shape) != expected:
+        raise TypeError(f"codes shape {tuple(codes.shape)} != {expected}")
     if tuple(scales.shape) != (rows, logical_groups):
-        raise TypeError(f"scales shape {tuple(scales.shape)} != {(rows, logical_groups)}")
+        raise TypeError(
+            f"scales shape {tuple(scales.shape)} != {(rows, logical_groups)}"
+        )
     if codes.dtype != torch.int8 or scales.dtype != torch.float16:
         raise TypeError("codes must be int8 and scales float16")
     pad_groups = geometry.groups_per_row - logical_groups
@@ -384,62 +566,101 @@ def pack_matrix(
         raise ValueError("logical groups exceed the registered geometry")
     if pad_groups:
         padded_codes = torch.zeros(
-            (rows, geometry.groups_per_row, GROUP_SIZE), dtype=torch.int8
+            (rows, geometry.groups_per_row, spec.group_size), dtype=torch.int8
         )
         padded_codes[:, :logical_groups] = codes.cpu()
-        padded_scales = torch.zeros((rows, geometry.groups_per_row), dtype=torch.float16)
+        padded_scales = torch.zeros(
+            (rows, geometry.groups_per_row), dtype=torch.float16
+        )
         padded_scales[:, :logical_groups] = scales.cpu()
     else:
         padded_codes = codes.cpu().contiguous()
         padded_scales = scales.cpu().contiguous()
     payload = encode_row_split(
-        padded_codes, padded_scales, FORMAT, (rows, logical_k)
+        padded_codes, padded_scales, spec.name, (rows, logical_k)
     )
     return payload, padded_codes, padded_scales
 
 
 def independent_row_split_oracle(
-    payload: bytes, rows: int, logical_k: int
+    payload: bytes,
+    rows: int,
+    logical_k: int,
+    *,
+    format: str | ExpertQuantFormat = FORMAT,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Separate NumPy parser of a q4_g64 ``row_split_k128_v1`` payload.
+    """Separate NumPy parser of a ``row_split_k128_v1`` payload at group 32/64, Q4 or Q5.
 
     It deliberately does not import the codec's decode or plane-splitting functions. It reads the
-    documented layout: a 256-aligned base nibble plane, no high plane for 4-bit, then the fp16
-    scale plane. Nibble 0 is the even element and nibble 1 the odd element; codes are sign-extended
-    from 4 bits. Returns logical codes, logical scales and logical dequantized weights (float32).
+    documented layout: a 256-aligned base nibble plane, a 256-aligned high-bit plane for Q5 only,
+    then the fp16 scale plane. Nibble 0 is the even element and nibble 1 the odd element; Q5's
+    high bit ``l`` lives at bit ``l % 8`` of high byte ``l // 8``. Codes are sign-extended from
+    their width. Returns logical codes, logical scales and logical dequantized weights (float32).
     """
-    k_pad, groups, base_bytes, high_offset, scale_offset, payload_bytes = _geometry(
-        rows, logical_k
-    )
+    spec = expert_format(format)
+    if logical_k % spec.group_size:
+        raise ValueError(
+            f"{spec.name}: logical K={logical_k} is not a whole number of "
+            f"{spec.group_size}-wide groups"
+        )
+    (
+        k_pad,
+        groups,
+        base_bytes,
+        high_offset,
+        high_bytes,
+        scale_offset,
+        payload_bytes,
+    ) = _geometry(rows, logical_k, spec)
     if len(payload) != payload_bytes:
         raise ValueError(f"payload is {len(payload)} bytes, expected {payload_bytes}")
-    if scale_offset != high_offset:
-        raise ValueError("q4_g64 must have no high plane")
     raw = np.frombuffer(payload, dtype=np.uint8)
     if raw.size != payload_bytes:
         raise ValueError("payload is not a contiguous byte buffer")
-    base_row = groups * BYTES_PER_GROUP
+    base_row = groups * spec.bytes_per_group
     base = raw[:base_bytes].reshape(rows, base_row)
     scale_raw = raw[scale_offset:].view("<f2").reshape(rows, groups)
-    logical_groups = logical_k // GROUP_SIZE
-    codes = np.empty((rows, logical_groups, GROUP_SIZE), dtype=np.int8)
+    high_bytes_per_group = spec.group_size * spec.high_bits // 8
+    high_plane = None
+    if high_bytes:
+        high_plane = raw[high_offset : high_offset + high_bytes].reshape(
+            rows, groups, high_bytes_per_group
+        )
+    logical_groups = logical_k // spec.group_size
+    sign = 1 << (spec.bits - 1)
+    span = 1 << spec.bits
+    codes = np.empty((rows, logical_groups, spec.group_size), dtype=np.int8)
     for row in range(rows):
-        packed = base[row].reshape(groups, BYTES_PER_GROUP).astype(np.int16)
+        packed = base[row].reshape(groups, spec.bytes_per_group).astype(np.int16)
         for group in range(logical_groups):
             low = packed[group] & 0x0F
             high = (packed[group] >> 4) & 0x0F
-            unsigned = np.empty(GROUP_SIZE, dtype=np.int16)
+            unsigned = np.empty(spec.group_size, dtype=np.int16)
             unsigned[0::2] = low
             unsigned[1::2] = high
-            codes[row, group] = np.where(unsigned >= 8, unsigned - 16, unsigned).astype(
-                np.int8
-            )
-    if np.any(base[:, logical_groups * BYTES_PER_GROUP :]):
+            if high_plane is not None:
+                bits = np.unpackbits(high_plane[row, group], bitorder="little")
+                if spec.high_bits == 1:
+                    upper = bits[: spec.group_size].astype(np.int16)
+                else:
+                    upper = (
+                        bits.reshape(spec.group_size, spec.high_bits)
+                        * (1 << np.arange(spec.high_bits))
+                    ).sum(axis=1).astype(np.int16)
+                unsigned |= upper << 4
+            codes[row, group] = np.where(
+                unsigned >= sign, unsigned - span, unsigned
+            ).astype(np.int8)
+    if np.any(base[:, logical_groups * spec.bytes_per_group :]):
         raise ValueError("logical-K padding nibbles are not zero")
+    if high_plane is not None and np.any(high_plane[:, logical_groups:]):
+        raise ValueError("logical-K padding high bits are not zero")
     if np.any(scale_raw[:, logical_groups:] != 0):
         raise ValueError("logical-K padding scales are not zero")
-    # Plane alignment bytes must be zero too.
-    if np.any(raw[base_bytes:scale_offset]):
+    # Plane and alignment bytes must be zero too.
+    if np.any(raw[base_bytes:high_offset]):
+        raise ValueError("alignment bytes before the high plane are not zero")
+    if np.any(raw[high_offset + high_bytes : scale_offset]):
         raise ValueError("alignment bytes between planes are not zero")
     scales = scale_raw[:, :logical_groups].copy()
     weights = (
