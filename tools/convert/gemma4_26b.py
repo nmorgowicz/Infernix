@@ -5,9 +5,10 @@ This is the first end-to-end 26B path, not a general recipe framework:
 * BF16 attention, dense MLP, router, norms and tied vocabulary/head (exactly the checkpoint's
   source bits where the store is BF16);
 * one ``gemma4_expert_rs_k64_v1`` bank per layer, built by the existing streaming packer
-  (``tools.convert.gemma4_experts.pack_gemma4_expert_bank``), at q4_g64 by default or at a format
-  chosen by ``--format`` / an ``--expert-format-recipe`` JSON (q4_g32, q4_g64, q5_g64; the recipe
-  resolves to one format for every layer because the engine prepares one bank geometry);
+  (``tools.convert.gemma4_experts.pack_gemma4_expert_bank``), at q4_g64 by default or at formats
+  chosen by ``--format``/``--down-format`` / an ``--expert-format-recipe`` JSON. Gate and up share
+  one format (q4_g32, q4_g64, q4_g128, q4_g256 or q5_g64); down may differ (q4_g32, q4_g64 or
+  q5_g64). The recipe may pin formats per layer;
 * no GPTQ/imatrix calibration in this path: RTN expert banks are bring-up, and no quality claim is
   implied (the whole-model solver supplies calibrated banks through ``--expert-bank-dir``);
 * optional ``--mtp-assistant`` embeds the agent ``Gemma4AssistantForCausalLM`` checkpoint as the
@@ -31,7 +32,8 @@ import sys
 
 from .gemma4 import build_model
 from .gemma4_expert_recipe import (
-    ENGINE_EXPERT_FORMATS,
+    DOWN_FORMATS,
+    GATE_UP_FORMATS,
     load_recipe,
     recipe_receipt,
     resolve_expert_formats,
@@ -119,7 +121,8 @@ def build_recipe(
     model_dir: Path | None,
     *,
     format: str = "q4_g64_fp16",
-    expert_formats: dict[int, str] | None = None,
+    down_format: str | None = None,
+    expert_formats: dict[int, dict[str, str]] | None = None,
     mtp_weights: str | None = None,
     mtp_head: str | None = None,
     expert_bank_dir: Path | None = None,
@@ -136,13 +139,18 @@ def build_recipe(
     if text_head not in ("bf16", "fp8"):
         raise ValueError("--text-head must be bf16 or fp8")
     for layer in range(config["num_hidden_layers"]):
-        layer_format = (
-            expert_formats[layer] if expert_formats is not None else format
-        )
+        if expert_formats is not None:
+            roles = expert_formats[layer]
+            layer_format = roles["gate_up"]
+            layer_down = roles["down"]
+        else:
+            layer_format = format
+            layer_down = down_format or format
         if expert_bank_dir is not None:
             recipe.assign(
                 f"text/layers/{layer}/experts",
                 format=layer_format,
+                down_format=layer_down,
                 layout=BANK_LAYOUT,
                 method=import_gemma4_expert_bank,
                 parameters={"bank_dir": str(expert_bank_dir), "arm": expert_arm},
@@ -151,6 +159,7 @@ def build_recipe(
             recipe.assign(
                 f"text/layers/{layer}/experts",
                 format=layer_format,
+                down_format=layer_down,
                 layout=BANK_LAYOUT,
                 method=pack_gemma4_expert_bank,
                 parameters={"model_dir": str(model_dir)},
@@ -193,17 +202,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--device", default="cuda", help="conversion device (default cuda)")
     parser.add_argument(
         "--format",
-        choices=ENGINE_EXPERT_FORMATS,
+        choices=GATE_UP_FORMATS,
         default=None,
-        help="expert bank format for every layer (default q4_g64_fp16); "
+        help="expert bank gate/up format for every layer (default q4_g64_fp16); "
         "mutually exclusive with --expert-format-recipe",
+    )
+    parser.add_argument(
+        "--down-format",
+        choices=DOWN_FORMATS,
+        default=None,
+        help="expert bank down format for every layer (default: --format); coarse groups are "
+        "refused because down_proj's K is intermediate",
     )
     parser.add_argument(
         "--expert-format-recipe",
         type=Path,
         default=None,
-        help="JSON recipe selecting the expert-bank format per layer/role/expert; must resolve "
-        "to one engine-loadable format for all layers. Mutually exclusive with --format",
+        help="JSON recipe selecting the expert-bank format per layer/role; gate/up and down "
+        "resolve independently. Mutually exclusive with --format/--down-format",
     )
     parser.add_argument(
         "--expert-bank-dir",
@@ -298,8 +314,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if (args.expert_bank_dir is None) != (args.expert_arm is None):
         parser.error("--expert-bank-dir and --expert-arm go together")
-    if args.format is not None and args.expert_format_recipe is not None:
-        parser.error("--format and --expert-format-recipe are mutually exclusive")
+    if (args.format is not None or args.down_format is not None) and args.expert_format_recipe is not None:
+        parser.error("--format/--down-format and --expert-format-recipe are mutually exclusive")
     if args.expert_format_recipe is not None and not args.expert_format_recipe.is_file():
         parser.error(f"--expert-format-recipe is not a file: {args.expert_format_recipe}")
     if args.mtp_assistant is not None and args.no_mtp:
@@ -331,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     config = model.config
     expert_format = args.format or "q4_g64_fp16"
+    expert_down_format = args.down_format or expert_format
     expert_formats = None
     recipe_document = None
     if args.expert_format_recipe is not None:
@@ -346,14 +363,15 @@ def main(argv: list[str] | None = None) -> int:
             hidden=config["hidden_size"],
             intermediate=config["moe_intermediate_size"],
         )
-        resolved = set(expert_formats.values())
-        if len(resolved) != 1:
-            raise AssertionError("resolve_expert_formats returned mixed layers")
-        expert_format = resolved.pop()
+        gate_up = {roles["gate_up"] for roles in expert_formats.values()}
+        down = {roles["down"] for roles in expert_formats.values()}
+        expert_format = gate_up.pop() if len(gate_up) == 1 else "mixed"
+        expert_down_format = down.pop() if len(down) == 1 else "mixed"
     recipe = build_recipe(
         model,
         args.checkpoint,
         format=expert_format,
+        down_format=expert_down_format,
         expert_formats=expert_formats,
         mtp_weights=args.mtp_weights,
         mtp_head=args.mtp_head,
@@ -374,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
         "config_sha256": sha256_file(config_path),
         "index_sha256": sha256_file(index_path) if index_path.is_file() else None,
         "expert_format": expert_format,
+        "expert_down_format": expert_down_format,
         "expert_format_recipe": (
             {
                 "path": str(args.expert_format_recipe.resolve()),

@@ -70,7 +70,8 @@ public:
     // Dynamic 26B expert-frame tier: one view per routed text layer, in layer order. Empty on every
     // other route. The Program builds the shared ExpertResidency over these bank bases.
     std::vector<MoeOffloadLayer> moe_offload;
-    std::uint64_t moe_offload_record_stride = 0;
+    // One record stride per routed layer, in layer order: a per-layer format mix changes the pitch.
+    std::vector<std::uint64_t> moe_offload_record_strides;
 
 private:
     struct MoeHostStorage;

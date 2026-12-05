@@ -133,8 +133,8 @@ RowSplitMatrixPlan make_plan(std::uint64_t n, std::uint64_t k, std::uint64_t gro
 std::vector<std::byte> build_bank(const Gemma4ExpertBankGeometry& geometry, std::uint32_t seed) {
     std::vector<std::byte> bank(geometry.payload_bytes(), std::byte{0});
     const auto fill = [&](std::uint64_t expert, const RowSplitMatrixPlan& plan,
-                          std::uint64_t offset, std::uint32_t kind) {
-        const std::uint64_t logical = plan.k / geometry.group_size;
+                          std::uint64_t offset, std::uint32_t kind, std::uint64_t group) {
+        const std::uint64_t logical = plan.k / group;
         std::byte* matrix = bank.data() + geometry.record_offset(expert) + offset;
         for (std::uint64_t row = 0; row < plan.n; ++row) {
             for (std::uint64_t group = 0; group < logical; ++group) {
@@ -169,9 +169,9 @@ std::vector<std::byte> build_bank(const Gemma4ExpertBankGeometry& geometry, std:
         }
     };
     for (std::uint64_t expert = 0; expert < geometry.experts; ++expert) {
-        fill(expert, geometry.gate, 0, 1);
-        fill(expert, geometry.up, geometry.gate.payload_bytes, 2);
-        fill(expert, geometry.down, geometry.down_offset(), 3);
+        fill(expert, geometry.gate, 0, 1, geometry.group_size);
+        fill(expert, geometry.up, geometry.gate.payload_bytes, 2, geometry.group_size);
+        fill(expert, geometry.down, geometry.down_offset(), 3, geometry.down_group_size);
     }
     return bank;
 }
@@ -312,7 +312,7 @@ Result expect_expert(const Gemma4ExpertBankGeometry& geometry, const std::vector
 void mutate_padding(std::vector<std::byte>& bank, const Gemma4ExpertBankGeometry& geometry,
                     std::uint64_t expert) {
     const RowSplitMatrixPlan& plan = geometry.down;
-    const std::uint64_t logical = plan.k / geometry.group_size;
+    const std::uint64_t logical = plan.k / geometry.down_group_size;
     std::byte* down = bank.data() + geometry.record_offset(expert) + geometry.down_offset();
     for (std::uint64_t group = logical; group < plan.groups_per_row; ++group) {
         std::byte* base = down + group * plan.base_bytes_per_group;
@@ -371,8 +371,9 @@ std::vector<std::uint16_t> cpu_combine(const std::vector<std::vector<std::uint16
 // ---------------------------------------------------------------------------------------------
 // Bank-level qualification
 
-void tiny_exhaustive(const QType format, const char* name, cudaStream_t stream) {
-    const auto geometry = gemma4_expert_bank_geometry(format, Shape{128, 128, 192});
+void tiny_exhaustive(const QType format, const QType down_format, const char* name,
+                     cudaStream_t stream) {
+    const auto geometry = gemma4_expert_bank_geometry(format, down_format, Shape{128, 128, 192});
     const auto bank     = build_bank(geometry, 21U);
     const auto receipt  = artifact::verify_gemma4_expert_bank(geometry, bank);
     require(receipt.experts == 128 && receipt.matrices == 384,
@@ -416,9 +417,10 @@ std::vector<std::uint32_t> width_ids(const Selection& selection) {
     return ids;
 }
 
-void real_geometry(const QType format, const char* name, std::uint32_t seed, cudaStream_t stream) {
-    const auto geometry =
-        gemma4_expert_bank_geometry(format, Shape{kRealExperts, kRealHidden, kRealIntermediate});
+void real_geometry(const QType format, const QType down_format, const char* name,
+                   std::uint32_t seed, cudaStream_t stream) {
+    const auto geometry = gemma4_expert_bank_geometry(
+        format, down_format, Shape{kRealExperts, kRealHidden, kRealIntermediate});
     auto bank = build_bank(geometry, seed);
     const auto receipt = artifact::verify_gemma4_expert_bank(geometry, bank);
     require(receipt.padding_groups > 0, std::string(name) + ": the real bank has no padding groups");
@@ -1056,13 +1058,16 @@ int main() {
         DeviceContext context;
         const cudaStream_t stream = context.stream;
         refusals(stream);
-        tiny_exhaustive(QType::Q4_G32_FP16, "q4_g32", stream);
-        tiny_exhaustive(QType::Q4_G64_FP16, "q4_g64", stream);
-        tiny_exhaustive(QType::Q5_G64_FP16, "q5_g64", stream);
+        tiny_exhaustive(QType::Q4_G32_FP16, QType::Q4_G32_FP16, "q4_g32", stream);
+        tiny_exhaustive(QType::Q4_G64_FP16, QType::Q4_G64_FP16, "q4_g64", stream);
+        tiny_exhaustive(QType::Q5_G64_FP16, QType::Q5_G64_FP16, "q5_g64", stream);
+        tiny_exhaustive(QType::Q4_G128_FP16, QType::Q4_G64_FP16, "q4_g128/down_g64", stream);
         raw_matrix_edges(stream);
-        real_geometry(QType::Q4_G32_FP16, "q4_g32", 101U, stream);
-        real_geometry(QType::Q4_G64_FP16, "q4_g64", 103U, stream);
-        real_geometry(QType::Q5_G64_FP16, "q5_g64", 107U, stream);
+        real_geometry(QType::Q4_G32_FP16, QType::Q4_G32_FP16, "q4_g32", 101U, stream);
+        real_geometry(QType::Q4_G64_FP16, QType::Q4_G64_FP16, "q4_g64", 103U, stream);
+        real_geometry(QType::Q5_G64_FP16, QType::Q5_G64_FP16, "q5_g64", 107U, stream);
+        real_geometry(QType::Q4_G128_FP16, QType::Q4_G64_FP16, "q4_g128/down_g64", 109U, stream);
+        real_geometry(QType::Q4_G256_FP16, QType::Q4_G64_FP16, "q4_g256/down_g64", 113U, stream);
         std::cout << "gemma4 gpu expert: all checks passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -70,7 +70,8 @@ public:
     virtual void release(std::uint32_t layer, cudaStream_t compute) = 0;
     [[nodiscard]] virtual const std::uint8_t* slab(std::uint32_t layer) const noexcept = 0;
     [[nodiscard]] virtual const std::int32_t* slots(std::uint32_t layer) const noexcept = 0;
-    [[nodiscard]] virtual std::uint64_t pitch() const noexcept = 0;
+    // The record pitch of `layer`'s records: a per-layer format mix can change the stride.
+    [[nodiscard]] virtual std::uint64_t pitch(std::uint32_t layer) const noexcept = 0;
     // The pinned host record of `expert` in `layer`'s cold set (its DMA source for a decode miss), or
     // null when the profile does not hold that expert out. Bounds-checked, never allocates.
     [[nodiscard]] virtual const std::uint8_t* pinned_record(std::uint32_t /*layer*/,
@@ -99,7 +100,8 @@ public:
         std::uint32_t experts = 0;
         std::uint32_t stage_slots = 0; // shared staging records (0: the caller's default)
         std::uint32_t threads = 0;     // worker threads (0: physical cores - 1, at most 16)
-        std::uint64_t record_stride = 0;
+        std::uint64_t record_stride = 0; // the largest record pitch (the staging buffer's slot step)
+        std::vector<std::uint64_t> record_strides; // per layer: its bank's record pitch
         Share share = Share::kAuto;
         double fraction = 0.0;         // Share::kFraction: device share of the miss pairs
         double dma_bytes_per_second = 0.0; // 0: startup probe (pinned pool or mapped bank)

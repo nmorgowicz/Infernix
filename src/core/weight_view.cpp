@@ -74,13 +74,23 @@ RowSplitMatrixPlan row_split_matrix_plan(QType format, std::uint64_t n, std::uin
         group          = 64;
         code_per_group = 32;
         break;
+    case QType::Q4_G128_FP16:
+        group          = 128;
+        code_per_group = 64;
+        break;
+    case QType::Q4_G256_FP16:
+        group          = 256;
+        code_per_group = 128;
+        break;
     case QType::Q5_G64_FP16:
         group           = 64;
         code_per_group  = 32;
         high_per_group  = 8;
         break;
     default:
-        throw std::invalid_argument("gemma4_expert_rs_k64_v1 requires q4_g32_fp16, q4_g64_fp16 or q5_g64_fp16");
+        throw std::invalid_argument(
+            "gemma4_expert_rs_k64_v1 requires q4_g32_fp16, q4_g64_fp16, q4_g128_fp16, "
+            "q4_g256_fp16 or q5_g64_fp16");
     }
     if (k % group != 0) {
         throw std::invalid_argument("gemma4_expert_rs_k64_v1 matrix K must be a multiple of its group");
@@ -144,17 +154,32 @@ WeightGeometry bf16_p12_geometry(std::uint64_t n, std::uint64_t k, std::uint64_t
 
 Gemma4ExpertBankGeometry gemma4_expert_bank_geometry(QType format,
                                                        std::span<const std::uint64_t> shape) {
-    if (format == QType::Q4_G128_FP16 || format == QType::Q4_G256_FP16) {
+    return gemma4_expert_bank_geometry(format, format, shape);
+}
+
+Gemma4ExpertBankGeometry gemma4_expert_bank_geometry(QType gate_up, QType down,
+                                                       std::span<const std::uint64_t> shape) {
+    const auto spec = [](QType format, const char* role) {
+        switch (format) {
+        case QType::Q4_G32_FP16: return std::pair<std::uint64_t, std::uint64_t>{32, 4};
+        case QType::Q4_G64_FP16: return std::pair<std::uint64_t, std::uint64_t>{64, 4};
+        case QType::Q4_G128_FP16: return std::pair<std::uint64_t, std::uint64_t>{128, 4};
+        case QType::Q4_G256_FP16: return std::pair<std::uint64_t, std::uint64_t>{256, 4};
+        case QType::Q5_G64_FP16: return std::pair<std::uint64_t, std::uint64_t>{64, 5};
+        default:
+            throw std::invalid_argument(
+                std::string("gemma4_expert_rs_k64_v1 ") + role +
+                " requires q4_g32_fp16, q4_g64_fp16, q4_g128_fp16, q4_g256_fp16 or q5_g64_fp16");
+        }
+    };
+    const auto [gate_group, gate_bits] = spec(gate_up, "gate/up");
+    if (down == QType::Q4_G128_FP16 || down == QType::Q4_G256_FP16) {
         throw std::invalid_argument(
-            "gemma4_expert_rs_k64_v1 refuses coarse-group q4_g128/q4_g256: down_proj's logical K is "
-            "intermediate (704 for 26B), which is not a multiple of the group, and the native RowSplit "
-            "loader refuses a coarse group that does not divide K; use q4_g32_fp16, q4_g64_fp16 or "
-            "q5_g64_fp16");
+            "gemma4_expert_rs_k64_v1 refuses a coarse-group down_proj: its logical K is "
+            "intermediate (704 for 26B), which is not a multiple of the group; the gate/up role "
+            "may be coarse (its K is hidden), the down role must be q4_g32, q4_g64 or q5_g64");
     }
-    if (format != QType::Q4_G32_FP16 && format != QType::Q4_G64_FP16 && format != QType::Q5_G64_FP16) {
-        throw std::invalid_argument(
-            "gemma4_expert_rs_k64_v1 requires q4_g32_fp16, q4_g64_fp16 or q5_g64_fp16 at group 32/64");
-    }
+    const auto [down_group, down_bits] = spec(down, "down");
     if (shape.size() != 3) {
         throw std::invalid_argument(
             "gemma4_expert_rs_k64_v1 requires [experts, hidden, intermediate]");
@@ -163,9 +188,12 @@ Gemma4ExpertBankGeometry gemma4_expert_bank_geometry(QType format,
         if (dim == 0) { throw std::invalid_argument("weight dimensions must be positive"); }
     }
     Gemma4ExpertBankGeometry out;
-    out.format       = format;
-    out.group_size   = format == QType::Q4_G32_FP16 ? 32 : 64;
-    out.bits         = format == QType::Q5_G64_FP16 ? 5 : 4;
+    out.format          = gate_up;
+    out.down_format     = down;
+    out.group_size      = gate_group;
+    out.bits            = gate_bits;
+    out.down_group_size = down_group;
+    out.down_bits       = down_bits;
     out.experts      = shape[0];
     out.hidden       = shape[1];
     out.intermediate = shape[2];
@@ -174,9 +202,9 @@ Gemma4ExpertBankGeometry gemma4_expert_bank_geometry(QType format,
             "gemma4_expert_rs_k64_v1 requires hidden and intermediate divisible by 64 (the wide expert "
             "tile and whole 32/64 groups before the 128-aligned K padding)");
     }
-    out.gate = row_split_matrix_plan(format, out.intermediate, out.hidden);
+    out.gate = row_split_matrix_plan(gate_up, out.intermediate, out.hidden);
     out.up   = out.gate;
-    out.down = row_split_matrix_plan(format, out.hidden, out.intermediate);
+    out.down = row_split_matrix_plan(down, out.hidden, out.intermediate);
     out.record_bytes  = add(mul(2, out.gate.payload_bytes), out.down.payload_bytes);
     out.record_stride = aligned(out.record_bytes, 4096);
     return out;
@@ -184,8 +212,14 @@ Gemma4ExpertBankGeometry gemma4_expert_bank_geometry(QType format,
 
 WeightGeometry weight_geometry(QType format, QuantLayout layout,
                                std::span<const std::uint64_t> shape) {
+    return weight_geometry(format, format, layout, shape);
+}
+
+WeightGeometry weight_geometry(QType format, QType down_format, QuantLayout layout,
+                               std::span<const std::uint64_t> shape) {
     WeightGeometry out;
     out.format = format;
+    out.down_format = down_format;
     out.layout = layout;
     out.shape.assign(shape.begin(), shape.end());
     out.elements = weight_element_count(shape);
@@ -235,7 +269,7 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         return out;
     }
     if (layout == QuantLayout::Gemma4ExpertRsK64) {
-        const auto bank   = gemma4_expert_bank_geometry(format, shape);
+        const auto bank   = gemma4_expert_bank_geometry(format, down_format, shape);
         out.group_size    = bank.group_size;
         out.alignment     = 4096;
         out.record_bytes  = bank.record_bytes;
@@ -643,7 +677,7 @@ ExpertBankPlanes expert_bank_layout(const WeightGeometry& g, const float* multip
     if (g.layout == QuantLayout::Gemma4ExpertRsK64) {
         // The per-matrix RowSplit planes come from gemma4_expert_bank_geometry; this layout is
         // plane-major, so gate_row_bytes/down_row_bytes have no row-major meaning and stay zero.
-        const auto bank = gemma4_expert_bank_geometry(g.format, g.shape);
+        const auto bank = gemma4_expert_bank_geometry(g.format, g.down_format, g.shape);
         ExpertBankPlanes out;
         out.record_bytes   = bank.record_bytes;
         out.record_stride  = bank.record_stride;
@@ -651,7 +685,7 @@ ExpertBankPlanes expert_bank_layout(const WeightGeometry& g, const float* multip
         out.hidden         = static_cast<std::uint32_t>(dimension(bank.hidden));
         out.intermediate   = static_cast<std::uint32_t>(dimension(bank.intermediate));
         out.gate_up_format = g.format;
-        out.down_format    = g.format;
+        out.down_format    = g.down_format;
         out.gate_up_bytes  = bank.down_offset();
         return out;
     }

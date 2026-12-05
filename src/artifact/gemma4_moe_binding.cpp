@@ -217,7 +217,7 @@ Gemma4ExpertBankGeometry gemma4_bank_contract_geometry(const Gemma4ExpertBankCon
                                              contract.intermediate};
     Gemma4ExpertBankGeometry geometry;
     try {
-        geometry = gemma4_expert_bank_geometry(contract.format, shape);
+        geometry = gemma4_expert_bank_geometry(contract.format, contract.down_format, shape);
     } catch (const std::invalid_argument& error) {
         refuse(contract.object, error.what());
     }
@@ -233,6 +233,8 @@ Gemma4ExpertBankGeometry gemma4_bank_contract_geometry(const Gemma4ExpertBankCon
     equal(geometry.intermediate, contract.intermediate, "intermediate");
     equal(geometry.group_size, contract.group_size, "group_size");
     equal(geometry.bits, contract.bits, "bits");
+    equal(geometry.down_group_size, contract.down_group_size, "down_group_size");
+    equal(geometry.down_bits, contract.down_bits, "down_bits");
     equal(geometry.record_bytes, contract.record_bytes, "record_bytes");
     equal(geometry.record_stride, contract.record_stride, "record_stride");
     equal(geometry.payload_bytes(), contract.layer_bytes, "layer_bytes");
@@ -241,7 +243,7 @@ Gemma4ExpertBankGeometry gemma4_bank_contract_geometry(const Gemma4ExpertBankCon
     equal(geometry.down_offset(), contract.down_offset, "down_offset");
     equal(geometry.down.k, contract.down_k, "down_k");
     equal(geometry.down.padded_columns, contract.down_k_pad, "down_k_pad");
-    const std::uint64_t logical_groups = geometry.down.k / geometry.group_size;
+    const std::uint64_t logical_groups = geometry.down.k / geometry.down_group_size;
     equal(logical_groups, contract.down_logical_groups, "down_logical_groups");
     equal(geometry.down.groups_per_row - logical_groups, contract.down_padding_groups,
           "down_padding_groups");
@@ -315,6 +317,12 @@ Gemma4MoeLayerBinding::Gemma4MoeLayerBinding(const Reader& reader,
                                         ", the contract derives " +
                                         std::string(format_name(geometry_.format)));
     }
+    if (stored.down_format != geometry_.down_format) {
+        refuse(contract.bank.object, "down_format is " +
+                                        std::string(format_name(stored.down_format)) +
+                                        ", the contract derives " +
+                                        std::string(format_name(geometry_.down_format)));
+    }
     if (stored.shape != std::vector<std::uint64_t>{geometry_.experts, geometry_.hidden,
                                                    geometry_.intermediate}) {
         refuse(contract.bank.object, "artifact shape differs from the contract geometry");
@@ -364,7 +372,8 @@ Gemma4ExpertBinding gemma4_expert_planes(const Gemma4ExpertBankGeometry& geometr
                             std::to_string(geometry.payload_bytes()));
     }
     const std::byte* record = bank.data() + geometry.record_offset(expert);
-    const auto bind = [&](const RowSplitMatrixPlan& plan, std::uint64_t offset) {
+    const auto bind = [&](const RowSplitMatrixPlan& plan, std::uint64_t offset,
+                          std::uint64_t group_size, std::uint64_t bits) {
         Gemma4MatrixBinding out;
         out.plan        = plan;
         const std::byte* base = record + offset;
@@ -372,15 +381,16 @@ Gemma4ExpertBinding gemma4_expert_planes(const Gemma4ExpertBankGeometry& geometr
         out.codes       = base;
         out.high        = plan.high_bytes != 0 ? base + plan.high_offset : nullptr;
         out.scales      = base + plan.scale_offset;
-        out.group_size  = geometry.group_size;
-        out.bits        = static_cast<unsigned>(geometry.bits);
+        out.group_size  = group_size;
+        out.bits        = static_cast<unsigned>(bits);
         return out;
     };
     Gemma4ExpertBinding out;
     out.expert = expert;
-    out.gate   = bind(geometry.gate, 0);
-    out.up     = bind(geometry.up, geometry.gate.payload_bytes);
-    out.down   = bind(geometry.down, geometry.down_offset());
+    out.gate   = bind(geometry.gate, 0, geometry.group_size, geometry.bits);
+    out.up     = bind(geometry.up, geometry.gate.payload_bytes, geometry.group_size, geometry.bits);
+    out.down   = bind(geometry.down, geometry.down_offset(), geometry.down_group_size,
+                      geometry.down_bits);
     return out;
 }
 

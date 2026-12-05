@@ -66,6 +66,8 @@ class TensorSpec:
     shape: tuple[int, ...]
     format: str
     layout: str
+    # gemma4_expert_rs_k64_v1 only: the down-role format when it differs from `format`.
+    down_format: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,10 +85,16 @@ class TensorObject:
     layout: str
     offset: int
     bytes: int
+    down_format: str | None = None
     kind: ClassVar[str] = "tensor"
 
     def to_json(self) -> dict:
-        return {**asdict(self), "shape": list(self.shape), "kind": self.kind}
+        value = {k: v for k, v in asdict(self).items() if k != "down_format"}
+        value["shape"] = list(self.shape)
+        value["kind"] = self.kind
+        if self.down_format is not None:
+            value["down_format"] = self.down_format
+        return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +154,7 @@ def validate_encoding(obj: ArtifactObject) -> None:
             )
         return
     try:
-        size = encoded_size(obj.layout, obj.format, obj.shape)
+        size = encoded_size(obj.layout, obj.format, obj.shape, obj.down_format)
         alignment = get_layout(obj.layout).alignment
     except (TypeError, ValueError) as error:
         raise ArtifactError(f"{obj.id}: {error}") from error
@@ -171,10 +179,11 @@ def plan_objects(specs: Sequence[ObjectSpec]) -> tuple[ArtifactObject, ...]:
             dims = shape(spec.shape, name)
             try:
                 start = align_up(offset, get_layout(spec.layout).alignment)
-                size = encoded_size(spec.layout, spec.format, dims)
+                size = encoded_size(spec.layout, spec.format, dims, spec.down_format)
             except (TypeError, ValueError) as error:
                 raise ArtifactError(f"{name}: {error}") from error
-            obj = TensorObject(name, dims, spec.format, spec.layout, start, size)
+            obj = TensorObject(name, dims, spec.format, spec.layout, start, size,
+                               spec.down_format)
         elif isinstance(spec, ResourceSpec):
             obj = ResourceObject(name, spec.encoding, offset, spec.bytes)
         else:
@@ -196,7 +205,7 @@ def _parse_object(value: object) -> ArtifactObject:
     common = {"id", "kind", "offset", "bytes"}
     kind = value.get("kind")
     if kind == "tensor":
-        members(value, common | {"shape", "format", "layout"}, set(), "tensor")
+        members(value, common | {"shape", "format", "layout"}, {"down_format"}, "tensor")
     elif kind == "resource":
         members(value, common | {"encoding"}, set(), "resource")
     else:
@@ -207,6 +216,9 @@ def _parse_object(value: object) -> ArtifactObject:
     integer(offset + size, f"{name} end")
     if kind == "resource":
         return ResourceObject(name, identifier(value["encoding"], name), offset, size)
+    down_format = value.get("down_format")
+    if down_format is not None:
+        down_format = identifier(down_format, f"{name} down_format")
     return TensorObject(
         name,
         shape(value["shape"], name),
@@ -214,6 +226,7 @@ def _parse_object(value: object) -> ArtifactObject:
         identifier(value["layout"], name),
         offset,
         size,
+        down_format,
     )
 
 

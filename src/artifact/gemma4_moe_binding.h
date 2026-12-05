@@ -42,11 +42,14 @@ struct Gemma4ObjectContract {
 struct Gemma4ExpertBankContract {
     Gemma4ObjectContract object;
     QType format            = QType::BF16;
+    QType down_format       = QType::BF16;
     std::uint64_t experts   = 0;
     std::uint64_t hidden    = 0;
     std::uint64_t intermediate = 0;
     std::uint64_t group_size   = 0;
     std::uint64_t bits         = 0;
+    std::uint64_t down_group_size = 0;
+    std::uint64_t down_bits       = 0;
     std::uint64_t record_bytes  = 0;
     std::uint64_t record_stride = 0;
     std::uint64_t layer_bytes   = 0;

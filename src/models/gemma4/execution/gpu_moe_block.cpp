@@ -25,17 +25,6 @@ namespace gpuops = ops::gemma4_moe;
     throw std::invalid_argument("gemma4 moe block: " + detail);
 }
 
-bool same_plan_fields(const RowSplitMatrixPlan& a, const RowSplitMatrixPlan& b) noexcept {
-    return a.n == b.n && a.k == b.k && a.padded_columns == b.padded_columns &&
-           a.groups_per_row == b.groups_per_row &&
-           a.base_bytes_per_group == b.base_bytes_per_group &&
-           a.high_bytes_per_group == b.high_bytes_per_group && a.base_row_bytes == b.base_row_bytes &&
-           a.high_row_bytes == b.high_row_bytes && a.scale_row_bytes == b.scale_row_bytes &&
-           a.base_bytes == b.base_bytes && a.high_offset == b.high_offset &&
-           a.high_bytes == b.high_bytes && a.scale_offset == b.scale_offset &&
-           a.scale_bytes == b.scale_bytes && a.payload_bytes == b.payload_bytes;
-}
-
 std::size_t bytes_of(std::uint64_t count, std::uint64_t element) {
     const std::uint64_t limit = std::numeric_limits<std::size_t>::max();
     if (count != 0 && element > limit / count) { reject("a workspace size overflows size_t"); }
@@ -280,17 +269,14 @@ bool BlockWorkspace::matches(const Gemma4ExpertBankGeometry& geometry,
                              std::int32_t columns, std::uint32_t host_experts,
                              bool offload) const noexcept {
     if (!prepared_) { return false; }
+    // The scratch regions are sized by the bank's dimensions (hidden, intermediate, experts) and
+    // the column count, not by a role format or record stride: one prepared workspace serves every
+    // layer of a per-layer-format artifact. The block forwards its own geometry to the kernels.
     return columns == columns_ && dense_intermediate == dense_intermediate_ &&
            host_experts == host_experts_ && offload == offload_ &&
            (!(host_experts_ != 0 || offload_) || host_transfer_.matches(columns, geometry.hidden, slots_)) &&
-           geometry.format == geometry_.format && geometry.group_size == geometry_.group_size &&
-           geometry.bits == geometry_.bits && geometry.experts == geometry_.experts &&
-           geometry.hidden == geometry_.hidden && geometry.intermediate == geometry_.intermediate &&
-           geometry.record_bytes == geometry_.record_bytes &&
-           geometry.record_stride == geometry_.record_stride &&
-           same_plan_fields(geometry.gate, geometry_.gate) &&
-           same_plan_fields(geometry.up, geometry_.up) &&
-           same_plan_fields(geometry.down, geometry_.down);
+           geometry.experts == geometry_.experts && geometry.hidden == geometry_.hidden &&
+           geometry.intermediate == geometry_.intermediate;
 }
 
 bool BlockWorkspace::guards_intact() const {
@@ -467,7 +453,7 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
             // rest, and this call waits for the slab's copies instead of handing anything to the
             // CPU. Both arenas are read by the resident route's own kernels, so the outputs are the
             // resident route's bits.
-            if (plan.bank->pitch() != plan.frame_pitch) {
+            if (plan.bank->pitch(plan.layer) != plan.frame_pitch) {
                 reject("the prefill layer bank's pitch disagrees with the frame pitch");
             }
             plan.bank->acquire(plan.layer, stream);

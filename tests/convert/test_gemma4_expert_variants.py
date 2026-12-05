@@ -120,35 +120,38 @@ def test_q5_gptq_solve_is_exact_on_a_tiny_cpu_problem():
     )
 
 
-def test_coarse_groups_are_registered_but_gated(monkeypatch):
+def test_coarse_groups_are_admitted_for_gate_up_only():
     assert set(eq.ALL_BANK_FORMAT_NAMES) == set(eq.BANK_FORMAT_NAMES) | {
         "q4_g128_fp16",
         "q4_g256_fp16",
     }
-    with pytest.raises(ValueError, match="not loadable"):
+    # Without the gate/up role the coarse formats stay refused (down's K is a partial group).
+    with pytest.raises(ValueError, match="gate/up role"):
         eq.expert_format("q4_g128_fp16")
-    with pytest.raises(ValueError, match="not loadable"):
+    with pytest.raises(ValueError, match="gate/up role"):
         eq.bank_format(4, 128)
-
-    # One switch enables the whole-group codec path; the 26B down matrix's partial final group
-    # is still explicitly refused because that contract does not exist yet.
-    monkeypatch.setattr(eq, "ALLOW_COARSE_BANK_GROUPS", True)
-    assert eq.bank_format(4, 128) == "q4_g128_fp16"
-    assert eq.bank_format(4, 256) == "q4_g256_fp16"
+    assert eq.bank_format(4, 128, allow_coarse=True) == "q4_g128_fp16"
+    assert eq.bank_format(4, 256, allow_coarse=True) == "q4_g256_fp16"
     for format in ("q4_g128_fp16", "q4_g256_fp16"):
+        spec = eq.expert_format(format, allow_coarse=True)
         weight = torch.randn(3, 768)
-        quantized = eq.quantize_rtn_abs(weight, format=format)
+        quantized = eq.quantize_rtn_abs(weight, format=format, allow_coarse=True)
         payload, _, _ = eq.pack_matrix(
-            3, 768, quantized.codes, quantized.scales, format=format
+            3, 768, quantized.codes, quantized.scales, format=format, allow_coarse=True
         )
         codes, scales, _ = eq.independent_row_split_oracle(
-            payload, 3, 768, format=format
+            payload, 3, 768, format=format, allow_coarse=True
         )
         assert torch.equal(codes, quantized.codes)
         assert torch.equal(scales, quantized.scales)
+        assert spec.group_size in (128, 256)
         # The real 26B down_proj K=704 is half a coarse group: refused, not silently truncated.
         with pytest.raises(ValueError, match="partial-final-group"):
-            eq.pack_matrix(3, 704, quantized.codes, quantized.scales, format=format)
+            eq.pack_matrix(
+                3, 704, quantized.codes[:, : 704 // spec.group_size],
+                quantized.scales[:, : 704 // spec.group_size], format=format,
+                allow_coarse=True,
+            )
 
 
 def test_q5_uses_the_five_bit_high_plane():
@@ -172,22 +175,33 @@ def test_q5_uses_the_five_bit_high_plane():
     assert spec.high_bits == 1 and spec.group_size // 8 == 8
 
 
-def _tiny_bank(format: str):
+def _tiny_bank(format: str, down_format: str | None = None):
     generator = torch.Generator().manual_seed(7)
     gate = torch.randn(2, 64, 128, generator=generator) * 0.2
     up = torch.randn(2, 64, 128, generator=generator) * 0.2
     down = torch.randn(2, 128, 64, generator=generator) * 0.2
     gate_up = torch.cat((gate, up), dim=1).to(torch.bfloat16)
     bank = pack_expert_bank(
-        gate_up, down.to(torch.bfloat16), format, expected=(2, 128, 64), verify=True
+        gate_up, down.to(torch.bfloat16), format, down_format=down_format,
+        expected=(2, 128, 64), verify=True,
     )
     return bank
 
 
-@pytest.mark.parametrize("format", eq.BANK_FORMAT_NAMES)
-def test_bank_assembly_matches_the_registered_record_layout(format):
-    contract = expert_bank_contract(format, (2, 128, 64))
-    bank = _tiny_bank(format)
+@pytest.mark.parametrize(
+    ("format", "down_format"),
+    [
+        ("q4_g32_fp16", None),
+        ("q4_g64_fp16", None),
+        ("q5_g64_fp16", None),
+        ("q4_g128_fp16", "q4_g64_fp16"),
+        ("q4_g128_fp16", "q5_g64_fp16"),
+        ("q5_g64_fp16", "q4_g64_fp16"),
+    ],
+)
+def test_bank_assembly_matches_the_registered_record_layout(format, down_format):
+    contract = expert_bank_contract(format, (2, 128, 64), down_format)
+    bank = _tiny_bank(format, down_format)
     assert len(bank) == contract.layer_bytes == 2 * contract.record_stride
     assert contract.gate_offset == 0
     assert contract.up_offset == contract.gate.payload_bytes
@@ -196,24 +210,28 @@ def test_bank_assembly_matches_the_registered_record_layout(format):
     assert contract.record_stride % 4096 == 0
     assert verify_expert_bank(bank, contract)["experts"] == 2
 
-    spec = eq.expert_format(format)
+    gate_spec = eq.expert_format(format, allow_coarse=True)
+    down_spec = eq.expert_format(contract.down_format)
     for expert in range(2):
         begin = contract.record_offset(expert)
-        for name, offset, geometry in (
-            ("gate", contract.gate_offset, contract.gate),
-            ("up", contract.up_offset, contract.gate),
-            ("down", contract.down_offset, contract.down),
+        for name, offset, geometry, role_format, role_spec in (
+            ("gate", contract.gate_offset, contract.gate, contract.format, gate_spec),
+            ("up", contract.up_offset, contract.gate, contract.format, gate_spec),
+            ("down", contract.down_offset, contract.down, contract.down_format, down_spec),
         ):
+            role_coarse = role_format in eq.ALL_BANK_FORMAT_NAMES and role_format in (
+                "q4_g128_fp16", "q4_g256_fp16")
             codes, scales, _ = eq.independent_row_split_oracle(
                 bank[begin + offset : begin + offset + geometry.payload_bytes],
                 geometry.n,
                 geometry.k,
-                format=format,
+                format=role_format,
+                allow_coarse=role_coarse,
             )
             assert tuple(codes.shape) == (
                 geometry.n,
-                geometry.k // spec.group_size,
-                spec.group_size,
+                geometry.k // role_spec.group_size,
+                role_spec.group_size,
             )
             assert torch.isfinite(scales).all()
         tail = bank[
@@ -228,17 +246,20 @@ def test_engine_source_admits_exactly_the_recipe_formats():
     types = {
         "q4_g32_fp16": "Q4_G32_FP16",
         "q4_g64_fp16": "Q4_G64_FP16",
+        "q4_g128_fp16": "Q4_G128_FP16",
+        "q4_g256_fp16": "Q4_G256_FP16",
         "q5_g64_fp16": "Q5_G64_FP16",
     }
     assert set(ENGINE_EXPERT_FORMATS) == set(types)
     for format in ENGINE_EXPERT_FORMATS:
         assert f"QType::{types[format]}" in source, format
-    # The program's single-workspace rule is what makes per-layer mixes unloadable.
+    # One workspace is sized by the bank dimensions, so per-layer formats are admitted.
     program = (ROOT / "src/models/gemma4/program/program.cpp").read_text(encoding="utf-8")
-    assert "one expert-bank format and geometry for every layer" in program
-    # The artifact registry and the tooling agree on the same three formats.
+    assert "per-layer and per-role formats are admitted" in program
+    assert "one expert-bank format and geometry for every layer" not in program
+    # The artifact registry and the tooling agree.
     for format in ENGINE_EXPERT_FORMATS:
-        assert get_format(format).group_size in (32, 64)
+        assert get_format(format).group_size in (32, 64, 128, 256)
 
 
 def test_recipe_resolves_a_uniform_engine_format():
@@ -249,12 +270,28 @@ def test_recipe_resolves_a_uniform_engine_format():
         hidden=128,
         intermediate=64,
     )
-    assert resolved == {0: "q5_g64_fp16", 1: "q5_g64_fp16", 2: "q5_g64_fp16"}
+    assert resolved == {
+        0: {"gate_up": "q5_g64_fp16", "down": "q5_g64_fp16"},
+        1: {"gate_up": "q5_g64_fp16", "down": "q5_g64_fp16"},
+        2: {"gate_up": "q5_g64_fp16", "down": "q5_g64_fp16"},
+    }
+
+
+def test_recipe_resolves_coarse_gate_up_with_a_fine_down_per_layer():
+    document = {
+        "schema": SCHEMA,
+        "default": "q4_g128_fp16",
+        "roles": {"down": "q4_g64_fp16"},
+        "layers": {"1": {"format": "q5_g64_fp16", "roles": {"down": "q5_g64_fp16"}}},
+    }
+    resolved = resolve_expert_formats(
+        document, layers=2, experts=2, hidden=128, intermediate=64
+    )
+    assert resolved[0] == {"gate_up": "q4_g128_fp16", "down": "q4_g64_fp16"}
+    assert resolved[1] == {"gate_up": "q5_g64_fp16", "down": "q5_g64_fp16"}
 
 
 def test_recipe_refuses_unloadable_and_malformed_documents(tmp_path):
-    with pytest.raises(ExpertFormatRecipeError, match="not loadable"):
-        parse_recipe({"schema": SCHEMA, "default": "q4_g128_fp16"})
     with pytest.raises(ExpertFormatRecipeError, match="not loadable"):
         parse_recipe({"schema": SCHEMA, "default": "q6_g64_fp16"})
     with pytest.raises(ExpertFormatRecipeError, match="unknown keys"):
@@ -264,26 +301,16 @@ def test_recipe_refuses_unloadable_and_malformed_documents(tmp_path):
             {"schema": SCHEMA, "default": "q4_g64_fp16", "experts": {"4": "q5_g64_fp16"}},
             experts=4,
         )
+    with pytest.raises(ExpertFormatRecipeError, match="down role"):
+        parse_recipe({"schema": SCHEMA, "roles": {"down": "q4_g128_fp16"}})
     path = tmp_path / "recipe.json"
     path.write_text("{not json", encoding="utf-8")
     with pytest.raises(ExpertFormatRecipeError, match="cannot read"):
         load_recipe(path)
 
 
-def test_recipe_refuses_mixed_role_or_expert_formats_inside_a_layer():
+def test_recipe_refuses_per_expert_mixing_and_disagreeing_gate_up():
     with pytest.raises(ExpertFormatRecipeError, match="mixed expert-bank formats"):
-        resolve_expert_formats(
-            {
-                "schema": SCHEMA,
-                "default": "q4_g64_fp16",
-                "layers": {"0": {"roles": {"down": "q5_g64_fp16"}}},
-            },
-            layers=1,
-            experts=2,
-            hidden=128,
-            intermediate=64,
-        )
-    with pytest.raises(ExpertFormatRecipeError, match="per-role or per-expert"):
         resolve_expert_formats(
             {
                 "schema": SCHEMA,
@@ -295,17 +322,39 @@ def test_recipe_refuses_mixed_role_or_expert_formats_inside_a_layer():
             hidden=128,
             intermediate=64,
         )
+    with pytest.raises(ExpertFormatRecipeError, match="gate and up"):
+        resolve_expert_formats(
+            {
+                "schema": SCHEMA,
+                "default": "q4_g64_fp16",
+                "roles": {"up": "q5_g64_fp16"},
+            },
+            layers=1,
+            experts=2,
+            hidden=128,
+            intermediate=64,
+        )
 
 
-def test_recipe_refuses_mixed_layers_because_the_program_has_one_workspace():
+def test_recipe_admits_mixed_layers_but_refuses_a_coarse_down():
     document = {
         "schema": SCHEMA,
         "default": "q4_g64_fp16",
         "layers": {"1": "q5_g64_fp16"},
     }
-    with pytest.raises(ExpertFormatRecipeError, match="mixed formats across layers"):
+    resolved = resolve_expert_formats(
+        document, layers=2, experts=2, hidden=128, intermediate=64
+    )
+    assert resolved[1]["gate_up"] == "q5_g64_fp16"
+    assert resolved[0]["gate_up"] == "q4_g64_fp16"
+    bad = {
+        "schema": SCHEMA,
+        "default": "q4_g64_fp16",
+        "layers": {"0": {"format": "q4_g128_fp16"}},
+    }
+    with pytest.raises(ExpertFormatRecipeError, match="coarse"):
         resolve_expert_formats(
-            document, layers=2, experts=2, hidden=128, intermediate=64
+            bad, layers=1, experts=2, hidden=128, intermediate=64
         )
 
 
@@ -322,7 +371,8 @@ def test_route_counts_promote_whole_layers_or_refuse_the_expert_intent():
     resolved = resolve_expert_formats(
         promoted, layers=3, experts=4, hidden=128, intermediate=64
     )
-    assert set(resolved.values()) == {"q5_g64_fp16"}
+    assert {roles["gate_up"] for roles in resolved.values()} == {"q5_g64_fp16"}
+    assert {roles["down"] for roles in resolved.values()} == {"q5_g64_fp16"}
 
     filtered = recipe_from_route_counts(counts, top_experts=2, min_share=0.85)
     assert filtered.get("layers", {}).get("2") is None
@@ -357,13 +407,34 @@ def test_uniform_recipe_helper_is_engine_loadable():
     resolved = resolve_expert_formats(
         document, layers=2, experts=2, hidden=128, intermediate=64
     )
-    assert resolved == {0: "q4_g32_fp16", 1: "q4_g32_fp16"}
+    assert resolved == {
+        0: {"gate_up": "q4_g32_fp16", "down": "q4_g32_fp16"},
+        1: {"gate_up": "q4_g32_fp16", "down": "q4_g32_fp16"},
+    }
+    coarse = recipe_for_uniform_format("q4_g128_fp16", down_format="q5_g64_fp16", layers=1)
+    assert resolve_expert_formats(
+        coarse, layers=1, experts=2, hidden=128, intermediate=64
+    ) == {0: {"gate_up": "q4_g128_fp16", "down": "q5_g64_fp16"}}
+
+
+def test_real_26b_coarse_gate_up_geometry_avoids_the_down_partial_group():
+    # Real 26B shape: H=2816 (11 groups of 256, 22 of 128), I=704 (11 groups of 64 + one pad).
+    contract = expert_bank_contract("q4_g256_fp16", (128, 2816, 704), "q4_g64_fp16")
+    assert contract.gate.groups_per_row == 11
+    assert contract.down_logical_groups == 11
+    assert contract.down_padding_groups == 1  # 704 -> 768 at g64 is 12 physical groups (11 + 1)
+    assert contract.gate.payload_bytes < expert_bank_contract(
+        "q4_g64_fp16", (128, 2816, 704)
+    ).gate.payload_bytes
+    with pytest.raises(ValueError, match="coarse"):
+        expert_bank_contract("q4_g64_fp16", (128, 2816, 704), "q4_g256_fp16")
 
 
 class _Target:
-    def __init__(self, format: str, shape):
+    def __init__(self, format: str, shape, down_format: str | None = None):
         self.format = format
         self.shape = shape
+        self.down_format = down_format
 
 
 class _Input:
@@ -372,9 +443,10 @@ class _Input:
 
 
 class _Request:
-    def __init__(self, format: str, shape, bank_dir: Path, arm: str = "routed"):
+    def __init__(self, format: str, shape, bank_dir: Path, arm: str = "routed",
+                 down_format: str | None = None):
         self.inputs = [_Input("text/layers/0/experts")]
-        self.target = _Target(format, shape)
+        self.target = _Target(format, shape, down_format)
         self.parameters = {"bank_dir": str(bank_dir), "arm": arm}
         self.device = "cpu"
 
@@ -389,6 +461,7 @@ def _write_solver_layer(root: Path, format: str, bank: bytes) -> Path:
     path.write_bytes(bank)
     manifest = {
         "format": format,
+        "down_format": format,
         "banks": {
             "routed": {
                 "path": str(path),
@@ -416,7 +489,7 @@ def test_import_bank_checks_the_solver_manifest_format(tmp_path):
     assert bytes(written) == bank
 
     wrong = _Request("q4_g64_fp16", (2, 128, 64), bank_dir)
-    with pytest.raises(ValueError, match="manifest format"):
+    with pytest.raises(ValueError, match="manifest formats"):
         import_gemma4_expert_bank(wrong)
 
 

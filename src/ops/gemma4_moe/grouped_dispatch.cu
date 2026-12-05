@@ -463,7 +463,7 @@ __global__ __launch_bounds__(kGroupedThreads) void grouped_down_kernel(
     }
 }
 
-template <int G, int Bits, GateFunction Gate>
+template <GateFunction Gate>
 void grouped_pair_launch(const Expert& expert0, const Expert& bank0, std::uint64_t record_stride,
                          std::uint32_t experts, const std::uint32_t* ids,
                          std::int32_t* column_error, const std::uint16_t* expert_input,
@@ -484,22 +484,48 @@ void grouped_pair_launch(const Expert& expert0, const Expert& bank0, std::uint64
     const unsigned gate_blocks =
         static_cast<unsigned>((expert0.gate.rows + kGroupedRowsPerTile - 1) /
                               kGroupedRowsPerTile);
-    grouped_gate_up_kernel<G, Bits, Gate>
-        <<<dim3(gate_blocks, experts, kGroupedPairSplit), kGroupedThreads, 0, stream>>>(
-            expert0, bank0, record_stride, column_error, scratch.x_encoded,
-            scratch.x_exponent, scratch.middle, group.offsets, group.pairs, expert0.gate.rows,
-            expert0.gate.k, slots, frame_table, bank_slots);
+    const auto gate_launch = [&]<int G, int Bits>() {
+        grouped_gate_up_kernel<G, Bits, Gate>
+            <<<dim3(gate_blocks, experts, kGroupedPairSplit), kGroupedThreads, 0, stream>>>(
+                expert0, bank0, record_stride, column_error, scratch.x_encoded,
+                scratch.x_exponent, scratch.middle, group.offsets, group.pairs,
+                expert0.gate.rows, expert0.gate.k, slots, frame_table, bank_slots);
+    };
+    if (expert0.gate.group_size == 64 && expert0.gate.bits == 4) {
+        gate_launch.template operator()<64, 4>();
+    } else if (expert0.gate.group_size == 64) {
+        gate_launch.template operator()<64, 5>();
+    } else if (expert0.gate.group_size == 128) {
+        gate_launch.template operator()<128, 4>();
+    } else if (expert0.gate.group_size == 256) {
+        gate_launch.template operator()<256, 4>();
+    } else if (expert0.gate.bits == 4) {
+        gate_launch.template operator()<32, 4>();
+    } else {
+        gate_launch.template operator()<32, 5>();
+    }
     CUDA_CHECK(cudaGetLastError());
     encode_a16_slots_launch(scratch.middle, expert0.gate.rows, columns * slots,
                             scratch.middle_encoded, scratch.middle_exponent, stream);
     const unsigned down_blocks =
         static_cast<unsigned>((expert0.down.rows + kGroupedRowsPerTile - 1) /
                               kGroupedRowsPerTile);
-    grouped_down_kernel<G, Bits>
-        <<<dim3(down_blocks, experts, kGroupedPairSplit), kGroupedThreads, 0, stream>>>(
-            expert0, bank0, record_stride, column_error, scratch.middle_encoded,
-            scratch.middle_exponent, scratch.expert_outputs, group.offsets, group.pairs,
-            expert0.down.rows, expert0.down.k, slots, frame_table, bank_slots);
+    const auto down_launch = [&]<int G, int Bits>() {
+        grouped_down_kernel<G, Bits>
+            <<<dim3(down_blocks, experts, kGroupedPairSplit), kGroupedThreads, 0, stream>>>(
+                expert0, bank0, record_stride, column_error, scratch.middle_encoded,
+                scratch.middle_exponent, scratch.expert_outputs, group.offsets, group.pairs,
+                expert0.down.rows, expert0.down.k, slots, frame_table, bank_slots);
+    };
+    if (expert0.down.group_size == 64 && expert0.down.bits == 4) {
+        down_launch.template operator()<64, 4>();
+    } else if (expert0.down.group_size == 64) {
+        down_launch.template operator()<64, 5>();
+    } else if (expert0.down.bits == 4) {
+        down_launch.template operator()<32, 4>();
+    } else {
+        down_launch.template operator()<32, 5>();
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -511,23 +537,9 @@ void grouped_gate_launch(const Expert& expert0, const Expert& bank0, std::uint64
                          const DispatchScratch& scratch, const GroupScratch& group,
                          cudaStream_t stream, const std::int32_t* frame_table,
                          const std::int32_t* bank_slots) {
-    if (expert0.gate.group_size == 64 && expert0.gate.bits == 4) {
-        grouped_pair_launch<64, 4, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
-                                         expert_input, columns, slots, scratch, group, stream,
-                                         frame_table, bank_slots);
-    } else if (expert0.gate.group_size == 64) {
-        grouped_pair_launch<64, 5, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
-                                         expert_input, columns, slots, scratch, group, stream,
-                                         frame_table, bank_slots);
-    } else if (expert0.gate.bits == 4) {
-        grouped_pair_launch<32, 4, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
-                                         expert_input, columns, slots, scratch, group, stream,
-                                         frame_table, bank_slots);
-    } else {
-        grouped_pair_launch<32, 5, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
-                                         expert_input, columns, slots, scratch, group, stream,
-                                         frame_table, bank_slots);
-    }
+    grouped_pair_launch<Gate>(expert0, bank0, record_stride, experts, ids, column_error,
+                              expert_input, columns, slots, scratch, group, stream, frame_table,
+                              bank_slots);
 }
 
 } // namespace

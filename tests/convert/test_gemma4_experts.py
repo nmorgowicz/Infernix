@@ -118,14 +118,24 @@ def test_bank_contract_pins_the_26b_group_math():
 
 
 @pytest.mark.parametrize("format", ["q4_g128_fp16", "q4_g256_fp16"])
-def test_coarse_group_bank_is_refused_before_any_shape_arithmetic(format):
-    with pytest.raises(ValueError, match="coarse-group Q4 is refused"):
+def test_coarse_group_gate_up_is_admitted_with_a_fine_down(format):
+    # Gate/up's K is hidden (2816), which both coarse groups divide.
+    contract = expert_bank_contract(format, (128, 2816, 704), "q4_g64_fp16")
+    assert contract.format == format
+    assert contract.down_format == "q4_g64_fp16"
+    assert contract.gate.groups_per_row == 2816 // contract.group_size
+    # The down role keeps the fine-group padding contract.
+    assert (contract.down_logical_groups, contract.down_padding_groups) == (11, 1)
+    # A coarse down is refused: its K is intermediate=704, a partial final group.
+    with pytest.raises(ValueError, match="coarse-group down"):
+        expert_bank_contract("q4_g64_fp16", (128, 2816, 704), format)
+    with pytest.raises(ValueError, match="coarse-group down"):
         expert_bank_contract(format, (128, 2816, 704))
 
 
 @pytest.mark.parametrize("format", ["bf16", "q8_g32_fp16", "fp8_e4m3fn_row_bf16"])
 def test_only_k64_q4_q5_groups_are_admitted(format):
-    with pytest.raises(ValueError, match="grouped integer format|group 32/64"):
+    with pytest.raises(ValueError, match="grouped integer format|gate/up accepts"):
         expert_bank_contract(format, (128, 2816, 704))
 
 
@@ -264,9 +274,11 @@ def test_the_layout_is_registered_but_26b_stays_unrunnable():
     assert layout.alignment == 4096
     assert layout.formats == BANK_FORMATS
     assert get_layout(BANK_LAYOUT) is layout
-    assert "q4_g128_fp16" not in BANK_FORMATS
-    # A group is 32/64 only: the padding boundary at I=704 is a whole group.
-    assert all(row_split_geometry(fmt, (1, 704)).k_pad == 768 for fmt in BANK_FORMATS)
+    assert "q4_g128_fp16" in BANK_FORMATS
+    # The fine-group bank pads I=704 to 768; coarse gate/up needs no gate padding.
+    fine = sorted(BANK_FORMATS - {"q4_g128_fp16", "q4_g256_fp16"})
+    assert all(row_split_geometry(fmt, (1, 704)).k_pad == 768 for fmt in fine)
+    assert row_split_geometry("q4_g128_fp16", (1, 2816)).k_pad == 2816
     # The registered identity is the one the converter method and native loader consume.
     from tools.convert.gemma4_experts import pack_gemma4_expert_bank
 
@@ -274,7 +286,7 @@ def test_the_layout_is_registered_but_26b_stays_unrunnable():
 
 
 def test_registry_geometry_equals_the_converter_contract():
-    for fmt in sorted(BANK_FORMATS):
+    for fmt in ("q4_g32_fp16", "q4_g64_fp16", "q5_g64_fp16"):
         registered = gemma4_expert_bank_geometry(fmt, (128, 2816, 704))
         contract = expert_bank_contract(fmt, (128, 2816, 704))
         assert registered.layout == contract.layout == BANK_LAYOUT
@@ -290,17 +302,23 @@ def test_registry_geometry_equals_the_converter_contract():
         assert registered.down_offset == contract.down_offset
         assert registered.down_logical_groups == contract.down_logical_groups
         assert registered.down_padding_groups == contract.down_padding_groups
+    coarse = gemma4_expert_bank_geometry("q4_g128_fp16", (128, 2816, 704), "q4_g64_fp16")
+    assert coarse.group_size == 128 and coarse.down_group_size == 64
+    assert coarse.format == "q4_g128_fp16" and coarse.down_format == "q4_g64_fp16"
 
 
 @pytest.mark.parametrize("format", ["q4_g128_fp16", "q4_g256_fp16"])
-def test_registry_refuses_coarse_groups(format):
-    with pytest.raises(ValueError, match="coarse-group Q4 is refused"):
+def test_registry_refuses_coarse_down_only(format):
+    with pytest.raises(ValueError, match="coarse-group down"):
         gemma4_expert_bank_geometry(format, (128, 2816, 704))
+    assert gemma4_expert_bank_geometry(format, (128, 2816, 704), "q4_g64_fp16").down_format == (
+        "q4_g64_fp16"
+    )
 
 
 @pytest.mark.parametrize("format", ["bf16", "q6_g64_fp16", "q8_g32_fp16"])
 def test_registry_refuses_other_formats(format):
-    with pytest.raises(ValueError, match="grouped integer format|group 32/64"):
+    with pytest.raises(ValueError, match="grouped integer format|expert bank"):
         gemma4_expert_bank_geometry(format, (128, 2816, 704))
 
 

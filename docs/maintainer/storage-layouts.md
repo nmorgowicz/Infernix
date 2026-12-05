@@ -538,12 +538,14 @@ Record e begins at `e * record_stride`; within it up starts at `gate.payload_byt
 `2 * gate.payload_bytes`. Every payload is `[codes][256-align][high][256-align][fp16 scales]`,
 traversed row then K group, exactly as in §3; the K axis is padded to 128.
 
-Only `q4_g32_fp16`, `q4_g64_fp16` and `q5_g64_fp16` are accepted. `H` and `I` must be multiples of 64:
-that is the wide expert tile and it puts every logical 32/64 group boundary before the 128-aligned
-padding. Coarse Q4 `q4_g128_fp16`/`q4_g256_fp16` are refused for the whole bank because `down`'s
-logical K is `I` (704 for 26B), which is not a multiple of the coarse group; a coarse group cannot
-represent the padded tail without inventing padded scale words. `q6`/`q8`, direct and FP8 formats are
-refused as well.
+Gate and up share one format role: `q4_g32_fp16`, `q4_g64_fp16`, `q4_g128_fp16`, `q4_g256_fp16`
+and `q5_g64_fp16`. Down is an independent role and accepts only the fine `q4_g32_fp16`,
+`q4_g64_fp16` and `q5_g64_fp16`: `down`'s logical K is `I` (704 for 26B), which is not a multiple
+of a coarse group, so a coarse down cannot represent the padded tail without inventing padded scale
+words. The tensor object's `format` is the gate/up role; an optional `down_format` names the down
+role (absent means uniform). `H` and `I` must be multiples of 64: that is the wide expert tile and
+the fine-group boundary before the 128-aligned padding. `q6`/`q8`, direct and FP8 formats are
+refused as well. Formats are per layer (each layer's object carries its own pair).
 
 For the 26B shape `[128, 2816, 704]`:
 

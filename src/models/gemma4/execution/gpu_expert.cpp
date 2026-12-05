@@ -52,7 +52,7 @@ void attach(gpuops::RowSplitMatrix& matrix, const RowSplitMatrixPlan& plan, cons
 gpuops::Expert describe_geometry(const Gemma4ExpertBankGeometry& geometry) {
     return gpuops::Expert{describe(geometry.gate, geometry.group_size, geometry.bits),
                           describe(geometry.up, geometry.group_size, geometry.bits),
-                          describe(geometry.down, geometry.group_size, geometry.bits)};
+                          describe(geometry.down, geometry.down_group_size, geometry.down_bits)};
 }
 
 void require_fit(const Gemma4ExpertBankGeometry& geometry) {
@@ -98,8 +98,11 @@ void Workspace::prepare(const Gemma4ExpertBankGeometry& geometry, bool with_trac
 
 bool Workspace::matches(const Gemma4ExpertBankGeometry& geometry) const noexcept {
     if (!prepared()) { return false; }
-    return geometry.format == geometry_.format && geometry.group_size == geometry_.group_size &&
-           geometry.bits == geometry_.bits && geometry.experts == geometry_.experts &&
+    return geometry.format == geometry_.format &&
+           geometry.down_format == geometry_.down_format &&
+           geometry.group_size == geometry_.group_size && geometry.bits == geometry_.bits &&
+           geometry.down_group_size == geometry_.down_group_size &&
+           geometry.down_bits == geometry_.down_bits && geometry.experts == geometry_.experts &&
            geometry.hidden == geometry_.hidden && geometry.intermediate == geometry_.intermediate &&
            geometry.record_bytes == geometry_.record_bytes &&
            geometry.record_stride == geometry_.record_stride &&
@@ -121,7 +124,7 @@ gpuops::Expert device_expert(const Gemma4ExpertBankGeometry& geometry, const std
     const std::byte* record    = device_bank + geometry.record_offset(expert);
     attach(described.gate, geometry.gate, record, geometry.bits);
     attach(described.up, geometry.up, record + geometry.gate.payload_bytes, geometry.bits);
-    attach(described.down, geometry.down, record + geometry.down_offset(), geometry.bits);
+    attach(described.down, geometry.down, record + geometry.down_offset(), geometry.down_bits);
     return described;
 }
 

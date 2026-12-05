@@ -31,6 +31,9 @@ inline Tensor as_dense(const Weight& weight) {
 // padding and scale words do not belong to that element domain.
 struct WeightGeometry {
     QType format       = QType::BF16;
+    // gemma4_expert_rs_k64_v1 only: the down matrix's format when it differs from `format` (the
+    // gate/up role). Equal to `format` for a uniform bank.
+    QType down_format  = QType::BF16;
     QuantLayout layout = QuantLayout::Contiguous;
     std::vector<std::uint64_t> shape;
     std::uint64_t elements            = 0;
@@ -56,6 +59,9 @@ struct WeightGeometry {
 };
 
 [[nodiscard]] WeightGeometry weight_geometry(QType format, QuantLayout layout,
+                                             std::span<const std::uint64_t> shape);
+// gemma4_expert_rs_k64_v1 with an explicit down-role format (gate and up share `gate_up`).
+[[nodiscard]] WeightGeometry weight_geometry(QType gate_up, QType down, QuantLayout layout,
                                              std::span<const std::uint64_t> shape);
 // A bf16_p12 [n, k] matrix holding `escapes` escaped weights (QuantLayout::P12Rows): its geometry depends
 // on the data, so the packer, not the artifact, supplies the count.
@@ -166,10 +172,18 @@ struct RowSplitMatrixPlan {
 // gemma4_expert_rs_k64_v1: one 4 KiB-aligned record per expert -- gate [I,H] || up [I,H] ||
 // down [H,I], each a row_split_k128_v1 payload, then zero bytes to record_stride. The router
 // projection/scale and per-expert scale are separate direct BF16 tensors, never bank bytes.
+//
+// Formats are per role: gate and up share `format` (they consume the same activation column and
+// are fused in one kernel), down may carry `down_format`. Gate/up admit q4_g32, q4_g64,
+// q4_g128, q4_g256 and q5_g64; down admits q4_g32, q4_g64 and q5_g64 because its logical K is
+// intermediate (704 for 26B), which a coarse group does not divide.
 struct Gemma4ExpertBankGeometry {
-    QType format               = QType::Q4_G64_FP16;
-    std::uint64_t group_size   = 0;
-    std::uint64_t bits         = 0;
+    QType format               = QType::Q4_G64_FP16; // gate/up role
+    QType down_format          = QType::Q4_G64_FP16;
+    std::uint64_t group_size   = 0; // gate/up role
+    std::uint64_t bits         = 0; // gate/up role
+    std::uint64_t down_group_size = 0;
+    std::uint64_t down_bits       = 0;
     std::uint64_t experts      = 0;
     std::uint64_t hidden       = 0;
     std::uint64_t intermediate = 0;
@@ -191,9 +205,12 @@ struct Gemma4ExpertBankGeometry {
 };
 
 // Validate a gemma4_expert_rs_k64_v1 [experts, hidden, intermediate] bank and return its exact
-// record/plane arithmetic. Refuses any other format (including coarse q4 g128/g256) and a hidden or
-// intermediate that is not a multiple of 64.
+// record/plane arithmetic. The single-format overload is a uniform bank (gate/up/down equal).
 [[nodiscard]] Gemma4ExpertBankGeometry gemma4_expert_bank_geometry(QType format,
+                                                                   std::span<const std::uint64_t> shape);
+// Per-role: gate/up share gate_up, down carries `down`. Refuses a coarse down group, any other
+// format, and a hidden or intermediate that is not a multiple of 64.
+[[nodiscard]] Gemma4ExpertBankGeometry gemma4_expert_bank_geometry(QType gate_up, QType down,
                                                                    std::span<const std::uint64_t> shape);
 
 // The activation-plane path of a routed expert during wide compute (ops/offloaded_sparse_moe/cuda/

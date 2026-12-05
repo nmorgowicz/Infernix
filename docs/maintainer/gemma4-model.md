@@ -125,14 +125,15 @@ storage registries: [`tools/artifact/layouts.py`](../../tools/artifact/layouts.p
 `encoded_size`) and the native `QuantLayout::Gemma4ExpertRsK64` (`parse_layout`, `weight_geometry`,
 `expert_bank_layout` in [`src/core/weight_view.cpp`](../../src/core/weight_view.cpp)). It stores one 4 KiB-aligned
 record per expert -- gate `[I,H]`, up `[I,H]` and down `[H,I]` as `row_split_k128_v1` payloads at group32/64 --
-then zero bytes to the stride; `[128,2816,704]` gives the same record/stride/layer bytes as the converter. Only
-`q4_g32`, `q4_g64` and `q5_g64` are admitted. Coarse `q4_g128/q4_g256` are refused because down's logical K is
-I=704, which is not a group multiple; a direct or FP8 format and `H`/`I` not multiples of 64 are refused too.
-The 26B text loader (`src/models/gemma4/load.cpp`) admits those same three formats, and
-`Program::plan` requires one format and record geometry for every layer because it prepares one
-`BlockWorkspace` for the model. Mixed formats across roles or experts inside a layer are not
-representable by the record; mixed formats across layers are refused at plan time. The converter's
-`--expert-format-recipe` validates both rules before a build.
+then zero bytes to the stride; `[128,2816,704]` gives the same record/stride/layer bytes as the converter.
+Gate and up share a format role and admit `q4_g32`, `q4_g64`, `q4_g128`, `q4_g256` and `q5_g64`;
+down is an independent role and admits only the fine `q4_g32`/`q4_g64`/`q5_g64` because its
+logical K is I=704, which a coarse group does not divide. A direct or FP8 format and `H`/`I` not
+multiples of 64 are refused. The 26B text loader (`src/models/gemma4/load.cpp`) admits the same
+roles, and the artifact object's optional `down_format` names the down role (absent means uniform).
+`Program::plan` sizes one dimension-based `BlockWorkspace`, so formats may differ per layer and per
+role; per-expert mixing is not representable by the record. The converter's
+`--expert-format-recipe` validates those rules before a build.
 Router projection/scale and per-expert scale are separate direct BF16 tensors, never bank bytes.
 [`src/artifact/gemma4_expert_bank.cpp`](../../src/artifact/gemma4_expert_bank.cpp) verifies a packed bank:
 exact length, record/plane offsets, finite nonnegative FP16 scales, a zero scale hiding no nonzero code, zero
@@ -189,7 +190,7 @@ registered `Reader`; checks the artifact's layout, format, shape, record/stride,
 count against a caller contract mirroring `tools/convert/gemma4_experts.py`; verifies each object's SHA-256; runs
 `verify_gemma4_expert_bank` (finite/nonnegative scales, zero padding groups, plane padding, record tail); and
 returns the expert gate/up/down plane pointers (`codes`, Q5 `high`, FP16 `scales`) plus exact BF16 router/norm
-words. Every refusal is an `ArtifactError` naming the object and field/rule, including coarse `q4_g128/q4_g256`,
+words. Every refusal is an `ArtifactError` naming the object and field/rule, including a coarse down role,
 a contract/artifact format or hash disagreement, truncation and `A4Planes<G>`'s whole-128 tile at I=704 (the A16
 K64 limb path admits I=704 structurally; this is not a registry or `gate_admitted` change).
 `src/models/gemma4/config.cpp` now refuses a text config with `enable_moe_block: true` with the converter's
@@ -810,7 +811,7 @@ qualification. `TextConfig`/`LayerWeights` carry the MoE fields, `config.cpp::te
 only for this route (explicit `attention_k_eq_v`, `top_k_experts == 8`, `hidden_size` and
 `moe_intermediate_size` divisible by 64, explicit BF16 K+V; resident MTP d1 is admitted by the separate
 MTP route above, while `--gemma4-host-experts` + MTP is refused), the loader binds a
-`gemma4_expert_rs_k64_v1` bank (q4_g32/q4_g64/q5_g64, one format for all layers) plus the router
+`gemma4_expert_rs_k64_v1` bank (fine or coarse gate/up with an independent fine down, per layer) plus the router
 projection/scale/per-expert scale and the three extra norms, `Parameters` prepares `gpu::BlockWeights`
 and the bank's device base, and `text_forward` calls
 `gpu::moe_block_forward` (production registered dense branch) on the post-attention residual. `Program` prices

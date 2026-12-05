@@ -136,7 +136,7 @@ public:
         if (g.layout != QuantLayout::Gemma4ExpertRsK64) {
             throw std::invalid_argument(bound.name + ": expected a gemma4_expert_rs_k64_v1 bank");
         }
-        geometry = gemma4_expert_bank_geometry(g.format, g.shape);
+        geometry = gemma4_expert_bank_geometry(g.format, g.down_format, g.shape);
         if (bound.view.shape != std::vector<std::uint64_t>{geometry.experts, geometry.hidden, geometry.intermediate}) {
             throw std::invalid_argument(bound.name + ": expert bank logical shape differs from its record geometry");
         }
@@ -666,11 +666,7 @@ void Parameters::setup_moe_offload(const Model& source, cudaStream_t /*stream*/)
         view.workspace = &storage->workspace;
         view.experts = static_cast<std::uint32_t>(geometry.experts);
         moe_offload.push_back(view);
-        if (moe_offload_record_stride == 0) {
-            moe_offload_record_stride = geometry.record_stride;
-        } else if (moe_offload_record_stride != geometry.record_stride) {
-            throw std::invalid_argument(bound.name + ": offload layers disagree on the record stride");
-        }
+        moe_offload_record_strides.push_back(geometry.record_stride);
         moe_host_.push_back(std::move(storage));
         layer.moe->bank = nullptr; // every expert is read through the frame tier or the CPU host tier
     }

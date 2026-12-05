@@ -4,36 +4,36 @@ A recipe is a small JSON document that names the ``gemma4_expert_rs_k64_v1`` for
 role (gate/up/down) and expert granularity. It is resolved and checked before any checkpoint byte
 is read, because the storage contract is narrower than the recipe grammar:
 
-* one bank record stores gate, up and down of every expert in one format, so a layer must resolve
-  to a single format across all roles and experts;
-* the resident 26B program prepares one ``BlockWorkspace`` and one bank geometry for every layer,
-  so a model must resolve to a single format across all layers;
-* only the three formats the engine admits are accepted -- ``q4_g32_fp16``, ``q4_g64_fp16`` and
-  ``q5_g64_fp16``. Coarse q4 g128/g256, Q6/Q8, direct and FP8 formats are refused.
+* gate and up are one fused format role (they consume the same activation column and one kernel
+  covers both), so a layer's gate and up must resolve to the same format; down is an independent
+  role and may differ;
+* every expert of one role in a layer must resolve to one format: the bank stores one record per
+  expert, so per-expert mixing would need interleaved banks and is out of scope;
+* per-layer formats are admitted (the program prepares one dimension-sized workspace and forwards
+  each layer's own geometry);
+* gate/up admit ``q4_g32_fp16``, ``q4_g64_fp16``, ``q4_g128_fp16``, ``q4_g256_fp16`` and
+  ``q5_g64_fp16``; down admits only the fine ``q4_g32_fp16``, ``q4_g64_fp16`` and ``q5_g64_fp16``
+  because its logical K is intermediate (704), which a coarse group does not divide.
 
-Those rules make the rejection explicit instead of letting a build discover it at load time.
 ``recipe_from_route_counts`` is the route-count-driven helper: it promotes the most frequently
-routed experts per layer to a higher-precision candidate and then collapses the result to the only
+routed experts per layer to a higher-precision candidate and then collapses the result to the
 loadable unit (the whole layer) unless ``collapse="expert"`` is requested, which deliberately
-produces a recipe ``resolve_expert_formats`` will refuse as a mixed layer.
+produces a recipe ``resolve_expert_formats`` will refuse as a mixed role.
 
-Example (uniform Q5, the shape every variant currently must have)::
+Example (uniform Q5)::
 
     {"schema": "infernix-gemma4-expert-format-recipe/1", "default": "q5_g64_fp16"}
 
-Example (the full grammar; this one is refused because it mixes a role and an expert in layer 12)::
+Example (coarse gate/up over a fine down, per layer)::
 
     {
       "schema": "infernix-gemma4-expert-format-recipe/1",
-      "default": "q4_g64_fp16",
+      "default": "q4_g128_fp16",
       "roles": {"down": "q4_g64_fp16"},
-      "experts": {"7": "q5_g64_fp16"},
-      "layers": {
-        "0": "q5_g64_fp16",
-        "12": {"format": "q4_g32_fp16", "roles": {"down": "q5_g64_fp16"},
-               "experts": {"7": "q5_g64_fp16"}}
-      }
+      "layers": {"12": {"format": "q5_g64_fp16", "roles": {"down": "q5_g64_fp16"}}}
     }
+
+A per-expert override or a coarse down is refused with the offending cell named.
 """
 
 from __future__ import annotations
@@ -50,11 +50,16 @@ from tools.artifact.layouts import GEMMA4_EXPERT_RS_K64_V1
 SCHEMA = "infernix-gemma4-expert-format-recipe/1"
 ROLES = ("gate", "up", "down")
 
-# formats.py and the native layout agree on the bank's three formats. The engine's 26B loader
-# admits exactly these and the program requires one of them for every layer.
+# Gate and up share one fused format role in the engine; down is independent. Gate/up admit the
+# coarse q4 groups (their K is hidden); down admits only fine groups (its K is intermediate).
+GATE_UP_FORMATS = ("q4_g32_fp16", "q4_g64_fp16", "q4_g128_fp16", "q4_g256_fp16", "q5_g64_fp16")
+DOWN_FORMATS = ("q4_g32_fp16", "q4_g64_fp16", "q5_g64_fp16")
+COARSE_FORMATS = frozenset(("q4_g128_fp16", "q4_g256_fp16"))
+ENGINE_EXPERT_FORMATS = GATE_UP_FORMATS
+ENGINE_DOWN_EXPERT_FORMATS = DOWN_FORMATS
+
+# formats.py and the native layout agree on the bank's formats.
 BANK_FORMATS = frozenset(GEMMA4_EXPERT_RS_K64_V1.formats)
-ENGINE_EXPERT_FORMATS = ("q4_g32_fp16", "q4_g64_fp16", "q5_g64_fp16")
-ENGINE_UNIFORM_EXPERT_LAYERS = True
 
 
 class ExpertFormatRecipeError(ValueError):
@@ -67,13 +72,14 @@ def _mapping(value, where: str) -> Mapping:
     return value
 
 
-def _format_name(value, where: str) -> str:
+def _format_name(value, where: str, *, role: str) -> str:
     if not isinstance(value, str):
         raise ExpertFormatRecipeError(f"{where} must be a format name")
-    if value not in ENGINE_EXPERT_FORMATS:
+    admitted = DOWN_FORMATS if role == "down" else GATE_UP_FORMATS
+    if value not in admitted:
         raise ExpertFormatRecipeError(
-            f"{where}: {value!r} is not loadable by the 26B route; admitted expert-bank "
-            f"formats are {', '.join(ENGINE_EXPERT_FORMATS)}"
+            f"{where}: {value!r} is not loadable for the {role} role; admitted formats are "
+            f"{', '.join(admitted)}"
         )
     if value not in BANK_FORMATS:
         raise ExpertFormatRecipeError(
@@ -91,7 +97,7 @@ def _role_map(value, where: str) -> dict[str, str]:
             raise ExpertFormatRecipeError(
                 f"{where}: unknown role {role!r}; roles are {', '.join(ROLES)}"
             )
-        out[role] = _format_name(name, f"{where}.{role}")
+        out[role] = _format_name(name, f"{where}.{role}", role=role)
     return out
 
 
@@ -109,7 +115,8 @@ def _expert_map(value, where: str, *, experts: int | None) -> dict[int, str]:
             raise ExpertFormatRecipeError(
                 f"{where}: expert {expert} is outside [0, {experts})"
             )
-        out[expert] = _format_name(name, f"{where}.{key}")
+        # An expert override applies to gate, up and down, so it must fit the down role too.
+        out[expert] = _format_name(name, f"{where}.{key}", role="down")
     return out
 
 
@@ -144,7 +151,7 @@ def parse_recipe(value, *, layers: int | None = None, experts: int | None = None
         raise ExpertFormatRecipeError(
             f"expert format recipe: schema must be {SCHEMA!r}, got {doc['schema']!r}"
         )
-    default = _format_name(doc.get("default", "q4_g64_fp16"), "default")
+    default = _format_name(doc.get("default", "q4_g64_fp16"), "default", role="gate")
     roles = _role_map(doc["roles"], "roles") if "roles" in doc else None
     expert_map = (
         _expert_map(doc["experts"], "experts", experts=experts)
@@ -165,7 +172,7 @@ def parse_recipe(value, *, layers: int | None = None, experts: int | None = None
         where = f"layers.{key}"
         if isinstance(spec, str) or isinstance(spec, Mapping):
             if isinstance(spec, str):
-                layers_out[layer] = LayerFormat(format=_format_name(spec, where))
+                layers_out[layer] = LayerFormat(format=_format_name(spec, where, role="gate"))
                 continue
             mapping = _mapping(spec, where)
             unknown = sorted(set(mapping) - {"format", "roles", "experts"})
@@ -174,7 +181,7 @@ def parse_recipe(value, *, layers: int | None = None, experts: int | None = None
                     f"{where}: unknown keys {unknown}; allowed are ['experts', 'format', 'roles']"
                 )
             layers_out[layer] = LayerFormat(
-                format=_format_name(mapping["format"], f"{where}.format")
+                format=_format_name(mapping["format"], f"{where}.format", role="gate")
                 if "format" in mapping
                 else None,
                 roles=_role_map(mapping["roles"], f"{where}.roles")
@@ -227,11 +234,15 @@ def resolve_expert_formats(
     experts: int,
     hidden: int,
     intermediate: int,
-) -> dict[int, str]:
-    """Resolve every (layer, role, expert) cell and refuse a bank the engine cannot load.
+) -> dict[int, dict[str, str]]:
+    """Resolve every (layer, role, expert) cell to one gate/up and one down format per layer.
 
-    The dimensions are checked so a typo in a layer/expert index fails here rather than after the
-    checkpoint is opened. The byte geometry itself is the bank contract's job
+    The engine records gate and up as one fused role (they consume the same activation and one
+    kernel covers both) and down as an independent role. Every expert of a role in a layer must
+    resolve to one format: per-expert mixing needs interleaved banks and is out of scope, so it is
+    refused with the offending cell named. Per-layer and per-role mixes are admitted. The
+    dimensions are checked so a typo in a layer/expert index fails here rather than after the
+    checkpoint is opened; the byte geometry is the bank contract's job
     (``gemma4_experts.expert_bank_contract``).
     """
     if isinstance(recipe, Mapping):
@@ -244,47 +255,59 @@ def resolve_expert_formats(
             "hidden and intermediate must be divisible by 64 for the 26B expert bank"
         )
 
-    resolved: dict[int, str] = {}
-    for layer in range(layers):
-        formats: set[str] = set()
-        example: dict[str, tuple[str, int]] = {}
-        for role in ROLES:
-            for expert in range(experts):
-                choice = _resolution_order(layer, role, expert, recipe)[0]
-                formats.add(choice)
-                example.setdefault(choice, (role, expert))
+    def role_format(layer: int, role: str) -> str:
+        formats: dict[str, int] = {}
+        for expert in range(experts):
+            choice = _resolution_order(layer, role, expert, recipe)[0]
+            formats.setdefault(choice, expert)
         if len(formats) > 1:
             detail = ", ".join(
-                f"{name} (e.g. {role} expert {expert})"
-                for name, (role, expert) in sorted(example.items())
+                f"{name} (first at expert {first})" for name, first in sorted(formats.items())
             )
             raise ExpertFormatRecipeError(
-                f"layer {layer}: mixed expert-bank formats {sorted(formats)}; "
-                "gemma4_expert_rs_k64_v1 stores one format for gate, up and down of every "
-                "expert in a layer, so per-role or per-expert mixed formats are not loadable "
-                f"({detail}). Use one format per layer or collapse the promotion to the layer"
+                f"layer {layer} role {role}: mixed expert-bank formats {sorted(formats)}; "
+                "gemma4_expert_rs_k64_v1 stores one format per role and layer, so per-expert "
+                f"mixing is not loadable ({detail})"
             )
-        resolved[layer] = formats.pop()
+        return next(iter(formats))
 
-    if ENGINE_UNIFORM_EXPERT_LAYERS and len(set(resolved.values())) > 1:
-        per_format = {}
-        for layer, name in resolved.items():
-            per_format.setdefault(name, []).append(layer)
-        raise ExpertFormatRecipeError(
-            "mixed formats across layers "
-            f"{ {name: layers for name, layers in sorted(per_format.items())} }: the 26B "
-            "program prepares one BlockWorkspace and one bank geometry for every layer, so "
-            "per-layer expert format changes are not loadable; use one format for all layers"
-        )
+    resolved: dict[int, dict[str, str]] = {}
+    for layer in range(layers):
+        gate = role_format(layer, "gate")
+        up = role_format(layer, "up")
+        if gate != up:
+            raise ExpertFormatRecipeError(
+                f"layer {layer}: gate resolves to {gate!r} but up to {up!r}; gate and up are one "
+                "fused format role in the engine, so they must agree (down may differ)"
+            )
+        down = role_format(layer, "down")
+        if down in COARSE_FORMATS:
+            raise ExpertFormatRecipeError(
+                f"layer {layer}: down resolves to coarse {down!r}; down_proj's logical K is "
+                "intermediate (704 for 26B), which a coarse group does not divide. Use a fine "
+                "down format; only the gate/up role may be coarse"
+            )
+        resolved[layer] = {"gate_up": gate, "down": down}
     return resolved
 
 
-def recipe_for_uniform_format(format: str, *, layers: int | None = None) -> dict:
+def recipe_for_uniform_format(
+    format: str, *, down_format: str | None = None, layers: int | None = None
+) -> dict:
     """A recipe document for one engine-loadable format, optionally pinned per layer."""
-    name = _format_name(format, "format")
-    doc: dict = {"schema": SCHEMA, "default": name}
+    name = _format_name(format, "format", role="gate")
+    down = _format_name(down_format, "down_format", role="down") if down_format is not None else name
+    doc: dict = {"schema": SCHEMA, "default": name, "roles": {"down": down}}
     if layers is not None:
-        doc["layers"] = {str(layer): name for layer in range(layers)}
+        if down == name:
+            doc["layers"] = {str(layer): name for layer in range(layers)}
+        else:
+            # A layer format outranks a global role in resolution, so a differing down role must
+            # be written per layer as well.
+            doc["layers"] = {
+                str(layer): {"format": name, "roles": {"down": down}}
+                for layer in range(layers)
+            }
     return doc
 
 
@@ -343,8 +366,8 @@ def recipe_from_route_counts(
     expert uses ``promoted`` for its whole bank. ``collapse="expert"`` emits the per-expert intent,
     which ``resolve_expert_formats`` refuses because the bank has one format per layer.
     """
-    base = _format_name(base, "base")
-    promoted = _format_name(promoted, "promoted")
+    base = _format_name(base, "base", role="down")
+    promoted = _format_name(promoted, "promoted", role="down")
     if _precision(promoted) < _precision(base):
         raise ExpertFormatRecipeError(
             f"promoted format {promoted} is not higher precision than base {base}"
@@ -394,7 +417,7 @@ def recipe_from_route_counts(
     return doc
 
 
-def recipe_receipt(recipe: ExpertFormatRecipe, resolved: Mapping[int, str]) -> dict:
+def recipe_receipt(recipe: ExpertFormatRecipe, resolved: Mapping[int, Mapping[str, str]]) -> dict:
     """Compact provenance for a build's provenance block."""
     return {
         "schema": SCHEMA,
@@ -411,8 +434,12 @@ def recipe_receipt(recipe: ExpertFormatRecipe, resolved: Mapping[int, str]) -> d
             }
             for layer, spec in sorted((recipe.layers or {}).items())
         },
-        "resolved": {str(layer): name for layer, name in sorted(resolved.items())},
-        "engine_expert_formats": list(ENGINE_EXPERT_FORMATS),
+        "resolved": {
+            str(layer): {"gate_up": roles["gate_up"], "down": roles["down"]}
+            for layer, roles in sorted(resolved.items())
+        },
+        "engine_expert_formats": list(GATE_UP_FORMATS),
+        "engine_down_expert_formats": list(DOWN_FORMATS),
     }
 
 
@@ -420,14 +447,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     uniform = sub.add_parser("uniform", help="write a recipe for one engine-loadable format")
-    uniform.add_argument("--format", required=True, choices=ENGINE_EXPERT_FORMATS)
+    uniform.add_argument("--format", required=True, choices=GATE_UP_FORMATS)
+    uniform.add_argument("--down-format", default=None, choices=DOWN_FORMATS)
     uniform.add_argument("--layers", type=int, default=None)
     uniform.add_argument("--out", type=Path, required=True)
     promote = sub.add_parser("promote", help="route-count-driven promotion helper")
     promote.add_argument("--route-counts", type=Path, required=True)
     promote.add_argument("--out", type=Path, required=True)
-    promote.add_argument("--base", default="q4_g64_fp16", choices=ENGINE_EXPERT_FORMATS)
-    promote.add_argument("--promoted", default="q5_g64_fp16", choices=ENGINE_EXPERT_FORMATS)
+    promote.add_argument("--base", default="q4_g64_fp16", choices=DOWN_FORMATS)
+    promote.add_argument("--promoted", default="q5_g64_fp16", choices=DOWN_FORMATS)
     promote.add_argument("--top-experts", type=int, default=32)
     promote.add_argument("--min-share", type=float, default=None)
     promote.add_argument("--collapse", choices=("layer", "expert"), default="layer")
@@ -440,7 +468,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "uniform":
-        doc = recipe_for_uniform_format(args.format, layers=args.layers)
+        doc = recipe_for_uniform_format(
+            args.format, down_format=args.down_format, layers=args.layers
+        )
     elif args.command == "promote":
         value = json.loads(args.route_counts.read_text(encoding="utf-8"))
         doc = recipe_from_route_counts(

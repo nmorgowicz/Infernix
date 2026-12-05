@@ -8,8 +8,9 @@
 // only the records the profile holds out. A prompt round admits, evicts and promotes nothing: the
 // frame table is the decode working set, unchanged until the next decode round.
 //
-// Two device slabs (layer L uses slab L % 2) hold `pitch * cold` bytes each, copied by the copy
-// engine from a pinned host copy of every layer's cold records. Layer L + 2's copy waits for an
+// Two device slabs (layer L uses slab L % 2) each hold `max_pitch * cold` bytes, copied by the copy
+// engine from a pinned host copy of every layer's cold records (each layer at its own record pitch).
+// Layer L + 2's copy waits for an
 // event recorded after layer L's expert kernels, so a slab is never overwritten while a kernel reads
 // it, and layer L + 1's copy runs while layer L computes. Layer 0 and 1 are enqueued before the
 // prompt round starts. The bank allocates and copies nothing per expert call: a call waits on one
@@ -58,7 +59,8 @@ public:
     struct Config {
         std::uint32_t layers = 0;
         std::uint32_t experts = 0;
-        std::uint64_t record_stride = 0;
+        // One record pitch per layer (a per-layer format mix changes the stride).
+        std::vector<std::uint64_t> record_strides;
     };
     struct Stats {
         std::uint64_t chunks = 0;            // prefill rounds the bank served
@@ -91,7 +93,7 @@ public:
     void release(std::uint32_t layer, cudaStream_t compute) override;
     [[nodiscard]] const std::uint8_t* slab(std::uint32_t layer) const noexcept override;
     [[nodiscard]] const std::int32_t* slots(std::uint32_t layer) const noexcept override;
-    [[nodiscard]] std::uint64_t pitch() const noexcept override { return config_.record_stride; }
+    [[nodiscard]] std::uint64_t pitch(std::uint32_t layer) const noexcept override;
     // The pinned record of `expert` in `layer`'s cold pool, or null when the profile does not hold
     // that expert out (its record is then a frame or the artifact bank's).
     [[nodiscard]] const std::uint8_t* pinned_record(std::uint32_t layer,
@@ -114,7 +116,9 @@ private:
     Config config_;
     std::vector<const std::uint8_t*> banks_;
     std::uint32_t cold_ = 0;
+    std::uint64_t max_stride_ = 0;
     std::uint64_t slab_bytes_ = 0, slot_bytes_ = 0, pinned_bytes_ = 0;
+    std::vector<std::uint64_t> pinned_offsets_; // [layers] into the pinned pool
 
     DeviceBuffer slabs_;   // [2][cold] records, slab L % 2
     DeviceBuffer slots_;   // I32 [layers][experts]

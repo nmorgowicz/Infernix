@@ -139,7 +139,7 @@ std::uint16_t projection_row(const RowSplitMatrixPlan& plan, const std::byte* ma
     float accumulator = 0.0F;
     const std::uint64_t groups = logical_groups(plan, group_size);
     const bool tiled = accumulation == ExpertAccumulation::kTile128;
-    const std::uint64_t groups_per_tile = 128 / group_size;
+    const std::uint64_t groups_per_tile = std::max<std::uint64_t>(1, 128 / group_size);
     const std::uint64_t tile_count =
         tiled ? (groups + groups_per_tile - 1) / groups_per_tile : 1;
     for (std::uint64_t tile = 0; tile < tile_count; ++tile) {
@@ -230,17 +230,23 @@ void expert_forward(const Gemma4ExpertBankGeometry& geometry, std::span<const st
                     ExpertAccumulation accumulation) {
     require(geometry.experts > 0 && geometry.hidden > 0 && geometry.intermediate > 0,
             "expert bank geometry has a zero dimension");
-    require(geometry.group_size == 32 || geometry.group_size == 64,
-            "expert bank group is neither 32 nor 64");
+    require(geometry.group_size == 32 || geometry.group_size == 64 ||
+                geometry.group_size == 128 || geometry.group_size == 256,
+            "expert bank gate/up group is not 32, 64, 128 or 256");
     require(geometry.bits == 4 || geometry.bits == 5, "expert bank word size is neither 4 nor 5 bits");
+    require(geometry.down_group_size == 32 || geometry.down_group_size == 64,
+            "expert bank down group is neither 32 nor 64");
+    require(geometry.down_bits == 4 || geometry.down_bits == 5,
+            "expert bank down word size is neither 4 nor 5 bits");
     require(geometry.gate.n == geometry.intermediate && geometry.gate.k == geometry.hidden &&
                 geometry.up.n == geometry.intermediate && geometry.up.k == geometry.hidden &&
                 geometry.down.n == geometry.hidden && geometry.down.k == geometry.intermediate,
             "expert bank matrix dimensions do not match [E,H,I]");
     require(geometry.gate.k % geometry.group_size == 0 &&
-                geometry.up.k % geometry.group_size == 0 &&
-                geometry.down.k % geometry.group_size == 0,
-            "a logical K is not a whole number of groups");
+                geometry.up.k % geometry.group_size == 0,
+            "a gate/up logical K is not a whole number of groups");
+    require(geometry.down.k % geometry.down_group_size == 0,
+            "the down logical K is not a whole number of groups");
     require(geometry.down_offset() + geometry.down.payload_bytes <= geometry.record_bytes &&
                 geometry.record_bytes <= geometry.record_stride,
             "expert bank record offsets are inconsistent");
@@ -269,8 +275,8 @@ void expert_forward(const Gemma4ExpertBankGeometry& geometry, std::span<const st
 
     const A16Column hidden = encode_a16_column(middle);
     for (std::uint64_t row = 0; row < geometry.hidden; ++row) {
-        y[row] = projection_row(geometry.down, down_matrix, row, hidden, geometry.group_size,
-                                geometry.bits, "down", accumulation);
+        y[row] = projection_row(geometry.down, down_matrix, row, hidden, geometry.down_group_size,
+                                geometry.down_bits, "down", accumulation);
     }
 
     if (trace != nullptr) {

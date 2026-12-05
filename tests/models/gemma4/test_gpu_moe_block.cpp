@@ -153,8 +153,8 @@ RowSplitMatrixPlan make_plan(std::uint64_t n, std::uint64_t k, std::uint64_t gro
 std::vector<std::byte> build_bank(const Gemma4ExpertBankGeometry& geometry, std::uint32_t seed) {
     std::vector<std::byte> bank(geometry.payload_bytes(), std::byte{0});
     const auto fill = [&](std::uint64_t expert, const RowSplitMatrixPlan& plan,
-                          std::uint64_t offset, std::uint32_t kind) {
-        const std::uint64_t logical = plan.k / geometry.group_size;
+                          std::uint64_t offset, std::uint32_t kind, std::uint64_t group) {
+        const std::uint64_t logical = plan.k / group;
         std::byte* matrix = bank.data() + geometry.record_offset(expert) + offset;
         for (std::uint64_t row = 0; row < plan.n; ++row) {
             for (std::uint64_t group = 0; group < logical; ++group) {
@@ -189,9 +189,9 @@ std::vector<std::byte> build_bank(const Gemma4ExpertBankGeometry& geometry, std:
         }
     };
     for (std::uint64_t expert = 0; expert < geometry.experts; ++expert) {
-        fill(expert, geometry.gate, 0, 1);
-        fill(expert, geometry.up, geometry.gate.payload_bytes, 2);
-        fill(expert, geometry.down, geometry.down_offset(), 3);
+        fill(expert, geometry.gate, 0, 1, geometry.group_size);
+        fill(expert, geometry.up, geometry.gate.payload_bytes, 2, geometry.group_size);
+        fill(expert, geometry.down, geometry.down_offset(), 3, geometry.down_group_size);
     }
     return bank;
 }
@@ -355,7 +355,7 @@ public:
     void release(std::uint32_t, cudaStream_t) override {}
     [[nodiscard]] const std::uint8_t* slab(std::uint32_t) const noexcept override { return slab_a; }
     [[nodiscard]] const std::int32_t* slots(std::uint32_t) const noexcept override { return slot_table; }
-    [[nodiscard]] std::uint64_t pitch() const noexcept override { return stride; }
+    [[nodiscard]] std::uint64_t pitch(std::uint32_t) const noexcept override { return stride; }
 };
 
 class DeviceBlock {
@@ -915,17 +915,18 @@ std::vector<std::uint16_t> fp64_expert(const Gemma4ExpertBankGeometry& geometry,
     for (std::size_t h = 0; h < hidden; ++h) { encoded[h] = canon::a16_value(x[h], emax); }
 
     const auto project = [&](const RowSplitMatrixPlan& plan, const std::byte* matrix,
+                             std::uint64_t group_size, unsigned bits,
                              std::vector<double>& out) {
         out.resize(plan.n);
         for (std::uint64_t row = 0; row < plan.n; ++row) {
             double accumulator = 0.0;
-            const std::uint64_t groups = plan.k / geometry.group_size;
+            const std::uint64_t groups = plan.k / group_size;
             for (std::uint64_t group = 0; group < groups; ++group) {
                 std::int64_t sum = 0;
-                for (std::uint64_t lane = 0; lane < geometry.group_size; ++lane) {
+                for (std::uint64_t lane = 0; lane < group_size; ++lane) {
                     sum += static_cast<std::int64_t>(fp64_signed_code(
-                               plan, matrix, row, group, lane, static_cast<unsigned>(geometry.bits))) *
-                           encoded[group * geometry.group_size + lane];
+                               plan, matrix, row, group, lane, bits)) *
+                           encoded[group * group_size + lane];
                 }
                 const double scale = fp64_group_scale(plan, matrix, row, group);
                 accumulator += std::ldexp(static_cast<double>(sum), emax - 147) * scale;
@@ -935,8 +936,10 @@ std::vector<std::uint16_t> fp64_expert(const Gemma4ExpertBankGeometry& geometry,
     };
     std::vector<double> gate_values;
     std::vector<double> up_values;
-    project(geometry.gate, gate, gate_values);
-    project(geometry.up, up, up_values);
+    project(geometry.gate, gate, geometry.group_size, static_cast<unsigned>(geometry.bits),
+            gate_values);
+    project(geometry.up, up, geometry.group_size, static_cast<unsigned>(geometry.bits),
+            up_values);
     std::vector<std::int32_t> middle_encoded(intermediate, 0);
     std::vector<std::uint16_t> middle(intermediate);
     double middle_max = 0.0;
@@ -964,14 +967,14 @@ std::vector<std::uint16_t> fp64_expert(const Gemma4ExpertBankGeometry& geometry,
         down_values.resize(hidden);
         for (std::uint64_t row = 0; row < hidden; ++row) {
             double accumulator = 0.0;
-            const std::uint64_t groups = geometry.down.k / geometry.group_size;
+            const std::uint64_t groups = geometry.down.k / geometry.down_group_size;
             for (std::uint64_t group = 0; group < groups; ++group) {
                 std::int64_t sum = 0;
-                for (std::uint64_t lane = 0; lane < geometry.group_size; ++lane) {
+                for (std::uint64_t lane = 0; lane < geometry.down_group_size; ++lane) {
                     sum += static_cast<std::int64_t>(fp64_signed_code(
                                geometry.down, down, row, group, lane,
-                               static_cast<unsigned>(geometry.bits))) *
-                           middle_encoded[group * geometry.group_size + lane];
+                               static_cast<unsigned>(geometry.down_bits))) *
+                           middle_encoded[group * geometry.down_group_size + lane];
                 }
                 const double scale = fp64_group_scale(geometry.down, down, row, group);
                 accumulator +=
@@ -1196,8 +1199,9 @@ void require_no_errors(const DeviceBlock& block, const std::string& label) {
 // ---------------------------------------------------------------------------------------------
 // Cases
 
-void tiny_block_with_fp64(const QType format, const char* name, cudaStream_t stream) {
-    const auto geometry = gemma4_expert_bank_geometry(format, Shape{128, 128, 192});
+void tiny_block_with_fp64(const QType format, const QType down_format, const char* name,
+                          cudaStream_t stream) {
+    const auto geometry = gemma4_expert_bank_geometry(format, down_format, Shape{128, 128, 192});
     const auto bank = build_bank(geometry, 31U);
     (void)artifact::verify_gemma4_expert_bank(geometry, bank);
     const auto tensors = make_tensors(geometry.hidden, geometry.intermediate, 96, geometry.experts, 5U);
@@ -1283,9 +1287,10 @@ void tiny_block_with_fp64(const QType format, const char* name, cudaStream_t str
     std::cout << "tiny " << name << ": columns 1/2/4 GPU=reference, FP64 within 1 BF16 ulp; guards ok\n";
 }
 
-void real_block(const QType format, const char* name, std::uint32_t seed, cudaStream_t stream) {
+void real_block(const QType format, const QType down_format, const char* name,
+                std::uint32_t seed, cudaStream_t stream) {
     const auto geometry = gemma4_expert_bank_geometry(
-        format, Shape{kRealExperts, kRealHidden, kRealIntermediate});
+        format, down_format, Shape{kRealExperts, kRealHidden, kRealIntermediate});
     const auto bank = build_bank(geometry, seed);
     const auto receipt = artifact::verify_gemma4_expert_bank(geometry, bank);
     require(receipt.padding_groups > 0, std::string(name) + ": real bank has no padding groups");
@@ -1356,7 +1361,7 @@ void real_block(const QType format, const char* name, std::uint32_t seed, cudaSt
     auto mutated = bank;
     for (std::uint64_t expert = 0; expert < geometry.experts; ++expert) {
         const auto& plan = geometry.down;
-        const std::uint64_t logical = plan.k / geometry.group_size;
+        const std::uint64_t logical = plan.k / geometry.down_group_size;
         std::byte* down = mutated.data() + geometry.record_offset(expert) + geometry.down_offset();
         for (std::uint64_t group = logical; group < plan.groups_per_row; ++group) {
             std::byte* base = down + group * plan.base_bytes_per_group;
@@ -1381,6 +1386,33 @@ void real_block(const QType format, const char* name, std::uint32_t seed, cudaSt
     block.run(residual);
     require_bits(block.out(), reference.out, std::string(name) + " padding-mutated block out");
     block.reupload_bank(bank);
+
+    // Bounded decode/prefill kernel timing on the same bank: one column (decode) and a 64-column
+    // prefill chunk (the grouped dispatch's minimum width). Best of three; a fixture measurement,
+    // not a throughput or serving claim.
+    for (const std::int32_t columns : {1, 64}) {
+        DeviceBlock timed(geometry, bank, tensors, columns);
+        timed.set_stream(stream);
+        const auto timed_residual = make_columns(geometry.hidden, columns, seed + 211U + columns);
+        timed.run(timed_residual); // warm the graphs and the first-launch modules
+        cudaEvent_t begin = nullptr, end = nullptr;
+        test::cuda_check(cudaEventCreate(&begin), "cudaEventCreate");
+        test::cuda_check(cudaEventCreate(&end), "cudaEventCreate");
+        double best_ms = std::numeric_limits<double>::infinity();
+        for (int repetition = 0; repetition < 3; ++repetition) {
+            test::cuda_check(cudaEventRecord(begin, stream), "event record");
+            timed.run(timed_residual);
+            test::cuda_check(cudaEventRecord(end, stream), "event record");
+            test::cuda_check(cudaEventSynchronize(end), "event sync");
+            float elapsed = 0.0F;
+            test::cuda_check(cudaEventElapsedTime(&elapsed, begin, end), "event elapsed");
+            best_ms = std::min(best_ms, static_cast<double>(elapsed));
+        }
+        test::cuda_check(cudaEventDestroy(begin), "cudaEventDestroy");
+        test::cuda_check(cudaEventDestroy(end), "cudaEventDestroy");
+        std::cout << name << ": " << columns << "-column block " << best_ms
+                  << " ms (best of 3)\n";
+    }
 
     require(block.verify_guards(std::string(name) + " real") == 0,
             std::string(name) + ": a real-geometry device guard was overwritten");
@@ -2624,13 +2656,18 @@ int main() {
         refusals_and_corruption(stream);
         boundary_ops(stream);
         tie_and_near_tie_cases(stream);
-        tiny_block_with_fp64(QType::Q4_G32_FP16, "q4_g32", stream);
-        tiny_block_with_fp64(QType::Q4_G64_FP16, "q4_g64", stream);
-        tiny_block_with_fp64(QType::Q5_G64_FP16, "q5_g64", stream);
+        tiny_block_with_fp64(QType::Q4_G32_FP16, QType::Q4_G32_FP16, "q4_g32", stream);
+        tiny_block_with_fp64(QType::Q4_G64_FP16, QType::Q4_G64_FP16, "q4_g64", stream);
+        tiny_block_with_fp64(QType::Q5_G64_FP16, QType::Q5_G64_FP16, "q5_g64", stream);
+        tiny_block_with_fp64(QType::Q4_G128_FP16, QType::Q4_G64_FP16, "q4_g128/down_g64", stream);
+        tiny_block_with_fp64(QType::Q4_G128_FP16, QType::Q5_G64_FP16, "q4_g128/down_q5_g64",
+                             stream);
         wide_tiny_columns(stream);
-        real_block(QType::Q4_G32_FP16, "q4_g32", 601U, stream);
-        real_block(QType::Q4_G64_FP16, "q4_g64", 607U, stream);
-        real_block(QType::Q5_G64_FP16, "q5_g64", 613U, stream);
+        real_block(QType::Q4_G32_FP16, QType::Q4_G32_FP16, "q4_g32", 601U, stream);
+        real_block(QType::Q4_G64_FP16, QType::Q4_G64_FP16, "q4_g64", 607U, stream);
+        real_block(QType::Q5_G64_FP16, QType::Q5_G64_FP16, "q5_g64", 613U, stream);
+        real_block(QType::Q4_G128_FP16, QType::Q4_G64_FP16, "q4_g128/down_g64", 617U, stream);
+        real_block(QType::Q4_G256_FP16, QType::Q4_G64_FP16, "q4_g256/down_g64", 619U, stream);
         real_columns(stream);
         grouped_dispatch_matrix(stream);
         host_tier_cases(stream);

@@ -91,6 +91,9 @@ class ExpertBankContract:
     format: str
     group_size: int
     bits: int
+    down_format: str
+    down_group_size: int
+    down_bits: int
     experts: int
     hidden: int
     intermediate: int
@@ -103,7 +106,7 @@ class ExpertBankContract:
 
     @property
     def down_logical_groups(self) -> int:
-        return self.intermediate // self.group_size
+        return self.intermediate // self.down_group_size
 
     @property
     def down_padding_groups(self) -> int:
@@ -132,6 +135,9 @@ class ExpertBankContract:
             "format": self.format,
             "group_size": self.group_size,
             "bits": self.bits,
+            "down_format": self.down_format,
+            "down_group_size": self.down_group_size,
+            "down_bits": self.down_bits,
             "experts": self.experts,
             "hidden": self.hidden,
             "intermediate": self.intermediate,
@@ -185,14 +191,17 @@ def _expert_shape(shape) -> tuple[int, int, int]:
     return dims
 
 
-def expert_bank_contract(format: str, shape) -> ExpertBankContract:
+def expert_bank_contract(
+    format: str, shape, down_format: str | None = None
+) -> ExpertBankContract:
     """Validate one layer's expert geometry and return its byte/group contract.
 
-    ``shape`` is the logical bank ``[experts, hidden, intermediate]``. The byte
-    arithmetic is the registered layout's: ``tools.artifact.layouts`` and the
-    native ``weight_view.cpp`` must agree, and the tiny interop pack checks it.
+    ``shape`` is the logical bank ``[experts, hidden, intermediate]``. Gate and up share
+    ``format``; ``down_format`` (default: ``format``) may be a different fine group. The byte
+    arithmetic is the registered layout's: ``tools.artifact.layouts`` and the native
+    ``weight_view.cpp`` must agree, and the tiny interop pack checks it.
     """
-    geometry = gemma4_expert_bank_geometry(format, shape)
+    geometry = gemma4_expert_bank_geometry(format, shape, down_format)
     high_precision_bytes = (
         geometry.experts * geometry.hidden + geometry.hidden + geometry.experts
     ) * 2
@@ -201,6 +210,9 @@ def expert_bank_contract(format: str, shape) -> ExpertBankContract:
         format=geometry.format,
         group_size=geometry.group_size,
         bits=geometry.bits,
+        down_format=geometry.down_format,
+        down_group_size=geometry.down_group_size,
+        down_bits=geometry.down_bits,
         experts=geometry.experts,
         hidden=geometry.hidden,
         intermediate=geometry.intermediate,
@@ -260,6 +272,7 @@ def pack_expert_bank(
     down: torch.Tensor,
     format: str,
     *,
+    down_format: str | None = None,
     expected: tuple[int, int, int] | None = None,
     device: str | torch.device = "cpu",
     verify: bool = True,
@@ -286,7 +299,7 @@ def pack_expert_bank(
             f"gate_up shape {tuple(gate_up.shape)} has an odd fused 2*intermediate row count"
         )
     contract = expert_bank_contract(
-        format, (experts, hidden, fused_rows // 2)
+        format, (experts, hidden, fused_rows // 2), down_format
     )
     if expected is not None and _expert_shape(expected) != (
         contract.experts,
@@ -306,13 +319,14 @@ def pack_expert_bank(
     for expert in range(contract.experts):
         gate, up, matrix = split_fused_expert(gate_up, down, expert, contract)
         offset = contract.record_offset(expert)
-        for begin, values, shape in (
-            (contract.gate_offset, gate, (contract.intermediate, contract.hidden)),
-            (contract.up_offset, up, (contract.intermediate, contract.hidden)),
-            (contract.down_offset, matrix, (contract.hidden, contract.intermediate)),
+        for begin, values, shape, role_format in (
+            (contract.gate_offset, gate, (contract.intermediate, contract.hidden), contract.format),
+            (contract.up_offset, up, (contract.intermediate, contract.hidden), contract.format),
+            (contract.down_offset, matrix, (contract.hidden, contract.intermediate),
+             contract.down_format),
         ):
-            part = _encode_matrix(values, format, device)
-            if len(part) != _payload_bytes(format, shape):
+            part = _encode_matrix(values, role_format, device)
+            if len(part) != _payload_bytes(role_format, shape):
                 raise ValueError(f"expert {expert}: encoded matrix size {len(part)}")
             payload[offset + begin : offset + begin + len(part)] = part
     result = bytes(payload)
@@ -339,23 +353,27 @@ def verify_expert_bank(payload: bytes | bytearray | memoryview, contract: Expert
             f"expert bank has {view.nbytes} bytes, expected {contract.layer_bytes}"
         )
     spec = get_format(contract.format)
+    down_spec = get_format(contract.down_format)
     pad_bytes = 0
     pad_groups = 0
     checked = 0
     matrices = (
-        (contract.gate_offset, contract.gate),
-        (contract.up_offset, contract.gate),
-        (contract.down_offset, contract.down),
+        (contract.gate_offset, contract.gate, contract.format, contract.group_size,
+         contract.bits, spec),
+        (contract.up_offset, contract.gate, contract.format, contract.group_size,
+         contract.bits, spec),
+        (contract.down_offset, contract.down, contract.down_format, contract.down_group_size,
+         contract.down_bits, down_spec),
     )
     for expert in range(contract.experts):
         base = contract.record_offset(expert)
-        for begin, geometry in matrices:
+        for begin, geometry, role_format, role_group, role_bits, role_spec in matrices:
             part = view[base + begin : base + begin + geometry.payload_bytes]
             planes = split_row_planes(part, geometry)
             scales, codes = decode_row_split_codes(
-                planes, contract.format, (geometry.n, geometry.k)
+                planes, role_format, (geometry.n, geometry.k)
             )
-            logical = geometry.k // contract.group_size
+            logical = geometry.k // role_group
             if not bool(torch.isfinite(scales).all()):
                 raise ValueError(f"expert {expert}: a stored scale is not finite")
             if bool((scales < 0).any()):
@@ -374,13 +392,13 @@ def verify_expert_bank(payload: bytes | bytearray | memoryview, contract: Expert
                     )
                 pad_groups += padding_scales.numel()
                 pad_bytes += (
-                    padding_codes.numel() * spec.bits // 8
+                    padding_codes.numel() * role_bits // 8
                     + padding_scales.numel() * 2
                 )
             if bool(geometry.high_bytes_per_group) != bool(planes.high.nbytes):
                 raise ValueError(f"expert {expert}: high-plane presence disagrees with the format")
             round_trip = encode_row_split(
-                codes.to(torch.int8), scales, contract.format, (geometry.n, geometry.k)
+                codes.to(torch.int8), scales, role_format, (geometry.n, geometry.k)
             )
             if bytes(part) != round_trip:
                 raise ValueError(
@@ -460,7 +478,6 @@ def verify_expert_metadata(source, *, prefix: str = _TEXT_PREFIX) -> dict:
 
 def pack_expert_bank_streaming(
     contract: ExpertBankContract,
-    format: str,
     read_expert,
     *,
     device: str | torch.device = "cpu",
@@ -487,13 +504,14 @@ def pack_expert_bank_streaming(
             if not bool(torch.isfinite(values).all()):
                 raise ValueError(f"expert {expert}: non-finite source value")
         offset = contract.record_offset(expert)
-        for begin, values, shape in (
-            (contract.gate_offset, gate, (contract.intermediate, contract.hidden)),
-            (contract.up_offset, up, (contract.intermediate, contract.hidden)),
-            (contract.down_offset, matrix, (contract.hidden, contract.intermediate)),
+        for begin, values, shape, role_format in (
+            (contract.gate_offset, gate, (contract.intermediate, contract.hidden), contract.format),
+            (contract.up_offset, up, (contract.intermediate, contract.hidden), contract.format),
+            (contract.down_offset, matrix, (contract.hidden, contract.intermediate),
+             contract.down_format),
         ):
-            part = _encode_matrix(values, format, device)
-            if len(part) != _payload_bytes(format, shape):
+            part = _encode_matrix(values, role_format, device)
+            if len(part) != _payload_bytes(role_format, shape):
                 raise ValueError(f"expert {expert}: encoded matrix size {len(part)}")
             payload[offset + begin : offset + begin + len(part)] = part
     return bytes(payload)
@@ -515,7 +533,9 @@ def pack_gemma4_expert_bank(request):
     if match is None:
         raise ValueError(f"{name}: not a 26B expert-bank parameter")
     layer = int(match.group(1))
-    contract = expert_bank_contract(request.target.format, request.target.shape)
+    contract = expert_bank_contract(
+        request.target.format, request.target.shape, request.target.down_format
+    )
     source = SafetensorsSource(request.parameters["model_dir"])
     names = expert_source_names(layer)
     experts, hidden, intermediate = contract.experts, contract.hidden, contract.intermediate
@@ -537,9 +557,7 @@ def pack_gemma4_expert_bank(request):
     def produce(output):
         output.write_bytes(
             0,
-            pack_expert_bank_streaming(
-                contract, request.target.format, read_expert, device=request.device
-            ),
+            pack_expert_bank_streaming(contract, read_expert, device=request.device),
         )
 
     return request.job(produce=produce)
@@ -560,23 +578,28 @@ def import_gemma4_expert_bank(request):
     if match is None:
         raise ValueError(f"{name}: not a 26B expert-bank parameter")
     layer = int(match.group(1))
-    contract = expert_bank_contract(request.target.format, request.target.shape)
+    contract = expert_bank_contract(
+        request.target.format, request.target.shape, request.target.down_format
+    )
     bank_dir = Path(request.parameters["bank_dir"])
     arm = request.parameters["arm"]
     manifest_path = bank_dir.parent / f"layer-{layer:02d}.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest_format = manifest.get("format")
+    manifest_down = manifest.get("down_format")
     if manifest_format is None:
         # Manifests written before formats were parameterized can only hold q4_g64 banks.
-        if contract.format != "q4_g64_fp16":
+        if contract.format != "q4_g64_fp16" or contract.down_format != "q4_g64_fp16":
             raise ValueError(
                 f"layer {layer}: the solver manifest has no format; refusing to import a "
-                f"{contract.format} bank"
+                f"{contract.format}/{contract.down_format} bank"
             )
-    elif manifest_format != contract.format:
+    elif manifest_format != contract.format or (
+        manifest_down is not None and manifest_down != contract.down_format
+    ):
         raise ValueError(
-            f"layer {layer}: solver manifest format {manifest_format!r} != requested "
-            f"{contract.format!r}"
+            f"layer {layer}: solver manifest formats {manifest_format!r}/"
+            f"{manifest_down!r} != requested {contract.format!r}/{contract.down_format!r}"
         )
     entry = manifest["banks"][arm]
     path = Path(entry["path"])

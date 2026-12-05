@@ -302,22 +302,22 @@ ProgramDevicePlan Program::plan_device(const Model& model, const ProgramOptions&
             throw std::invalid_argument("26B MoE text has no bound expert bank geometry");
         }
         const auto& moe_geometry = geometry.layers.front().moe->geometry;
+        std::uint64_t max_record_stride = 0;
         for (const auto& layer : geometry.layers) {
+            // One prepared BlockWorkspace serves every layer: its scratch is sized by the bank's
+            // dimensions, not by a role format or record stride. Formats and strides may differ per
+            // layer and role; the dimensions may not.
             if (!layer.moe ||
-                layer.moe->geometry.format != moe_geometry.format ||
-                layer.moe->geometry.group_size != moe_geometry.group_size ||
-                layer.moe->geometry.bits != moe_geometry.bits ||
                 layer.moe->geometry.experts != moe_geometry.experts ||
                 layer.moe->geometry.hidden != moe_geometry.hidden ||
                 layer.moe->geometry.intermediate != moe_geometry.intermediate ||
-                layer.moe->geometry.record_bytes != moe_geometry.record_bytes ||
-                layer.moe->geometry.record_stride != moe_geometry.record_stride ||
                 layer.intermediate != geometry.layers.front().intermediate) {
                 throw std::invalid_argument(
-                    "26B MoE text requires one expert-bank format and geometry for every layer: one "
-                    "BlockWorkspace is prepared for the whole model, so per-layer expert format changes "
-                    "are not loadable");
+                    "26B MoE text requires one expert-bank dimension (experts, hidden, "
+                    "intermediate) for every layer; per-layer and per-role formats are admitted, "
+                    "but the bank dimensions must agree");
             }
+            max_record_stride = std::max(max_record_stride, layer.moe->geometry.record_stride);
         }
         plan.moe_workspace = gpu::BlockWorkspace::workspace_bytes(
             moe_geometry, static_cast<std::uint64_t>(geometry.layers.front().intermediate),
@@ -327,28 +327,31 @@ ProgramDevicePlan Program::plan_device(const Model& model, const ProgramOptions&
                 static_cast<std::uint32_t>(geometry.layers.size()),
                 static_cast<std::uint32_t>(moe_geometry.experts),
                 static_cast<std::uint32_t>(ops::gemma4_moe::kRouterTopK)};
+            // Frames are pooled by record stride; resize() gives every layer the same frame count,
+            // so the largest pitch bounds the arena's bytes.
             plan.moe_offload =
-                static_cast<std::uint64_t>(options.gemma4_offload_frames) * moe_geometry.record_stride +
+                static_cast<std::uint64_t>(options.gemma4_offload_frames) * max_record_stride +
                 runtime::expert_offload::ExpertResidency::table_bytes(
                     layout, static_cast<std::int32_t>(options.prefill_chunk));
             if (!options.gemma4_prefill_cold.empty()) {
-                // The prefill layer bank's device footprint: both slabs and the slot table. Its
-                // pinned host pool is host memory and is not charged here.
+                // The prefill layer bank's device footprint: two slabs at the largest pitch and the
+                // slot table. Its pinned host pool is host memory and is not charged here.
                 const auto profile = execution::read_cold_profile(
                     options.gemma4_prefill_cold, static_cast<std::uint32_t>(geometry.layers.size()),
                     static_cast<std::uint32_t>(moe_geometry.experts));
                 plan.moe_offload +=
-                    2 * static_cast<std::uint64_t>(profile.per_layer()) * moe_geometry.record_stride +
+                    2 * static_cast<std::uint64_t>(profile.per_layer()) * max_record_stride +
                     static_cast<std::uint64_t>(geometry.layers.size()) * moe_geometry.experts *
                         sizeof(std::int32_t);
             }
             if (options.gemma4_decode_assist) {
-                // The decode miss assist's one shared staging buffer and its per-layer slot tables.
+                // The decode miss assist's one shared staging buffer (largest-pitch slots) and its
+                // per-layer slot tables.
                 const std::uint32_t stage =
                     std::min(options.gemma4_decode_stage != 0 ? options.gemma4_decode_stage
                                                              : gpu::kDecodeAssistDefaultStage,
                              static_cast<std::uint32_t>(moe_geometry.experts));
-                plan.moe_offload += static_cast<std::uint64_t>(stage) * moe_geometry.record_stride +
+                plan.moe_offload += static_cast<std::uint64_t>(stage) * max_record_stride +
                                     static_cast<std::uint64_t>(geometry.layers.size()) *
                                         moe_geometry.experts * sizeof(std::int32_t);
             }
@@ -705,22 +708,28 @@ struct ProgramImpl {
                 const auto& geometry = p.layers.front().moe->geometry;
                 const auto layers = static_cast<std::uint32_t>(p.layers.size());
                 std::vector<const std::uint8_t*> banks;
+                std::vector<std::uint64_t> record_strides;
                 banks.reserve(layers);
+                record_strides.reserve(layers);
+                std::uint64_t max_record_stride = 0;
                 for (std::uint32_t layer = 0; layer < layers; ++layer) {
                     if (layer >= p.moe_offload.size() ||
                         p.moe_offload[layer].bank == nullptr ||
                         p.moe_offload[layer].experts != geometry.experts ||
-                        p.moe_offload_record_stride != geometry.record_stride) {
+                        layer >= p.moe_offload_record_strides.size()) {
                         throw std::logic_error("Gemma4 offload bank views disagree with the block geometry");
                     }
                     banks.push_back(p.moe_offload[layer].bank);
+                    record_strides.push_back(p.moe_offload_record_strides[layer]);
+                    max_record_stride = std::max(max_record_stride, record_strides.back());
                 }
                 const runtime::expert_offload::ExpertLayout layout{
                     layers, static_cast<std::uint32_t>(geometry.experts),
                     static_cast<std::uint32_t>(ops::gemma4_moe::kRouterTopK)};
                 offload_residency = std::make_unique<runtime::expert_offload::ExpertResidency>(
-                    layout, std::move(banks), geometry.record_stride,
-                    static_cast<std::int32_t>(options.prefill_chunk), device.device);
+                    layout, std::move(banks), max_record_stride,
+                    static_cast<std::int32_t>(options.prefill_chunk), device.device,
+                    record_strides);
                 auto budget = open_vram_budget_source(device.device, false, false);
                 const runtime::expert_offload::GrowthLimit limit{
                     .headroom = 512ULL << 20, .reserve = 128ULL << 20};
@@ -754,8 +763,11 @@ struct ProgramImpl {
                     view.route_log = offload_residency->route_log();
                     view.route_stride = offload_residency->route_stride();
                 }
-                if (offload_residency->frame_pitch(0) != geometry.record_stride) {
-                    throw std::runtime_error("Gemma4 offload: the frame pitch disagrees with the bank record stride");
+                for (std::uint32_t layer = 0; layer < layers; ++layer) {
+                    if (offload_residency->frame_pitch(layer) != record_strides[layer]) {
+                        throw std::runtime_error(
+                            "Gemma4 offload: the frame pitch disagrees with the bank record stride");
+                    }
                 }
                 if (!options.gemma4_prefill_cold.empty()) {
                     // Seed the home set: every expert the profile does not hold out becomes a frame,
@@ -791,7 +803,7 @@ struct ProgramImpl {
                     prefill_bank = std::make_unique<execution::LayerBank>(
                         execution::LayerBank::Config{layers,
                                                      static_cast<std::uint32_t>(geometry.experts),
-                                                     geometry.record_stride},
+                                                     record_strides},
                         std::move(bank_views), profile);
                 }
                 if (options.gemma4_decode_assist) {
@@ -800,7 +812,8 @@ struct ProgramImpl {
                     assist.experts = static_cast<std::uint32_t>(geometry.experts);
                     assist.stage_slots = options.gemma4_decode_stage;
                     assist.threads = options.gemma4_decode_threads;
-                    assist.record_stride = geometry.record_stride;
+                    assist.record_stride = max_record_stride;
+                    assist.record_strides = record_strides;
                     assist.pinned_bank = prefill_bank.get();
                     const std::string& share = options.gemma4_decode_share;
                     if (share == "cpu") {

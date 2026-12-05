@@ -711,11 +711,14 @@ artifact::Gemma4ExpertBankContract contract_for(const Gemma4ExpertBankGeometry& 
     artifact::Gemma4ExpertBankContract contract;
     contract.object.object      = object;
     contract.format             = geometry.format;
+    contract.down_format        = geometry.down_format;
     contract.experts            = geometry.experts;
     contract.hidden             = geometry.hidden;
     contract.intermediate       = geometry.intermediate;
     contract.group_size         = geometry.group_size;
     contract.bits               = geometry.bits;
+    contract.down_group_size    = geometry.down_group_size;
+    contract.down_bits          = geometry.down_bits;
     contract.record_bytes       = geometry.record_bytes;
     contract.record_stride      = geometry.record_stride;
     contract.layer_bytes        = geometry.payload_bytes();
@@ -724,12 +727,12 @@ artifact::Gemma4ExpertBankContract contract_for(const Gemma4ExpertBankGeometry& 
     contract.down_offset        = geometry.down_offset();
     contract.down_k             = geometry.down.k;
     contract.down_k_pad         = geometry.down.padded_columns;
-    contract.down_logical_groups = geometry.down.k / geometry.group_size;
+    contract.down_logical_groups = geometry.down.k / geometry.down_group_size;
     contract.down_padding_groups = geometry.down.groups_per_row - contract.down_logical_groups;
     contract.padding_groups =
         contract.down_padding_groups * geometry.down.n * geometry.experts;
     contract.padding_bytes =
-        contract.padding_groups * (geometry.group_size * geometry.bits / 8 + 2);
+        contract.padding_groups * (geometry.down_group_size * geometry.down_bits / 8 + 2);
     return contract;
 }
 

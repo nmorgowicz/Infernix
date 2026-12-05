@@ -99,7 +99,7 @@ def test_streaming_packer_matches_the_batch_packer():
             down[expert].to(torch.float32).contiguous(),
         )
 
-    streamed = pack_expert_bank_streaming(contract, "q4_g64_fp16", read_expert)
+    streamed = pack_expert_bank_streaming(contract, read_expert)
     assert streamed == batch
 
 

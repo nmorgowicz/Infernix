@@ -59,7 +59,7 @@ __device__ __forceinline__ float group_contribution(long long sum, int emax, flo
 
 // row_split_k128_v1 signed code of one lane: the byte/bit rules of q4_rowsplit_storage.cuh.
 template <int Bits>
-__device__ __forceinline__ int decode_lane(const std::uint8_t* base, const std::uint8_t* high,
+__device__ __forceinline__ int decode_code(const std::uint8_t* base, const std::uint8_t* high,
                                            int lane) {
     const std::uint8_t packed = base[lane >> 1];
     unsigned code = (lane & 1) != 0 ? (packed >> 4) : (packed & 0x0FU);
@@ -74,65 +74,42 @@ __device__ __forceinline__ int decode_lane(const std::uint8_t* base, const std::
 // One stored row over the logical groups. The warp loads a whole group cooperatively (coalesced
 // codes and X), reduces the exact integer sum, and lane 0 folds that group's contribution into the
 // binary32 accumulator before the next group, so the fold is the contract's ascending order. A
-// non-finite activation column returns the canonical A16 NaN without reading the planes.
+// group is G elements; each lane owns G/32 consecutive codes (one each at g32, two at g64, four at
+// g128, eight at g256), so the same traversal covers every registered group width. A non-finite
+// activation column returns the canonical A16 NaN without reading the planes.
 template <int G, int Bits, Traversal Tr>
 __device__ __forceinline__ std::uint16_t project_row(const RowSplitMatrix& matrix, int row,
                                                      const std::int32_t* __restrict__ x,
                                                      int emax) {
+    (void)sizeof(Tr); // both tilings fold the same logical groups in ascending order
     if (emax < 0) { return 0x7FC0U; }
     const int lane   = static_cast<int>(threadIdx.x) & 31;
     const int groups = matrix.k / G;
-    constexpr int kTileElements = Tr == Traversal::k64 ? 64 : 128;
-    constexpr int kGroupsPerTile = kTileElements / G;
     float acc = 0.0F;
-    for (int tile = 0; tile * kGroupsPerTile < groups; ++tile) {
-        const int first = tile * kGroupsPerTile;
-        const int last  = min(first + kGroupsPerTile, groups);
-        for (int group = first; group < last; ++group) {
-            const std::uint8_t* base =
-                matrix.codes + static_cast<std::size_t>(row) * matrix.base_row_bytes +
-                static_cast<std::size_t>(group) * (G * 4 / 8);
-            const std::uint8_t* high = nullptr;
-            if constexpr (Bits == 5) {
-                high = matrix.high + static_cast<std::size_t>(row) * matrix.high_row_bytes +
-                       static_cast<std::size_t>(group) * (G / 8);
-            }
-            long long sum = 0;
-            if constexpr (G == 64) {
-                // 64-lane group over a 32-lane warp: lane l owns lanes 2l and 2l+1, which share one
-                // code byte, so the warp reads its 32 code bytes coalesced.
-                const std::uint8_t packed = base[lane];
-                unsigned low_code  = packed & 0x0FU;
-                unsigned high_code = packed >> 4;
-                if constexpr (Bits == 5) {
-                    const std::uint8_t high_byte = high[lane >> 2];
-                    const int shift = 2 * (lane & 3);
-                    low_code |= static_cast<unsigned>((high_byte >> shift) & 1U) << 4;
-                    high_code |= static_cast<unsigned>((high_byte >> (shift + 1)) & 1U) << 4;
-                }
-                constexpr int kSign = 1 << (Bits - 1);
-                constexpr int kSpan = 1 << Bits;
-                const int c0 = static_cast<int>(low_code) >= kSign
-                                   ? static_cast<int>(low_code) - kSpan
-                                   : static_cast<int>(low_code);
-                const int c1 = static_cast<int>(high_code) >= kSign
-                                   ? static_cast<int>(high_code) - kSpan
-                                   : static_cast<int>(high_code);
-                const std::int32_t* xg = x + static_cast<std::size_t>(group) * G;
-                imad_wide(sum, c0, xg[2 * lane]);
-                imad_wide(sum, c1, xg[2 * lane + 1]);
-            } else {
-                const int code = decode_lane<Bits>(base, high, lane);
-                imad_wide(sum, code, x[static_cast<std::size_t>(group) * G + lane]);
-            }
-            sum = warp_sum(sum);
-            if (lane == 0) {
-                const std::uint16_t scale_word = *reinterpret_cast<const std::uint16_t*>(
-                    matrix.scales + static_cast<std::size_t>(row) * matrix.scale_row_bytes +
-                    static_cast<std::size_t>(group) * 2);
-                const float scale = __half2float(__ushort_as_half(scale_word));
-                acc = canon::add_rn(acc, group_contribution(sum, emax, scale));
-            }
+    for (int group = 0; group < groups; ++group) {
+        const std::uint8_t* base =
+            matrix.codes + static_cast<std::size_t>(row) * matrix.base_row_bytes +
+            static_cast<std::size_t>(group) * (G * 4 / 8);
+        const std::uint8_t* high = nullptr;
+        if constexpr (Bits == 5) {
+            high = matrix.high + static_cast<std::size_t>(row) * matrix.high_row_bytes +
+                   static_cast<std::size_t>(group) * (G / 8);
+        }
+        long long sum = 0;
+        constexpr int kPerLane = G / 32;
+        const std::int32_t* xg = x + static_cast<std::size_t>(group) * G;
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+            const int j = lane * kPerLane + i;
+            imad_wide(sum, decode_code<Bits>(base, high, j), xg[j]);
+        }
+        sum = warp_sum(sum);
+        if (lane == 0) {
+            const std::uint16_t scale_word = *reinterpret_cast<const std::uint16_t*>(
+                matrix.scales + static_cast<std::size_t>(row) * matrix.scale_row_bytes +
+                static_cast<std::size_t>(group) * 2);
+            const float scale = __half2float(__ushort_as_half(scale_word));
+            acc = canon::add_rn(acc, group_contribution(sum, emax, scale));
         }
     }
     const std::uint16_t bits = canon::f32_to_bf16_rn(acc);
@@ -396,8 +373,9 @@ __global__ __launch_bounds__(kThreads) void dispatch_down_kernel(
 
 void require_plan(const RowSplitMatrix& matrix, const std::string& name, bool require_pointers) {
     if (matrix.rows <= 0 || matrix.k <= 0) { reject(name + ": zero dimension"); }
-    if (matrix.group_size != 32 && matrix.group_size != 64) {
-        reject(name + ": group size is neither 32 nor 64");
+    if (matrix.group_size != 32 && matrix.group_size != 64 && matrix.group_size != 128 &&
+        matrix.group_size != 256) {
+        reject(name + ": group size is not 32, 64, 128 or 256");
     }
     if (matrix.bits != 4 && matrix.bits != 5) { reject(name + ": code width is neither 4 nor 5"); }
     if (matrix.k % matrix.group_size != 0) {
@@ -450,9 +428,11 @@ void require_geometry(const Expert& expert) {
     require_plan(expert.up, "up", false);
     require_plan(expert.down, "down", false);
     if (expert.gate.group_size != expert.up.group_size ||
-        expert.gate.group_size != expert.down.group_size ||
-        expert.gate.bits != expert.up.bits || expert.gate.bits != expert.down.bits) {
-        reject("the three matrices disagree on group size or code width");
+        expert.gate.bits != expert.up.bits) {
+        reject("gate and up disagree on group size or code width");
+    }
+    if (expert.down.group_size != 32 && expert.down.group_size != 64) {
+        reject("down group size is neither 32 nor 64");
     }
     if (expert.gate.rows != expert.up.rows) { reject("gate and up intermediate rows differ"); }
     if (expert.gate.k != expert.up.k) { reject("gate and up hidden widths differ"); }
@@ -511,6 +491,8 @@ void project_launch(const RowSplitMatrix& matrix, const std::int32_t* encoded,
     };
     if (matrix.group_size == 64 && matrix.bits == 4) { launch.template operator()<64, 4>(); }
     else if (matrix.group_size == 64) { launch.template operator()<64, 5>(); }
+    else if (matrix.group_size == 128) { launch.template operator()<128, 4>(); }
+    else if (matrix.group_size == 256) { launch.template operator()<256, 4>(); }
     else if (matrix.bits == 4) { launch.template operator()<32, 4>(); }
     else { launch.template operator()<32, 5>(); }
 }
@@ -533,6 +515,10 @@ void gate_up_launch(const Expert& expert, const Workspace& workspace, GateFuncti
             gate_up_dispatch<Gate, Tr, 64, 4>(expert, workspace, stream);
         } else if (expert.gate.group_size == 64) {
             gate_up_dispatch<Gate, Tr, 64, 5>(expert, workspace, stream);
+        } else if (expert.gate.group_size == 128) {
+            gate_up_dispatch<Gate, Tr, 128, 4>(expert, workspace, stream);
+        } else if (expert.gate.group_size == 256) {
+            gate_up_dispatch<Gate, Tr, 256, 4>(expert, workspace, stream);
         } else if (expert.gate.bits == 4) {
             gate_up_dispatch<Gate, Tr, 32, 4>(expert, workspace, stream);
         } else {
@@ -637,7 +623,7 @@ void require_dispatch(const Expert& expert0, std::uint64_t record_stride, std::u
 
 namespace {
 
-template <int G, int Bits, GateFunction Gate, Traversal Tr>
+template <GateFunction Gate, Traversal Tr>
 void dispatch_pair(const Expert& expert0, const Expert& bank0, std::uint64_t record_stride,
                    std::uint32_t experts, std::uint32_t resident_begin, const std::uint32_t* ids,
                    std::int32_t* column_error, const std::uint16_t* expert_input,
@@ -648,20 +634,48 @@ void dispatch_pair(const Expert& expert0, const Expert& bank0, std::uint64_t rec
                             scratch.x_exponent, stream);
     const unsigned gate_blocks =
         static_cast<unsigned>((expert0.gate.rows + kRowsPerBlock - 1) / kRowsPerBlock);
-    dispatch_gate_up_kernel<G, Bits, Gate, Tr>
-        <<<dim3(gate_blocks, static_cast<unsigned>(columns * slots)), kThreads, 0, stream>>>(
-            expert0, bank0, record_stride, experts, resident_begin, ids, column_error, slots,
-            scratch.x_encoded, scratch.x_exponent, scratch.middle, frame_table, bank_slots);
+    const auto gate_launch = [&]<int G, int Bits>() {
+        dispatch_gate_up_kernel<G, Bits, Gate, Tr>
+            <<<dim3(gate_blocks, static_cast<unsigned>(columns * slots)), kThreads, 0, stream>>>(
+                expert0, bank0, record_stride, experts, resident_begin, ids, column_error, slots,
+                scratch.x_encoded, scratch.x_exponent, scratch.middle, frame_table, bank_slots);
+    };
+    const auto gate_format = std::pair<std::int32_t, std::int32_t>{expert0.gate.group_size,
+                                                                   expert0.gate.bits};
+    if (gate_format == std::pair<std::int32_t, std::int32_t>{64, 4}) {
+        gate_launch.template operator()<64, 4>();
+    } else if (gate_format == std::pair<std::int32_t, std::int32_t>{64, 5}) {
+        gate_launch.template operator()<64, 5>();
+    } else if (gate_format == std::pair<std::int32_t, std::int32_t>{128, 4}) {
+        gate_launch.template operator()<128, 4>();
+    } else if (gate_format == std::pair<std::int32_t, std::int32_t>{256, 4}) {
+        gate_launch.template operator()<256, 4>();
+    } else if (gate_format == std::pair<std::int32_t, std::int32_t>{32, 4}) {
+        gate_launch.template operator()<32, 4>();
+    } else {
+        gate_launch.template operator()<32, 5>();
+    }
     CUDA_CHECK(cudaGetLastError());
     encode_a16_slots_launch(scratch.middle, expert0.gate.rows, columns * slots,
                             scratch.middle_encoded, scratch.middle_exponent, stream);
     const unsigned down_blocks =
         static_cast<unsigned>((expert0.down.rows + kRowsPerBlock - 1) / kRowsPerBlock);
-    dispatch_down_kernel<G, Bits, Tr>
-        <<<dim3(down_blocks, static_cast<unsigned>(columns * slots)), kThreads, 0, stream>>>(
-            expert0, bank0, record_stride, experts, resident_begin, ids, column_error, slots,
-            scratch.middle_encoded, scratch.middle_exponent, scratch.expert_outputs, frame_table,
-            bank_slots);
+    const auto down_launch = [&]<int G, int Bits>() {
+        dispatch_down_kernel<G, Bits, Tr>
+            <<<dim3(down_blocks, static_cast<unsigned>(columns * slots)), kThreads, 0, stream>>>(
+                expert0, bank0, record_stride, experts, resident_begin, ids, column_error, slots,
+                scratch.middle_encoded, scratch.middle_exponent, scratch.expert_outputs,
+                frame_table, bank_slots);
+    };
+    if (expert0.down.group_size == 64 && expert0.down.bits == 4) {
+        down_launch.template operator()<64, 4>();
+    } else if (expert0.down.group_size == 64) {
+        down_launch.template operator()<64, 5>();
+    } else if (expert0.down.bits == 4) {
+        down_launch.template operator()<32, 4>();
+    } else {
+        down_launch.template operator()<32, 5>();
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -673,23 +687,9 @@ void dispatch_gate(const Expert& expert0, const Expert& bank0, std::uint64_t rec
                    GateFunction gate, cudaStream_t stream, const std::int32_t* frame_table,
                    const std::int32_t* bank_slots) {
     const auto launch = [&]<GateFunction Gate>() {
-        if (expert0.gate.group_size == 64 && expert0.gate.bits == 4) {
-            dispatch_pair<64, 4, Gate, Tr>(expert0, bank0, record_stride, experts, resident_begin,
-                                           ids, column_error, expert_input, columns, slots,
-                                           scratch, stream, frame_table, bank_slots);
-        } else if (expert0.gate.group_size == 64) {
-            dispatch_pair<64, 5, Gate, Tr>(expert0, bank0, record_stride, experts, resident_begin,
-                                           ids, column_error, expert_input, columns, slots,
-                                           scratch, stream, frame_table, bank_slots);
-        } else if (expert0.gate.bits == 4) {
-            dispatch_pair<32, 4, Gate, Tr>(expert0, bank0, record_stride, experts, resident_begin,
-                                           ids, column_error, expert_input, columns, slots,
-                                           scratch, stream, frame_table, bank_slots);
-        } else {
-            dispatch_pair<32, 5, Gate, Tr>(expert0, bank0, record_stride, experts, resident_begin,
-                                           ids, column_error, expert_input, columns, slots,
-                                           scratch, stream, frame_table, bank_slots);
-        }
+        dispatch_pair<Gate, Tr>(expert0, bank0, record_stride, experts, resident_begin, ids,
+                                column_error, expert_input, columns, slots, scratch, stream,
+                                frame_table, bank_slots);
     };
     switch (gate) {
     case GateFunction::kGegluTanh: launch.template operator()<GateFunction::kGegluTanh>(); break;

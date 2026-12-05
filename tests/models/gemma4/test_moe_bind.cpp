@@ -55,11 +55,14 @@ Gemma4ExpertBankContract contract_for(const Gemma4ExpertBankGeometry& geometry,
     Gemma4ExpertBankContract contract;
     contract.object.object     = object;
     contract.format            = geometry.format;
+    contract.down_format       = geometry.down_format;
     contract.experts           = geometry.experts;
     contract.hidden            = geometry.hidden;
     contract.intermediate      = geometry.intermediate;
     contract.group_size        = geometry.group_size;
     contract.bits              = geometry.bits;
+    contract.down_group_size   = geometry.down_group_size;
+    contract.down_bits         = geometry.down_bits;
     contract.record_bytes      = geometry.record_bytes;
     contract.record_stride     = geometry.record_stride;
     contract.layer_bytes       = geometry.payload_bytes();
@@ -68,12 +71,12 @@ Gemma4ExpertBankContract contract_for(const Gemma4ExpertBankGeometry& geometry,
     contract.down_offset       = geometry.down_offset();
     contract.down_k            = geometry.down.k;
     contract.down_k_pad        = geometry.down.padded_columns;
-    contract.down_logical_groups = geometry.down.k / geometry.group_size;
+    contract.down_logical_groups = geometry.down.k / geometry.down_group_size;
     contract.down_padding_groups = geometry.down.groups_per_row - contract.down_logical_groups;
     contract.padding_groups =
         contract.down_padding_groups * geometry.down.n * geometry.experts;
     contract.padding_bytes =
-        contract.padding_groups * (geometry.group_size * geometry.bits / 8 + 2);
+        contract.padding_groups * (geometry.down_group_size * geometry.down_bits / 8 + 2);
     return contract;
 }
 
@@ -127,11 +130,20 @@ void contract_refusals() {
         rejects<ArtifactError>([&] { (void)gemma4_bank_contract_geometry(contract); }, message);
     };
     {
-        auto contract = contract_for(plan, "bank");
-        contract.format = QType::Q4_G128_FP16;
+        // A coarse gate/up with a fine down is admitted; the refusal belongs to the down role.
+        const auto coarse_plan = gemma4_expert_bank_geometry(
+            QType::Q4_G128_FP16, QType::Q4_G64_FP16,
+            std::array<std::uint64_t, 3>{kExperts, kHidden, kIntermediate});
+        auto coarse_gate = contract_for(coarse_plan, "bank");
+        const auto admitted = gemma4_bank_contract_geometry(coarse_gate);
+        require(admitted.format == QType::Q4_G128_FP16 &&
+                    admitted.group_size == 128 && admitted.down_group_size == 64,
+                "the binder refused a coarse gate/up with a fine down");
+        auto contract = contract_for(coarse_plan, "bank");
+        contract.down_format = QType::Q4_G128_FP16;
         rejects<ArtifactError>(
             [&] { (void)gemma4_bank_contract_geometry(contract); },
-            "the binder accepted a coarse q4_g128 contract");
+            "the binder accepted a coarse down contract");
         try {
             (void)gemma4_bank_contract_geometry(contract);
         } catch (const ArtifactError& error) {
@@ -144,7 +156,8 @@ void contract_refusals() {
     {
         auto contract = contract_for(plan, "bank");
         contract.format = QType::Q4_G256_FP16;
-        refused(contract, "the binder accepted q4_g256");
+        contract.down_format = QType::Q4_G256_FP16;
+        refused(contract, "the binder accepted a coarse down q4_g256");
     }
     {
         auto contract = contract_for(plan, "bank");

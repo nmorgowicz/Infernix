@@ -60,7 +60,8 @@ Gemma4ExpertBankReceipt verify_gemma4_expert_bank(const Gemma4ExpertBankGeometry
         throw std::invalid_argument("gemma4 expert bank has " + std::to_string(bytes.size()) +
                                     " bytes, expected " + std::to_string(layer_bytes));
     }
-    if (geometry.group_size == 0 || (geometry.bits != 4 && geometry.bits != 5)) {
+    if (geometry.group_size == 0 || (geometry.bits != 4 && geometry.bits != 5) ||
+        geometry.down_group_size == 0 || (geometry.down_bits != 4 && geometry.down_bits != 5)) {
         throw std::invalid_argument("gemma4 expert bank geometry has an unsupported group or word size");
     }
 
@@ -68,11 +69,13 @@ Gemma4ExpertBankReceipt verify_gemma4_expert_bank(const Gemma4ExpertBankGeometry
         const char* name;
         std::uint64_t offset;
         const RowSplitMatrixPlan* plan;
+        std::uint64_t group_size;
+        std::uint64_t bits;
     };
     const std::array<MatrixView, 3> matrices{{
-        {"gate", 0, &geometry.gate},
-        {"up", geometry.gate.payload_bytes, &geometry.up},
-        {"down", geometry.down_offset(), &geometry.down},
+        {"gate", 0, &geometry.gate, geometry.group_size, geometry.bits},
+        {"up", geometry.gate.payload_bytes, &geometry.up, geometry.group_size, geometry.bits},
+        {"down", geometry.down_offset(), &geometry.down, geometry.down_group_size, geometry.down_bits},
     }};
 
     Gemma4ExpertBankReceipt receipt;
@@ -89,10 +92,10 @@ Gemma4ExpertBankReceipt verify_gemma4_expert_bank(const Gemma4ExpertBankGeometry
                 view.offset + plan.payload_bytes > geometry.record_bytes) {
                 fail(expert, view.name, "matrix payload exceeds the record");
             }
-            if (plan.k % geometry.group_size != 0) {
+            if (plan.k % view.group_size != 0) {
                 fail(expert, view.name, "logical K is not a whole number of groups");
             }
-            const std::uint64_t logical_groups = plan.k / geometry.group_size;
+            const std::uint64_t logical_groups = plan.k / view.group_size;
             if (logical_groups > plan.groups_per_row) {
                 fail(expert, view.name, "logical groups exceed the physical group plane");
             }
@@ -124,8 +127,7 @@ Gemma4ExpertBankReceipt verify_gemma4_expert_bank(const Gemma4ExpertBankGeometry
                         fail(expert, view.name, "padding groups must be zero scale and zero code");
                     }
                     ++receipt.padding_groups;
-                    receipt.padding_bytes +=
-                        geometry.group_size * geometry.bits / 8 + 2;
+                    receipt.padding_bytes += view.group_size * view.bits / 8 + 2;
                 }
             }
             ++receipt.matrices;

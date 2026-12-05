@@ -124,31 +124,27 @@ void encode_into(std::span<const std::uint16_t> values, std::span<std::int32_t> 
     }
 }
 
-// One stored row through the K64 limb tiles: every tile covers 64 logical elements (one g64 group
-// or two g32 groups), and the groups are folded in ascending order in binary32 with one BF16
-// rounding at the end. A non-finite column yields the canonical A16 NaNs.
+// One stored row: every logical group is folded in ascending order in binary32 with one BF16
+// rounding at the end. The 64-element tile split of the fine-group route is only a traversal detail;
+// a coarse group spans several tiles, so the fold is written directly over groups. A non-finite
+// column yields the canonical A16 NaNs.
 [[nodiscard]] std::uint16_t projection_row(const RowSplitMatrixPlan& plan, const std::byte* matrix,
                                            std::uint64_t row, const std::int32_t* x,
                                            int exponent, std::uint64_t group_size, unsigned bits,
                                            const std::string& matrix_name) {
     if (exponent == canon::kA16NonFinite) { return 0x7FC0U; }
     const std::uint64_t groups = plan.k / group_size;
-    const std::uint64_t groups_per_tile = kKTileElements / group_size;
     float accumulator = 0.0F;
-    for (std::uint64_t tile = 0; tile * groups_per_tile < groups; ++tile) {
-        const std::uint64_t first = tile * groups_per_tile;
-        const std::uint64_t last = std::min(first + groups_per_tile, groups);
-        for (std::uint64_t group = first; group < last; ++group) {
-            const std::uint64_t begin = group * group_size;
-            std::int64_t sum = 0;
-            for (std::uint64_t lane = 0; lane < group_size; ++lane) {
-                sum += static_cast<std::int64_t>(signed_code(plan, matrix, row, group, lane, bits)) *
-                       x[begin + lane];
-            }
-            const float scale = group_scale(plan, matrix, row, group, matrix_name);
-            accumulator =
-                canon::add_rn(accumulator, group_contribution(sum, exponent, scale));
+    for (std::uint64_t group = 0; group < groups; ++group) {
+        const std::uint64_t begin = group * group_size;
+        std::int64_t sum = 0;
+        for (std::uint64_t lane = 0; lane < group_size; ++lane) {
+            sum += static_cast<std::int64_t>(signed_code(plan, matrix, row, group, lane, bits)) *
+                   x[begin + lane];
         }
+        const float scale = group_scale(plan, matrix, row, group, matrix_name);
+        accumulator =
+            canon::add_rn(accumulator, group_contribution(sum, exponent, scale));
     }
     return canon::f32_to_bf16_rn(accumulator);
 }
@@ -200,8 +196,9 @@ void require_pointers(const artifact::Gemma4MatrixBinding& matrix, const std::st
 void require_plan(const artifact::Gemma4MatrixBinding& matrix, const std::string& name) {
     const auto& plan = matrix.plan;
     if (plan.n == 0 || plan.k == 0) { reject(name + ": zero matrix dimension"); }
-    if (matrix.group_size != 32 && matrix.group_size != 64) {
-        reject(name + ": group size is neither 32 nor 64");
+    if (matrix.group_size != 32 && matrix.group_size != 64 && matrix.group_size != 128 &&
+        matrix.group_size != 256) {
+        reject(name + ": group size is not 32, 64, 128 or 256");
     }
     if (matrix.bits != 4 && matrix.bits != 5) {
         reject(name + ": code width is neither 4 nor 5 bits");
@@ -264,9 +261,11 @@ void require_binding(const artifact::Gemma4ExpertBinding& binding) {
     require_plan(binding.up, "up");
     require_plan(binding.down, "down");
     if (binding.gate.group_size != binding.up.group_size ||
-        binding.gate.group_size != binding.down.group_size ||
-        binding.gate.bits != binding.up.bits || binding.gate.bits != binding.down.bits) {
-        reject("the three matrices disagree on group size or code width");
+        binding.gate.bits != binding.up.bits) {
+        reject("gate and up disagree on group size or code width");
+    }
+    if (binding.down.group_size != 32 && binding.down.group_size != 64) {
+        reject("down group size is neither 32 nor 64");
     }
     if (binding.gate.plan.n != binding.up.plan.n) {
         reject("gate and up intermediate rows differ");
@@ -291,6 +290,8 @@ void Workspace::prepare(const artifact::Gemma4ExpertBinding& binding, bool with_
     intermediate_ = binding.gate.plan.n;
     group_size_   = binding.gate.group_size;
     bits_         = binding.gate.bits;
+    down_group_size_ = binding.down.group_size;
+    down_bits_    = binding.down.bits;
     gate_plan_    = binding.gate.plan;
     up_plan_      = binding.up.plan;
     down_plan_    = binding.down.plan;
@@ -309,8 +310,9 @@ bool Workspace::matches(const artifact::Gemma4ExpertBinding& binding) const noex
     if (!prepared()) { return false; }
     return binding.gate.plan.k == hidden_ && binding.gate.plan.n == intermediate_ &&
            binding.gate.group_size == group_size_ && binding.gate.bits == bits_ &&
-           binding.up.group_size == group_size_ && binding.down.group_size == group_size_ &&
-           binding.up.bits == bits_ && binding.down.bits == bits_ &&
+           binding.up.group_size == group_size_ &&
+           binding.up.bits == bits_ && binding.down.group_size == down_group_size_ &&
+           binding.down.bits == down_bits_ &&
            same_plan(binding.gate.plan, gate_plan_) && same_plan(binding.up.plan, up_plan_) &&
            same_plan(binding.down.plan, down_plan_);
 }

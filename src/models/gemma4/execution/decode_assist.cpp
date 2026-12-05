@@ -65,6 +65,7 @@ struct DecodeMissAssist::Impl {
         std::uint64_t hidden = 0;
         std::int32_t slots = 0;
         const artifact::Gemma4ExpertBinding* const* bindings = nullptr;
+        std::uint32_t layer = 0;
         ops::gemma4_moe::GateFunction gate = ops::gemma4_moe::GateFunction::kGegluTanh;
     };
     struct Timing {
@@ -87,9 +88,12 @@ struct DecodeMissAssist::Impl {
     std::vector<std::vector<std::uint32_t>> last_ids; // per layer, ids set by the previous call
     std::vector<std::uint8_t> slot_scratch; // host image of one layer's table
 
-    std::vector<std::unique_ptr<host::Workspace>> workspaces; // [workers]
-    host::Workspace main_workspace;
+    // One host workspace per (layer, worker): a per-layer format mix changes each layer's geometry,
+    // so a worker cannot reuse layer 0's buffers for another layer's experts.
+    std::vector<std::vector<std::unique_ptr<host::Workspace>>> workspaces; // [layer][worker]
+    std::vector<std::unique_ptr<host::Workspace>> main_workspaces;        // [layer]
     std::vector<std::int32_t> last_column; // per worker; main uses index workers
+    std::uint64_t max_stride = 0;
 
     std::vector<std::thread> threads;
     std::mutex mutex;
@@ -110,6 +114,18 @@ struct DecodeMissAssist::Impl {
         if (config.layers == 0 || config.experts == 0 || config.record_stride == 0) {
             throw std::invalid_argument("gemma4 decode assist: a zero layer, expert or record-stride axis");
         }
+        if (config.record_strides.empty()) {
+            config.record_strides.assign(config.layers, config.record_stride);
+        }
+        if (config.record_strides.size() != config.layers ||
+            std::any_of(config.record_strides.begin(), config.record_strides.end(),
+                        [&](std::uint64_t stride) {
+                            return stride == 0 || stride > config.record_stride;
+                        })) {
+            throw std::invalid_argument(
+                "gemma4 decode assist: the record-stride table does not name one valid pitch per layer");
+        }
+        max_stride = *std::max_element(config.record_strides.begin(), config.record_strides.end());
         if (config.bindings.size() != static_cast<std::size_t>(config.layers) * config.experts ||
             config.artifact_banks.size() != config.layers) {
             throw std::invalid_argument("gemma4 decode assist: the bindings or banks do not cover every layer");
@@ -121,7 +137,7 @@ struct DecodeMissAssist::Impl {
         }
         stage_slots = config.stage_slots != 0 ? config.stage_slots : kDefaultStageSlots;
         stage_slots = std::min(stage_slots, config.experts);
-        staging = DeviceBuffer(static_cast<std::size_t>(stage_slots) * config.record_stride);
+        staging = DeviceBuffer(static_cast<std::size_t>(stage_slots) * max_stride);
         slot_device = DeviceBuffer(static_cast<std::size_t>(config.layers) * config.experts * sizeof(std::int32_t));
         slot_host.assign(static_cast<std::size_t>(config.layers) * config.experts, -1);
         last_ids.assign(config.layers, {});
@@ -133,14 +149,22 @@ struct DecodeMissAssist::Impl {
         effective_threads = workers + 1; // the calling (engine) thread takes a share too
         stats.threads = effective_threads;
 
-        // One prepared host workspace per worker plus the caller's, all on the same geometry.
-        workspaces.reserve(workers);
-        for (std::uint32_t i = 0; i < workers; ++i) {
-            auto space = std::make_unique<host::Workspace>();
-            space->prepare(*config.bindings.front());
-            workspaces.push_back(std::move(space));
+        // One prepared host workspace per (layer, worker) plus the caller's, each on its layer's
+        // geometry.
+        workspaces.resize(config.layers);
+        main_workspaces.resize(config.layers);
+        for (std::uint32_t layer = 0; layer < config.layers; ++layer) {
+            const auto* binding =
+                config.bindings[static_cast<std::size_t>(layer) * config.experts];
+            workspaces[layer].reserve(workers);
+            for (std::uint32_t i = 0; i < workers; ++i) {
+                auto space = std::make_unique<host::Workspace>();
+                space->prepare(*binding);
+                workspaces[layer].push_back(std::move(space));
+            }
+            main_workspaces[layer] = std::make_unique<host::Workspace>();
+            main_workspaces[layer]->prepare(*binding);
         }
-        main_workspace.prepare(*config.bindings.front());
         last_column.assign(workers + 1, -1);
 
         calibrate_cpu();
@@ -181,7 +205,8 @@ struct DecodeMissAssist::Impl {
             }
         }
         if (layer < config.artifact_banks.size() && config.artifact_banks[layer] != nullptr) {
-            return config.artifact_banks[layer] + static_cast<std::size_t>(expert) * config.record_stride;
+            return config.artifact_banks[layer] +
+                   static_cast<std::size_t>(expert) * config.record_strides[layer];
         }
         return nullptr;
     }
@@ -189,16 +214,16 @@ struct DecodeMissAssist::Impl {
     void calibrate_cpu() {
         // Four experts on one thread, over the same record bytes the misses use. The service time is
         // what the split rule scales by the team size; one measurement at startup, then EWMA per call.
-        std::vector<std::uint16_t> x(static_cast<std::size_t>(main_workspace.hidden()), 0);
+        std::vector<std::uint16_t> x(static_cast<std::size_t>(main_workspaces[0]->hidden()), 0);
         std::vector<std::uint16_t> y(x.size(), 0);
         std::uint32_t sample = 0;
         while (sample < config.experts && source(0, sample) == nullptr) { ++sample; }
         if (sample == config.experts) { cpu_task_us = 800.0; return; }
-        host::encode_activation(std::span<const std::uint16_t>(x), main_workspace);
+        host::encode_activation(std::span<const std::uint16_t>(x), *main_workspaces[0]);
         const auto begin = std::chrono::steady_clock::now();
         for (std::uint32_t i = 0; i < 4; ++i) {
             host::expert_forward_encoded(*config.bindings[sample], ops::gemma4_moe::GateFunction::kGegluTanh,
-                                         std::span<std::uint16_t>(y), main_workspace);
+                                         std::span<std::uint16_t>(y), *main_workspaces[0]);
         }
         const auto span = std::chrono::steady_clock::now() - begin;
         cpu_task_us = std::max(1.0, static_cast<double>(micros(span)) / 4.0);
@@ -222,8 +247,8 @@ struct DecodeMissAssist::Impl {
                 CUDA_CHECK(cudaEventRecord(begin, stream));
                 for (std::size_t i = 0; i < picks.size() && i < stage_slots; ++i) {
                     CUDA_CHECK(cudaMemcpyAsync(
-                        static_cast<std::uint8_t*>(staging.p) + i * config.record_stride,
-                        source(0, picks[i]), static_cast<std::size_t>(config.record_stride),
+                        static_cast<std::uint8_t*>(staging.p) + i * config.record_strides[0],
+                        source(0, picks[i]), static_cast<std::size_t>(config.record_strides[0]),
                         cudaMemcpyHostToDevice, stream));
                     ++found;
                 }
@@ -231,7 +256,7 @@ struct DecodeMissAssist::Impl {
                 CUDA_CHECK(cudaEventSynchronize(end));
                 float ms = 0.0F;
                 if (found != 0 && cudaEventElapsedTime(&ms, begin, end) == cudaSuccess && ms > 0.0F) {
-                    dma_bps = static_cast<double>(found) * static_cast<double>(config.record_stride) /
+                    dma_bps = static_cast<double>(found) * static_cast<double>(config.record_strides[0]) /
                               (static_cast<double>(ms) * 1e-3);
                 }
                 (void)cudaEventDestroy(begin);
@@ -264,7 +289,9 @@ struct DecodeMissAssist::Impl {
     }
 
     void run_slice(const Job& current, std::uint32_t worker, std::uint32_t first, std::uint32_t last) {
-        host::Workspace& space = worker < workspaces.size() ? *workspaces[worker] : main_workspace;
+        const auto& layer_spaces = workspaces[current.layer];
+        host::Workspace& space = worker < layer_spaces.size() ? *layer_spaces[worker]
+                                                              : *main_workspaces[current.layer];
         std::int32_t& column_state = last_column[worker];
         long long busy = 0;
         for (std::uint32_t index = first; index < last; ++index) {
@@ -308,16 +335,18 @@ struct DecodeMissAssist::Impl {
     }
 
     void execute_impl(const Call& call) {
-        if (call.geometry == nullptr || call.geometry->experts != config.experts ||
-            call.geometry->record_stride != config.record_stride) {
+        if (call.geometry == nullptr || call.layer >= config.layers ||
+            call.geometry->experts != config.experts ||
+            call.geometry->record_stride != config.record_strides[call.layer]) {
             throw std::invalid_argument("gemma4 decode assist: the call disagrees with the prepared geometry");
         }
+        const std::uint64_t layer_stride = config.record_strides[call.layer];
         if (call.columns <= 0 || call.slots <= 0 || call.hidden != call.geometry->hidden ||
             call.input_host == nullptr || call.outputs_host == nullptr || call.ids_host == nullptr ||
             call.errors_host == nullptr || call.host_frame_table == nullptr || call.input_device == nullptr ||
             call.ids_device == nullptr || call.errors_device == nullptr || call.frame_table_device == nullptr ||
             call.frame_base == nullptr || call.outputs_device == nullptr || call.scratch == nullptr ||
-            call.stream == nullptr || call.frame_pitch != config.record_stride) {
+            call.stream == nullptr || call.frame_pitch != layer_stride) {
             throw std::invalid_argument("gemma4 decode assist: an incomplete call");
         }
 
@@ -368,7 +397,7 @@ struct DecodeMissAssist::Impl {
                 for (std::uint32_t k = 0; k <= limit; ++k) {
                     const double t_cpu = static_cast<double>(remaining) * cpu_task_us / 1e6 /
                                          static_cast<double>(effective_threads);
-                    const double t_dev = static_cast<double>(k) * static_cast<double>(config.record_stride) /
+                    const double t_dev = static_cast<double>(k) * static_cast<double>(layer_stride) /
                                          dma_bps + 20e-6;
                     const double worst = std::max(t_cpu, t_dev);
                     if (worst < best - 1e-9) { best = worst; staged = k; }
@@ -409,8 +438,8 @@ struct DecodeMissAssist::Impl {
         }
         for (std::uint32_t index = 0; index < staged; ++index) {
             CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(staging.p) +
-                                           static_cast<std::size_t>(index) * config.record_stride,
-                                       copies[index], static_cast<std::size_t>(config.record_stride),
+                                           static_cast<std::size_t>(index) * layer_stride,
+                                       copies[index], static_cast<std::size_t>(layer_stride),
                                        cudaMemcpyHostToDevice, call.stream));
         }
         CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(slot_device.p) + base,
@@ -418,7 +447,7 @@ struct DecodeMissAssist::Impl {
                                    cudaMemcpyHostToDevice, call.stream));
         if (timing != nullptr) {
             CUDA_CHECK(cudaEventRecord(timing->end, call.stream));
-            timing->bytes = static_cast<std::uint64_t>(staged) * config.record_stride;
+            timing->bytes = static_cast<std::uint64_t>(staged) * layer_stride;
             timing->used = true;
         }
 
@@ -465,6 +494,7 @@ struct DecodeMissAssist::Impl {
 
         Job current;
         current.count = static_cast<std::int32_t>(cpu_tasks.size());
+        current.layer = call.layer;
         current.tasks = cpu_tasks.data();
         current.input = call.input_host;
         current.outputs = call.outputs_host;
@@ -506,7 +536,7 @@ struct DecodeMissAssist::Impl {
         stats.cpu_pairs += cpu_tasks.size();
         stats.device_pairs += pairs - cpu_tasks.size();
         stats.device_experts += staged;
-        stats.copy_bytes += static_cast<std::uint64_t>(staged) * config.record_stride;
+        stats.copy_bytes += static_cast<std::uint64_t>(staged) * layer_stride;
         stats.cpu_us += static_cast<std::uint64_t>(std::max<long long>(0, busy));
         stats.cpu_wall_us += static_cast<std::uint64_t>(std::max<long long>(0, cpu_wall));
         if (staged == 0) {
@@ -540,7 +570,7 @@ void DecodeMissAssist::finish_round() { impl_->finish_round_impl(); }
 const DecodeMissAssist::Stats& DecodeMissAssist::stats() const noexcept { return impl_->stats; }
 std::uint32_t DecodeMissAssist::stage_slots() const noexcept { return impl_->stage_slots; }
 std::uint64_t DecodeMissAssist::stage_bytes() const noexcept {
-    return static_cast<std::uint64_t>(impl_->stage_slots) * impl_->config.record_stride;
+    return static_cast<std::uint64_t>(impl_->stage_slots) * impl_->max_stride;
 }
 std::uint64_t DecodeMissAssist::table_bytes() const noexcept {
     return static_cast<std::uint64_t>(impl_->config.layers) * impl_->config.experts * sizeof(std::int32_t);

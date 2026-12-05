@@ -249,7 +249,7 @@ void parse_objects(Directory& out, const Json& objects) {
         const auto kind = require_id(value.at("kind"), "object kind");
         if (kind == "tensor") {
             require_members(value, {"id", "kind", "shape", "format", "layout", "offset", "bytes"},
-                            {}, "tensor");
+                            {"down_format"}, "tensor");
         } else if (kind == "resource") {
             require_members(value, {"id", "kind", "encoding", "offset", "bytes"}, {}, "resource");
         } else {
@@ -269,6 +269,10 @@ void parse_objects(Directory& out, const Json& objects) {
         if (kind == "tensor") {
             out.objects.emplace_back(TensorObject{
                 id, parse_shape(value.at("shape"), id), require_id(value.at("format"), id),
+                value.contains("down_format") && !value.at("down_format").is_null()
+                    ? std::optional<std::string>(
+                          require_id(value.at("down_format"), id + " down_format"))
+                    : std::nullopt,
                 require_id(value.at("layout"), id), offset, bytes});
         } else {
             out.objects.emplace_back(

@@ -53,6 +53,7 @@ class Selection:
     method: object
     source: LogicalSource
     parameters: dict
+    down_format: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +179,7 @@ class Recipe:
         parameters=None,
         activation_policy=None,
         rows=None,
+        down_format=None,
     ) -> None:
         if isinstance(method, str):
             try:
@@ -210,7 +212,7 @@ class Recipe:
                 begin, end = first * width, last * width
             physical = any(
                 value is not None
-                for value in (format, layout, method, source, parameters)
+                for value in (format, layout, method, source, parameters, down_format)
             )
             if physical:
                 self.aliases.pop(name, None)
@@ -229,6 +231,7 @@ class Recipe:
                         ("method", method),
                         ("source", source),
                         ("parameters", parameters),
+                        ("down_format", down_format),
                     ):
                         if value is not None:
                             changes[key] = (
@@ -303,8 +306,8 @@ class Recipe:
         def compatible(items):
             first = items[0][1]
             return all(
-                (value.format, value.layout, value.method, value.parameters)
-                == (first.format, first.layout, first.method, first.parameters)
+                (value.format, value.layout, value.method, value.parameters, value.down_format)
+                == (first.format, first.layout, first.method, first.parameters, first.down_format)
                 for _, value in items
             )
 
@@ -347,9 +350,10 @@ class Recipe:
             dims, sources = parent_shape(items, chosen)
             selection = items[0][1]
             layout = selection.layout or default_layout(selection.format)
-            encoded_size(layout, selection.format, dims)
+            encoded_size(layout, selection.format, dims, selection.down_format)
             spec = TensorSpec(
-                f"weight/{len(weights):06d}", dims, selection.format, layout
+                f"weight/{len(weights):06d}", dims, selection.format, layout,
+                selection.down_format,
             )
             inputs = tuple(
                 MethodInput(

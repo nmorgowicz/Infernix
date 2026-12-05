@@ -132,12 +132,17 @@ ColdProfile read_cold_profile(const std::filesystem::path& path, std::uint32_t l
 }
 
 LayerBank::LayerBank(Config config, std::vector<const std::uint8_t*> banks, ColdProfile profile) {
-    if (config.layers == 0 || config.experts == 0 || config.record_stride == 0) {
-        reject("a zero layer, expert or record-stride axis");
+    if (config.layers == 0 || config.experts == 0) {
+        reject("a zero layer or expert axis");
+    }
+    if (config.record_strides.size() != config.layers ||
+        std::any_of(config.record_strides.begin(), config.record_strides.end(),
+                    [](std::uint64_t stride) { return stride == 0; })) {
+        reject("the record-stride table does not name one positive pitch per layer");
     }
     if (banks.size() != config.layers) { reject("the bank views do not cover every layer"); }
     if (profile.cold.size() != config.layers) { reject("the profile does not cover every layer"); }
-    config_ = config;
+    config_ = std::move(config);
     banks_ = std::move(banks);
     cold_ = profile.per_layer();
     if (cold_ == 0) { reject("the profile holds every expert out; at least one home is required"); }
@@ -147,9 +152,15 @@ LayerBank::LayerBank(Config config, std::vector<const std::uint8_t*> banks, Cold
     for (const auto& bank : banks_) {
         if (bank == nullptr) { reject("a layer has no artifact bank"); }
     }
-    slab_bytes_ = static_cast<std::uint64_t>(cold_) * config_.record_stride;
+    max_stride_ = *std::max_element(config_.record_strides.begin(), config_.record_strides.end());
+    slab_bytes_ = static_cast<std::uint64_t>(cold_) * max_stride_;
     slot_bytes_ = static_cast<std::uint64_t>(config_.layers) * config_.experts * sizeof(std::int32_t);
-    pinned_bytes_ = static_cast<std::uint64_t>(config_.layers) * slab_bytes_;
+    pinned_offsets_.resize(config_.layers, 0);
+    pinned_bytes_ = 0;
+    for (std::uint32_t layer = 0; layer < config_.layers; ++layer) {
+        pinned_offsets_[layer] = pinned_bytes_;
+        pinned_bytes_ += static_cast<std::uint64_t>(cold_) * config_.record_strides[layer];
+    }
     slabs_ = DeviceBuffer(static_cast<std::size_t>(2 * slab_bytes_));
     slots_ = DeviceBuffer(static_cast<std::size_t>(slot_bytes_));
     pool_expert_.assign(config_.layers, std::vector<std::uint32_t>(cold_, 0xFFFFFFFFU));
@@ -205,15 +216,16 @@ std::uint8_t* LayerBank::slab_base(std::uint32_t layer) const noexcept {
 
 std::uint8_t* LayerBank::pinned(std::uint32_t layer) const noexcept {
     return static_cast<std::uint8_t*>(pinned_storage_->data()) +
-           static_cast<std::size_t>(layer) * slab_bytes_;
+           static_cast<std::size_t>(pinned_offsets_[layer]);
 }
 
 void LayerBank::fill_pool_slot(std::uint32_t layer, std::uint32_t slot, std::uint32_t expert) {
-    std::memcpy(pinned(layer) + static_cast<std::size_t>(slot) * config_.record_stride,
-                banks_[layer] + static_cast<std::size_t>(expert) * config_.record_stride,
-                static_cast<std::size_t>(config_.record_stride));
+    const std::uint64_t stride = config_.record_strides[layer];
+    std::memcpy(pinned(layer) + static_cast<std::size_t>(slot) * stride,
+                banks_[layer] + static_cast<std::size_t>(expert) * stride,
+                static_cast<std::size_t>(stride));
     pool_expert_[layer][slot] = expert;
-    stats_.refresh_bytes += config_.record_stride;
+    stats_.refresh_bytes += stride;
 }
 
 bool LayerBank::begin_chunk(const std::int32_t* frame_table, cudaStream_t compute) {
@@ -329,7 +341,8 @@ const std::uint8_t* LayerBank::pinned_record(std::uint32_t layer, std::uint32_t 
     const auto& pool = pool_expert_[layer];
     for (std::uint32_t slot = 0; slot < cold_; ++slot) {
         if (pool[slot] == expert) {
-            return pinned(layer) + static_cast<std::size_t>(slot) * config_.record_stride;
+            return pinned(layer) +
+                   static_cast<std::size_t>(slot) * config_.record_strides[layer];
         }
     }
     return nullptr;
@@ -342,15 +355,22 @@ const std::int32_t* LayerBank::slots(std::uint32_t layer) const noexcept {
                : nullptr;
 }
 
+std::uint64_t LayerBank::pitch(std::uint32_t layer) const noexcept {
+    return layer < config_.layers ? config_.record_strides[layer] : 0;
+}
+
 void LayerBank::enqueue(std::uint32_t layer) {
+    const std::uint64_t bytes =
+        static_cast<std::uint64_t>(cold_) * config_.record_strides[layer];
     CUDA_CHECK(cudaEventRecord(copy_start_[layer], copy_stream_));
-    CUDA_CHECK(cudaMemcpyAsync(slab_base(layer), pinned(layer), static_cast<std::size_t>(slab_bytes_),
-                               cudaMemcpyHostToDevice, copy_stream_));
+    CUDA_CHECK(cudaMemcpyAsync(slab_base(layer), pinned(layer),
+                               static_cast<std::size_t>(bytes), cudaMemcpyHostToDevice,
+                               copy_stream_));
     CUDA_CHECK(cudaEventRecord(ready_[layer], copy_stream_));
     copied_[layer] = 1;
     armed_[layer] = 1;
     ++stats_.copies;
-    stats_.bytes += slab_bytes_;
+    stats_.bytes += bytes;
 }
 
 } // namespace infernix::models::gemma4::execution

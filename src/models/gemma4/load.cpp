@@ -150,12 +150,12 @@ public:
         return declare(std::move(name), std::move(pending));
     }
 
-    // One layer's gemma4_expert_rs_k64_v1 bank. The 26B route admits the three registered fine-group
-    // formats (q4_g32, q4_g64, q5_g64) on an exact [128,hidden,moe_intermediate] object; one record
-    // still has one format for gate, up and down. The bank is Device-resident and is never
-    // reinterpreted as a dense matrix. Structural verification of the bytes is the converter's and
-    // the artifact test's job; this checks the registered geometry and format before any allocation
-    // or kernel launch. Program::plan requires every layer's bank to share one format.
+    // One layer's gemma4_expert_rs_k64_v1 bank. The 26B route admits q4_g32/q4_g64/q4_g128/
+    // q4_g256/q5_g64 for gate and up (they share the record's `format`) and q4_g32/q4_g64/q5_g64
+    // for down (`down_format`, absent means uniform); a coarse down group is refused because
+    // down's logical K is intermediate. The bank is Device-resident and is never reinterpreted as
+    // a dense matrix. Structural verification of the bytes is the converter's and the artifact
+    // test's job; this checks the registered geometry before any allocation or kernel launch.
     WeightId expert_bank(std::string name, Shape shape, const TextConfig& config) {
         if (shape.size() != 3) { throw ArtifactError(name + ": an expert bank is three-dimensional"); }
         PendingWeight pending;
@@ -173,11 +173,13 @@ public:
             throw ArtifactError(name + ": expert bank layout must be gemma4_expert_rs_k64_v1");
         }
         if (geometry.format != QType::Q4_G32_FP16 && geometry.format != QType::Q4_G64_FP16 &&
+            geometry.format != QType::Q4_G128_FP16 && geometry.format != QType::Q4_G256_FP16 &&
             geometry.format != QType::Q5_G64_FP16) {
-            throw ArtifactError(name + ": the 26B route admits q4_g32_fp16, q4_g64_fp16 or "
-                                "q5_g64_fp16 expert banks (one format for gate/up/down and every expert)");
+            throw ArtifactError(name + ": the 26B route admits q4_g32_fp16, q4_g64_fp16, "
+                                "q4_g128_fp16, q4_g256_fp16 or q5_g64_fp16 gate/up banks");
         }
-        const auto bank = gemma4_expert_bank_geometry(geometry.format, geometry.shape);
+        const auto bank =
+            gemma4_expert_bank_geometry(geometry.format, geometry.down_format, geometry.shape);
         if (bank.experts != shape[0] || bank.hidden != shape[1] || bank.intermediate != shape[2]) {
             throw ArtifactError(name + ": expert bank record geometry differs from its logical shape");
         }

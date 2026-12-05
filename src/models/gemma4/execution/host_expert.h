@@ -89,6 +89,8 @@ private:
     std::uint64_t intermediate_ = 0;
     std::uint64_t group_size_   = 0;
     unsigned bits_              = 0;
+    std::uint64_t down_group_size_ = 0;
+    unsigned down_bits_         = 0;
     bool trace_                 = false;
     RowSplitMatrixPlan gate_plan_{};
     RowSplitMatrixPlan up_plan_{};
