@@ -291,6 +291,10 @@ void interop(const std::filesystem::path& artifact_path, const std::filesystem::
     require(geometry.layout == QuantLayout::Gemma4ExpertRsK64, "the artifact lost the layout identity");
     require(geometry.format == parse_format(manifest.at("format").get<std::string>()),
             "the artifact lost the bank format");
+    const auto down_format = manifest.contains("down_format")
+                                 ? parse_format(manifest.at("down_format").get<std::string>())
+                                 : geometry.format;
+    require(geometry.down_format == down_format, "the artifact lost the down-role format");
     require(number("experts") == geometry.shape.at(0) && number("hidden") == geometry.shape.at(1) &&
                 number("intermediate") == geometry.shape.at(2),
             "the artifact shape differs from the Python pack");
@@ -299,7 +303,7 @@ void interop(const std::filesystem::path& artifact_path, const std::filesystem::
                 number("payload_bytes") == geometry.bytes,
             "the native geometry differs from the Python pack's record arithmetic");
 
-    const auto plan = gemma4_expert_bank_geometry(geometry.format, geometry.shape);
+    const auto plan = gemma4_expert_bank_geometry(geometry.format, geometry.down_format, geometry.shape);
     require(plan.record_bytes == number("record_bytes") &&
                 plan.record_stride == number("record_stride") &&
                 plan.down_offset() == number("down_offset") &&

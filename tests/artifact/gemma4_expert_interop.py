@@ -31,14 +31,17 @@ from tools.convert.gemma4_experts import (
 )
 
 CASES = (
-    # object id, format, experts, hidden, intermediate: down K (I) is 64, so every case pads to 128.
-    ("experts_q4_g64", "q4_g64_fp16", 2, 128, 64),
-    ("experts_q4_g32", "q4_g32_fp16", 1, 128, 64),
-    ("experts_q5_g64", "q5_g64_fp16", 1, 128, 64),
+    # object id, gate/up format, down format, experts, hidden, intermediate. down K (I) is 64 or
+    # 128, so every case pads to 256; the coarse cases carry one format role each.
+    ("experts_q4_g64", "q4_g64_fp16", None, 2, 128, 64),
+    ("experts_q4_g32", "q4_g32_fp16", None, 1, 128, 64),
+    ("experts_q5_g64", "q5_g64_fp16", None, 1, 128, 64),
+    ("experts_g128_down_g64", "q4_g128_fp16", "q4_g64_fp16", 2, 256, 128),
+    ("experts_g256_down_g64", "q4_g256_fp16", "q4_g64_fp16", 1, 256, 128),
 )
 
 
-def case_bank(generator, format, experts, hidden, intermediate):
+def case_bank(generator, format, down_format, experts, hidden, intermediate):
     scale = 0.5
     gate = torch.randn(experts, intermediate, hidden, generator=generator) * scale
     up = torch.randn(experts, intermediate, hidden, generator=generator) * scale
@@ -48,14 +51,16 @@ def case_bank(generator, format, experts, hidden, intermediate):
         gate_up,
         down.to(torch.bfloat16),
         format,
+        down_format=down_format,
         expected=(experts, hidden, intermediate),
         verify=True,
     )
-    contract = expert_bank_contract(format, (experts, hidden, intermediate))
+    contract = expert_bank_contract(format, (experts, hidden, intermediate), down_format)
     return bank, contract, verify_expert_bank(bank, contract)
 
 
-def write_expected(root: Path, object_id: str, format: str, bank: bytes, contract, stats: dict) -> None:
+def write_expected(root: Path, object_id: str, format: str, down_format: str | None, bank: bytes,
+                   contract, stats: dict) -> None:
     expected = root / object_id
     expected.mkdir()
     for expert in range(contract.experts):
@@ -86,6 +91,8 @@ def write_expected(root: Path, object_id: str, format: str, bank: bytes, contrac
         "padding_groups": stats["padding_groups"],
         "padding_bytes": stats["padding_bytes"],
     }
+    if down_format is not None:
+        manifest["down_format"] = down_format
     (expected / "geometry.json").write_text(json.dumps(manifest, indent=2))
 
 
@@ -97,13 +104,14 @@ def main() -> int:
         expected.mkdir()
         specs = []
         banks = []
-        for index, (object_id, format, experts, hidden, intermediate) in enumerate(CASES):
+        for index, (object_id, format, down_format, experts, hidden, intermediate) in enumerate(CASES):
             generator = torch.Generator().manual_seed(2600 + index)
             bank, contract, stats = case_bank(
-                generator, format, experts, hidden, intermediate
+                generator, format, down_format, experts, hidden, intermediate
             )
-            write_expected(expected, object_id, format, bank, contract, stats)
-            specs.append(TensorSpec(object_id, (experts, hidden, intermediate), format, BANK_LAYOUT))
+            write_expected(expected, object_id, format, down_format, bank, contract, stats)
+            specs.append(TensorSpec(object_id, (experts, hidden, intermediate), format, BANK_LAYOUT,
+                                    down_format=down_format))
             banks.append((object_id, bank))
 
         path = root / "gemma4_experts.ninfer"
