@@ -274,7 +274,7 @@ def solve_cuda(weights: torch.Tensor, scales: torch.Tensor, hinv: torch.Tensor,
             w[:, :, :, start:stop] = q1
             losses += losses1.sum(dim=-1) / 2
             if stop < columns:
-                w[:, :, :, stop:] -= torch.matmul(err1, hinv[:, start:stop, stop:])
+                w[:, :, :, stop:] -= torch.matmul(err1, hinv[:, start:stop, stop:].unsqueeze(1))
     return w, losses
 
 

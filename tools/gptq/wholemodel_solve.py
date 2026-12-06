@@ -536,6 +536,12 @@ def _solve_experts_cuda(layer, x_all, router, counts, gate_up, down, contract,
             continue
         wgu[expert] = (weighted(gate, impgu[expert]), weighted(up, impgu[expert]))
         wdn[expert] = weighted_down(down_e, impdn[expert])
+    wga = {}
+    for expert in range(EXPERTS):
+        if counts[expert] < THRESHOLD_GATE_UP:
+            gate = gate_up[expert, :INTERMEDIATE].to(torch.float32)
+            up = gate_up[expert, INTERMEDIATE:].to(torch.float32)
+            wga[expert] = (weighted(gate, gu_all[1]), weighted(up, gu_all[1]))
     solves["weighted_searches"] += 3 * EXPERTS
     for expert, n in enumerate(counts):
         if 0 < n < THRESHOLD_GATE_UP:
@@ -548,7 +554,7 @@ def _solve_experts_cuda(layer, x_all, router, counts, gate_up, down, contract,
     records = {expert: {} for expert in range(EXPERTS)}
 
     def _fallback_pair(expert, n, all_token: bool = False):
-        wg, wu = wgu[expert]
+        wg, wu = (wga[expert] if all_token else wgu[expert])
         suffix = "/all" if all_token else ""
         fallbacks.append({"matrix": f"L{layer}E{expert}/gate{suffix}", "n": n, "reason": "cholesky_failed"})
         fallbacks.append({"matrix": f"L{layer}E{expert}/up{suffix}", "n": n, "reason": "cholesky_failed"})
@@ -606,7 +612,7 @@ def _solve_experts_cuda(layer, x_all, router, counts, gate_up, down, contract,
                     len(block), 2, INTERMEDIATE, HIDDEN
                 )
                 scales = torch.stack([
-                    torch.stack([wgu[expert][0].scales, wgu[expert][1].scales], dim=0)
+                    torch.stack([wga[expert][0].scales, wga[expert][1].scales], dim=0)
                     for expert in block
                 ]).to(device, torch.float32)
                 hinv = gu_prepared.hinv.unsqueeze(0)
