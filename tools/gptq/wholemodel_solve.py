@@ -9,13 +9,24 @@ routed and all-token Hessians are produced by ``wholemodel_producer`` on the GPU
 GeGLU semantics; the solver only casts those BF16 results to float32 to accumulate Hessians. It
 never recomputes a down input on the CPU.
 
-``--solver-device cpu`` (default) keeps every Hessian, Cholesky and GPTQ column on the host and is
-byte-identical to the stock solve: window uploads are reused, one_hot/token lists are built once per
-window for a chunk of experts, GPU->host copies are batched, Hessian products go into one reusable
-buffer, and one damped Cholesky inverse is shared by gate/up and by every expert that shares the
-all-token gate/up Hessian. ``--solver-device cuda`` is the opt-in batched GPU engine; it is not
-bit-identical and is measured against the preregistered equivalence report in
+``--solver-device cuda`` (default) is the batched GPU engine: it stacks weights as
+``[groups, matrices, rows, columns]``, keeps the capture, Hessians, inverses and column loop on the
+device, and is the documented production route for the DC 26B (33 min versus 5.1 h on the full
+30-layer F64/C_EN cell, peak 9.20 GiB VRAM; paired KL versus the CPU solve is indistinguishable with
+every 95% interval including 0). It is not bit-identical to the CPU solve; the equivalence report is
 ``llama-local-tooling/docs/plans/20261206-dc-26b-gptq-solver-speed.md``.
+
+``--solver-device cpu`` is the explicit exact opt-in: every Hessian, Cholesky and GPTQ column stays
+on the host and the result is byte-identical to the stock solve (window uploads are reused,
+one_hot/token lists are built once per window for a chunk of experts, GPU->host copies are batched,
+Hessian products go into one reusable buffer, and one damped Cholesky inverse is shared by gate/up
+and by every expert that shares the all-token gate/up Hessian). It is still the byte-identity
+reference and runs ~1.75x faster than the old CPU solver.
+
+Requesting ``cuda`` without a CUDA device fails immediately and names ``--solver-device cpu`` as the
+next action; there is no silent fallback. Resume never mixes devices within a cell: a manifest
+without a ``solver_device`` field was solved on ``cpu``, and resuming it under the new default
+refuses instead of re-solving the layer on another device.
 
 Per layer it writes two atomic expert-bank files (routed fallback and all-token sparse fallback)
 plus an immutable manifest of producer/dependency hashes and class counts. Common records are
@@ -59,6 +70,7 @@ THRESHOLD_DOWN = 2 * INTERMEDIATE
 CONTEXT = 512
 WINDOWS = 320
 DEFAULT_FORMAT = "q4_g64_fp16"
+DEFAULT_SOLVER_DEVICE = "cuda"
 CPU_EXPERT_CHUNK = 8
 
 
@@ -741,11 +753,16 @@ def solve_layer(
     gpu_cap_gib: float,
     format: str = DEFAULT_FORMAT,
     down_format: str | None = None,
-    solver_device: str = "cpu",
+    solver_device: str = DEFAULT_SOLVER_DEVICE,
     device: str = "cuda",
 ) -> dict:
     torch.set_num_threads(threads)
     if solver_device == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "--solver-device cuda (the default) needs a CUDA device; "
+                "pass --solver-device cpu for the exact, byte-identical route"
+            )
         os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
         torch.use_deterministic_algorithms(True, warn_only=True)
         torch.backends.cuda.matmul.allow_tf32 = False
@@ -873,7 +890,7 @@ def validate_layer(
     gemma4_experts_sha: str,
     format: str = DEFAULT_FORMAT,
     down_format: str | None = None,
-    solver_device: str = "cpu",
+    solver_device: str = DEFAULT_SOLVER_DEVICE,
 ) -> dict | None:
     manifest_path = out / f"layer-{layer:02d}.json"
     if not manifest_path.exists():
@@ -912,8 +929,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--solver-device",
         choices=("cpu", "cuda"),
-        default="cpu",
-        help="cpu keeps the stock bit-identical arithmetic; cuda is the opt-in batched GPU engine",
+        default=DEFAULT_SOLVER_DEVICE,
+        help="cuda (default) is the batched GPU engine; cpu is the explicit exact route and stays "
+             "byte-identical to the stock solve",
     )
     parser.add_argument(
         "--format",
@@ -928,6 +946,11 @@ def main(argv: list[str] | None = None) -> int:
         help="expert-bank down format (default: --format); coarse groups are refused for down",
     )
     args = parser.parse_args(argv)
+    if args.solver_device == "cuda" and not torch.cuda.is_available():
+        raise SystemExit(
+            "--solver-device cuda (the default) needs a CUDA device; "
+            "pass --solver-device cpu for the exact, byte-identical route"
+        )
 
     proof = read_json(args.proof)
     if proof.get("producer") != producer_sha256():
@@ -946,6 +969,18 @@ def main(argv: list[str] | None = None) -> int:
     results = []
     first = None
     for layer in range(start_layer, end_layer + 1):
+        manifest_path = args.out / f"layer-{layer:02d}.json"
+        if manifest_path.exists():
+            existing_manifest = read_json(manifest_path)
+            if existing_manifest.get("complete") is True:
+                solved_on = existing_manifest.get("solver_device", "cpu")
+                if solved_on != args.solver_device:
+                    raise SystemExit(
+                        f"layer {layer}: this run was solved with --solver-device {solved_on} "
+                        f"(a manifest without solver_device means cpu) and cannot resume on "
+                        f"{args.solver_device}; pass --solver-device {solved_on}. Devices are "
+                        f"never mixed within a cell"
+                    )
         existing = validate_layer(
             args.out, layer, producer, proof_sha, driver_sha, expert_quant_sha,
             gemma4_experts_sha, args.format, args.down_format, args.solver_device,
