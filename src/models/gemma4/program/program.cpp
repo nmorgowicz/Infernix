@@ -181,13 +181,12 @@ void validate_options(const Model& model, const ProgramOptions& o, std::uint32_t
         throw std::invalid_argument("Gemma4 KV capacity must be page aligned and bounded by max_context");
     }
     if (c.enable_moe_block) {
-        // The implemented 26B route only: resident BF16 attention and explicit K+V KV storage. Any
-        // other cache format/placement is untested here and fails before allocation.
-        if (o.kv_cache != KvCacheStorage::BFloat16 || o.sliding_kv_cache != KvCacheStorage::BFloat16 ||
-            o.qk_mode != ops::Gemma4QkMode::BFloat16 ||
-            o.global_kv_storage != KvStorageModel::KeyEqualsValue) {
-            throw std::invalid_argument("26B MoE text supports BF16 attention KV with explicit K+V only");
-        }
+        // The 26B route carries the 31B's attention KV levers unchanged: every cache format, sliding
+        // ring and storage model above is planned and allocated from the same per-layer layout, and
+        // the 26B global layers (D512, 2 KV heads, prope 128) and sliding layers (D256, 8 KV heads)
+        // match those kernels' shapes. The former 26B-only BF16/K+V-only refusal was a bring-up
+        // guard, not a kernel limit; 2026-12-07 measurements are in
+        // docs/plans/20261207-dc-26b-kv-levers.md.
         if (o.draft_tokens != 0 && o.gemma4_host_experts != 0) {
             // MTP is qualified on the resident 26B route only; the host tier's expert placement is a
             // separate draft path and stays refused until it has its own oracle and receipts.

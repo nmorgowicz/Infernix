@@ -192,8 +192,8 @@ TextConfig text(const Json& value) {
         if (value.at("global_output_order") != "source") { throw ArtifactError("global_output_order must be source"); }
         out.global_output_source_order = true;
     }
-    // Capability admission for the one implemented 26B route: resident BF16 attention with explicit
-    // global K == V, BF16 dense/router/norm tensors, one gemma4_expert_rs_k64_v1 bank per layer
+    // Capability admission for the one implemented 26B route: global K == V (attention_k_eq_v),
+    // BF16 dense/router/norm tensors, one gemma4_expert_rs_k64_v1 bank per layer
     // (q4_g32, q4_g64 or q5_g64; the loader refuses other formats and the program requires one
     // format for every layer), and text only. Everything not in this list fails here, before
     // plan_load allocates anything.
