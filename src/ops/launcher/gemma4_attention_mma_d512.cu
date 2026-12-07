@@ -551,6 +551,13 @@ __global__ void gemma4_attention_d512_combine_kernel(
 constexpr int kMinSegmentBlocks = 16; // shorter contexts keep the single-kernel path
 constexpr int kMaxSegments      = 32;
 constexpr int kWaveSegments     = 8; // beyond this, combine traffic outweighs the fill
+// The wave count the split is sized for. Beyond this many rows the base grid already
+// spans three or more whole waves, so the count it would pick differs from the 512-row
+// reference purely because ceil() rounds a fuller grid up: at 2,048 rows the heuristic
+// reads 512 CTAs as four waves and splits eight ways, while the true makespan is 3.01
+// waves either way. Sizing every width from the same reference keeps the segment count
+// - and therefore the key partition each row sees - independent of the chunk width.
+constexpr int kSplitReferenceRows = 8 * kRows;
 
 // Context split-K heuristic (wave-aware, adapted from mxfp8_tiled_partition): at the
 // kernel's 1-CTA/SM occupancy each wave holds sm_count CTAs, and a CTA's mainloop time
@@ -558,10 +565,14 @@ constexpr int kWaveSegments     = 8; // beyond this, combine traffic outweighs t
 // with waves = ceil(ctas * segments / SMs). Minimize that over segments, keeping the
 // fewest segments on a tie. Unlike ceil(SMs / ctas) alone this reaches whole waves at
 // every chunk width (chunk 128: 64 CTAs x 5 = 320 CTAs, 94% of one 170-SM wave pair).
-// The segment choice depends only on (tokens, q_heads, SMs): the live key range comes
-// from positions on device, so extra segments beyond the live range launch, see an
-// empty block range, and publish -inf stats the combine skips. The grid therefore stays
-// fixed per captured width and replay is capture-safe.
+// The segment choice depends only on (q_heads, SMs, the row cap and the KV allocation):
+// the live key range comes from positions on device, so extra segments beyond the live
+// range launch, see an empty block range, and publish -inf stats the combine skips. The
+// grid therefore stays fixed per captured width and replay is capture-safe. Because
+// every chunk width from 512 rows up evaluates the wave model at the same 512 rows, a
+// forward pass at chunk 2,048 partitions each row's keys exactly like chunk 512 does, so
+// both widths produce identical bits (the CTA row tiles align: both 512 and 2,048 are
+// multiples of kRows, so the same absolute token lands in the same tile of 64 rows).
 // pages <= 0 returns the context-unclamped bound, which sizes the preallocated workspace
 // for every context length a bucket can later reach. INFERNIX_TMP_GEMMA4_ATTN_SPLIT_K pins
 // the count for sweeps; the pinned value skips the context clamp like pages <= 0.
@@ -583,8 +594,11 @@ int d512_segment_count(std::int32_t tokens, std::int32_t q_heads, std::int32_t p
         }
         return count;
     }();
-    const std::int64_t ctas =
-        ((static_cast<std::int64_t>(tokens) + kRows - 1) / kRows) * q_heads;
+    // Row count for the wave model, capped at the reference width so the count does not
+    // track the chunk (a wider chunk would otherwise pick a different key partition and
+    // change the generated ids at the last bit; see kSplitReferenceRows).
+    const std::int64_t model_rows = std::min<std::int64_t>(tokens, kSplitReferenceRows);
+    const std::int64_t ctas       = ((model_rows + kRows - 1) / kRows) * q_heads;
     std::int64_t segments = 1;
     std::int64_t waves    = (ctas + sm_count - 1) / sm_count;
     for (int splits = 2; splits <= kWaveSegments; ++splits) {

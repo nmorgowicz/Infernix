@@ -1,6 +1,7 @@
 // Gemma 4 attention oracles.
 #include "core/temporary_switches.h"
 #include "infernix/ops/gemma4_attention.h"
+#include "ops/launcher/gemma4_attention.h"
 #include "ops/op_family.h"
 #include "ops/op_tester.h"
 
@@ -282,6 +283,32 @@ int run_cases() {
     return failures;
 }
 
+// The global D512 context split must not track the chunk width. Two widths that pick
+// different segment counts partition each row's key range differently, and because the
+// online softmax rescale is not associative across segments the last bits of every
+// attention row move - which is what flipped the generated ids at chunk 2,048. The wave
+// model is therefore evaluated at a fixed 512-row reference for every width from 512 up,
+// and this cell pins that: 640/768/1,024/1,536/2,048/4,096 all size the split exactly like
+// 512 does. (The page count is the 32k allocation, so the context clamp does not bind.)
+int check_segment_width_invariance() {
+    constexpr std::int32_t q_heads = 16;
+    constexpr std::int32_t pages   = 257; // 32,896 tokens of KV at 128-token pages
+    const std::int32_t reference =
+        ops::detail::gemma4_attention_mma_d512_segments(512, q_heads, pages, 0);
+    std::cout << "split segments | 512-row reference " << reference << '\n';
+    int failures = 0;
+    for (const std::int32_t tokens : {512, 640, 768, 1024, 1536, 2048, 4096}) {
+        const std::int32_t got =
+            ops::detail::gemma4_attention_mma_d512_segments(tokens, q_heads, pages, 0);
+        if (got != reference) {
+            std::cerr << "segment width invariance: tokens " << tokens << " picks " << got
+                      << " segments, the 512-row reference picks " << reference << '\n';
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(gemma4_attention) {
@@ -295,7 +322,8 @@ INFERNIX_OP_TEST(gemma4_attention) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
     }
-    const int failures = run_cases();
+    int failures = run_cases();
+    failures += check_segment_width_invariance();
     std::cout << (failures ? "FAIL" : "OK") << " gemma4_attention\n";
     return failures ? 1 : 0;
 }
