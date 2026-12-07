@@ -85,8 +85,10 @@ __device__ __forceinline__ std::uint16_t project_row(const RowSplitMatrix& matri
     if (emax < 0) { return 0x7FC0U; }
     const int lane   = static_cast<int>(threadIdx.x) & 31;
     const int groups = matrix.k / G;
-    float acc = 0.0F;
-    for (int group = 0; group < groups; ++group) {
+    // One group's exact int64 per-lane partial. The sum is an integer, so the warp tree
+    // that reduces it cannot change the result; only the *order of the folds* is part of
+    // the contract, and that stays ascending below.
+    const auto partial = [&](int group) -> long long {
         const std::uint8_t* base =
             matrix.codes + static_cast<std::size_t>(row) * matrix.base_row_bytes +
             static_cast<std::size_t>(group) * (G * 4 / 8);
@@ -103,7 +105,24 @@ __device__ __forceinline__ std::uint16_t project_row(const RowSplitMatrix& matri
             const int j = lane * kPerLane + i;
             imad_wide(sum, decode_code<Bits>(base, high, j), xg[j]);
         }
-        sum = warp_sum(sum);
+        return sum;
+    };
+    // Keep a window of group partials in flight so the next groups' code and activation
+    // loads issue while the current group's warp reduction and fold run. Without it the
+    // row is a chain of ~44 dependent 5-step reductions with no loads in between, which
+    // is the decode GEMV's real cost. The fold still consumes the groups in ascending
+    // order with one add_rn each, so the binary32 accumulator is bit-identical.
+    constexpr int kPrefetch = 4;
+    long long pending[kPrefetch];
+#pragma unroll
+    for (int i = 0; i < kPrefetch; ++i) { pending[i] = i < groups ? partial(i) : 0; }
+    float acc = 0.0F;
+    for (int group = 0; group < groups; ++group) {
+        long long sum = warp_sum(pending[0]);
+#pragma unroll
+        for (int i = 1; i < kPrefetch; ++i) { pending[i - 1] = pending[i]; }
+        const int next = group + kPrefetch;
+        pending[kPrefetch - 1] = next < groups ? partial(next) : 0;
         if (lane == 0) {
             const std::uint16_t scale_word = *reinterpret_cast<const std::uint16_t*>(
                 matrix.scales + static_cast<std::size_t>(row) * matrix.scale_row_bytes +
