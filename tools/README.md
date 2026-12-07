@@ -105,7 +105,8 @@ py -3.11 -m tools.convert.gemma4_build launcher --artifact <model.ninfer> --serv
 ```
 
 FP8 rings need a compatible server and global `--kv-dtype fp8`; key-only globals are a separate explicit
-choice. Add `--profile memory-16gb` only for its supported IQ3_XXS/key-only contract; no other profile newly adds key-only.
+choice. Add `--profile memory-16gb` only for its supported IQ3_XXS/key-only contract; the separate 26B 24/16 GB
+launcher profiles also add key-only by default (operator, 2026-12-07; `--no-gemma4-key-only-kv` reverts).
 Every planning/fallback stage preserves the ring option, and `serve-check` records it in its effective profile.
 The tooling checkout's thin `infernix_gemma.py` frontend forwards the same flag unchanged.
 Current staged-ring savings are ~587 MiB reservation /620 MiB process at chunk2048 and ~563 /596 MiB
@@ -134,6 +135,13 @@ measured with the generated command; the FP8 ring costs +2.1 % to +6.7 % KL on t
 `cm2-24gb` follows global KV (FP8 ring), chunk 512, headroom 64 MiB (ballast-emulated 24 GB starts: 30,656-42,496 tokens, never
 65,536; key-only 56,320-78,016 and the only route to 65k). 16 GB cannot hold the weights. Details:
 [`q4q5-cm2`](../docs/weight-conversion.md#builder-preset-q4q5-cm2-opt-in-not-the-default-and-its-launcher-profiles).
+`--profile dc26b-general|dc26b-rp-quality|dc26b-24gb|dc26b-16gb` are launcher-only profiles of a Gemma 4 26B-A4B routed
+artifact (an omitted `--profile` there selects `dc26b-general`; `build` refuses them because the 26B route has no preset).
+All four use FP8 global KV, FP8 QK, chunk 512 and MTP d1; `dc26b-rp-quality` pins the BF16 ring and keeps 131,072 context
+(262,144 via `--context`); `dc26b-general` asks for 262,144; `dc26b-24gb` (262,144, ballast-emulated) and `dc26b-16gb`
+(auto-fitted context) store key-only global KV. Measured short KL general/RP/fresh: FP8 0.0034/0.0033/0.0033, key-only
+0.0039/0.0032/0.0033, FP8 ring 0.0096/0.0065/0.0066. Details:
+[gemma4-model.md](../docs/maintainer/gemma4-model.md#context-capacity-and-kv-options-fp8v30-artifacts-2026-12-07).
 See the [Q5 defaults and lower-VRAM ladder](../docs/weight-conversion.md#native-gptq5-group64-explicit-a16a8-permissions)
 for exact commands, measured costs and quality limits. Q5 is not resident-fit on a 16 GB card.
 

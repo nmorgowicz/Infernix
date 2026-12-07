@@ -2448,6 +2448,120 @@ def test_cm2_build_defaults_to_the_class_c_profile_and_refuses_other_pairings(en
 # ---------------------------------------------------------------- research recipes (forum F2/F1, mixed-B)
 
 
+# ---------------------------------------------------------------- DC 26B-A4B launcher profiles (2026-12-07)
+
+
+def test_dc26b_general_profile_asks_for_the_model_ceiling_with_fp8_global_kv():
+    profile = launcher.ServeProfile(profile="dc26b-general")
+    assert (profile.context, profile.kv_dtype, profile.gemma4_sliding_kv, profile.gemma4_key_only_kv) == (
+        262144, "fp8", "fp8", False)
+    assert (profile.prefill_chunk, profile.draft_tokens, profile.vram_headroom_mib, profile.alias) == (
+        "512", "1", 1024, "gemma4-26b")
+    flags = serve_flags(profile)
+    assert flags[flags.index("--max-context") + 1] == "262144"
+    assert flags[flags.index("--kv-capacity") + 1] == "auto" and "--gemma4-key-only-kv" not in flags
+    assert flags[flags.index("--kv-dtype") + 1] == "fp8"
+    assert flags[flags.index("--gemma4-sliding-kv") + 1] == "fp8"
+
+
+def test_dc26b_rp_quality_profile_pins_the_bf16_ring_and_keeps_the_roleplay_context():
+    """Operator 2026-12-07: the BF16 ring stays in the quality tier (the mirrored q5-quality pin); roleplay keeps
+    its 131,072 default and 262,144 is the explicit opt-in."""
+    profile = launcher.ServeProfile(profile="dc26b-rp-quality")
+    assert (profile.context, profile.kv_dtype, profile.gemma4_sliding_kv, profile.gemma4_key_only_kv) == (
+        131072, "fp8", "bf16", False)
+    assert serve_flags(profile)[serve_flags(profile).index("--gemma4-sliding-kv") + 1] == "bf16"
+    assert launcher.ServeProfile(profile="dc26b-rp-quality", context=262144).context == 262144
+    text = "\n".join(launcher.launcher_lines("S", "A", profile, mtp=True, vision=False))
+    assert "--context 262144" in text and "BF16 sliding K/V ring" in text and "0.0096 general" in text
+
+
+def test_dc26b_tight_profiles_store_key_only_global_kv_and_revert_on_request():
+    for name, context in (("dc26b-24gb", 262144), ("dc26b-16gb", "auto")):
+        profile = launcher.ServeProfile(profile=name)
+        assert (profile.context, profile.kv_dtype, profile.gemma4_sliding_kv, profile.gemma4_key_only_kv) == (
+            context, "fp8", "fp8", True)
+        assert (profile.prefill_chunk, profile.draft_tokens, profile.vram_headroom_mib) == ("512", "1", 64)
+        flags = serve_flags(profile)
+        assert "--gemma4-key-only-kv" in flags and flags[flags.index("--kv-dtype") + 1] == "fp8"
+        assert flags[flags.index("--gemma4-sliding-kv") + 1] == "fp8"
+        assert flags[flags.index("--prefill-chunk") + 1] == "512"
+        reverted = launcher.ServeProfile(profile=name, gemma4_key_only_kv=False)
+        assert not reverted.gemma4_key_only_kv and "--gemma4-key-only-kv" not in serve_flags(reverted)
+    assert launcher.ServeProfile(profile="dc26b-16gb").mtp_fallback
+    assert not launcher.ServeProfile(profile="dc26b-24gb").mtp_fallback
+    # Explicit settings win over every 26B default.
+    explicit = launcher.ServeProfile(profile="dc26b-general", context=65536, gemma4_sliding_kv="bf16",
+                                     gemma4_key_only_kv=True, prefill_chunk="1024", draft_tokens="2",
+                                     vram_headroom_mib=512, alias="mine")
+    assert (explicit.context, explicit.gemma4_sliding_kv, explicit.gemma4_key_only_kv) == (65536, "bf16", True)
+    assert (explicit.prefill_chunk, explicit.draft_tokens, explicit.vram_headroom_mib, explicit.alias) == (
+        "1024", "2", 512, "mine")
+
+
+def test_dc26b_profiles_are_detected_on_a_routed_artifact_and_refused_elsewhere():
+    routed = launcher.ArtifactInfo(True, False, 262144, moe=True)
+    assert launcher.artifact_profile(routed).profile == "dc26b-general"
+    # An explicit profile still wins on a 26B artifact.
+    assert launcher.artifact_profile(routed, profile="default").profile == "default"
+    # The 31B default is unchanged, and the 26B profiles are refused on a non-routed artifact.
+    assert launcher.artifact_profile(launcher.ArtifactInfo(True, False, 262144)).profile == "default"
+    with pytest.raises(ValueError, match="26B-A4B routed-expert artifact"):
+        launcher.artifact_profile(launcher.ArtifactInfo(True, False, 262144), profile="dc26b-general")
+
+
+def test_dc26b_launcher_cmd_names_the_26b_artifact_and_its_flags(tmp_path):
+    artifact, server = tmp_path / "dc.ninfer", tmp_path / "infernix-serve.exe"
+    artifact.write_bytes(b"x")
+    server.write_bytes(b"x")
+    info = launcher.ArtifactInfo(mtp=True, vision=False, max_context=262144, moe=True)
+    expected = {
+        "dc26b-general": (262144, "fp8", False),
+        "dc26b-rp-quality": (131072, "bf16", False),
+        "dc26b-24gb": (262144, "fp8", True),
+        "dc26b-16gb": ("auto", "fp8", True),
+    }
+    for name, (context, ring, key_only) in expected.items():
+        out = tmp_path / f"{name}.cmd"
+        launcher.write_launcher(out, artifact, server, launcher.ServeProfile(profile=name), info=info)
+        parsed = build.parse_launcher(out)
+        assert (parsed.context, parsed.kv_dtype, parsed.gemma4_sliding_kv, parsed.gemma4_key_only_kv) == (
+            context, "fp8", ring, key_only)
+        assert parsed.alias == "gemma4-26b" and parsed.draft_tokens == "1"
+        text = out.read_text(encoding="utf-8")
+        assert "Gemma 4 26B-A4B profile" in text and "Gemma 4 31B profile" not in text
+
+
+def test_dc26b_cli_launcher_writes_each_profile_and_detects_the_omitted_one(tmp_path, monkeypatch):
+    artifact, server = tmp_path / "dc.ninfer", tmp_path / "infernix-serve.exe"
+    artifact.write_bytes(b"x")
+    server.write_bytes(b"x")
+    monkeypatch.setattr(launcher, "artifact_info",
+                        lambda path: launcher.ArtifactInfo(True, False, 262144, moe=True))
+    for name, context in (("dc26b-general", 262144), ("dc26b-rp-quality", 131072), ("dc26b-24gb", 262144),
+                          ("dc26b-16gb", "auto")):
+        out = tmp_path / f"{name}.cmd"
+        assert cli.main(["launcher", "--artifact", str(artifact), "--serve", str(server), "--out", str(out),
+                         "--profile", name]) == 0
+        parsed = build.parse_launcher(out)
+        assert parsed.context == context and parsed.kv_dtype == "fp8"
+    auto = tmp_path / "auto.cmd"
+    assert cli.main(["launcher", "--artifact", str(artifact), "--serve", str(server), "--out", str(auto)]) == 0
+    detected = build.parse_launcher(auto)
+    assert detected.context == 262144 and detected.gemma4_sliding_kv == "fp8" and not detected.gemma4_key_only_kv
+    revert = tmp_path / "revert.cmd"
+    assert cli.main(["launcher", "--artifact", str(artifact), "--serve", str(server), "--out", str(revert),
+                     "--profile", "dc26b-24gb", "--no-gemma4-key-only-kv"]) == 0
+    assert not build.parse_launcher(revert).gemma4_key_only_kv
+
+
+def test_dc26b_launcher_profiles_are_refused_by_the_build_command(env):
+    for name in launcher.DC26B_PROFILES:
+        args = cli.build_parser().parse_args(env.argv("best-medium", "--profile", name))
+        with pytest.raises(ValueError, match="launcher profile for an existing Gemma 4 26B-A4B artifact"):
+            cli.resolve_config(args)
+
+
 def test_research_byte_plans_reproduce_the_campaign_artifacts():
     """The compose plan arithmetic must match the exact measured diode artifacts before anyone runs a GPU."""
     f2 = build.PRESETS["forum-iq3-16gb"]
