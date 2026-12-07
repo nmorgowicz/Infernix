@@ -154,12 +154,13 @@ Explicit --gemma4-sliding-kv always wins; --gemma4-qk bf16 changes compute, not 
 
 The Gemma 4 26B-A4B route has its own launcher profiles (`launcher` on an existing 26B artifact; this build command
 has no 26B preset). An omitted profile selects dc26b-general: 262,144 context (the artifact's position ceiling), FP8
-global KV and the FP8 ring. dc26b-rp-quality keeps the 131,072 roleplay default and pins the BF16 ring; dc26b-24gb and
-dc26b-16gb store key-only global FP8 KV, and dc26b-16gb fits context at startup instead of asking for 262,144. Measured
-26B short-context KL against BF16 KV (general/roleplay/fresh-RP): FP8 0.0034/0.0033/0.0033, key-only
-0.0039/0.0032/0.0033, FP8 ring 0.0096/0.0065/0.0066. All five KV arms reached 262,144 on a 32 GB card; key-only is what
-let the ballast-emulated 24 GB class serve it (BF16 KV refused 17.2 MiB short). Explicit flags win;
---no-gemma4-key-only-kv restores ordinary global K/V.
+global KV and the BF16 sliding ring. dc26b-rp-quality keeps the 131,072 roleplay default with the same ring;
+dc26b-24gb and dc26b-16gb store key-only global FP8 KV, dc26b-16gb keeping the FP8 ring and fitting context at startup
+instead of asking for 262,144. Measured 26B short-context KL against BF16 KV (general/roleplay/fresh-RP): FP8
+0.0034/0.0033/0.0033, key-only 0.0039/0.0032/0.0033, FP8 ring 0.0096/0.0065/0.0066 (65k roleplay 0.0072), and the ring
+saves only about 70-150 MiB on the 26B with no prompt speed at 131k. All five KV arms reached 262,144 on a 32 GB card;
+key-only is what let the ballast-emulated 24 GB class serve it (BF16 global KV refused 17.2 MiB short). Explicit flags
+win; --no-gemma4-key-only-kv restores ordinary global K/V.
 """
 
 
@@ -220,8 +221,8 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
         "--no-gemma4-key-only-kv turns it off) and does not promise 65,536 tokens. "
         "memory-16gb: IQ3_XXS, key-only FP8 globals/ring, chunk 128. "
         "dc26b-general / dc26b-rp-quality / dc26b-24gb / dc26b-16gb: launcher-only profiles of a Gemma 4 26B-A4B "
-        "routed artifact (an omitted profile selects dc26b-general there): FP8 global KV on every tier, the FP8 ring "
-        "except dc26b-rp-quality's BF16 pin, 262,144 context on general/24gb, 131,072 on rp-quality (262,144 is the "
+        "routed artifact (an omitted profile selects dc26b-general there): FP8 global KV on every tier and the BF16 ring "
+        "except dc26b-16gb's FP8 ring, 262,144 context on general/24gb, 131,072 on rp-quality (262,144 is the "
         "--context opt-in), auto context on 16gb, key-only global KV on 24/16gb (--no-gemma4-key-only-kv turns it off), "
         "chunk 512 and MTP d1")
     add("--context", type=context_value,
@@ -248,10 +249,10 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
         "ordinary global K/V instead (the engine flag has no negation; omission is off). Requires --kv-dtype fp8")
     add("--gemma4-sliding-kv", choices=("bf16", "fp8"), default=None,
         help="sliding K/V ring storage: omitted follows --kv-dtype (fp8 by default, bf16 with global BF16 KV), "
-        "except the q5-quality and dc26b-rp-quality fidelity profiles, which default to bf16 regardless of global "
-        "KV (a launcher for a mixed Q4/Q5 artifact with --profile omitted still follows global KV); fp8 uses lower "
-        "memory with lossy K/V storage and requires --kv-dtype fp8. Explicit bf16 preserves BF16 storage for "
-        "every profile, independently of --gemma4-qk")
+        "except the q5-quality fidelity profile and the 26B tiers other than dc26b-16gb, which default to bf16 "
+        "regardless of global KV (a launcher for a mixed Q4/Q5 artifact with --profile omitted still follows global "
+        "KV); fp8 uses lower memory with lossy K/V storage and requires --kv-dtype fp8. Explicit bf16 preserves BF16 "
+        "storage for every profile, independently of --gemma4-qk")
     add("--gemma4-q5-prefill", choices=("a16", "fp8", "int8-g32", "int8-g64"), default=None,
         help="Gemma4 native Q5 trunk calls of 64+ columns: fp8 row-E4M3 bake or int8-g32/g64 groupwise INT8 "
         "activations; Q5 profiles default to int8-g64 (lossy speed/fidelity balance), others to a16 "
@@ -394,7 +395,7 @@ def launcher_parser() -> argparse.ArgumentParser:
         "BF16 ring, auto context, chunk 2048, top-k 64, alias gemma4-q5; a mixed Q4/Q5 artifact keeps the ring "
         "following global KV (FP8). Explicit --profile default keeps "
         "the general profile. Explicit --gemma4-sliding-kv bf16 preserves BF16 storage; an omitted ring follows "
-        "global KV, except q5-quality, which pins BF16. "
+        "global KV, except q5-quality and the 26B tiers other than dc26b-16gb, which pin BF16. "
         "MTP and vision are detected; every setting can be changed.",
     )
     parser.add_argument("--artifact", required=True, type=Path)

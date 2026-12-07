@@ -10,9 +10,10 @@ engine default applies without changing ring storage. Omitted ring storage follo
 existing mixed Q4/Q5 artifact with `--profile` omitted selects `q5-quality` but keeps the ring following global KV
 (FP8 with FP8 globals): at class B the BF16 ring costs mixed-A about 13k tokens (`artifact_profile`).
 A launcher generated for a Gemma 4 26B-A4B artifact with `--profile` omitted selects `dc26b-general` (operator
-decision 2026-12-07): 262,144 context, FP8 global KV and FP8 ring; `dc26b-rp-quality` keeps the 131,072 roleplay
-default and pins the BF16 ring; `dc26b-24gb` and `dc26b-16gb` store key-only global FP8 KV, the 16 GB tier fitting
-its context at startup. Every field can still be set explicitly.
+decision 2026-12-07): 262,144 context, FP8 global KV and the BF16 sliding ring; `dc26b-rp-quality` keeps the 131,072
+roleplay default with the same ring; `dc26b-24gb` stores 262,144 with key-only global FP8 KV and the BF16 ring;
+`dc26b-16gb` keeps key-only global FP8 KV and the smaller FP8 ring and fits its context at startup. Every field can
+still be set explicitly.
 This module imports nothing from the other `gemma4_build*` modules.
 """
 
@@ -48,10 +49,11 @@ SERVE_PROFILES = ("default", "memory-16gb", "q5-quality", "q5-long-context", "cm
                   "dc26b-general", "dc26b-rp-quality", "dc26b-24gb", "dc26b-16gb")
 # DC 26B-A4B (Dark Craving v3.0) profiles: the operator's 2026-12-07 launcher-default decision after
 # docs/plans/20261207-dc-26b-kv-levers.md (ledger DC12). FP8 global KV is the default on every tier (measured
-# short KL 0.0034 general / 0.0033 roleplay / 0.0033 fresh-RP against BF16 KV). The BF16 sliding ring stays in the
-# quality tier (dc26b-rp-quality pins it, mirroring q5-quality); every other tier keeps the FP8 ring, whose measured
-# KL is 0.0096 / 0.0065 / 0.0066 - the expensive lever, so it is a default only outside the quality tier and an
-# explicit --gemma4-sliding-kv bf16 restores BF16 storage. dc26b-24gb and dc26b-16gb store key-only global FP8 KV
+# short KL 0.0034 general / 0.0033 roleplay / 0.0033 fresh-RP against BF16 KV). The BF16 sliding ring is the default
+# on every tier but 16 GB (dc26b-general, dc26b-rp-quality, dc26b-24gb): its measured FP8 cost is 0.0096 / 0.0065 /
+# 0.0066 (65k roleplay 0.0072) against a ring that saves only ~70-150 MiB on the 26B and no prompt speed at 131k, so
+# the FP8 ring is a 16 GB space choice only and --gemma4-sliding-kv fp8 restores it (roleplay keeps the q5-quality-style
+# pin; general and 24 GB measured no capacity loss). dc26b-24gb and dc26b-16gb store key-only global FP8 KV
 # (measured 0.0039 / 0.0032 / 0.0033, never worse than ordinary FP8; --no-gemma4-key-only-kv restores ordinary
 # K/V). The general tier asks for the artifact's 262,144-token ceiling (all five measured KV arms reached it on the
 # 32 GB card); roleplay keeps 131,072 with 262,144 as the --context opt-in; 16 GB auto-fits context because the
@@ -59,7 +61,10 @@ SERVE_PROFILES = ("default", "memory-16gb", "q5-quality", "q5-long-context", "cm
 # 26B's own measured serving plan (chunk 2048 changes generated ids; d1 is the only measured draft depth).
 # These profiles are opt-in on a 26B artifact and refused on other artifacts; the 26B route has no build preset.
 DC26B_PROFILES = ("dc26b-general", "dc26b-rp-quality", "dc26b-24gb", "dc26b-16gb")
-DC26B_FIDELITY_PROFILES = ("dc26b-rp-quality",)
+# The one 26B tier that keeps the FP8 ring (operator decision 2026-12-07 follow-up): the ring saves only ~70-150 MiB
+# on the 26B and no prompt speed at 131k, so the 16 GB tier is the only one that trades KL (0.0096/0.0065/0.0066 short,
+# 0.0072 at 65k roleplay) for space; explicit --gemma4-sliding-kv fp8 restores it on the other tiers.
+DC26B_FP8_RING_PROFILES = ("dc26b-16gb",)
 DC26B_MAX_CONTEXT = 262144
 # C-M2 (preset q4q5-cm2; docs/plans/20261130-gemma4-cm2-launcher-profile.md): opt-in profiles of the mixed Q4/Q5 artifact,
 # never selected by detection. cm2-32gb (class C) pins the BF16 sliding ring like q5-quality: on this tier it costs no
@@ -183,7 +188,7 @@ class ServeProfile:
             "vram_headroom_mib": SMALL_VRAM_HEADROOM_MIB if small or dc26b_tight else
             CLASS_B_VRAM_HEADROOM_MIB if class_b else DEFAULT_VRAM_HEADROOM_MIB,
             "gemma4_sliding_kv": "bf16" if self.profile in FIDELITY_PROFILES
-            or self.profile in DC26B_FIDELITY_PROFILES else self.kv_dtype,
+            or (dc26b and self.profile not in DC26B_FP8_RING_PROFILES) else self.kv_dtype,
             "gemma4_q5_prefill": "int8-g64" if q5 else "a16",
             # The 16 GB tier retries without the MTP assistant (about 410 MiB on the 26B) when only that fits.
             "mtp_fallback": small or self.profile == "dc26b-16gb",
@@ -404,17 +409,23 @@ def launcher_lines(
                          "(the launcher CLI: --no-gemma4-key-only-kv).")
     if profile.gemma4_sliding_kv == "fp8":
         if profile.profile in DC26B_PROFILES:
-            lines.append("rem FP8 sliding K/V ring (26B default outside dc26b-rp-quality): lower memory, lossy storage. "
-                         "Measured 26B short KL 0.0096 general / 0.0065 roleplay / 0.0066 fresh-RP against 0.0034 / 0.0033 / "
-                         "0.0033 with the BF16 ring (the dominant KV lever; 65k roleplay 0.0072); --gemma4-sliding-kv bf16 "
-                         "restores BF16 storage independently of QK precision.")
+            lines.append("rem FP8 sliding K/V ring (dc26b-16gb 16 GB default, operator 2026-12-07): lower memory, lossy "
+                         "storage. Measured 26B short KL 0.0096 general / 0.0065 roleplay / 0.0066 fresh-RP against "
+                         "0.0034 / 0.0033 / 0.0033 with the BF16 ring (65k roleplay 0.0072), while the 26B ring is small: "
+                         "it saves only about 70-150 MiB and no prompt speed at 131k. --gemma4-sliding-kv bf16 restores "
+                         "BF16 storage independently of QK precision.")
         else:
             lines.append("rem FP8 sliding K/V ring: lower memory, lossy K/V storage; --gemma4-sliding-kv bf16 preserves BF16 storage independently of QK precision.")
-    elif profile.profile in DC26B_FIDELITY_PROFILES:
+    elif profile.profile == "dc26b-rp-quality":
         lines.append("rem BF16 sliding K/V ring (dc26b-rp-quality fidelity default, mirroring q5-quality): exact K/V "
                      "storage; the measured 26B ring cost is 0.0096 general / 0.0065 roleplay / 0.0066 fresh-RP "
                      "(65k roleplay 0.0072) against 0.0034 / 0.0033 / 0.0033 without it, so the quality tier pins it. "
                      "--gemma4-sliding-kv fp8 restores the smaller ring.")
+    elif profile.profile in DC26B_PROFILES:
+        lines.append("rem BF16 sliding K/V ring (26B default outside dc26b-16gb, operator 2026-12-07): exact K/V "
+                     "storage. The FP8 ring saves only about 70-150 MiB on the 26B and no prompt speed at 131k, while "
+                     "it raises short KL from 0.0034 to 0.0096 general, 0.0033 to 0.0065 roleplay and 0.0066 fresh-RP "
+                     "(65k roleplay 0.0072). --gemma4-sliding-kv fp8 restores the smaller ring.")
     elif profile.profile == "cm2-32gb":
         lines.append("rem BF16 sliding K/V ring (cm2-32gb fidelity default): exact K/V storage; costs about 587 MiB more "
                      "startup reservation than FP8 at chunk 2048 but no context on this tier at 32 GB: 131,072 tokens were "
@@ -429,7 +440,8 @@ def launcher_lines(
     if profile.profile == "dc26b-general":
         lines.append("rem dc26b-general: --max-context 262144, the artifact's max_position_embeddings. Measured on a "
                      "32 GB card with MTP d1 and chunk 512: every KV arm (BF16, FP8, key-only, FP8 ring, FP8 QK) reached "
-                     "262,144; FP8 global KV peaked 20,638 MiB with 10.1 GiB slack. On a class where that reservation "
+                     "262,144; FP8 global KV peaked 20,638 MiB with 10.1 GiB slack. The BF16 ring is the default (about "
+                     "70-150 MiB over the FP8 ring) and also reached 262,144. On a class where that reservation "
                      "cannot fit, select dc26b-24gb/dc26b-16gb or pass --context auto for auto capacity.")
     elif profile.profile == "dc26b-rp-quality":
         lines.append("rem dc26b-rp-quality: 131,072 context, the roleplay default, with the BF16 ring. 262,144 is the "
@@ -437,9 +449,9 @@ def launcher_lines(
                      "starts: PP 1,351-1,569 tok/s, TTFT 167-194 s).")
     elif profile.profile == "dc26b-24gb":
         lines.append("rem dc26b-24gb (class B; measured only on a ballast-emulated 24 GB card, never a physical one): "
-                     "262,144 with key-only FP8 KV and MTP d1 measured fit (peak 27,317 MiB, 3.63 GiB engine free after "
-                     "startup; ordinary FP8 also fit at 2.36 GiB, BF16 KV refused 17.2 MiB short). Chunk 512, headroom "
-                     "64 MiB. --no-gemma4-key-only-kv restores ordinary global FP8 K/V.")
+                     "262,144 with key-only FP8 KV, the BF16 ring and MTP d1 measured fit (peak 27,317 MiB, 3.63 GiB "
+                     "engine free after startup; ordinary FP8 also fit at 2.36 GiB, BF16 global KV refused 17.2 MiB "
+                     "short). Chunk 512, headroom 64 MiB. --no-gemma4-key-only-kv restores ordinary global FP8 K/V.")
     elif profile.profile == "dc26b-16gb":
         lines.append("rem dc26b-16gb (class A; measured only on a ballast-emulated 16 GB card, never a physical one): "
                      "context is auto-fitted at startup because the 262,144 ceiling does not fit there (measured 16 GB "

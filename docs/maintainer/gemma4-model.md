@@ -842,9 +842,11 @@ conformance; it is bit-identical on the tested decode/cache cells below.
 ### Context capacity and KV options (fp8/v3.0 artifacts, 2026-12-07)
 
 Operator decision, 2026-12-07, after the KV-lever packet (engine `nmorgowicz/gemma4` `5076f65e`): FP8 global KV is
-the default of every 26B launcher profile; the BF16 sliding ring stays in the quality profile; the 24 GB and 16 GB
-profiles store key-only global FP8 KV. The engine's own defaults (no launcher) remain BF16 global K+V with a BF16
-ring and BF16 QK.
+the default of every 26B launcher profile; the BF16 sliding ring is the default on every tier but the 16 GB one; the
+24 GB and 16 GB profiles store key-only global FP8 KV. The FP8 ring saves only about 70-150 MiB on the 26B's small
+sliding rings and no prompt speed at 131k, while it raises short KL from 0.0034/0.0033/0.0033 to 0.0096/0.0065/0.0066
+(65k roleplay 0.0032 → 0.0072), so only `dc26b-16gb` keeps it as a space choice. The engine's own defaults (no
+launcher) remain BF16 global K+V with a BF16 ring and BF16 QK.
 
 | Option | Flags | Global KV @131k | Short-context KL general / roleplay / fresh-RP |
 | --- | --- | ---: | --- |
@@ -860,14 +862,15 @@ reference is exactly 0 by construction; every row is measured. Key-only needs on
 
 | Launcher profile | Context | Global KV | Ring | Key-only | Status |
 | --- | --- | --- | --- | --- | --- |
-| `dc26b-general` | 262,144 (the artifact ceiling) | FP8 | FP8 | off | 262,144 **measured** on a 32 GB card, all five KV arms |
+| `dc26b-general` | 262,144 (the artifact ceiling) | FP8 | BF16 | off | 262,144 **measured** on a 32 GB card, all five KV arms |
 | `dc26b-rp-quality` | 131,072; 262,144 via `--context 262144` | FP8 | BF16 | off | 131,072 measured; the 262,144 opt-in measured on 32 GB |
-| `dc26b-24gb` | 262,144 | FP8 | FP8 | on | **emulated** 24 GB class: 262,144 fit with 3.63 GiB free in the key-only/BF16-ring cell (the FP8 ring frees more); BF16 KV refused 17.2 MiB short |
+| `dc26b-24gb` | 262,144 | FP8 | BF16 | on | **emulated** 24 GB class: 262,144 fit with 3.63 GiB free in the key-only/BF16-ring cell; BF16 global KV refused 17.2 MiB short |
 | `dc26b-16gb` | auto (startup fit) | FP8 | FP8 | on | **emulated** 16 GB class: 32k cold 56 / 65k cold 64 measured with BF16 KV; key-only is extrapolated |
 
 `python -m tools.convert.gemma4_build launcher --artifact <26B .ninfer> --profile …` writes these; an omitted
 `--profile` on a 26B artifact selects `dc26b-general`, and chunk 512 with MTP d1 are the measured plan. Explicit flags
-win; `--no-gemma4-key-only-kv` restores ordinary global K/V. The 16 GB profile asks for `--max-context auto`, so a
+win; `--no-gemma4-key-only-kv` restores ordinary global K/V and `--gemma4-sliding-kv fp8` restores the smaller ring on
+the BF16 tiers (`--gemma4-sliding-kv bf16` on `dc26b-16gb`). The 16 GB profile asks for `--max-context auto`, so a
 card that cannot hold 262,144 starts at the largest context that fits instead of refusing.
 
 ### Finetune loadability (2026-12-02)

@@ -2451,17 +2451,17 @@ def test_cm2_build_defaults_to_the_class_c_profile_and_refuses_other_pairings(en
 # ---------------------------------------------------------------- DC 26B-A4B launcher profiles (2026-12-07)
 
 
-def test_dc26b_general_profile_asks_for_the_model_ceiling_with_fp8_global_kv():
+def test_dc26b_general_profile_asks_for_the_model_ceiling_with_the_bf16_ring():
     profile = launcher.ServeProfile(profile="dc26b-general")
     assert (profile.context, profile.kv_dtype, profile.gemma4_sliding_kv, profile.gemma4_key_only_kv) == (
-        262144, "fp8", "fp8", False)
+        262144, "fp8", "bf16", False)
     assert (profile.prefill_chunk, profile.draft_tokens, profile.vram_headroom_mib, profile.alias) == (
         "512", "1", 1024, "gemma4-26b")
     flags = serve_flags(profile)
     assert flags[flags.index("--max-context") + 1] == "262144"
     assert flags[flags.index("--kv-capacity") + 1] == "auto" and "--gemma4-key-only-kv" not in flags
     assert flags[flags.index("--kv-dtype") + 1] == "fp8"
-    assert flags[flags.index("--gemma4-sliding-kv") + 1] == "fp8"
+    assert flags[flags.index("--gemma4-sliding-kv") + 1] == "bf16"
 
 
 def test_dc26b_rp_quality_profile_pins_the_bf16_ring_and_keeps_the_roleplay_context():
@@ -2476,25 +2476,45 @@ def test_dc26b_rp_quality_profile_pins_the_bf16_ring_and_keeps_the_roleplay_cont
     assert "--context 262144" in text and "BF16 sliding K/V ring" in text and "0.0096 general" in text
 
 
+def test_dc26b_launcher_documents_the_bf16_ring_default_and_the_16gb_fp8_exception():
+    """Operator 2026-12-07 follow-up: the 26B ring is BF16 on every tier but 16 GB, where it is a space choice."""
+    for name in ("dc26b-general", "dc26b-24gb"):
+        text = "\n".join(launcher.launcher_lines("S", "A", launcher.ServeProfile(profile=name), mtp=True,
+                                                 vision=False))
+        assert "BF16 sliding K/V ring (26B default outside dc26b-16gb" in text
+        assert "70-150 MiB" in text and "--gemma4-sliding-kv fp8 restores" in text
+        assert "rem FP8 sliding K/V ring" not in text
+    tight = "\n".join(launcher.launcher_lines("S", "A", launcher.ServeProfile(profile="dc26b-16gb"), mtp=True,
+                                              vision=False))
+    assert "FP8 sliding K/V ring (dc26b-16gb 16 GB default" in tight
+    assert "BF16 sliding" not in tight
+
+
 def test_dc26b_tight_profiles_store_key_only_global_kv_and_revert_on_request():
+    expected_ring = {"dc26b-24gb": "bf16", "dc26b-16gb": "fp8"}
     for name, context in (("dc26b-24gb", 262144), ("dc26b-16gb", "auto")):
         profile = launcher.ServeProfile(profile=name)
         assert (profile.context, profile.kv_dtype, profile.gemma4_sliding_kv, profile.gemma4_key_only_kv) == (
-            context, "fp8", "fp8", True)
+            context, "fp8", expected_ring[name], True)
         assert (profile.prefill_chunk, profile.draft_tokens, profile.vram_headroom_mib) == ("512", "1", 64)
         flags = serve_flags(profile)
         assert "--gemma4-key-only-kv" in flags and flags[flags.index("--kv-dtype") + 1] == "fp8"
-        assert flags[flags.index("--gemma4-sliding-kv") + 1] == "fp8"
+        assert flags[flags.index("--gemma4-sliding-kv") + 1] == expected_ring[name]
         assert flags[flags.index("--prefill-chunk") + 1] == "512"
         reverted = launcher.ServeProfile(profile=name, gemma4_key_only_kv=False)
         assert not reverted.gemma4_key_only_kv and "--gemma4-key-only-kv" not in serve_flags(reverted)
     assert launcher.ServeProfile(profile="dc26b-16gb").mtp_fallback
     assert not launcher.ServeProfile(profile="dc26b-24gb").mtp_fallback
-    # Explicit settings win over every 26B default.
-    explicit = launcher.ServeProfile(profile="dc26b-general", context=65536, gemma4_sliding_kv="bf16",
+    # Explicit settings win over every 26B default, including the ring on each side of it.
+    for name, ring in (("dc26b-general", "fp8"), ("dc26b-general", "bf16"), ("dc26b-16gb", "bf16"),
+                       ("dc26b-16gb", "fp8")):
+        chosen = launcher.ServeProfile(profile=name, gemma4_sliding_kv=ring)
+        assert chosen.gemma4_sliding_kv == ring
+        assert serve_flags(chosen)[serve_flags(chosen).index("--gemma4-sliding-kv") + 1] == ring
+    explicit = launcher.ServeProfile(profile="dc26b-general", context=65536, gemma4_sliding_kv="fp8",
                                      gemma4_key_only_kv=True, prefill_chunk="1024", draft_tokens="2",
                                      vram_headroom_mib=512, alias="mine")
-    assert (explicit.context, explicit.gemma4_sliding_kv, explicit.gemma4_key_only_kv) == (65536, "bf16", True)
+    assert (explicit.context, explicit.gemma4_sliding_kv, explicit.gemma4_key_only_kv) == (65536, "fp8", True)
     assert (explicit.prefill_chunk, explicit.draft_tokens, explicit.vram_headroom_mib, explicit.alias) == (
         "1024", "2", 512, "mine")
 
@@ -2516,9 +2536,9 @@ def test_dc26b_launcher_cmd_names_the_26b_artifact_and_its_flags(tmp_path):
     server.write_bytes(b"x")
     info = launcher.ArtifactInfo(mtp=True, vision=False, max_context=262144, moe=True)
     expected = {
-        "dc26b-general": (262144, "fp8", False),
+        "dc26b-general": (262144, "bf16", False),
         "dc26b-rp-quality": (131072, "bf16", False),
-        "dc26b-24gb": (262144, "fp8", True),
+        "dc26b-24gb": (262144, "bf16", True),
         "dc26b-16gb": ("auto", "fp8", True),
     }
     for name, (context, ring, key_only) in expected.items():
@@ -2548,7 +2568,7 @@ def test_dc26b_cli_launcher_writes_each_profile_and_detects_the_omitted_one(tmp_
     auto = tmp_path / "auto.cmd"
     assert cli.main(["launcher", "--artifact", str(artifact), "--serve", str(server), "--out", str(auto)]) == 0
     detected = build.parse_launcher(auto)
-    assert detected.context == 262144 and detected.gemma4_sliding_kv == "fp8" and not detected.gemma4_key_only_kv
+    assert detected.context == 262144 and detected.gemma4_sliding_kv == "bf16" and not detected.gemma4_key_only_kv
     revert = tmp_path / "revert.cmd"
     assert cli.main(["launcher", "--artifact", str(artifact), "--serve", str(server), "--out", str(revert),
                      "--profile", "dc26b-24gb", "--no-gemma4-key-only-kv"]) == 0

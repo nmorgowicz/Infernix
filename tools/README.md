@@ -137,10 +137,12 @@ measured with the generated command; the FP8 ring costs +2.1 % to +6.7 % KL on t
 [`q4q5-cm2`](../docs/weight-conversion.md#builder-preset-q4q5-cm2-opt-in-not-the-default-and-its-launcher-profiles).
 `--profile dc26b-general|dc26b-rp-quality|dc26b-24gb|dc26b-16gb` are launcher-only profiles of a Gemma 4 26B-A4B routed
 artifact (an omitted `--profile` there selects `dc26b-general`; `build` refuses them because the 26B route has no preset).
-All four use FP8 global KV, FP8 QK, chunk 512 and MTP d1; `dc26b-rp-quality` pins the BF16 ring and keeps 131,072 context
-(262,144 via `--context`); `dc26b-general` asks for 262,144; `dc26b-24gb` (262,144, ballast-emulated) and `dc26b-16gb`
-(auto-fitted context) store key-only global KV. Measured short KL general/RP/fresh: FP8 0.0034/0.0033/0.0033, key-only
-0.0039/0.0032/0.0033, FP8 ring 0.0096/0.0065/0.0066. Details:
+All four use FP8 global KV, FP8 QK, chunk 512 and MTP d1; `dc26b-general`, `dc26b-rp-quality` and `dc26b-24gb` keep
+the BF16 sliding ring (the FP8 ring saves only ~70-150 MiB on the 26B and no prompt speed at 131k), `dc26b-rp-quality`
+keeping 131,072 context (262,144 via `--context`); `dc26b-general` asks for 262,144; `dc26b-24gb` (262,144,
+ballast-emulated) and `dc26b-16gb` (auto-fitted context, the one tier that keeps the FP8 ring) store key-only global
+KV. Measured short KL general/RP/fresh: FP8 0.0034/0.0033/0.0033, key-only 0.0039/0.0032/0.0033, FP8 ring
+0.0096/0.0065/0.0066. Details:
 [gemma4-model.md](../docs/maintainer/gemma4-model.md#context-capacity-and-kv-options-fp8v30-artifacts-2026-12-07).
 See the [Q5 defaults and lower-VRAM ladder](../docs/weight-conversion.md#native-gptq5-group64-explicit-a16a8-permissions)
 for exact commands, measured costs and quality limits. Q5 is not resident-fit on a 16 GB card.
