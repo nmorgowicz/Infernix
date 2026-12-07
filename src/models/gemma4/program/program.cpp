@@ -47,7 +47,7 @@ namespace pc = runtime::prefix_cache;
 namespace {
 constexpr std::uint32_t kPage = ops::kGemma4KvPageTokens;
 constexpr int kScoreTile = 128;
-constexpr std::array<std::uint32_t, 6> kGraphWidths{32, 64, 128, 256, 512, 1024};
+constexpr std::array<std::uint32_t, 7> kGraphWidths{32, 64, 128, 256, 512, 1024, 2048};
 constexpr std::uint64_t kGraphGuardMargin = 256ULL << 20;
 // The driver state a graph set holds: about 2.25 MiB per graph measured (18 MiB for 8 graphs, 14 MiB for 6).
 constexpr std::uint64_t kGraphAllowance = 64ULL << 20;
