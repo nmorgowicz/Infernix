@@ -9,6 +9,10 @@ engine default applies without changing ring storage. Omitted ring storage follo
 `q5-quality` fidelity profile, which pins BF16 storage; an explicit ring always wins. A launcher generated for an
 existing mixed Q4/Q5 artifact with `--profile` omitted selects `q5-quality` but keeps the ring following global KV
 (FP8 with FP8 globals): at class B the BF16 ring costs mixed-A about 13k tokens (`artifact_profile`).
+A launcher generated for a Gemma 4 26B-A4B artifact with `--profile` omitted selects `dc26b-general` (operator
+decision 2026-12-07): 262,144 context, FP8 global KV and FP8 ring; `dc26b-rp-quality` keeps the 131,072 roleplay
+default and pins the BF16 ring; `dc26b-24gb` and `dc26b-16gb` store key-only global FP8 KV, the 16 GB tier fitting
+its context at startup. Every field can still be set explicitly.
 This module imports nothing from the other `gemma4_build*` modules.
 """
 
@@ -40,7 +44,23 @@ DEFAULT_DRAFT_TOKENS = "2"
 DEFAULT_HOST_CONTEXT_MIB = 8192
 DEFAULT_VRAM_HEADROOM_MIB = 1024
 SMALL_VRAM_HEADROOM_MIB = 64  # memory-16gb default; any value >= 0 (docs/weight-conversion.md, 16 GB profile)
-SERVE_PROFILES = ("default", "memory-16gb", "q5-quality", "q5-long-context", "cm2-32gb", "cm2-24gb")
+SERVE_PROFILES = ("default", "memory-16gb", "q5-quality", "q5-long-context", "cm2-32gb", "cm2-24gb",
+                  "dc26b-general", "dc26b-rp-quality", "dc26b-24gb", "dc26b-16gb")
+# DC 26B-A4B (Dark Craving v3.0) profiles: the operator's 2026-12-07 launcher-default decision after
+# docs/plans/20261207-dc-26b-kv-levers.md (ledger DC12). FP8 global KV is the default on every tier (measured
+# short KL 0.0034 general / 0.0033 roleplay / 0.0033 fresh-RP against BF16 KV). The BF16 sliding ring stays in the
+# quality tier (dc26b-rp-quality pins it, mirroring q5-quality); every other tier keeps the FP8 ring, whose measured
+# KL is 0.0096 / 0.0065 / 0.0066 - the expensive lever, so it is a default only outside the quality tier and an
+# explicit --gemma4-sliding-kv bf16 restores BF16 storage. dc26b-24gb and dc26b-16gb store key-only global FP8 KV
+# (measured 0.0039 / 0.0032 / 0.0033, never worse than ordinary FP8; --no-gemma4-key-only-kv restores ordinary
+# K/V). The general tier asks for the artifact's 262,144-token ceiling (all five measured KV arms reached it on the
+# 32 GB card); roleplay keeps 131,072 with 262,144 as the --context opt-in; 16 GB auto-fits context because the
+# ceiling cannot fit there (24 GB reaches 262,144 with key-only, measured emulated). Chunk 512 and MTP d1 are the
+# 26B's own measured serving plan (chunk 2048 changes generated ids; d1 is the only measured draft depth).
+# These profiles are opt-in on a 26B artifact and refused on other artifacts; the 26B route has no build preset.
+DC26B_PROFILES = ("dc26b-general", "dc26b-rp-quality", "dc26b-24gb", "dc26b-16gb")
+DC26B_FIDELITY_PROFILES = ("dc26b-rp-quality",)
+DC26B_MAX_CONTEXT = 262144
 # C-M2 (preset q4q5-cm2; docs/plans/20261130-gemma4-cm2-launcher-profile.md): opt-in profiles of the mixed Q4/Q5 artifact,
 # never selected by detection. cm2-32gb (class C) pins the BF16 sliding ring like q5-quality: on this tier it costs no
 # capacity at 32 GB (131,072 by plan through 2.1 GiB desktop overhead) and the FP8 ring's KL cost grows with context
@@ -97,6 +117,7 @@ class ArtifactInfo:
     iq3_xxs: bool = False
     q5: bool = False
     q4: bool = False  # Q4 trunk cells beside the Q5 ones: a mixed Q4/Q5 artifact (q4q5-mixed-a/-b)
+    moe: bool = False  # a Gemma 4 26B-A4B text artifact (routed expert banks): the dc26b-* profiles' target
 
     @property
     def mixed_q4q5(self) -> bool:
@@ -143,21 +164,32 @@ class ServeProfile:
             raise ValueError(f"--profile must be one of {SERVE_PROFILES}")
         small = self.profile == "memory-16gb"
         class_b = self.profile == "cm2-24gb"
+        dc26b = self.profile in DC26B_PROFILES
+        dc26b_tight = self.profile in ("dc26b-24gb", "dc26b-16gb")
         q5 = self.profile in ("q5-quality", "q5-long-context") or self.profile in CM2_PROFILES
         requested_key_only = self.gemma4_key_only_kv
         defaults = {
-            "context": "auto" if small or q5 else DEFAULT_CONTEXT,
+            # The 26B general tier asks for the model's 262,144 ceiling; 16 GB auto-fits because the ceiling cannot
+            # fit there (the server sizes the largest context whose smallest reservation fits; it never refuses for
+            # that reason). 24 GB reaches 262,144 with key-only on the emulated class.
+            "context": "auto" if small or q5 or self.profile == "dc26b-16gb" else
+            DC26B_MAX_CONTEXT if self.profile in ("dc26b-general", "dc26b-24gb") else DEFAULT_CONTEXT,
             # MTP depth 2 is the adopted 31B default (2026-12-01 candidate-local Gate 1 re-run); the 16 GB
-            # layout is qualified and validated for d1 only.
-            "draft_tokens": "1" if small else DEFAULT_DRAFT_TOKENS,
-            "prefill_chunk": "128" if small else "512" if class_b else "2048" if q5 else DEFAULT_PREFILL_CHUNK,
-            "vram_headroom_mib": SMALL_VRAM_HEADROOM_MIB if small else CLASS_B_VRAM_HEADROOM_MIB if class_b
-            else DEFAULT_VRAM_HEADROOM_MIB,
-            "gemma4_sliding_kv": "bf16" if self.profile in FIDELITY_PROFILES else self.kv_dtype,
+            # layout is qualified and validated for d1 only, and d1 is the only depth measured on the 26B.
+            "draft_tokens": "1" if small or dc26b else DEFAULT_DRAFT_TOKENS,
+            # Chunk 512 is the 26B fidelity-safe plan (chunk 2048 changes generated ids there).
+            "prefill_chunk": "512" if dc26b else "128" if small else "512" if class_b else "2048" if q5
+            else DEFAULT_PREFILL_CHUNK,
+            "vram_headroom_mib": SMALL_VRAM_HEADROOM_MIB if small or dc26b_tight else
+            CLASS_B_VRAM_HEADROOM_MIB if class_b else DEFAULT_VRAM_HEADROOM_MIB,
+            "gemma4_sliding_kv": "bf16" if self.profile in FIDELITY_PROFILES
+            or self.profile in DC26B_FIDELITY_PROFILES else self.kv_dtype,
             "gemma4_q5_prefill": "int8-g64" if q5 else "a16",
-            "mtp_fallback": small,
+            # The 16 GB tier retries without the MTP assistant (about 410 MiB on the 26B) when only that fits.
+            "mtp_fallback": small or self.profile == "dc26b-16gb",
             # cm2-24gb: the measured 65k lever (see the profile comment); every other profile stays off unless named.
-            "gemma4_key_only_kv": True if small or class_b else False,
+            # The 26B 24/16 GB tiers default it on (the 262k/auto-capacity decision); --no-gemma4-key-only-kv reverts.
+            "gemma4_key_only_kv": True if small or class_b or dc26b_tight else False,
             # The roleplay tiers cap model-origin thinking unless the request (or an explicit --default-
             # thinking-budget) says otherwise; every other profile keeps "no flag, the answer room decides".
             "default_thinking_budget": ROLEPLAY_DEFAULT_THINKING_BUDGET if self.profile in CM2_PROFILES else None,
@@ -165,6 +197,8 @@ class ServeProfile:
         }
         if q5:
             defaults.update(alias="gemma4-cm2" if self.profile in CM2_PROFILES else "gemma4-q5", top_k=64)
+        elif dc26b:
+            defaults.update(alias="gemma4-26b")
         for name, value in defaults.items():
             if getattr(self, name) is None:
                 object.__setattr__(self, name, value)
@@ -222,7 +256,7 @@ def check_serve_settings(profile: ServeProfile) -> None:
     if profile.model_match not in MODEL_MATCHES:
         raise ValueError(f"--model-match must be one of {MODEL_MATCHES}")
     if profile.gemma4_key_only_kv and profile.kv_dtype != "fp8":
-        raise ValueError("--gemma4-key-only-kv needs --kv-dtype fp8 (the cm2-24gb profile enables it; "
+        raise ValueError("--gemma4-key-only-kv needs --kv-dtype fp8 (cm2-24gb and dc26b-24gb/dc26b-16gb enable it; "
                          "--no-gemma4-key-only-kv turns it off)")
     if profile.gemma4_sliding_kv not in ("bf16", "fp8"):
         raise ValueError("--gemma4-sliding-kv must be bf16 or fp8")
@@ -328,8 +362,13 @@ def launcher_lines(
     vision: bool,
     cuda_bin: str | None = None,
     chat_template: str | None = None,
+    model_label: str = "31B",
 ) -> list[str]:
-    """CMD lines; `server`, `artifact`, `cuda_bin` and `chat_template` are already `cmd_path` strings."""
+    """CMD lines; `server`, `artifact`, `cuda_bin` and `chat_template` are already `cmd_path` strings.
+
+    `model_label` names the artifact family in the generated comment only ("31B" keeps every existing launcher's
+    bytes; `write_launcher` passes "26B-A4B" for a routed-expert artifact).
+    """
     check_serve_settings(profile)
     # The memory profile asks for shared GPU memory only after the resident starts (below) do not fit.
     staged = profile.allow_shared_memory and profile.mtp_fallback
@@ -340,7 +379,7 @@ def launcher_lines(
     lines = [
         "@echo off",
         "setlocal DisableDelayedExpansion",
-        f"rem Generated by python -m tools.convert.gemma4_build for infernix-serve; Gemma 4 31B profile: {kv} KV "
+        f"rem Generated by python -m tools.convert.gemma4_build for infernix-serve; Gemma 4 {model_label} profile: {kv} KV "
         f"cache, {qk} attention QK" + ("; MTP assistant enabled." if mtp else "; no MTP assistant in this artifact."),
         "rem The server accepts any API key (none is configured). "
         + (
@@ -352,12 +391,30 @@ def launcher_lines(
         f"{profile.host_context_mib} MiB of pinned host context.",
     ]
     if profile.gemma4_key_only_kv:
-        lines.append("rem Key-only global FP8 KV: halves the global KV plane; a 65k paired study measured no quality cost "
-                     "on C-M2 (KONLY - ORD -0.00114, resolved, ratio 0.9816), and it is what lets cm2-24gb hold 65,536 "
-                     "with MTP d1. The engine has no negation flag: drop --gemma4-key-only-kv to store K/V normally "
-                     "(the launcher CLI: --no-gemma4-key-only-kv).")
+        if profile.profile in DC26B_PROFILES:
+            lines.append("rem Key-only global FP8 KV (26B 24/16 GB default, operator 2026-12-07): stores K alone and "
+                         "rebuilds V from unrope(K)/c, halving the global KV plane. Measured 26B short KL 0.0039 general / "
+                         "0.0032 roleplay / 0.0033 fresh-RP (BF16 KV is the zero reference; never worse than ordinary "
+                         "FP8's 0.0034 / 0.0033 / 0.0033). The engine has no negation flag: drop --gemma4-key-only-kv "
+                         "to store K/V normally (launcher CLI: --no-gemma4-key-only-kv).")
+        else:
+            lines.append("rem Key-only global FP8 KV: halves the global KV plane; a 65k paired study measured no quality cost "
+                         "on C-M2 (KONLY - ORD -0.00114, resolved, ratio 0.9816), and it is what lets cm2-24gb hold 65,536 "
+                         "with MTP d1. The engine has no negation flag: drop --gemma4-key-only-kv to store K/V normally "
+                         "(the launcher CLI: --no-gemma4-key-only-kv).")
     if profile.gemma4_sliding_kv == "fp8":
-        lines.append("rem FP8 sliding K/V ring: lower memory, lossy K/V storage; --gemma4-sliding-kv bf16 preserves BF16 storage independently of QK precision.")
+        if profile.profile in DC26B_PROFILES:
+            lines.append("rem FP8 sliding K/V ring (26B default outside dc26b-rp-quality): lower memory, lossy storage. "
+                         "Measured 26B short KL 0.0096 general / 0.0065 roleplay / 0.0066 fresh-RP against 0.0034 / 0.0033 / "
+                         "0.0033 with the BF16 ring (the dominant KV lever; 65k roleplay 0.0072); --gemma4-sliding-kv bf16 "
+                         "restores BF16 storage independently of QK precision.")
+        else:
+            lines.append("rem FP8 sliding K/V ring: lower memory, lossy K/V storage; --gemma4-sliding-kv bf16 preserves BF16 storage independently of QK precision.")
+    elif profile.profile in DC26B_FIDELITY_PROFILES:
+        lines.append("rem BF16 sliding K/V ring (dc26b-rp-quality fidelity default, mirroring q5-quality): exact K/V "
+                     "storage; the measured 26B ring cost is 0.0096 general / 0.0065 roleplay / 0.0066 fresh-RP "
+                     "(65k roleplay 0.0072) against 0.0034 / 0.0033 / 0.0033 without it, so the quality tier pins it. "
+                     "--gemma4-sliding-kv fp8 restores the smaller ring.")
     elif profile.profile == "cm2-32gb":
         lines.append("rem BF16 sliding K/V ring (cm2-32gb fidelity default): exact K/V storage; costs about 587 MiB more "
                      "startup reservation than FP8 at chunk 2048 but no context on this tier at 32 GB: 131,072 tokens were "
@@ -369,7 +426,28 @@ def launcher_lines(
                      "587 MiB more startup reservation than FP8 at chunk 2048 (Q5 auto context in measured 32 GB "
                      "starts: 98,688 tokens BF16 ring, 101,632-104,128 FP8 ring). --gemma4-sliding-kv fp8 restores "
                      "the smaller ring.")
-    if profile.profile == "cm2-24gb":
+    if profile.profile == "dc26b-general":
+        lines.append("rem dc26b-general: --max-context 262144, the artifact's max_position_embeddings. Measured on a "
+                     "32 GB card with MTP d1 and chunk 512: every KV arm (BF16, FP8, key-only, FP8 ring, FP8 QK) reached "
+                     "262,144; FP8 global KV peaked 20,638 MiB with 10.1 GiB slack. On a class where that reservation "
+                     "cannot fit, select dc26b-24gb/dc26b-16gb or pass --context auto for auto capacity.")
+    elif profile.profile == "dc26b-rp-quality":
+        lines.append("rem dc26b-rp-quality: 131,072 context, the roleplay default, with the BF16 ring. 262,144 is the "
+                     "explicit opt-in (--context 262144); all five measured KV arms fit it on the 32 GB card (single "
+                     "starts: PP 1,351-1,569 tok/s, TTFT 167-194 s).")
+    elif profile.profile == "dc26b-24gb":
+        lines.append("rem dc26b-24gb (class B; measured only on a ballast-emulated 24 GB card, never a physical one): "
+                     "262,144 with key-only FP8 KV and MTP d1 measured fit (peak 27,317 MiB, 3.63 GiB engine free after "
+                     "startup; ordinary FP8 also fit at 2.36 GiB, BF16 KV refused 17.2 MiB short). Chunk 512, headroom "
+                     "64 MiB. --no-gemma4-key-only-kv restores ordinary global FP8 K/V.")
+    elif profile.profile == "dc26b-16gb":
+        lines.append("rem dc26b-16gb (class A; measured only on a ballast-emulated 16 GB card, never a physical one): "
+                     "context is auto-fitted at startup because the 262,144 ceiling does not fit there (measured 16 GB "
+                     "rows are 32k cold 56 and 65k cold 64 with chunk 512, MTP d1 and BF16 KV). Key-only FP8 KV is the "
+                     "operator default (measured on the 24/32 GB classes; it frees 1,915 MiB of global KV at 131k by "
+                     "arithmetic); --no-gemma4-key-only-kv restores ordinary K/V. An MTP-free retry makes context when "
+                     "only that fits.")
+    elif profile.profile == "cm2-24gb":
         lines.append("rem cm2-24gb (class B; measured only on a ballast-emulated 24 GB card, never a physical one): chunk 512, "
                      "headroom 64 MiB, FP8 ring, key-only global KV on by default. Emulated starts with ordinary FP8 KV and "
                      "MTP d1 resolved 42,496 / 39,552 / 36,608 / 30,656 tokens at 1.5 / 1.7 / 1.9 / 2.1 GiB desktop overhead, "
@@ -407,7 +485,8 @@ def launcher_lines(
         groups = serve_groups(profile, mtp=False, vision=vision, chat_template=chat_template, shared_memory=True)
     elif mtp and profile.mtp_fallback:
         plan = f'"%TEMP%\\infernix-memory-16gb-plan.json"'
-        lines.append("rem The MTP assistant needs about 464 MiB more VRAM: the server plans with it first (no GPU work) and")
+        extra = "410 MiB" if profile.profile in DC26B_PROFILES else "464 MiB"
+        lines.append(f"rem The MTP assistant needs about {extra} more VRAM: the server plans with it first (no GPU work) and")
         lines.append("rem starts without it when only that fits. Neither fitting is the server's refusal; nothing is paged.")
         lines.extend(_command_lines(server, artifact, groups, f" --plan {plan} >nul 2>nul"))
         lines.append("if errorlevel 1 goto :no_mtp")
@@ -446,6 +525,7 @@ def artifact_info(path: Path) -> ArtifactInfo:
             max_context=int(config["max_position_embeddings"]),
             q5="q5_g64_fp16" in trunk,
             q4=any(str(fmt).startswith("q4_") for fmt in trunk),
+            moe=int(config.get("num_experts") or 0) > 0,
         )
 
 
@@ -453,16 +533,22 @@ def artifact_profile(info: ArtifactInfo, **fields) -> ServeProfile:
     """The profile of a launcher generated for an existing artifact; `fields` are `ServeProfile` arguments where
     an omitted `profile` or `gemma4_sliding_kv` is None or absent.
 
-    An omitted profile is `q5-quality` for an artifact with native Q5 trunk cells, else `default`. A mixed Q4/Q5
-    artifact keeps that profile but its omitted ring follows global KV instead of the fidelity BF16 pin: at class B
-    (24 GB, 1.9 GiB desktop overhead, chunk 512, MTP d1 `--plan` rows) mixed-A resolves 64,256 tokens with the FP8
-    ring and 51,264 with BF16 against the 65,536 class minimum. An explicit profile or ring is never rewritten.
+    An omitted profile is `q5-quality` for an artifact with native Q5 trunk cells, `dc26b-general` for a Gemma 4
+    26B-A4B routed-expert artifact (operator decision 2026-12-07: FP8 global KV everywhere, 262,144 on the general
+    tier, key-only on the 24/16 GB tiers), else `default`. A mixed Q4/Q5 artifact keeps that profile but its omitted
+    ring follows global KV instead of the fidelity BF16 pin: at class B (24 GB, 1.9 GiB desktop overhead, chunk 512,
+    MTP d1 `--plan` rows) mixed-A resolves 64,256 tokens with the FP8 ring and 51,264 with BF16 against the 65,536
+    class minimum. An explicit profile or ring is never rewritten.
     """
     omitted = fields.get("profile") is None
-    fields["profile"] = ("q5-quality" if info.q5 else "default") if omitted else fields["profile"]
+    fields["profile"] = ("q5-quality" if info.q5 else "dc26b-general" if info.moe else "default") \
+        if omitted else fields["profile"]
     if fields["profile"] in CM2_PROFILES and not info.mixed_q4q5:
         raise ValueError(f"--profile {fields['profile']} needs a mixed Q4/Q5 artifact (the q4q5-cm2 build); this "
                          "artifact does not carry both Q4 and Q5 trunk cells")
+    if fields["profile"] in DC26B_PROFILES and not info.moe:
+        raise ValueError(f"--profile {fields['profile']} needs a Gemma 4 26B-A4B routed-expert artifact; this "
+                         "artifact has no routed expert banks")
     if omitted and info.mixed_q4q5 and fields.get("gemma4_sliding_kv") is None:
         fields["gemma4_sliding_kv"] = fields.get("kv_dtype", "fp8")
     return ServeProfile(**fields)
@@ -500,6 +586,7 @@ def write_launcher(
         vision=info.vision,
         cuda_bin=cmd_path(cuda_bin) if cuda_bin else None,
         chat_template=cmd_path(profile.chat_template) if profile.chat_template else None,
+        model_label="26B-A4B" if info.moe else "31B",
     )
     if any(ord(char) > 127 for line in lines for char in line):
         lines.insert(1, "chcp 65001 >nul")

@@ -151,6 +151,15 @@ costs plain Q5 capacity: no measured 32 GB MTP d1 start reached 131k with either
 with --profile omitted selects q5-quality but keeps the ring following global KV: at class B the BF16 ring would cost
 it about 13k tokens (64,256 FP8 vs 51,264 BF16 at 1.9 GiB desktop overhead).
 Explicit --gemma4-sliding-kv always wins; --gemma4-qk bf16 changes compute, not storage.
+
+The Gemma 4 26B-A4B route has its own launcher profiles (`launcher` on an existing 26B artifact; this build command
+has no 26B preset). An omitted profile selects dc26b-general: 262,144 context (the artifact's position ceiling), FP8
+global KV and the FP8 ring. dc26b-rp-quality keeps the 131,072 roleplay default and pins the BF16 ring; dc26b-24gb and
+dc26b-16gb store key-only global FP8 KV, and dc26b-16gb fits context at startup instead of asking for 262,144. Measured
+26B short-context KL against BF16 KV (general/roleplay/fresh-RP): FP8 0.0034/0.0033/0.0033, key-only
+0.0039/0.0032/0.0033, FP8 ring 0.0096/0.0065/0.0066. All five KV arms reached 262,144 on a 32 GB card; key-only is what
+let the ballast-emulated 24 GB class serve it (BF16 KV refused 17.2 MiB short). Explicit flags win;
+--no-gemma4-key-only-kv restores ordinary global K/V.
 """
 
 
@@ -200,7 +209,7 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
     add = parser.add_argument
     add("--profile", choices=launcher_tools.SERVE_PROFILES, default=None,
         help="omitted: q5-quality for q5-g64 builds/native Q5 artifacts, memory-16gb for the forum 16 GB presets, "
-        "default for other tiers. "
+        "dc26b-general for a 26B-A4B artifact, default for other tiers. "
         "Explicit default keeps the general 131k roleplay settings. Q5 profiles default to int8-g64 "
         "prefill, auto context, chunk 2048, top-k 64 and no key-only KV; q5-quality pins the BF16 "
         "sliding ring (an omitted-profile launcher for a mixed Q4/Q5 artifact keeps the FP8 ring), "
@@ -209,11 +218,17 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
         "prefill, auto context, top-k 64; cm2-32gb pins the BF16 ring, chunk 2048, headroom 1024, no key-only KV; "
         "cm2-24gb follows global KV (FP8 ring), chunk 512, headroom 64, key-only global KV on (the measured 65k lever; "
         "--no-gemma4-key-only-kv turns it off) and does not promise 65,536 tokens. "
-        "memory-16gb: IQ3_XXS, key-only FP8 globals/ring, chunk 128")
+        "memory-16gb: IQ3_XXS, key-only FP8 globals/ring, chunk 128. "
+        "dc26b-general / dc26b-rp-quality / dc26b-24gb / dc26b-16gb: launcher-only profiles of a Gemma 4 26B-A4B "
+        "routed artifact (an omitted profile selects dc26b-general there): FP8 global KV on every tier, the FP8 ring "
+        "except dc26b-rp-quality's BF16 pin, 262,144 context on general/24gb, 131,072 on rp-quality (262,144 is the "
+        "--context opt-in), auto context on 16gb, key-only global KV on 24/16gb (--no-gemma4-key-only-kv turns it off), "
+        "chunk 512 and MTP d1")
     add("--context", type=context_value,
-        help=f"{prefix} --max-context: positive tokens or auto (general default 131072; implicit mixed-A/Q5/memory-16gb: auto)")
+        help=f"{prefix} --max-context: positive tokens or auto (general default 131072; implicit mixed-A/Q5/memory-16gb "
+        "and dc26b-16gb: auto; dc26b-general/dc26b-24gb: 262144)")
     add("--alias", help=f"{prefix} --model-id, the name /v1/models reports and requests must use unless "
-        "--model-match any (general default <context/1000>k; Q5: gemma4-q5; memory-16gb: gemma4-16gb)")
+        "--model-match any (general default <context/1000>k; Q5: gemma4-q5; memory-16gb: gemma4-16gb; 26B: gemma4-26b)")
     add("--host", default=launcher_tools.DEFAULT_HOST, help=f"{prefix} --host (default {launcher_tools.DEFAULT_HOST}, "
         "all interfaces; 127.0.0.1 for this machine only)")
     add("--port", type=int, default=launcher_tools.DEFAULT_PORT,
@@ -228,13 +243,13 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
         help="Gemma attention QK precision: fp8 (default: faster long-prompt prefill, measurably lower fidelity; "
         "needs --kv-dtype fp8) or bf16 (no flag, the engine default)")
     add("--gemma4-key-only-kv", action=argparse.BooleanOptionalAction, default=None,
-        help="experimental global key-only FP8 KV: default off, except cm2-24gb (and memory-16gb), which enable it. "
-        "--no-gemma4-key-only-kv on cm2-24gb stores ordinary global K/V instead (the engine flag has no negation; "
-        "omission is off). Requires --kv-dtype fp8")
+        help="experimental global key-only FP8 KV: default off, except cm2-24gb, memory-16gb and the 26B 24/16 GB "
+        "profiles (dc26b-24gb, dc26b-16gb), which enable it. --no-gemma4-key-only-kv on those profiles stores "
+        "ordinary global K/V instead (the engine flag has no negation; omission is off). Requires --kv-dtype fp8")
     add("--gemma4-sliding-kv", choices=("bf16", "fp8"), default=None,
         help="sliding K/V ring storage: omitted follows --kv-dtype (fp8 by default, bf16 with global BF16 KV), "
-        "except the q5-quality fidelity profile, which defaults to bf16 regardless of global KV (a launcher "
-        "for a mixed Q4/Q5 artifact with --profile omitted still follows global KV); fp8 uses lower "
+        "except the q5-quality and dc26b-rp-quality fidelity profiles, which default to bf16 regardless of global "
+        "KV (a launcher for a mixed Q4/Q5 artifact with --profile omitted still follows global KV); fp8 uses lower "
         "memory with lossy K/V storage and requires --kv-dtype fp8. Explicit bf16 preserves BF16 storage for "
         "every profile, independently of --gemma4-qk")
     add("--gemma4-q5-prefill", choices=("a16", "fp8", "int8-g32", "int8-g64"), default=None,
@@ -245,18 +260,20 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
         help="opt in to starting when the model does not fit the free VRAM: the shortfall runs in shared GPU memory "
         "(system RAM over PCIe, much slower; default off = the server refuses). memory-16gb tries resident starts first")
     add("--prefill-chunk",
-        help="prefill chunk: Q5 default 2048; memory-16gb 128; general default auto (the server picks the largest "
-        "of 2048/1024/512/256/128 that fits full context after weights load), or a multiple of 128 up to 16384")
+        help="prefill chunk: Q5 default 2048; memory-16gb 128; the 26B profiles 512; general default auto (the server "
+        "picks the largest of 2048/1024/512/256/128 that fits full context after weights load), or a multiple of 128 "
+        "up to 16384")
     add("--draft-tokens", default=None,
-        help="MTP drafts per round: 2 (the 31B profile default; memory-16gb stays 1), 1 or 3..7, or auto (6). "
-        "Ignored without an MTP assistant")
+        help="MTP drafts per round: 2 (the 31B profile default; memory-16gb and the 26B profiles stay 1), 1 or 3..7, "
+        "or auto (6). Ignored without an MTP assistant")
     add("--logits-dtype", choices=launcher_tools.LOGITS_DTYPES, default=launcher_tools.DEFAULT_LOGITS_DTYPE,
         help="the head's logits the sampler reads: bf16 (default, rounded once as Transformers returns them) or fp32")
     add("--host-context-mib", type=int, default=launcher_tools.DEFAULT_HOST_CONTEXT_MIB,
         help="pinned host prefix-cache pool in MiB (default %(default)s); the launcher gives Gemma no device "
         "snapshot slots")
     add("--vram-headroom-mib", type=int, default=None,
-        help="VRAM in MiB the KV sizing leaves free for the display and other programs (default 1024; memory-16gb: 64)")
+        help="VRAM in MiB the KV sizing leaves free for the display and other programs (default 1024; memory-16gb and "
+        "the 26B 24/16 GB profiles: 64)")
     add("--top-k", type=int, help="process-level top-k, 0..64 for Gemma (Q5 default 64; otherwise no flag, "
         "the artifact's sampling preset applies)")
     add("--chat-template", type=Path, help="Jinja chat template file that replaces the artifact's (--chat-template)")
@@ -426,6 +443,9 @@ def resolve_config(args: argparse.Namespace) -> tuple[BuildConfig, ServeSettings
         args.preset = "iq3-xxs"
     if args.preset in FORUM_16GB_PRESETS and args.profile is None:
         args.profile = "memory-16gb"
+    if args.profile in launcher_tools.DC26B_PROFILES:
+        raise ValueError(f"--profile {args.profile} is a launcher profile for an existing Gemma 4 26B-A4B artifact; "
+                         "use `python -m tools.convert.gemma4_build launcher` (this build command has no 26B preset)")
     if args.profile in ("q5-quality", "q5-long-context"):
         if args.preset is None:
             args.preset = "q5-g64"
