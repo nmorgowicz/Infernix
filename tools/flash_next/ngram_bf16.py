@@ -1,18 +1,20 @@
-"""Write or verify a BF16 n-gram volume: Qwen3.8-Flash-Next's PLE n-gram table unquantized.
+"""Write or verify a BF16 n-gram volume: a qwen4 model's PLE n-gram table unquantized.
 
     python -m tools.flash_next.ngram_bf16 --model CHECKPOINT --out VOLUME.ngram
     python -m tools.flash_next.ngram_bf16 --model CHECKPOINT --out VOLUME.ngram --verify [--rows all|N]
 
-The artifacts store the table quantized (NVIDIA's FP8 E4M3 rows with one per-tensor scale, or a GGUF
-import's IQ4_NL rows). A BF16 volume holds the checkpoint's BF16 rows unchanged (2 x 160 bytes each,
-12 per 4 KiB block: ~109 GB), and any Qwen3.8-Flash-Next artifact runs with it in place of its own
-table: pass it with --ngram-volume (the engine reads the row format from the volume's header; the
-PLE then reads the BF16 rows as its embedding, with no dequantization). Rows are read as from any
-volume (one 4 KiB block per row), so it reads no more often than the FP8 volume, only takes twice the
-space; a drive with fast random reads (Optane, then NVMe) suits it.
+The artifacts store the table quantized (NVIDIA's or RadixArk's FP8 E4M3 rows with one per-tensor
+scale, or a GGUF import's IQ4_NL rows). A BF16 volume holds the checkpoint's BF16 rows unchanged
+(Qwen3.8-Flash-Next: 2 x 160 bytes each, 12 per 4 KiB block, ~109 GB; Qwen4-35B-A3B: 2 x 128 bytes,
+16 per block, ~41 GB), and any artifact of the same model runs with it in place of its own table:
+pass it with --ngram-volume (the engine reads the row format from the volume's header; the PLE then
+reads the BF16 rows as its embedding, with no dequantization). Rows are read as from any volume (one
+4 KiB block per row), so it reads no more often than the FP8 volume, only takes twice the space; a
+drive with fast random reads (Optane, then NVMe) suits it. tools.flash_next.ngram_p12 packs it
+losslessly into 12 bits a value.
 
-CHECKPOINT is a BF16 Qwen3.8-Flash-Next checkpoint directory, or only its n-gram table and
-config.json, e.g. from Qwen/Qwen3.8-Flash-Next (~102 GB of table):
+CHECKPOINT is a BF16 checkpoint directory, or only its n-gram table and config.json, e.g. from
+Qwen/Qwen3.8-Flash-Next (~102 GB of table) or Qwen/Qwen4-35B-A3B (~41 GB):
 
     python -m tools.convert.fetch_tensors --repo Qwen/Qwen3.8-Flash-Next --revision SHA --out DIR \\
         --pattern "model.language_model.layers.*.ple.ple_embedding.*"
@@ -36,7 +38,7 @@ import time
 
 import torch
 
-from tools.convert import qwen4_exp
+from tools.convert import qwen4
 from tools.convert.sources.safetensors import SafetensorsSource
 
 
@@ -44,7 +46,7 @@ class DequantizedTable:
     """An FP8 table's rows as the PLE expands them, bf16(e4m3(code) x scale), in BF16 words (the
     product of a 4-bit and an 8-bit significand is exact in FP32; one rounding to BF16)."""
 
-    def __init__(self, fp8: qwen4_exp.NgramTable):
+    def __init__(self, fp8: qwen4.NgramTable):
         if fp8.bf16:
             raise ValueError("--dequantize needs a checkpoint whose n-gram table is FP8")
         self.fp8, self.shards, self.rows = fp8, fp8.shards, fp8.rows
@@ -65,14 +67,14 @@ def bf16_table(store: SafetensorsSource, dequantize: bool = False):
     """The checkpoint's n-gram table as BF16 rows: its BF16 words, or with `dequantize` its FP8 rows'
     values."""
 
-    config = qwen4_exp.text_config(store.config, mtp=False)
+    config = qwen4.text_config(store.config, mtp=False)
     text_prefix = "model.language_model." if "text_config" in store.config else "model."
     (ple_layer,) = config["ple_layer_ids"]
     prefix = f"{text_prefix}layers.{ple_layer - 1}."
-    rows = qwen4_exp._check_ngram_buffers(store, prefix, config, 0)
+    rows = qwen4._check_ngram_buffers(store, prefix, config, 0)
     if dequantize:
-        return DequantizedTable(qwen4_exp.NgramTable(store, prefix, config, rows))
-    return qwen4_exp.NgramTable(store, prefix, config, rows, keep_bf16=True)
+        return DequantizedTable(qwen4.NgramTable(store, prefix, config, rows))
+    return qwen4.NgramTable(store, prefix, config, rows, keep_bf16=True)
 
 
 def write(model: Path, out: Path, dequantize: bool = False) -> dict:
@@ -84,7 +86,7 @@ def write(model: Path, out: Path, dequantize: bool = False) -> dict:
             print(f"shard {index + 1}/{total} ({time.time() - start:.0f}s)", file=sys.stderr, flush=True)
 
         volume_id = os.urandom(16)
-        geometry = qwen4_exp.write_ngram_volume(table, out, volume_id, progress=progress)
+        geometry = qwen4.write_ngram_volume(table, out, volume_id, progress=progress)
     return {"volume": str(out), "format": "bf16", "dequantized": dequantize, "volume_id": volume_id.hex(),
             **geometry, "seconds": round(time.time() - start, 1)}
 
@@ -95,8 +97,8 @@ def verify(model: Path, volume: Path, rows: str, dequantize: bool = False) -> di
     start = time.time()
     with SafetensorsSource(model) as store, volume.open("rb") as stream:
         table = bf16_table(store, dequantize)
-        fields = qwen4_exp.NGRAM_HEADER.unpack(stream.read(qwen4_exp.NGRAM_HEADER.size))
-        geometry = qwen4_exp.ngram_geometry(table.rows, table.row_bytes)
+        fields = qwen4.NGRAM_HEADER.unpack(stream.read(qwen4.NGRAM_HEADER.size))
+        geometry = qwen4.ngram_geometry(table.rows, table.row_bytes)
         checked, bad = verify_ngram(table, volume,
                                     {**geometry, "format": "bf16", "volume_id": fields[-1].hex()}, rows)
     return {"volume": str(volume), "rows_checked": checked, "row_mismatches": bad,

@@ -1,29 +1,44 @@
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/output_text.h"
 #include "models/qwen3_5/frontend/chat_template.h"
+#include "models/qwen3_5/frontend/reasoning_framing.h"
+#include "text/reasoning_loop.h"
 #include "text/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "runtime/contract/execution.h"
 #include "text/unicode.h"
 #include "text/grammar.h"
-#include "text/thinking_tracker.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace infernix::models::qwen3_5 {
+
+// The reasoning-loop measure lives in src/text/reasoning_loop.{h,cpp} (the single implementation; this
+// frontend used to carry its own copy, which our branch moved to text:: and Gemma shares).
+using infernix::text::append_tail;
+using infernix::text::append_words;
+using infernix::text::kLoopCheckTokens;
+using infernix::text::kLoopCoverage;
+using infernix::text::kLoopHistoryWords;
+using infernix::text::kLoopRunOnChars;
+using infernix::text::longest_hyphen_chain;
+using infernix::text::loop_passage_coverage;
+using infernix::text::LoopWord;
+using infernix::text::periodic_tail;
+
 namespace {
 namespace fi                                = frontend;
 using models::consume_generated_utf8;
 using models::kUtf8Replacement;
 using models::stop_hold_size;
-constexpr std::string_view kCloseSeparator  = fi::kReasoningCloseSeparator;
 
 std::size_t channel_index(OutputChannel channel) noexcept {
     return channel == OutputChannel::Reasoning ? 0 : 1;
@@ -38,45 +53,9 @@ void append_delta(PublishedOutput& output, OutputChannel channel, std::string te
     }
 }
 
-// The token after which a prompt that re-renders this turn leaves the generated sequence: the end
-// of the canonical reasoning close (a line break, the close token, the separator) when that framing
-// ends at a token boundary. Only the close token's identity counts, never its spelling.
-struct PrefixExecutionTracker {
-    enum class Phase : std::uint8_t { Off, Reasoning, Separator };
-
-    // Whether this token completes the framing at its end.
-    [[nodiscard]] bool feed(bool reasoning_close, std::string_view bytes) noexcept {
-        switch (phase) {
-        case Phase::Off:
-            return false;
-        case Phase::Reasoning:
-            if (reasoning_close) {
-                phase   = line_break ? Phase::Separator : Phase::Off;
-                matched = 0;
-            } else if (!bytes.empty()) {
-                line_break = bytes.back() == '\n';
-            }
-            return false;
-        case Phase::Separator:
-            for (const char byte : bytes) {
-                if (matched == kCloseSeparator.size() || byte != kCloseSeparator[matched]) {
-                    phase = Phase::Off;
-                    return false;
-                }
-                ++matched;
-            }
-            if (matched != kCloseSeparator.size()) { return false; }
-            phase = Phase::Off;
-            return true;
-        }
-        return false;
-    }
-
-    Phase phase         = Phase::Off;
-    std::size_t matched = 0;
-    bool line_break     = false;
-};
-
+// The presentation of the reasoning and answer channels. Where the reasoning ends is the turn's ReasoningCursor's
+// (OutputSession::Impl::framing): `in_reasoning` is the reasoning channel's state, which closes at the cursor's close
+// token and is never open in raw output (which publishes the reasoning's bytes as they are).
 struct DecoderState {
     std::string utf8_pending;
     std::array<std::string, 2> stop_pending;
@@ -84,23 +63,142 @@ struct DecoderState {
     std::array<std::uint64_t, 2> channel_bytes{};
     bool in_reasoning            = false;
     bool strip_content_leading   = false;
+    // The constrained route's framing, which the grammar makes exact: the template's line break before the close
+    // token and its separator after it are framing, not text. Otherwise the answer's leading white space is stripped.
     bool exact_reasoning_framing = false;
-    // Exact framing: a line break the reasoning ended on, held until the next token shows whether
-    // it frames the close token, and the separator bytes still to drop after the close.
+    // The template's close begins with a line break (ReasoningFormat::line_break).
+    bool reasoning_line_break = true;
+    // Exact framing with that line break: a line break the reasoning ended on, held until the next token shows
+    // whether it frames the close token.
     bool reasoning_line_break_held = false;
-    std::size_t separator_pending  = 0;
     bool terminal                  = false;
     std::uint64_t decoded_bytes    = 0;
     std::uint32_t reasoning_tokens = 0;
     std::optional<std::uint32_t> matched_stop_order;
-    // Between the model's `<tool_call>` token in the answer and the `</tool_call>` that follows it,
-    // stop strings do not match: a call's arguments are the tool's data, not the answer (vLLM
-    // #64088). `tool_call_tail` keeps the call's last bytes, enough to see a close split by tokens.
-    bool in_tool_call = false;
-    std::string tool_call_tail;
+    // Inside a tool call in the answer stop strings do not match: a call's arguments are the tool's data, not the
+    // answer (vLLM #64088). A call opens at the byte where the tool-call decoder's reader opens one (CallMarkers: the
+    // model's `<tool_call>` token unless quoted in Markdown code, and on free tool output a bare `<function=`,
+    // `<invoke` or `<function_calls>` marker), and ends at its closer: `</tool_call>` after the token, the marker's own
+    // closer after a bare marker. A call the open call's value quotes (a `<tool_call>` token, format white space, then
+    // `<function` or `<invoke`: a document showing the format) ends at its own `</tool_call>`, the calls it quotes in
+    // turn nested, as the decoder reads it (quoted_call_at, quoted_call_end), so its closer does not end the open
+    // call. Closing lines a value spells without a token stay the forward reading: they end the call there (the
+    // decoder tells them apart by what follows, which a stream has not seen). Read only when the policy has stop
+    // strings (`calls` empty otherwise). `call_close` is the open call's closer (empty: none open), `call_tail` its
+    // last bytes, enough to see a closer split by tokens; `quoted_calls` the quoted calls open inside it,
+    // `quote_skip` the bytes left of a `<tool_call>` token inside it, and `quote_probe` the bytes after that token
+    // (format white space aside) while they may still begin a function opener.
+    std::optional<fi::CallMarkers> calls;
+    std::string_view call_close;
+    std::string call_tail;
+    std::uint32_t quoted_calls = 0;
+    std::size_t quote_skip     = 0;
+    std::optional<std::string> quote_probe;
+    bool opened_by_token = false; // the open call's first byte, still to read, is the token that opened it
 };
 
 inline constexpr std::string_view kToolCallClose = "</tool_call>";
+
+// The next span of `content` from `at`, up to the returned end: answer text up to the byte that opens a call
+// (`call` false), or a call's bytes up to and including its closer (`call` true). `tokens`: the offsets in `content`
+// at which the model's `<tool_call>` token starts, ascending.
+std::size_t next_call_span(DecoderState& state, std::string_view content, std::size_t at,
+                           std::span<const std::size_t> tokens, bool& call) {
+    call = !state.call_close.empty();
+    if (!call) {
+        auto token = std::lower_bound(tokens.begin(), tokens.end(), at);
+        for (std::size_t open = at; open < content.size(); ++open) {
+            while (token != tokens.end() && *token < open) { ++token; }
+            const fi::CallMarkers::Open opened =
+                state.calls->step(content[open], token != tokens.end() && *token == open, nullptr);
+            if (opened == fi::CallMarkers::Open::None) { continue; }
+            // The opening byte (the token's first, a bare marker's last) is the call's.
+            state.call_close      = opened == fi::CallMarkers::Open::Token ? kToolCallClose : state.calls->bare_close();
+            state.opened_by_token = opened == fi::CallMarkers::Open::Token;
+            state.calls->enter_call();
+            return open;
+        }
+        return content.size();
+    }
+    const std::size_t keep = std::max(state.call_close.size(), kToolCallClose.size());
+    auto token             = std::lower_bound(tokens.begin(), tokens.end(), at);
+    if (state.opened_by_token) { // the call's own token is no quoted call
+        if (token != tokens.end() && *token == at) { ++token; }
+        state.opened_by_token = false;
+    }
+    for (std::size_t i = at; i < content.size(); ++i) {
+        const char byte = content[i];
+        if (token != tokens.end() && *token == i) { // a `<tool_call>` token inside the call: a quoted call, if one opens
+            state.quote_skip = fi::kToolCallOpen.size();
+            state.quote_probe.reset();
+            ++token;
+        }
+        if (state.quote_skip > 0) {
+            if (--state.quote_skip == 0) { state.quote_probe.emplace(); }
+        } else if (state.quote_probe && byte != ' ' && byte != '\t' && byte != '\r' && byte != '\n') {
+            state.quote_probe->push_back(byte);
+            const std::string_view probe = *state.quote_probe;
+            if (probe == "<function" || probe == "<invoke") {
+                ++state.quoted_calls;
+                state.quote_probe.reset();
+            } else if (!std::string_view("<function").starts_with(probe) && !std::string_view("<invoke").starts_with(probe)) {
+                state.quote_probe.reset(); // no function follows the token: not a quoted call
+            }
+        }
+        state.call_tail.push_back(byte);
+        if (state.call_tail.size() > keep) { state.call_tail.erase(0, state.call_tail.size() - keep); }
+        if (state.quoted_calls > 0) {
+            if (std::string_view(state.call_tail).ends_with(kToolCallClose)) {
+                --state.quoted_calls; // a quoted call's closer
+                state.call_tail.clear();
+            }
+            continue;
+        }
+        if (std::string_view(state.call_tail).ends_with(state.call_close)) {
+            state.call_close = {};
+            state.call_tail.clear();
+            state.quote_skip = 0;
+            state.quote_probe.reset();
+            return i + 1;
+        }
+    }
+    return content.size();
+}
+
+// Reads the client's prefix a request continues for its calls: each `<tool_call>` it spells is an opener, as the
+// tool-call decoder reads it (ToolCallOutputDecoder::initialize_continuation), so a call the prefix left open keeps
+// stop strings off from the first generated byte.
+void read_continuation_calls(DecoderState& state, std::string_view prefix) {
+    if (!state.calls) { return; }
+    std::vector<std::size_t> openers;
+    for (std::size_t at = prefix.find(fi::kToolCallOpen); at != std::string_view::npos;
+         at = prefix.find(fi::kToolCallOpen, at + 1)) {
+        openers.push_back(at);
+    }
+    bool call = false;
+    for (std::size_t at = 0; at < prefix.size();) { at = next_call_span(state, prefix, at, openers, call); }
+}
+
+// The thinking's budget and loop guard, which count the tokens the turn's ReasoningCursor reads as reasoning.
+struct SemanticThinkingState {
+    std::optional<std::uint32_t> budget;
+    std::uint32_t model_thinking_tokens = 0;
+    std::uint32_t injected_tokens       = 0;
+    bool control_pending                = false;
+    bool applied                        = false;
+    // Reasoning-loop guard: the words of the round being previewed (the committed history lives in
+    // OutputSession::Impl, outside the per-round copy), a word cut by the last token, the recent
+    // reasoning the periodic-tail check reads, the next check and what fired.
+    ReasoningLoopAction loop = ReasoningLoopAction::Off;
+    std::string loop_partial;
+    std::string loop_tail;
+    std::vector<LoopWord> loop_round;
+    std::uint32_t loop_next_check      = kLoopCheckTokens;
+    bool loop_detected                 = false;
+    std::uint32_t loop_thinking_tokens = 0;
+    float loop_coverage                = 0.0F;
+    std::uint32_t loop_run_on_chars    = 0;
+};
 
 struct StopMatch {
     bool found                      = false;
@@ -163,50 +261,34 @@ void close_channel(DecoderState& state, OutputChannel channel, PublishedOutput& 
     pending.clear();
 }
 
-void feed_content(DecoderState& state, std::string_view text, const StopPolicy& policy,
+// `token_at`: where the model's `<tool_call>` token starts in `text` (npos: none does).
+void feed_content(DecoderState& state, std::string_view text, std::size_t token_at, const StopPolicy& policy,
                   PublishedOutput& emitted, std::uint32_t committed_tokens, StopMatch* best_match) {
     std::size_t begin = 0;
-    // Exact framing: the separator the grammar requires after the close token is framing.
-    while (state.separator_pending != 0 && begin < text.size()) {
-        if (text[begin] != kCloseSeparator[kCloseSeparator.size() - state.separator_pending]) {
-            state.separator_pending = 0;
-            break;
-        }
-        ++begin;
-        --state.separator_pending;
-    }
     if (state.strip_content_leading) {
         while (begin < text.size() && std::isspace(static_cast<unsigned char>(text[begin])) != 0) {
             ++begin;
         }
         if (begin < text.size()) { state.strip_content_leading = false; }
     }
-    if (!state.in_tool_call) {
-        feed_channel(state, OutputChannel::Content, text.substr(begin), policy, emitted,
-                     committed_tokens, best_match);
+    const std::string_view content = text.substr(begin);
+    if (!state.calls) {
+        feed_channel(state, OutputChannel::Content, content, policy, emitted, committed_tokens, best_match);
         return;
     }
-    // Inside a call nothing is held or matched; its bytes publish as they come, up to and including
-    // the close, after which matching resumes.
+    // The answer's bytes are matched as they come, up to the byte that opens a call; a call's bytes publish as they
+    // come, unmatched, up to and including its closer, after which matching resumes. Bytes the answer held before the
+    // opening byte (a stop string's possible start) publish with the call's, unmatched.
     static const StopPolicy kNoStops{};
-    const std::string_view call = text.substr(begin);
-    std::string seen            = state.tool_call_tail;
-    seen.append(call);
-    const std::size_t close = seen.find(kToolCallClose);
-    std::size_t inside      = call.size();
-    if (close != std::string::npos) {
-        inside = close + kToolCallClose.size() - state.tool_call_tail.size();
-        state.in_tool_call = false;
-        state.tool_call_tail.clear();
-    } else {
-        const std::size_t keep = std::min(seen.size(), kToolCallClose.size() - 1U);
-        state.tool_call_tail   = seen.substr(seen.size() - keep);
-    }
-    feed_channel(state, OutputChannel::Content, call.substr(0, inside), kNoStops, emitted, committed_tokens,
-                 nullptr);
-    if (inside < call.size()) {
-        feed_channel(state, OutputChannel::Content, call.substr(inside), policy, emitted, committed_tokens,
-                     best_match);
+    const std::array<std::size_t, 1> token{token_at - begin}; // the token's `<` is not stripped white space
+    const std::span<const std::size_t> tokens =
+        token_at == std::string_view::npos ? std::span<const std::size_t>{} : std::span<const std::size_t>(token);
+    for (std::size_t at = 0; at < content.size();) {
+        bool call             = false;
+        const std::size_t end = next_call_span(state, content, at, tokens, call);
+        feed_channel(state, OutputChannel::Content, content.substr(at, end - at), call ? kNoStops : policy, emitted,
+                     committed_tokens, call ? nullptr : best_match);
+        at = end;
     }
 }
 
@@ -214,7 +296,7 @@ void feed_reasoning(DecoderState& state, std::string_view text, const StopPolicy
                     PublishedOutput& emitted, std::uint32_t committed_tokens,
                     StopMatch* best_match) {
     if (text.empty()) { return; }
-    if (!state.exact_reasoning_framing ||
+    if (!state.exact_reasoning_framing || !state.reasoning_line_break ||
         (!state.reasoning_line_break_held && text.back() != '\n')) {
         feed_channel(state, OutputChannel::Reasoning, text, policy, emitted, committed_tokens,
                      best_match);
@@ -232,11 +314,11 @@ void feed_reasoning(DecoderState& state, std::string_view text, const StopPolicy
 
 void feed_decoded_text(DecoderState& state, std::string_view text, const StopPolicy& policy,
                        PublishedOutput& emitted, std::uint32_t committed_tokens,
-                       StopMatch* best_match) {
+                       StopMatch* best_match, std::size_t token_at = std::string_view::npos) {
     if (state.in_reasoning) {
         feed_reasoning(state, text, policy, emitted, committed_tokens, best_match);
     } else {
-        feed_content(state, text, policy, emitted, committed_tokens, best_match);
+        feed_content(state, text, token_at, policy, emitted, committed_tokens, best_match);
     }
 }
 
@@ -251,30 +333,28 @@ void close_reasoning(DecoderState& state, const StopPolicy& policy, PublishedOut
     }
     state.reasoning_line_break_held = false;
     close_channel(state, OutputChannel::Reasoning, emitted);
-    state.in_reasoning = false;
-    if (state.exact_reasoning_framing) {
-        state.separator_pending = kCloseSeparator.size();
-    } else {
-        state.strip_content_leading = true;
-    }
+    state.in_reasoning          = false;
+    state.strip_content_leading = !state.exact_reasoning_framing;
 }
 
-void feed_token(DecoderState& state, bool reasoning_close, bool tool_call_open, std::string_view bytes,
-                const StopPolicy& policy, PublishedOutput& emitted, std::uint32_t committed_tokens,
-                StopMatch* best_match) {
-    if (reasoning_close && state.in_reasoning) {
+// One token's presentation bytes. `framing`: what the token was to the turn's ReasoningCursor (its close ends the
+// reasoning channel; under exact framing its separator bytes are not text).
+void feed_token(DecoderState& state, const fi::ReasoningCursor::Step& framing, bool tool_call_open,
+                std::string_view bytes, const StopPolicy& policy, PublishedOutput& emitted,
+                std::uint32_t committed_tokens, StopMatch* best_match) {
+    if (framing.closed && state.in_reasoning) {
         close_reasoning(state, policy, emitted, committed_tokens, best_match);
         return;
     }
-    if (tool_call_open && !state.in_reasoning) {
-        // The opener's bytes are the call's; bytes the answer held before it (a stop string's
-        // possible start) publish with them, unmatched.
-        state.in_tool_call = true;
-        state.tool_call_tail.clear();
-    }
+    // Separator bytes are ASCII and lead the tokens right after the close, so no code point is pending here.
+    if (state.exact_reasoning_framing) { bytes.remove_prefix(std::min(framing.separator, bytes.size())); }
     state.utf8_pending.append(bytes);
     const std::string text = consume_generated_utf8(state.utf8_pending);
-    feed_decoded_text(state, text, policy, emitted, committed_tokens, best_match);
+    // The `<tool_call>` token is ASCII, so its bytes end the decoded text (as record_tool_call reads them).
+    const std::size_t token_at = tool_call_open && !bytes.empty() && std::string_view(text).ends_with(bytes)
+                                     ? text.size() - bytes.size()
+                                     : std::string_view::npos;
+    feed_decoded_text(state, text, policy, emitted, committed_tokens, best_match, token_at);
 }
 
 void terminalize(DecoderState& state, const StopPolicy& policy, PublishedOutput& emitted,
@@ -313,7 +393,8 @@ DecoderState terminal_state(DecoderState state) {
 class OutputSession::Impl {
 public:
     Impl(std::shared_ptr<const text::Tokenizer> tokenizer_, fi::OutputMarkerTokens markers_,
-         StopPolicy policy_, OutputOptions output, bool starts_in_reasoning,
+         const fi::ReasoningFormat& reasoning_format, StopPolicy policy_, OutputOptions output,
+         bool starts_in_reasoning,
          ThinkingControlOptions thinking,
          std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens_,
          std::shared_ptr<const fi::ToolCallOutputContract> tool_call_output_,
@@ -330,12 +411,21 @@ public:
           tool_call_output(output.raw ? nullptr : std::move(tool_call_output_),
                            output.tool_name_max_length, output.tolerant_tool_calls),
           grammar(std::move(grammar_)), combined(combined_) {
+        if (thinking.budget && *thinking.budget == 0) {
+            throw std::invalid_argument("thinking budget must be positive");
+        }
         state.in_reasoning            = split_reasoning;
-        state.exact_reasoning_framing = grammar != nullptr;
-        prefix_execution.phase        = starts_in_reasoning ? PrefixExecutionTracker::Phase::Reasoning
-                                                            : PrefixExecutionTracker::Phase::Off;
-        thinking_tracker     = text::ThinkingTracker(thinking, starts_in_reasoning);
+        state.exact_reasoning_framing = grammar != nullptr && split_reasoning;
+        state.reasoning_line_break    = reasoning_format.line_break();
+        if (!policy.strings.empty()) { state.calls = tool_call_output.call_markers(); }
+        semantic.budget      = thinking.budget;
+        semantic.loop        = thinking.loop;
         end_turn_in_thinking = thinking.end_turn_in_thinking;
+        // The cursor reads every response that starts in thinking, raw output included: the request log
+        // reports the model's own thinking tokens (model_thinking_tokens), so they are counted without a
+        // budget too (NInfer Neroued/ninfer#373; the count used to stay 0 unless a budget was set). The
+        // budget caps it and the loop guard reads it.
+        framing = fi::ReasoningCursor(starts_in_reasoning, reasoning_format);
         if (!continuation.empty()) {
             saw_content = true;
             // The client's prefix: a `<tool_call>` it spells is the opener it continues.
@@ -343,9 +433,21 @@ public:
                 branch = continuation.starts_with(fi::kToolCallOpen)
                              ? ConstraintOutputBranch::Tools
                              : ConstraintOutputBranch::Content;
-            if (!combined || branch == ConstraintOutputBranch::Tools)
+            if (!combined || branch == ConstraintOutputBranch::Tools) {
                 tool_call_output.initialize_continuation(continuation);
+                read_continuation_calls(state, continuation);
+            }
         }
+    }
+
+    // The repeated-passage coverage of the committed thinking plus the previewed round's words (the
+    // digit-folded one where that alone fires the guard).
+    [[nodiscard]] double loop_coverage(const std::vector<LoopWord>& round) const {
+        const std::size_t keep = kLoopHistoryWords > round.size() ? kLoopHistoryWords - round.size() : 0;
+        std::vector<LoopWord> words(loop_words.end() - static_cast<std::ptrdiff_t>(std::min(keep, loop_words.size())),
+                                    loop_words.end());
+        words.insert(words.end(), round.begin(), round.end());
+        return loop_passage_coverage(words);
     }
 
     // Notes where a previewed `<tool_call>` token's bytes start in its channel's stream. The token
@@ -378,6 +480,23 @@ public:
         for (auto& tokens : preview_tool_call_tokens) { tokens.clear(); }
     }
 
+    // Moves the committed round's words into the history (bounded); drops it once thinking ends.
+    void commit_loop_words() {
+        if (!framing.reasoning() || semantic.loop == ReasoningLoopAction::Off || semantic.loop_detected) {
+            loop_words.clear();
+            loop_words.shrink_to_fit();
+            semantic.loop_round.clear();
+            semantic.loop_tail.clear();
+            return;
+        }
+        loop_words.insert(loop_words.end(), semantic.loop_round.begin(), semantic.loop_round.end());
+        semantic.loop_round.clear();
+        if (loop_words.size() > 2 * kLoopHistoryWords) {
+            loop_words.erase(loop_words.begin(),
+                             loop_words.end() - static_cast<std::ptrdiff_t>(kLoopHistoryWords));
+        }
+    }
+
     std::shared_ptr<const text::Tokenizer> tokenizer;
     fi::OutputMarkerTokens markers;
     StopPolicy policy;
@@ -401,9 +520,13 @@ public:
     std::array<std::uint64_t, 2> published_bytes{};
     DecoderState state;
     DecoderState preview_state;
-    text::ThinkingTracker thinking_tracker;
-    PrefixExecutionTracker prefix_execution;
-    PrefixExecutionTracker preview_prefix_execution;
+    SemanticThinkingState semantic;
+    SemanticThinkingState preview_semantic;
+    std::vector<LoopWord> loop_words; // committed thinking words (reasoning-loop guard)
+    // The turn's reasoning framing: where the reasoning ends (the channels, the thinking count and controls) and
+    // the token after which a re-rendered prompt leaves the output (its canonical end).
+    fi::ReasoningCursor framing;
+    fi::ReasoningCursor preview_framing;
     std::optional<std::uint32_t> preview_execution_split_after;
     PublishedOutput preview_output;
     fi::ToolCallOutputDecoder tool_call_output;
@@ -464,12 +587,13 @@ OutputSession& OutputSession::operator=(OutputSession&&) noexcept = default;
 
 OutputSession::OutputSession(
     std::shared_ptr<const text::Tokenizer> tokenizer, frontend::OutputMarkerTokens markers,
-    StopPolicy policy, OutputOptions output, bool starts_in_reasoning,
+    const frontend::ReasoningFormat& reasoning_format, StopPolicy policy, OutputOptions output,
+    bool starts_in_reasoning,
     ThinkingControlOptions thinking,
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,
     std::unique_ptr<text::GrammarSession> grammar, std::string_view continuation, bool combined)
-    : impl_(std::make_unique<Impl>(std::move(tokenizer), markers, std::move(policy), output,
+    : impl_(std::make_unique<Impl>(std::move(tokenizer), markers, reasoning_format, std::move(policy), output,
                                    starts_in_reasoning, thinking,
                                    std::move(thinking_control_tokens), std::move(tool_call_output),
                                    std::move(grammar), continuation, combined)) {}
@@ -477,7 +601,7 @@ OutputSession::OutputSession(
 bool OutputSession::constrained() const noexcept { return impl_ && impl_->grammar != nullptr; }
 
 runtime::ReasoningBan OutputSession::reasoning_ban() const noexcept {
-    if (!impl_ || impl_->end_turn_in_thinking || !impl_->thinking_tracker.in_reasoning() || impl_->markers.reasoning_close < 0 ||
+    if (!impl_ || impl_->end_turn_in_thinking || !impl_->framing.reasoning() || impl_->markers.reasoning_close < 0 ||
         impl_->markers.turn_ends[0] < 0) {
         return {};
     }
@@ -506,10 +630,11 @@ std::optional<ConstraintObservation> OutputSession::constraint_observation() con
     return result;
 }
 
-std::uint64_t OutputSession::grammar_masks(std::span<const TokenId> drafts,
-                                           std::span<std::uint32_t> words) {
+runtime::MaskFill OutputSession::grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
+                                               std::span<const std::uint32_t*> held) {
     if (!constrained()) { throw std::logic_error("mask requested for unconstrained output"); }
-    return impl_->grammar->masks(drafts, words);
+    const text::GrammarSession::Masks masks = impl_->grammar->masks(drafts, words, held);
+    return {.dead = masks.dead, .written = masks.written};
 }
 
 bool OutputSession::constraint_pending() const noexcept {
@@ -533,7 +658,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     if (impl_ == nullptr) { throw std::logic_error("output session is empty"); }
     if (impl_->state.terminal) { throw std::logic_error("output session is already terminal"); }
     if (impl_->preview_ready) { throw std::logic_error("output session already has a preview"); }
-    if (impl_->thinking_tracker.control_pending()) {
+    if (impl_->semantic.control_pending) {
         throw std::logic_error("model output cannot advance while thinking control is pending");
     }
     if (tokens.empty()) {
@@ -547,9 +672,9 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         throw std::invalid_argument("generated-token budget has an invalid limit reason");
     }
 
-    impl_->preview_state            = impl_->state;
-    impl_->thinking_tracker.begin_preview();
-    impl_->preview_prefix_execution = impl_->prefix_execution;
+    impl_->preview_state    = impl_->state;
+    impl_->preview_semantic = impl_->semantic;
+    impl_->preview_framing  = impl_->framing;
     impl_->preview_execution_split_after.reset();
     impl_->preview_output.clear();
     impl_->clear_preview_tool_calls();
@@ -557,7 +682,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     const auto complete = [&](std::uint32_t count, FinishReason reason,
                               runtime::ContinuationAction continuation =
                                   runtime::ContinuationAction::Decode) {
-        if (reason != FinishReason::None) { impl_->thinking_tracker.finished(); }
+        if (reason != FinishReason::None) { impl_->preview_semantic.control_pending = false; }
         if (impl_->preview_execution_split_after && *impl_->preview_execution_split_after > count) {
             throw std::logic_error("prefix execution split exceeds the accepted token prefix");
         }
@@ -577,14 +702,25 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         const TokenId token                = tokens[index];
         const text::DecodedTokenView decoded = impl_->tokenizer->decoded_token(token);
         const bool reasoning_close         = token == impl_->markers.reasoning_close;
-
-        if (impl_->preview_prefix_execution.feed(reasoning_close, decoded.bytes)) {
-            impl_->preview_execution_split_after = count;
-        }
+        const fi::ReasoningCursor::Step framing = impl_->preview_framing.step(reasoning_close, decoded.bytes);
+        if (framing.canonical) { impl_->preview_execution_split_after = count; }
 
         if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
-        impl_->thinking_tracker.model_token(
-            reasoning_close, impl_->thinking_tracker.preview_reads_bytes() ? decoded.bytes : std::string_view{});
+        // The close token is the last thinking token; its spelling in ordinary tokens is not.
+        if (framing.reasoning) {
+            ++impl_->preview_semantic.model_thinking_tokens;
+            if (impl_->preview_semantic.budget &&
+                impl_->preview_semantic.model_thinking_tokens > *impl_->preview_semantic.budget) {
+                throw std::logic_error("model output exceeded the licensed thinking budget");
+            }
+            if (impl_->preview_semantic.loop != ReasoningLoopAction::Off &&
+                !impl_->preview_semantic.loop_detected) {
+                append_words(decoded.bytes, impl_->preview_semantic.loop_partial,
+                             impl_->preview_semantic.loop_round);
+                append_tail(decoded.bytes, impl_->preview_semantic.loop_tail);
+            }
+            if (framing.closed) { impl_->preview_semantic.control_pending = false; }
+        }
 
         const bool stop_token =
             std::find(impl_->policy.token_ids.begin(), impl_->policy.token_ids.end(), token) !=
@@ -604,7 +740,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         const bool stray_close = reasoning_close && !impl_->preview_state.in_reasoning && !impl_->preserve_special;
         const std::string_view bytes =
             stray_close || (!impl_->preserve_special && decoded.special) ? std::string_view{} : decoded.bytes;
-        feed_token(impl_->preview_state, reasoning_close, token == impl_->markers.tool_call, bytes, impl_->policy,
+        feed_token(impl_->preview_state, framing, token == impl_->markers.tool_call, bytes, impl_->policy,
                    impl_->preview_output, count, &match);
 
         if (match.found) {
@@ -630,27 +766,57 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
         return complete(count, limit_reason);
     }
-    const std::size_t control_tokens = impl_->thinking_control_tokens ? impl_->thinking_control_tokens->size() : 0U;
-    switch (impl_->thinking_tracker.end_of_round(total_budget_remaining - count, control_tokens)) {
-    case text::ThinkingTracker::Boundary::ApplyControl:
+    if (impl_->preview_framing.reasoning() && impl_->preview_semantic.budget &&
+        impl_->preview_semantic.model_thinking_tokens == *impl_->preview_semantic.budget) {
+        impl_->preview_semantic.control_pending = true;
         return complete(count, FinishReason::None, runtime::ContinuationAction::ApplyTargetControl);
-    case text::ThinkingTracker::Boundary::Stop:
-        terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
-        return complete(count, FinishReason::OutputLimit);
-    case text::ThinkingTracker::Boundary::Continue:
-        break;
+    }
+    // Reasoning-loop guard: once per kLoopCheckTokens thinking tokens, at the end of a round.
+    SemanticThinkingState& semantic = impl_->preview_semantic;
+    if (semantic.loop != ReasoningLoopAction::Off && impl_->preview_framing.reasoning() && !semantic.applied &&
+        !semantic.loop_detected && semantic.model_thinking_tokens >= semantic.loop_next_check) {
+        semantic.loop_next_check = (semantic.model_thinking_tokens / kLoopCheckTokens + 1) * kLoopCheckTokens;
+        // Strata reads a periodic tail as full coverage before its word measure; thinking that repeats
+        // nothing can still be a hyphen-joined run-on (Strata #5218).
+        const double coverage =
+            periodic_tail(semantic.loop_tail) ? 1.0 : impl_->loop_coverage(semantic.loop_round);
+        const std::size_t run_on = coverage >= kLoopCoverage ? 0 : longest_hyphen_chain(semantic.loop_tail);
+        if (coverage >= kLoopCoverage || run_on >= kLoopRunOnChars) {
+            semantic.loop_detected        = true;
+            semantic.loop_thinking_tokens = semantic.model_thinking_tokens;
+            semantic.loop_coverage        = static_cast<float>(coverage);
+            semantic.loop_run_on_chars    = run_on >= kLoopRunOnChars ? static_cast<std::uint32_t>(run_on) : 0U;
+            const std::uint64_t control =
+                impl_->thinking_control_tokens ? impl_->thinking_control_tokens->size() : 0U;
+            const std::uint64_t remaining = total_budget_remaining - count;
+            if (semantic.loop == ReasoningLoopAction::Conclude && control > 0 && remaining >= control + 1U) {
+                semantic.control_pending = true;
+                return complete(count, FinishReason::None, runtime::ContinuationAction::ApplyTargetControl);
+            }
+            terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
+            return complete(count, FinishReason::OutputLimit);
+        }
     }
     return complete(count, FinishReason::None);
 }
 
 std::uint32_t
 OutputSession::model_token_budget_remaining(std::uint32_t total_budget_remaining) const noexcept {
-    if (impl_ == nullptr) { return total_budget_remaining; }
-    return impl_->thinking_tracker.model_token_budget_remaining(total_budget_remaining);
+    if (impl_ != nullptr && impl_->semantic.control_pending) { return 0; } // a budget's or the loop guard's
+    if (impl_ == nullptr || !impl_->semantic.budget || !impl_->framing.reasoning() ||
+        impl_->semantic.applied) {
+        return total_budget_remaining;
+    }
+    if (impl_->semantic.control_pending ||
+        impl_->semantic.model_thinking_tokens >= *impl_->semantic.budget) {
+        return 0;
+    }
+    return std::min(total_budget_remaining,
+                    *impl_->semantic.budget - impl_->semantic.model_thinking_tokens);
 }
 
 std::span<const TokenId> OutputSession::pending_control_tokens() const noexcept {
-    if (impl_ == nullptr || !impl_->thinking_tracker.control_pending() || !impl_->thinking_control_tokens) {
+    if (impl_ == nullptr || !impl_->semantic.control_pending || !impl_->thinking_control_tokens) {
         return {};
     }
     return *impl_->thinking_control_tokens;
@@ -670,32 +836,35 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
         throw std::invalid_argument("thinking control span exceeds the remaining output budget");
     }
 
-    impl_->preview_state            = impl_->state;
-    impl_->thinking_tracker.begin_preview();
-    impl_->preview_prefix_execution = impl_->prefix_execution;
+    impl_->preview_state    = impl_->state;
+    impl_->preview_semantic = impl_->semantic;
+    impl_->preview_framing  = impl_->framing;
     impl_->preview_execution_split_after.reset();
     impl_->preview_output.clear();
     impl_->clear_preview_tool_calls();
     for (std::size_t index = 0; index < tokens.size(); ++index) {
         const TokenId token                = tokens[index];
         const text::DecodedTokenView decoded = impl_->tokenizer->decoded_token(token);
-        const bool reasoning_close         = token == impl_->markers.reasoning_close;
-        if (impl_->preview_prefix_execution.feed(reasoning_close, decoded.bytes)) {
-            impl_->preview_execution_split_after = static_cast<std::uint32_t>(index + 1U);
-        }
+        const fi::ReasoningCursor::Step framing =
+            impl_->preview_framing.step(token == impl_->markers.reasoning_close, decoded.bytes);
+        if (framing.canonical) { impl_->preview_execution_split_after = static_cast<std::uint32_t>(index + 1U); }
         if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
-        impl_->thinking_tracker.control_token(reasoning_close);
         const std::string_view presentation_bytes =
             !impl_->preserve_special && decoded.special ? std::string_view{} : decoded.bytes;
-        feed_token(impl_->preview_state, reasoning_close, token == impl_->markers.tool_call, presentation_bytes,
+        feed_token(impl_->preview_state, framing, token == impl_->markers.tool_call, presentation_bytes,
                    impl_->policy,
                    impl_->preview_output, static_cast<std::uint32_t>(index + 1), nullptr);
         impl_->record_tool_call(token, presentation_bytes);
     }
+    if (impl_->preview_framing.reasoning()) {
+        throw std::logic_error("canonical thinking control did not close the thinking phase");
+    }
     if (impl_->split_reasoning && impl_->preview_state.in_reasoning) {
         throw std::logic_error("canonical thinking control did not close the reasoning channel");
     }
-    impl_->thinking_tracker.control_applied(static_cast<std::uint32_t>(tokens.size()));
+    impl_->preview_semantic.control_pending = false;
+    impl_->preview_semantic.applied         = true;
+    impl_->preview_semantic.injected_tokens = static_cast<std::uint32_t>(tokens.size());
     impl_->accept_grammar(tokens);
     impl_->preview_finish_reason = FinishReason::None;
     impl_->preview_ready         = true;
@@ -707,8 +876,18 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
 
 void OutputSession::validate_generation_capacity(std::uint32_t effective_output_tokens) const {
     if (impl_ == nullptr) { throw std::logic_error("output session is empty"); }
-    impl_->thinking_tracker.validate_generation_capacity(
-        effective_output_tokens, impl_->thinking_control_tokens ? impl_->thinking_control_tokens->size() : 0U);
+    if (!impl_->semantic.budget || !impl_->framing.reasoning() ||
+        effective_output_tokens <= *impl_->semantic.budget) {
+        return;
+    }
+    const std::uint64_t remaining =
+        static_cast<std::uint64_t>(effective_output_tokens) - *impl_->semantic.budget;
+    const std::uint64_t required = thinking_close_tokens(impl_->thinking_control_tokens->size());
+    if (remaining < required) {
+        throw std::invalid_argument(
+            "effective output capacity after the thinking budget must fit the complete control "
+            "suffix and one post-close model token");
+    }
 }
 
 runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
@@ -719,11 +898,11 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
         reason == FinishReason::StopToken) {
         throw std::invalid_argument("invalid between-round terminal decoder reason");
     }
-    impl_->preview_state            = impl_->state;
-    impl_->thinking_tracker.begin_preview();
-    impl_->preview_prefix_execution = impl_->prefix_execution;
+    impl_->preview_state    = impl_->state;
+    impl_->preview_semantic = impl_->semantic;
+    impl_->preview_framing  = impl_->framing;
     impl_->preview_execution_split_after.reset();
-    impl_->thinking_tracker.finished();
+    impl_->preview_semantic.control_pending = false;
     impl_->preview_output.clear();
     impl_->clear_preview_tool_calls();
     terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, 0);
@@ -740,8 +919,9 @@ PublishedOutput OutputSession::commit_preview() {
     }
     using std::swap;
     swap(impl_->state, impl_->preview_state);
-    swap(impl_->prefix_execution, impl_->preview_prefix_execution);
-    impl_->thinking_tracker.commit_preview();
+    swap(impl_->semantic, impl_->preview_semantic);
+    swap(impl_->framing, impl_->preview_framing);
+    impl_->commit_loop_words();
     PublishedOutput output = std::move(impl_->preview_output);
     impl_->preview_output.clear();
     impl_->preview_ready = false;
@@ -833,7 +1013,16 @@ std::uint32_t OutputSession::reasoning_tokens() const noexcept {
 
 ThinkingBudgetStats OutputSession::thinking_stats() const noexcept {
     if (impl_ == nullptr) { return {}; }
-    return impl_->thinking_tracker.stats();
+    return ThinkingBudgetStats{
+        .configured_budget     = impl_->semantic.budget,
+        .model_thinking_tokens = impl_->semantic.model_thinking_tokens,
+        .injected_tokens       = impl_->semantic.injected_tokens,
+        .applied               = impl_->semantic.applied,
+        .loop_detected         = impl_->semantic.loop_detected,
+        .loop_thinking_tokens  = impl_->semantic.loop_thinking_tokens,
+        .loop_coverage         = impl_->semantic.loop_coverage,
+        .loop_run_on_chars     = impl_->semantic.loop_run_on_chars,
+    };
 }
 
 std::optional<std::string> OutputSession::matched_stop_string() const {

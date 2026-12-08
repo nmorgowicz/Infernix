@@ -165,7 +165,14 @@ bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
                              spec.conv_channels == 10240;
     const bool geometry_36x64 = spec.layers == 36 && spec.qk_heads == 16 && spec.value_heads == 64 &&
                                 spec.conv_channels == 12288;
-    return geometry_48 || geometry_30 || geometry_36 || geometry_36x64;
+    // Qwen3.8-27B with a loop adapter: 48 + 12 (T - 1) GDN layer visits, T = 2 .. 8.
+    const bool looped_27b = spec.layers > 48 && spec.layers <= 48 + 12 * 7 && (spec.layers - 48) % 12 == 0 &&
+                            spec.qk_heads == 16 && spec.value_heads == 48 && spec.conv_channels == 10240;
+    // Qwen4-35B-A3B with a loop adapter: 30 + 12 (T - 1) visits, T = 2 .. 8. Qwen3.8-Flash-Next's (36 + 12 (T - 1))
+    // are geometry_48's and looped_27b's counts and geometry.
+    const bool looped_35b = spec.layers > 30 && spec.layers <= 30 + 12 * 7 && (spec.layers - 30) % 12 == 0 &&
+                            spec.qk_heads == 16 && spec.value_heads == 32 && spec.conv_channels == 8192;
+    return geometry_48 || geometry_30 || geometry_36 || geometry_36x64 || looped_27b || looped_35b;
 }
 
 void validate_fold_records(const GdnReplayRecords& records) {
@@ -301,7 +308,7 @@ validate_fold_rows(const GdnReplayRecords& records, LinearAttentionStateAllLayer
     return packed;
 }
 
-// gated_delta_net_replay_record_conv: the geometry comes from the records (Hq = 16, Hv = 48, width 2..16,
+// gated_delta_net_replay_record_conv: the geometry comes from the records (Hq = 16, Hv = 48 or 32, width 2..16,
 // 1..8 rows); outputs are pairwise disjoint and disjoint from every input.
 void validate_replay_record_conv(const Tensor& qkv, const Tensor& conv_weight, const Tensor& conv_states,
                                  const Tensor& a, const Tensor& b, const Tensor& a_log, const Tensor& dt_bias,
@@ -313,7 +320,7 @@ void validate_replay_record_conv(const Tensor& qkv, const Tensor& conv_weight, c
     const std::int32_t value_heads = value_record.ne[1];
     const std::int32_t width       = key_record.ne[2];
     const std::int32_t rows        = key_record.ne[3];
-    if (qk_heads != 16 || value_heads != 48 || width < 2 ||
+    if (qk_heads != 16 || (value_heads != 48 && value_heads != 32) || width < 2 ||
         width > detail::gated_delta_net::kRecordConvMaxWidth || rows <= 0 || rows > kMaximumRows) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported geometry");
     }

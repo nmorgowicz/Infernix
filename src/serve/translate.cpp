@@ -43,7 +43,10 @@ infernix::SamplingOverrides resolve_sampling_overrides(const SamplingParams& req
     if (request.temperature) { sampling.temperature = static_cast<float>(*request.temperature); }
     if (request.top_p) { sampling.top_p = static_cast<float>(*request.top_p); }
     if (request.min_p) { sampling.min_p = static_cast<float>(*request.min_p); }
-    if (request.top_k) { sampling.top_k = static_cast<std::int32_t>(*request.top_k); }
+    if (request.top_k) {
+        // -1 is the "no limit" spelling of vLLM, SGLang and Transformers: the Engine's 0.
+        sampling.top_k = static_cast<std::int32_t>(*request.top_k == -1 ? 0 : std::min(*request.top_k, kMaximumTopK));
+    }
     if (request.presence_penalty) {
         sampling.presence_penalty = static_cast<float>(*request.presence_penalty);
     }
@@ -81,10 +84,8 @@ infernix::SamplingOverrides resolve_sampling_overrides(const SamplingParams& req
     if (sampling.top_p && (*sampling.top_p < 0.0F || *sampling.top_p > 1.0F)) {
         invalid_sampling("top_p must be in [0,1]", "top_p");
     }
-    // A top_k above the loaded model's ceiling is not refused here: Engine clamps it to the ceiling.
-    // -1 ("disabled" in vLLM and SillyTavern) is accepted and means the same as 0.
-    if (sampling.top_k && *sampling.top_k < -1) {
-        invalid_sampling("top_k must be -1 or greater", "top_k");
+    if (sampling.top_k && (*sampling.top_k < 0 || *sampling.top_k > kMaximumTopK)) {
+        invalid_sampling("top_k must be nonnegative, or -1 for no limit", "top_k");
     }
     if (sampling.min_p && (*sampling.min_p < 0.0F || *sampling.min_p > 1.0F)) {
         invalid_sampling("min_p must be in [0,1]", "min_p");
@@ -350,6 +351,7 @@ infernix::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.continuation              = request.continuation;
     input.options.enable_thinking           = semantics.enable_thinking;
     input.options.reasoning_effort          = semantics.reasoning_effort;
+    input.options.loop_passes               = request.loop_passes;
     input.options.preserve_thinking         = semantics.preserve_thinking;
     input.options.chat_template_kwargs_json = semantics.chat_template_kwargs_json;
     input.options.add_vision_id             = false;
@@ -401,7 +403,8 @@ infernix::RequestOptions to_request_options(const GenerationRequest& request,
     options.output.preserve_special_tokens = !request.constraint && !request.constrains_tools() &&
                                              (request.uses_tools() || request.has_tool_history());
     options.output.tool_name_max_length = static_cast<std::uint32_t>(request.tool_name_max_length);
-    options.output.tolerant_tool_calls  = server.tolerant_tool_calls;
+    options.output.tolerant_tool_calls  = server.tolerant_tool_calls.value_or(false); // resolved at load
+                                                                                      // (resolve_model_defaults)
     options.stop.include_model_defaults = !request.ignore_eos;
     options.stop.token_ids              = request.stop_token_ids;
     // Client stop strings end the answer only: reasoning is the model's working, and a tool call's
@@ -412,7 +415,7 @@ infernix::RequestOptions to_request_options(const GenerationRequest& request,
             options.stop.strings.push_back(
                 infernix::StopString{.text              = stop,
                                    .channel           = infernix::OutputChannel::Content,
-                                   .include_in_output = false});
+                                   .include_in_output = request.include_stop_strings});
         }
     }
     return options;
@@ -443,12 +446,19 @@ std::optional<std::uint32_t> thinking_answer_room_budget(const ServeOptions& ser
 
 std::optional<std::uint32_t> settle_thinking_budget(const ServeOptions& server,
                                                     std::optional<std::uint32_t> request_budget,
-                                                    std::uint32_t output_limit) {
+                                                    std::uint32_t output_limit, std::uint32_t close_tokens) {
+    // A budget below the limit that leaves fewer positions than closing the thinking takes: the request could not
+    // close its thinking there (OutputSession::validate_generation_capacity refuses it).
+    const auto cannot_close = [&](std::uint32_t value) {
+        return value < output_limit && output_limit - value < close_tokens;
+    };
     const std::optional<std::uint32_t> room = thinking_answer_room_budget(server, output_limit);
     std::optional<std::uint32_t> budget;
     if (request_budget) {
-        // The client's own budget stands unless the limit would end thinking before it.
-        budget = room && *request_budget >= output_limit ? room : request_budget;
+        // The client's own budget stands unless the limit would end thinking before it, or before thinking could close
+        // at it: the Anthropic API takes any budget below max_tokens (Qwen Code's compaction sends max_tokens - 1).
+        const bool reaches_limit = *request_budget >= output_limit || cannot_close(*request_budget);
+        budget                   = room && reaches_limit ? room : request_budget;
     } else if (server.default_thinking_budget) {
         // The server's default serves every max_tokens a client sends: it never takes the answer's room.
         budget = room ? std::min(*server.default_thinking_budget, *room) : server.default_thinking_budget;
@@ -458,6 +468,13 @@ std::optional<std::uint32_t> settle_thinking_budget(const ServeOptions& server,
     // --max-thinking-budget: the server's ceiling on every budget, a client's own included.
     if (server.max_thinking_budget) {
         budget = budget ? std::min(*budget, *server.max_thinking_budget) : server.max_thinking_budget;
+    }
+    // Where no answer room took its place (--no-thinking-answer-room, an output limit below its threshold) or a ceiling
+    // or default landed there, a budget that cannot close comes down to the last one that can: never up, past what the
+    // client or the ceiling allowed. A limit too short for any close leaves the budget at the limit, which ends
+    // thinking first.
+    if (budget && cannot_close(*budget)) {
+        budget = output_limit > close_tokens ? output_limit - close_tokens : output_limit;
     }
     return budget;
 }
@@ -496,7 +513,8 @@ SettledThinking settle_thinking(const GenerationRequest& request, const ServeOpt
     // would otherwise think to the end of the context.
     out.controls.budget = settle_thinking_budget(
         server, request.thinking_budget,
-        effective_output_limit(requested_output_tokens, max_context, prompt.prompt_tokens));
+        effective_output_limit(requested_output_tokens, max_context, prompt.prompt_tokens),
+        prompt.thinking_close_tokens);
     return out;
 }
 

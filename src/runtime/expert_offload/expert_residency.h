@@ -1,6 +1,6 @@
 #pragma once
 
-// The VRAM expert cache of the Qwen4Exp Program (docs/maintainer/qwen3_8-flash-next-design.md
+// The VRAM expert cache of the Qwen4 Program (docs/maintainer/qwen3_8-flash-next-design.md
 // §9): pools of device frames, each frame holding one routed expert's record, the per-layer frame
 // tables the MoE kernels read (frame or -1: read the pinned bank zero-copy), the route log of every
 // round, and the LFRU policy (expert_cache::CacheController) that decides promotions and evictions
@@ -125,6 +125,14 @@ public:
     ExpertResidency(const ExpertLayout& layout, std::vector<const std::uint8_t*> banks, std::uint64_t record_stride,
                     std::int32_t max_columns, int device, std::vector<std::uint64_t> host_strides = {},
                     VramPolicy policy = VramPolicy::Lfru);
+    // Resident mode (models::qwen4's resident expert banks, LoadOptions::resident_experts): every routed expert is
+    // read in place from its device-resident bank, so the residency has no frames (frames() == 0: nothing to lend), no
+    // route log and no landing frames; its tables say -1 for every expert and are never uploaded again, and every
+    // per-round method (before_round, enqueue_route_download, after_round, after_parts, seed_prompt, tier_step,
+    // publish_promotions) does nothing.
+    struct Resident {};
+    ExpertResidency(Resident, const ExpertLayout& layout);
+    [[nodiscard]] bool resident() const noexcept { return resident_; }
     ~ExpertResidency();
     // Banks of CSF records (ops/offloaded_sparse_moe/csf_record.h; full mode, before any promotion): tables[l] is
     // layer l's bank tables, empty for an expanded bank. A promotion of such a record copies its compressed bytes into
@@ -137,6 +145,8 @@ public:
 
     // Device bytes besides the frames: the frame tables and the route log.
     [[nodiscard]] static std::uint64_t table_bytes(const ExpertLayout& layout, std::int32_t max_columns) noexcept;
+    // Of table_bytes, the route log's: an allocation of its own (the tables beside it are each under 2 MiB).
+    [[nodiscard]] static std::uint64_t route_bytes(const ExpertLayout& layout, std::int32_t max_columns) noexcept;
     // Frames the cache uses at most: every routed expert but one.
     [[nodiscard]] static std::uint32_t max_frames(const ExpertLayout& layout) noexcept;
     // The average frame's bytes for these strides (the sizing unit of frames(), resize() and the
@@ -351,7 +361,7 @@ public:
         std::size_t budget   = 0;
         std::int32_t lane    = 0;
     };
-    // after_round for a round that ran several prefill calls as one (Qwen4Exp's pair call and prefill group; no live
+    // after_round for a round that ran several prefill calls as one (Qwen4's pair call and prefill group; no live
     // flags, no landing frames): each part is a round of its own over its columns of the route log, in order, with
     // its own budget, counts, admissions, adaptive round and tier clock, so the cache keeps what it keeps after
     // those calls; the evictions and loads of all of them are issued once.
@@ -445,6 +455,7 @@ private:
     DeviceBuffer route_device_;
     PinnedHostBuffer route_host_{1};
     bool table_dirty_ = true;
+    bool resident_    = false; // Resident mode: no frames, no route log, per-round methods do nothing
     DeviceBuffer landing_device_;
     PinnedHostBuffer landing_host_{1};
     DeviceBuffer landed_device_;

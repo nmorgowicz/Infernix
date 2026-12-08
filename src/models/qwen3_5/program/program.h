@@ -303,7 +303,7 @@ struct PrefillProgress {
     std::uint32_t processed_prompt_tokens = 0;
     bool complete                         = false;
     // Qwen3.5 lends nothing to a prefill, so no capacity comes back between its calls (the Engine
-    // re-runs admission when a Qwen4Exp prompt returns lent frames, GitHub #24).
+    // re-runs admission when a Qwen4 prompt returns lent frames, GitHub #24).
     bool capacity_released = false;
     // This unit published a snapshot to the prefix cache (a tap; hybrid spec §12.2): a queued request coalesced
     // onto this lane's prefill may now resume from it, so the Engine re-runs admission.
@@ -450,6 +450,8 @@ public:
                                                              runtime::TokenMaskProvider* masks       = nullptr);
     [[nodiscard]] ReplayProgress advance_replay(SequenceHandle sequence,
                                                 runtime::ExecutionTiming* failed_timing = nullptr);
+    // The Engine runs a decode or control round over rows of one group only: a loop adapter's depth (0 without one).
+    [[nodiscard]] std::uint32_t round_group(SequenceHandle sequence) const;
     [[nodiscard]] PendingBatch decode(std::span<const SequenceHandle> sequences,
                                       std::span<const runtime::RoundBudget> budgets,
                                       runtime::ExecutionTiming* failed_timing = nullptr,

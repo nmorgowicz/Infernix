@@ -1,10 +1,12 @@
 #include "product/logging/logging.h"
 #include "serve/console_stats.h"
+#include "serve/server_tools.h"
 
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -30,6 +32,7 @@ GenerationOutcome outcome(int prompt, std::uint32_t cache_hit, int completion, d
     result.prompt_tokens                   = prompt;
     result.completion_tokens               = completion;
     result.reused_prompt_tokens            = cache_hit;
+    result.prefilled_tokens                = static_cast<std::uint32_t>(prompt) - cache_hit; // as GenerationService::run
     result.timings.first_token_seconds     = ttft;
     result.timings.prefill_seconds         = prefill_seconds;
     result.timings.decode_seconds          = decode_seconds;
@@ -57,8 +60,24 @@ int main() {
     const ConsoleRequestSample sample           = make_console_request_sample(mixed);
     failures += check(sample.computed_prefill_tokens == 400,
                       "computed prefill must exclude cache-hit prompt tokens");
+    // --dynamic-ablation: a request the gate cut prefilled 380 positions stock and 1,000 again with the cut, and its
+    // prefill_seconds timed both: the rate's work is both passes, not the prompt past the cache once.
+    GenerationOutcome cut   = outcome(1000, 600, 101, 0.25, 0.2, 2.0);
+    cut.prefilled_tokens    = 380 + 1000;
+    failures += check(make_console_request_sample(cut).computed_prefill_tokens == 1380 &&
+                          make_console_request_sample(cut).cache_hit_tokens == 600,
+                      "a gated cut's prefill work must count both passes, its cache hit the stock pass's");
     failures += check(sample.decode_tokens == 100,
                       "decode tokens must exclude the first token emitted by prefill");
+    // A response that continued after a server-side tool (issue #98): each generation's first token came from its
+    // prefill, so two generations of three tokens decoded four.
+    {
+        const ServerToolRound search{.outcome = outcome(40, 0, 3, 0.1, 0.05, 0.04)};
+        const ConsoleRequestSample merged =
+            make_console_request_sample(combine_round_outcomes(std::span(&search, 1), outcome(48, 40, 3, 0.1, 0.01, 0.04)));
+        failures += check(merged.decode_tokens == 4 && std::abs(merged.decode_seconds - 0.08) < 1e-12,
+                          "a response's decode tokens must exclude every generation's first token");
+    }
     failures += check(sample.model_rounds == 20 && sample.model_drafted_tokens == 200 &&
                           sample.model_accepted_tokens == 80,
                       "model-drafter totals must exclude n-gram rounds");

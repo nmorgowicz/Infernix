@@ -72,6 +72,8 @@ struct ContentSource {
 // Thinking efforts in ascending order; bit i of an accepted-effort mask stands for entry i.
 constexpr std::array<std::string_view, 6> kThinkingEfforts = {"minimal", "low",   "medium",
                                                              "high",    "xhigh", "max"};
+// The mask's next bit: the template renders reasoning_effort 'none' (with thinking off).
+constexpr std::uint8_t kNoneEffortAccepted = 1U << kThinkingEfforts.size();
 
 // Templates accept different effort sets (the official Qwen3.8 template only low, medium and
 // xhigh), while clients send the standard values. A rejected effort becomes the nearest accepted
@@ -97,9 +99,9 @@ std::uint8_t probe_accepted_efforts(const text::JinjaTemplate& compiled,
     for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
     const text::TemplateRenderOptions execution{.control_variables = control_variables};
     const Json messages = Json::array({Json{{"role", "user"}, {"content", "probe"}}});
-    const auto renders  = [&](std::optional<std::string_view> effort) {
+    const auto renders  = [&](std::optional<std::string_view> effort, bool thinking = true) {
         Json context               = Json::object();
-        context["enable_thinking"] = true;
+        context["enable_thinking"] = thinking;
         if (effort) context["reasoning_effort"] = *effort;
         context["continue_final_message"] = false;
         context["messages"]               = messages;
@@ -112,13 +114,16 @@ std::uint8_t probe_accepted_efforts(const text::JinjaTemplate& compiled,
             return false;
         }
     };
-    constexpr std::uint8_t kAll = (1U << kThinkingEfforts.size()) - 1U;
+    constexpr std::uint8_t kAll = (kNoneEffortAccepted << 1U) - 1U;
     // A template that cannot render the probe at all says nothing about its efforts.
     if (!renders(std::nullopt)) return kAll;
     std::uint8_t accepted = 0;
     for (std::size_t i = 0; i < kThinkingEfforts.size(); ++i) {
         if (renders(kThinkingEfforts[i])) accepted |= static_cast<std::uint8_t>(1U << i);
     }
+    // The protocol's 'none' beside thinking off: Qwen4's template raises on it (its efforts are xhigh, high, low and
+    // off) and reads thinking off from enable_thinking alone.
+    if (renders("none", false)) accepted |= kNoneEffortAccepted;
     return accepted;
 }
 
@@ -158,6 +163,83 @@ ChatTemplateRoleSupport probe_role_support(const text::JinjaTemplate& compiled,
     support.late_developer    = renders(conversation({"user", "assistant", "developer"}));
     support.leading_developer = renders(conversation({"developer", "user"}));
     return support;
+}
+
+// How the template frames a turn's reasoning (ReasoningFormat), read from the last assistant turn of a conversation
+// it renders with reasoning and an answer, where every template keeps the reasoning: the open between the turn's
+// header and the reasoning, and the close between the reasoning and the answer. A template that cannot render the
+// probe, or frames the reasoning in a way ReasoningFormat::read does not take, keeps the default framing.
+ReasoningFormat probe_reasoning_format(const text::JinjaTemplate& compiled, const Json& special_tokens) {
+    constexpr std::string_view kReasoning = "reasoning probe";
+    constexpr std::string_view kAnswer    = "answer probe";
+    std::vector<std::string> control_variables;
+    for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
+    const text::TemplateRenderOptions execution{.control_variables = control_variables};
+    Json context                      = Json::object();
+    context["enable_thinking"]        = true;
+    context["continue_final_message"] = false;
+    context["add_generation_prompt"]  = false;
+    context["messages"]               = Json::array(
+        {Json{{"role", "user"}, {"content", "probe"}},
+                       Json{{"role", "assistant"}, {"content", std::string(kAnswer)}, {"reasoning_content", std::string(kReasoning)}}});
+    context.update(special_tokens);
+    std::string text;
+    try {
+        text = compiled.render(context, execution).text;
+    } catch (const std::exception&) {
+        return {};
+    }
+    const std::size_t reasoning = text.find(kReasoning);
+    const std::size_t answer    = text.find(kAnswer);
+    if (reasoning == std::string::npos || answer == std::string::npos || answer < reasoning + kReasoning.size() ||
+        text.find(kReasoning, reasoning + 1) != std::string::npos) {
+        return {};
+    }
+    const std::size_t open = text.rfind(kReasoningOpenMarker, reasoning);
+    if (open == std::string::npos) return {};
+    const std::size_t reasoning_end = reasoning + kReasoning.size();
+    const std::optional<ReasoningFormat> format = ReasoningFormat::read(
+        std::string_view(text).substr(open, reasoning - open),
+        std::string_view(text).substr(reasoning_end, answer - reasoning_end));
+    return format ? *format : ReasoningFormat{};
+}
+
+// Whether the template joins an assistant turn's consecutive tool calls directly (Qwen4's) rather than with a `\n`
+// (Qwen3.5's, Qwen3.6's and Qwen3.8's), read from a turn it renders with two calls. A template that cannot render the
+// probe, or puts anything else between them, keeps the `\n`.
+bool probe_calls_joined(const text::JinjaTemplate& compiled, const Json& special_tokens) {
+    constexpr std::string_view kOpen  = "<tool_call>";
+    constexpr std::string_view kClose = "</tool_call>";
+    std::vector<std::string> control_variables;
+    for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
+    const text::TemplateRenderOptions execution{.control_variables = control_variables};
+    const auto call = [](std::string_view id, std::string_view name) {
+        return Json{{"id", std::string(id)},
+                    {"type", "function"},
+                    {"function", {{"name", std::string(name)}, {"arguments", Json::object()}}}};
+    };
+    Json context                      = Json::object();
+    context["enable_thinking"]        = true;
+    context["continue_final_message"] = false;
+    context["add_generation_prompt"]  = false;
+    context["messages"]               = Json::array(
+        {Json{{"role", "user"}, {"content", "probe"}},
+                       Json{{"role", "assistant"},
+                            {"content", ""},
+                            {"tool_calls", Json::array({call("probe-1", "first_probe"), call("probe-2", "second_probe")})}}});
+    context.update(special_tokens);
+    std::string text;
+    try {
+        text = compiled.render(context, execution).text;
+    } catch (const std::exception&) {
+        return false;
+    }
+    const std::size_t first = text.find("first_probe");
+    if (first == std::string::npos) return false;
+    const std::size_t close = text.find(kClose, first);
+    if (close == std::string::npos) return false;
+    const std::size_t join = close + kClose.size();
+    return text.compare(join, kOpen.size(), kOpen) == 0 && text.find("second_probe", join) != std::string::npos;
 }
 
 void merge_option(Json& context, std::string_view key, const Json& value) {
@@ -217,6 +299,8 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
         // render as the nearest effort the template accepts.
         if (!thinking) {
             context["enable_thinking"] = false;
+            // A template that rejects 'none' (Qwen4's) reads thinking off from enable_thinking alone.
+            if ((accepted_efforts & kNoneEffortAccepted) == 0) { context.erase("reasoning_effort"); }
         } else {
             const std::string requested = effort.get<std::string>();
             context["reasoning_effort"] = accepted_effort(requested, accepted_efforts);
@@ -314,6 +398,8 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std:
                                 std::move(special_tokens));
     result.accepted_efforts_ = probe_accepted_efforts(result.compiled_, result.special_tokens_);
     result.role_support_     = probe_role_support(result.compiled_, result.special_tokens_);
+    result.reasoning_format_ = probe_reasoning_format(result.compiled_, result.special_tokens_);
+    result.calls_joined_     = probe_calls_joined(result.compiled_, result.special_tokens_);
     return result;
 }
 
@@ -464,7 +550,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         .regions           = regions,
         .control_variables = control_variables};
     auto output = compiled_.render(context, execution);
-    auto layout = inspect_prompt_layout(output, media);
+    auto layout = inspect_prompt_layout(output, media, reasoning_format_);
     const auto truncate = [&](std::size_t size) {
         output.text.resize(size);
         std::erase_if(output.regions,
@@ -475,7 +561,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         if (!output.literal_spans.empty())
             output.literal_spans.back().end =
                 std::min(output.literal_spans.back().end, output.text.size());
-        layout = inspect_prompt_layout(output, media);
+        layout = inspect_prompt_layout(output, media, reasoning_format_);
     };
     std::string continuation_content;
     if (continuation) {
@@ -740,13 +826,10 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
             break;
         }
     }
-    // Where each earlier reply's generated ids began (RenderedChat::generation_splits). The generation
-    // prompt is this request's opener (`<|im_start|>assistant\n<think>\n` with thinking on); a past reply
-    // that begins with it continued from the opener's last byte, so its history is encoded with a split
-    // there. An empty reasoning then keeps the opener's "\n" and the model's "\n" as the two ids they were
-    // generated as (198 198), not the one "\n\n" (271), and the reply's endpoint serves the next turn. Only
-    // the segmentation at that byte changes, never the text. A history that switched thinking modes
-    // splits only where the opener still matches.
+    // Where each earlier reply's generated ids began (RenderedChat::reply_starts). The generation prompt is
+    // this request's opener (`<|im_start|>assistant\n<think>\n` with thinking on); a past reply that begins
+    // with it continued from the opener's last byte. A history that switched thinking modes records only
+    // the turns whose opener still matches.
     if (generation_begin && !continuation && !history_only) {
         const std::string_view opener = std::string_view(output.text).substr(*generation_begin);
         for (const MessageLayout& block : layout.messages) {
@@ -755,7 +838,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                 output.text.compare(block.begin, opener.size(), opener) != 0) {
                 continue;
             }
-            result.generation_splits.push_back(block.begin + opener.size());
+            result.reply_starts.push_back(block.begin + opener.size());
         }
     }
     result.text          = std::move(output.text);

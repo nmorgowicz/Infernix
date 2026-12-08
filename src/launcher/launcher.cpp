@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <stdexcept>
@@ -113,7 +114,22 @@ int pick_free_port() {
     return port;
 }
 
+std::string seconds_text(double seconds) {
+    return format_duration(static_cast<std::int64_t>(std::llround(std::max(seconds, 0.0) * 1000.0)));
+}
+
 } // namespace
+
+std::string switch_summary(const Router::Switch& timing) {
+    std::string text = timing.replaced.empty() ? "loaded " + timing.alias
+                                               : "switched from " + timing.replaced + " to " + timing.alias;
+    text += " in " + seconds_text(timing.total_seconds) + " (waited " + seconds_text(timing.wait_seconds);
+    if (timing.drain_seconds > 0.0) { text += ", " + seconds_text(timing.drain_seconds) + " of it draining"; }
+    if (timing.forced) { text += ", forced"; }
+    if (!timing.replaced.empty()) { text += "; stopping " + timing.replaced + " " + seconds_text(timing.stop_seconds); }
+    text += "; starting " + timing.alias + " until ready " + seconds_text(timing.start_seconds) + ")";
+    return text;
+}
 
 // ---------------------------------------------------------------------------------------------
 // Construction
@@ -193,6 +209,19 @@ Launcher::Launcher(LauncherOptions options)
             [this] {
                 publish_instance();
                 publish("activity", activity_json());
+            },
+        // Each switch's split, so the time a model switch costs and where it goes are on record (candidates
+        // HB-04); the new server's own log splits its start further.
+        .switched =
+            [this](const Router::Switch& timing) {
+                event("info", "model", switch_summary(timing),
+                      {{"model_key", timing.key},
+                       {"total_s", timing.total_seconds},
+                       {"wait_s", timing.wait_seconds},
+                       {"drain_s", timing.drain_seconds},
+                       {"stop_s", timing.stop_seconds},
+                       {"start_s", timing.start_seconds},
+                       {"forced", timing.forced}});
             },
         .drain_timeout_s = [this] { return store_.settings().drain_timeout_s; },
         .load_timeout_s  = [this] { return store_.settings().load_timeout_s; },
@@ -522,8 +551,10 @@ void Launcher::scan_loop() {
 Args Launcher::effective_args(const std::string& config_id, const ScannedModel& model, const LibraryScan& scan) const {
     const std::optional<StoredModelConfig> stored = store_.model_config(config_id);
     if (stored && stored->args) {
-        // A saved value for an option this model no longer takes never reaches the command line.
+        // A saved value for an option this model no longer takes never reaches the command line, and a switch saved
+        // bare by an earlier launcher gets the value it meant.
         Args args = *stored->args;
+        complete_former_switches(args);
         strip_unsupported_options(args, model);
         return args;
     }
@@ -579,7 +610,7 @@ std::uint64_t Launcher::advertised_context(const std::string& config_id, const S
             if (resolved.is_number_unsigned() && resolved.get<std::uint64_t>() > 0) { return resolved.get<std::uint64_t>(); }
         }
     }
-    return model.native_context != 0 ? std::min<std::uint64_t>(model.native_context, 262144) : 8192;
+    return model.native_context != 0 ? model.native_context : 8192;
 }
 
 std::string Launcher::effective_alias(const std::string& config_id, const ScannedModel& model,
@@ -791,6 +822,7 @@ AblationRun Launcher::ablation_run_for(const std::string& config_id) {
     strip_managed_flags(args, takes);
     remove_flag(args, "--ablate", takes); // a fit measures the plain model
     apply_model_launch_defaults(args, *model);
+    remove_flag(args, "--dynamic-ablation", takes); // serve refuses it without --ablate
     AblationRun run;
     run.config_id  = id;
     run.model_name = effective_alias(id, *model, scan);
@@ -834,7 +866,14 @@ Router::Loaded Launcher::load_model(const std::string& key) {
         return result;
     }
     const Settings settings = store_.settings();
+    // The switch's split (Router::Switch): which server this load replaces and how long stopping it takes.
+    const InstanceSnapshot previous = supervisor_->snapshot();
+    const bool replacing = previous.state == InstanceState::Ready || previous.state == InstanceState::Starting ||
+                           previous.state == InstanceState::Stopping;
+    const auto stop_began = std::chrono::steady_clock::now();
     supervisor_->stop(std::chrono::seconds(settings.stop_timeout_s));
+    const double stop_seconds =
+        replacing ? std::chrono::duration<double>(std::chrono::steady_clock::now() - stop_began).count() : 0.0;
 
     const ServeOptions serve = serve_options();
     const TakesValue takes   = [&serve](std::string_view flag) { return serve.takes_value(flag); };
@@ -940,8 +979,12 @@ Router::Loaded Launcher::load_model(const std::string& key) {
     char text[64];
     std::snprintf(text, sizeof(text), " is ready (%.0f s)", seconds);
     toast("success", alias + text);
-    result.port     = port;
-    result.instance = snapshot.instance;
+    result.port          = port;
+    result.instance      = snapshot.instance;
+    result.alias         = alias;
+    result.replaced      = replacing ? previous.alias : std::string();
+    result.stop_seconds  = stop_seconds;
+    result.start_seconds = seconds;
     return result;
 }
 

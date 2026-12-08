@@ -162,16 +162,21 @@ struct PreparedPromptData {
     std::vector<VisionItem> vision_items;
     PromptIdentity identity;
     PreparedTapHints tap_hints;
-    // Token frontiers where each earlier assistant reply's generated ids begin, in order: a request that
-    // resumed from an endpoint at or past the last one echoed its latest reply token for token.
+    // Token frontiers where each earlier assistant reply's generated ids begin, one a reply, in order: a request
+    // that resumed from an endpoint at or past the last one echoed its latest reply token for token. A reply whose
+    // reasoning is empty begins inside one token of the rendered history (the "\n\n" of `<think>\n\n</think>`), so
+    // its frontier is the first token boundary past that token, which no resume from generated ids reaches.
     std::vector<std::uint32_t> reply_frontiers;
-    // A reply whose first generated id is this one is not echoed token for token: a reasoning closed at once
-    // (`</think>` straight after the prompt's `<think>` "\n") comes back as `<think>\n\n</think>`, one id more, so
-    // the next turn departs from the reply's endpoint at this prompt's end. The hybrid cache keeps a snapshot
-    // there for such a reply (hybrid_after_begin). Absent unless the prompt ends by opening the reasoning.
-    std::optional<TokenId> prompt_end_tap_token;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output;
     bool starts_in_reasoning = false;
+    // A chat prompt with thinking off on a model that runs LoopCD-Hidden (FrontendOptions::loop_cd): it runs without it,
+    // and its block keys carry that (prompt_block_keys), so it shares no cached state with prompts that run with it.
+    bool loop_cd_off = false;
+    // A model with a loop adapter: the passes this prompt runs (PromptOptions::loop_passes resolved; 0 without a loop),
+    // and its block keys' mark: the depth when shallower than the visits' (a state of another depth is not this one's),
+    // else 0.
+    std::uint32_t loop_passes = 0;
+    std::uint32_t loop_mark   = 0;
     std::string continuation_content;
     PrepareStats prepare;
 

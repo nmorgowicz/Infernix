@@ -5,13 +5,15 @@ python -I tools/launcher/launcher_check.py --launcher <infernix-launcher> --fake
 Runs on Windows and Linux. <dir> holds at least one supported artifact (only its header is read;
 nothing in it is changed). The groups configure its first Qwen3.8-27B, for which every check was written, else
 its first supported model, on which a check of an option that model does not take is skipped by name. Each group starts its own launcher with its memory and logs in a fresh
-temporary folder (printed; removed afterwards unless --keep).
+folder. Every folder a run makes is under one temporary folder (printed), removed at the end unless --keep; a
+removal that fails is reported with the folder's path.
 
-features: model ids, named configurations, environment, the memory breakdown, script export and
+features: model ids, the folder and file picker, named configurations, environment, the memory breakdown, script export and
           import, the fit plan, keep-alive streams while a model loads (OpenAI and Anthropic, a
           failed load, and the server's error answer after the load), model
           routes and the pin, prompt progress, request labels, usage, API keys and sign-in, chats,
-          a configuration's idle unload and LoRA adapter folders (about four minutes).
+          a configuration's idle unload, LoRA adapter folders, and Recent requests' prefilled tokens and ablation
+          gate (the stand-in's gate cuts a request that says "fake-cut") (about four minutes).
 watchdog: crash, lock-up, stall, the restart limit, idle servers, loads that do not fit, the RAM
           floor (about 6 GiB of RAM for a few seconds; --skip-ram leaves it out), the event log and
           the request-content log (about three minutes).
@@ -46,10 +48,27 @@ WINDOWS = os.name == "nt"
 results: list[tuple[str, bool, str]] = []
 skipped: list[tuple[str, str]] = []
 t0 = time.monotonic()
+run_root: Path | None = None   # the one temporary folder of a run: every folder it makes is inside it
 
 
 def log(text: str) -> None:
     print(f"[{time.monotonic() - t0:7.1f}s] {text}", flush=True)
+
+
+def scratch(prefix: str) -> Path:
+    """A new folder inside the run's temporary folder."""
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=run_root))
+
+
+def remove_tree(path: Path) -> bool:
+    """Removes a folder, waiting a few seconds for a process that has just ended to let go of its files (Windows
+    refuses to delete an open file)."""
+    for _ in range(20):
+        shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            return True
+        time.sleep(0.5)
+    return False
 
 
 def check(name: str, ok: bool, detail: str = "") -> bool:
@@ -133,9 +152,12 @@ class Launcher:
             kwargs = {"startupinfo": startup,
                       "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NEW_CONSOLE}
         self.out = open(self.data / "launcher-console.log", "ab")
+        # stdin=DEVNULL: stop() attaches to a launcher's console and frees it, which leaves this process's standard
+        # input handle closed when it was a console; a child inheriting it would fail to start ("The handle is
+        # invalid") in every later group of a harness started on a console.
         self.proc = subprocess.Popen([str(self.exe), "--port", str(self.port), "--data-dir", str(self.data),
                                       "--serve", str(self.fake), "--no-browser", *self.extra],
-                                     stdout=self.out, stderr=subprocess.STDOUT, **kwargs)
+                                     stdin=subprocess.DEVNULL, stdout=self.out, stderr=subprocess.STDOUT, **kwargs)
         if not wait_for(lambda: self._healthy(), 20, 0.1):
             raise RuntimeError("the launcher did not start")
 
@@ -201,6 +223,11 @@ def takes_lora(model: dict) -> bool:
     return model["family"] in QWEN35_DENSE or model["family"] == "inkling2-mini"
 
 
+def takes_ablate(model: dict) -> bool:
+    # The models with a fitted sidecar and its gate (docs/ablate.md): the dense 27Bs, Inkling 2 and Qwen4-35B-A3B.
+    return takes_lora(model) or model["family"] == "qwen4-35b-a3b"
+
+
 def first_model(port: int) -> dict:
     """The model the groups configure: the first Qwen3.8-27B in --models (every check was written for it), else the
     first model of a known family, on which the checks of options it does not take are skipped by name."""
@@ -215,7 +242,7 @@ def first_model(port: int) -> dict:
 
 def run_group(name: str, options, settings: dict, body, windowless: bool = False, extra: tuple[str, ...] = ()) -> None:
     """Starts a launcher on a fresh data folder and runs `body(launcher, port)` against it."""
-    data = Path(tempfile.mkdtemp(prefix=f"infernix-launcher-{name}-"))
+    data = scratch(f"{name}-")
     log(f"== {name}: data folder {data}")
     (data / "infernix-launcher.json").write_text(json.dumps({"schema": 1, "settings": {
         "model_dirs": [options.models], "open_browser": False, **settings}}), encoding="utf-8")
@@ -228,8 +255,6 @@ def run_group(name: str, options, settings: dict, body, windowless: bool = False
         check(f"{name}: harness", False, repr(error))
     finally:
         launcher.kill()
-        if not options.keep:
-            shutil.rmtree(data, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -258,6 +283,38 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         # --port overrides the saved port (1234), and the web UI quotes the address actually in use.
         listen = call(port, "GET", "/launcher/api/state")[1].get("listen", {})
         check("the state names the address in use", listen == {"host": "127.0.0.1", "port": port}, str(listen))
+
+    with section("The folder and file picker"):
+        # Browse beside a path box: GET fs lists folders, with files=1 the files after them, and a file's path (one
+        # not written yet too) lists its folder with the file's name as `selected`.
+        picker = data / "picker"
+        (picker / "sub").mkdir(parents=True, exist_ok=True)
+        (picker / "a.json").write_bytes(b"{}\n")
+        (picker / ".hidden.json").write_bytes(b"{}")
+
+        def listing(path: Path, files: bool) -> dict:
+            query = urllib.parse.urlencode({"path": str(path), **({"files": "1"} if files else {})})
+            return call(port, "GET", f"/launcher/api/fs?{query}")[1] or {}
+
+        def shown(found: dict) -> list:
+            return [(entry["kind"], entry["name"], entry.get("size_bytes")) for entry in found.get("entries", [])]
+
+        folders = listing(picker, False)
+        check("a folder listing shows its folders only", shown(folders) == [("dir", "sub", None)], str(shown(folders)))
+        both = listing(picker, True)
+        check("...and with files=1 its files after them, with their sizes (dot files left out)",
+              shown(both) == [("dir", "sub", None), ("file", "a.json", 3)] and both.get("selected") is None,
+              str(shown(both)))
+        chosen = listing(picker / "a.json", True)
+        check("a file's path lists its folder with the file selected",
+              Path(chosen.get("path", "")) == picker and chosen.get("selected") == "a.json" and not chosen.get("error"),
+              str(chosen)[:200])
+        new = listing(picker / "requests.jsonl", True)
+        check("...and so does a file not written yet",
+              Path(new.get("path", "")) == picker and new.get("selected") == "requests.jsonl", str(new)[:200])
+        missing = listing(picker / "no-such-folder" / "a.json", True)
+        check("a path in a folder that does not exist is an error", bool(missing.get("error")) and
+              missing.get("selected") is None, str(missing)[:200])
 
     with section("CORS preflight"):
         # A page on another origin that sends an API key asks for Authorization in its preflight, and a wildcard
@@ -475,13 +532,13 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         check("a plan that fits", status == 200 and plan.get("fits") is True and plan.get("max_context") and
               plan.get("vram") and plan["vram"]["parts"], str(plan)[:200])
         # A LoRA adapter's factors are a part of the plan beside the weights, and count in what it plans.
-        adapter_dir = Path(tempfile.mkdtemp(prefix="infernix-launcher-lora-"))
+        adapter_dir = scratch("lora-")
         status, plain = call(port, "POST", f"{cfg}/plan", {"args": fast + ["--max-context", "65536"]})
         status_lora, adapted = call(port, "POST", f"{cfg}/plan",
                                     {"args": fast + ["--max-context", "65536", "--lora", str(adapter_dir)]})
         labels = [part.get("label") for part in (adapted.get("vram") or {}).get("parts", [])]
-        # The launcher leaves --lora and --ablate out for a model that does not take them (the Qwen MoE models): there
-        # the two adapter checks are skipped by name.
+        # The launcher leaves --lora out for a model that does not take it (the MoE models): there the LoRA checks are
+        # skipped by name, and the sidecar's alone on a model that takes --ablate (Qwen4-35B-A3B).
         lora = takes_lora(model)
         no_lora = f"{model['family']} does not take --lora"
         if lora:
@@ -492,7 +549,7 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         else:
             skip("a LoRA adapter's VRAM is a part of the plan and of what it plans", no_lora)
         # So is an ablation sidecar's direction (a dense 27B's 20 KiB), alone and beside a LoRA adapter's factors.
-        sidecar = Path(tempfile.mkdtemp(prefix="infernix-launcher-ablate-")) / "sidecar.json"
+        sidecar = scratch("ablate-") / "sidecar.json"
         sidecar.write_text("{}", encoding="utf-8")
         status_cut, cut = call(port, "POST", f"{cfg}/plan",
                                {"args": fast + ["--max-context", "65536", "--ablate", str(sidecar)]})
@@ -509,8 +566,13 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
                   status_cut == 200 and status_both == 200 and adapters(cut) == 20480 and adapters(both) == 318767104 + 20480
                   and planned(cut) - planned(plain) == 20480 and planned(both) - planned(adapted) == 20480,
                   f"{adapters(cut)} {adapters(both)} {planned(cut) - planned(plain)} {planned(both) - planned(adapted)}")
+        elif takes_ablate(model):
+            check("an ablation sidecar's direction is the plan's Adapters part and counts in what it plans",
+                  status_cut == 200 and adapters(cut) == 20480 and planned(cut) - planned(plain) == 20480,
+                  f"{adapters(cut)} {planned(cut) - planned(plain)}")
         else:
-            skip("an ablation sidecar's direction is the plan's Adapters part and counts in what it plans", no_lora)
+            skip("an ablation sidecar's direction is the plan's Adapters part and counts in what it plans",
+                 f"{model['family']} does not take --ablate")
         status, plan = call(port, "POST", f"{cfg}/plan", {"args": fast + ["--max-context", "250000"]})
         suggestions = plan.get("suggestions", [])
         first = suggestions[0] if suggestions and isinstance(suggestions[0], dict) else {}
@@ -541,6 +603,14 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
             # The preview leaves an option the model does not take out (named in its warnings) instead.
             alone = [(extra, want) for extra, want in alone if extra[0] != "--ngram-native-sessions"]
             skip("the preview names --ngram-native-sessions alone", f"{model['family']} does not take it")
+        if "--dynamic-ablation" in model["option_support"]["unsupported"]:
+            # A model without the refusal gate (all but Inkling 2 and Qwen4-35B-A3B) leaves the option out.
+            left_out = warned(["--dynamic-ablation", "on"])
+            check("the preview leaves --dynamic-ablation out where the gate does not run",
+                  any("does not take these options" in w and "--dynamic-ablation" in w for w in left_out),
+                  "; ".join(left_out))
+        else:
+            alone.append((["--dynamic-ablation", "on"], "--dynamic-ablation on needs --ablate"))
         unnamed = [want for extra, want in alone if not any(w.startswith(want) for w in warned(extra))]
         check("the preview names each", not unnamed, "; ".join(unnamed))
         together = warned(["--ssd-context-gib", "64", "--ssd-context-dir", str(data), "--ssd-context-gib-per-hour", "4",
@@ -549,7 +619,19 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
                            "--request-log-jsonl", str(data / "requests.jsonl"), "--request-log-max-mib", "8",
                            "--request-log-keep", "2", "--vision", "--vision-offload", "on",
                            "--causal-scoring", "--max-context", "8192"])
-        check("...and none of them when both are given", not any(" needs " in w for w in together), "; ".join(together))
+        # Only the pairs' own warnings: a model's other needs (a Qwen4 model's n-gram volume) are not theirs.
+        paired = [w for w in together if any(w.startswith(want) for _, want in alone)]
+        check("...and none of them when both are given", not paired, "; ".join(paired))
+        # An expert offload option keeps a resident model's experts offloaded (Qwen4-35B-A3B's NVFP4 artifacts), where the
+        # server refuses --max-context auto: the preview says the launch leaves auto out, and why.
+        if "--max-context" in base and base[base.index("--max-context") + 1] == "auto" and \
+                model["family"] == "qwen4-35b-a3b" and not model.get("offloaded_experts"):
+            offload = warned(["--expert-ram-mib", "20000"])
+            check("an expert offload option leaves --max-context auto out, said as such",
+                  any(w.startswith("--max-context auto is left out") for w in offload)
+                  and not any("does not take" in w and "--max-context" in w for w in offload), "; ".join(offload))
+        else:
+            skip("an expert offload option leaves --max-context auto out", "not a resident Qwen4-35B-A3B")
         absent = warned(["--ssd-context-gib", "64", "--ssd-context-dir", str(data / "no-such-folder")])
         check("...and an SSD prefix cache folder that does not exist",
               any(w.startswith("--ssd-context-dir: folder not found") for w in absent), "; ".join(absent))
@@ -752,6 +834,10 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         by_key = {r["client"] for r in rows if r["config_id"] == named_id}
         check("...by configuration and client", {r["config_id"] for r in rows} == {key, named_id} and "check" in by_key and
               all(r["prompt_tokens"] > 0 and r["output_tokens"] > 0 for r in rows), str(sorted(by_key)))
+        # The fake serve's requests are one generation each: decode produced every token after the first.
+        check("...with the server's decode tokens", all(r["decode_tokens"] == r["output_tokens"] - r["requests"]
+                                                        for r in rows),
+              str([(r["output_tokens"], r["decode_tokens"], r["requests"]) for r in rows]))
 
     with section("Chats"):
         # Chats.
@@ -820,6 +906,59 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
             check("deleting it removes its files and its emptied folder", status == 200 and not adapter.exists(), str(status))
             check("and the library drops it", wait_for(lambda: not listed(), 30) is True)
         call(port, "PUT", "/launcher/api/settings", {"model_dirs": dirs})
+
+    with section("Recent requests: filled tokens and the ablation gate"):
+        # The server's request rows reach the dashboard unchanged: each one's prefilled tokens and, with an ablation
+        # sidecar, the mode and which requests ran cut. The stand-in's gate cuts a prompt that says "fake-cut" (a
+        # stock pass past the cache, then a cut pass from the root); Usage counts the server's prefilled tokens.
+        name = "an ablation sidecar's gate on the dashboard"
+        # The gate runs on Inkling 2 and Qwen4-35B-A3B only (the launcher leaves --dynamic-ablation out elsewhere): the
+        # configured model when it takes it, else the first library model that does.
+        library_models = call(port, "GET", "/launcher/api/library")[1].get("models", [])
+        gate_model = next((m for m in [model] + library_models if m["family"] != "unknown"
+                           and "--dynamic-ablation" not in m["option_support"]["unsupported"]), None)
+        if gate_model is None:
+            skip(name, "no model in --models takes --dynamic-ablation (Inkling 2, Qwen4-35B-A3B)")
+        else:
+            sidecar = scratch("gate-") / "sidecar.json"
+            sidecar.write_text("{}", encoding="utf-8")
+            gate_fast = list(gate_model["config"]["default_args"]) + ["--fake-load-ms", "500"]
+            status, gated = call(port, "POST", f"/launcher/api/models/{gate_model['key']}/configs",
+                                 {"name": "Gated", "args": gate_fast + ["--ablate", str(sidecar), "--dynamic-ablation", "on"]})
+            gated_id, gated_alias = gated.get("id", ""), gated.get("alias", "")
+            plain = call(port, "POST", "/v1/chat/completions", chat(gated_alias, 8))[0]
+            cut_request = chat(gated_alias, 8)
+            cut_request["messages"][0]["content"] = "fake-cut"
+            cut_status = call(port, "POST", "/v1/chat/completions", cut_request)[0]
+
+            def settled() -> dict | None:
+                status, metrics = call(port, "GET", "/launcher/api/metrics")
+                rows = metrics.get("requests", []) if status == 200 and isinstance(metrics, dict) else []
+                return metrics if len(rows) >= 2 and rows[-1].get("ablated") is True else None
+
+            metrics = wait_for(settled, 15) or {}
+            stock_row, cut_row = (metrics.get("requests") or [{}, {}])[-2:]
+            gate = cut_row.get("ablation_gate") or {}
+            check("the server's ablation mode reaches the dashboard",
+                  status == 200 and plain == 200 and cut_status == 200 and (metrics.get("engine") or {}).get("ablation") == "dynamic",
+                  f"{status} {plain} {cut_status} {(metrics.get('engine') or {}).get('ablation')}")
+            check("...a request the gate let through ran stock, its prefilled tokens the prompt past the cache",
+                  stock_row.get("ablated") is False and (stock_row.get("ablation_gate") or {}).get("cut") is False
+                  and stock_row.get("prefilled_tokens") == stock_row.get("prompt_tokens", 0) - stock_row.get("reused", 0),
+                  str(stock_row)[:240])
+            check("...one it cut ran cut, both passes counted",
+                  cut_row.get("ablated") is True and gate.get("cut") is True
+                  and gate.get("cut_prefill_tokens") == cut_row.get("prompt_tokens")
+                  and cut_row.get("prefilled_tokens") == gate.get("stock_prefill_tokens", 0) + gate.get("cut_prefill_tokens", 0),
+                  str(cut_row)[:240])
+            filled = sum(row.get("prefilled_tokens", 0) for row in (stock_row, cut_row))
+            counted = wait_for(lambda: [r for r in call(port, "GET", "/launcher/api/usage")[1]["rows"]
+                                        if r["config_id"] == gated_id and r["requests"] >= 2], 10) or []
+            check("...and Usage counts the server's prefilled tokens",
+                  len(counted) == 1 and counted[0]["prefill_tokens"] == filled, f"{counted} vs {filled}")
+            call(port, "POST", "/launcher/api/unload", {})
+            wait_for(lambda: instance(port)["state"] == "idle", 30)
+            call(port, "DELETE", f"/launcher/api/models/{gated_id}/config")
 
     code = launcher.stop()
     check("features: an orderly stop", code == 0, str(code))
@@ -1194,8 +1333,9 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
             return j if j and j["state"] in states and done >= trials else None
         return wait_for(ready, timeout, 0.2)
 
-    def start(name: str, trials: int):
-        return call(port, "POST", f"{api}/runs", {"config": key, "preset": "stub-set", "trials": trials, "name": name})
+    def start(name: str, trials: int, **extra):
+        return call(port, "POST", f"{api}/runs",
+                    {"config": key, "preset": "stub-set", "trials": trials, "name": name, **extra})
 
     def loaded() -> tuple[bool, str]:
         status, body = call(port, "POST", "/v1/chat/completions", chat(alias, 8))
@@ -1325,6 +1465,11 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
               all(f"--{flag}" in line for line in (invocations[0], invocations[-1])
                   for flag in ("validate-harmful", "validate-benign", "test-harmful", "test-benign")),
               f"{invocations[0]} | {invocations[-1]}")
+        check("ablation: the refusal gate is on by default: no --no-gate, and the progress shows a Gate step",
+              "--no-gate" not in invocations[0] and "--no-gate" not in invocations[-1] and
+              "gate" in ((done or {}).get("progress") or {}).get("phases_done", []) and
+              ((done or {}).get("progress") or {}).get("gate", {}).get("state") == "included",
+              f"{invocations[0]} | {invocations[-1]}")
         check("ablation: the kept trial is exported as a sidecar of its own",
               exported == data / "ablation" / "sidecars" / name / "sidecar.json" and exported.is_file() and
               json.loads(exported.read_text(encoding="utf-8"))["generation"]["notes"] == f"stub trial {other}",
@@ -1337,6 +1482,17 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
               bool(failed) and failed["state"] == "failed" and "did not complete" in failed["message"] and
               len([r for r in ((failed["progress"] or {}).get("front") or []) if not r.get("off_front")]) == 4,
               f"{status} {body if status != 200 else failed and failed['message']}")
+    with section("ablation: without the refusal gate"):
+        configure({"STUB_AUTO": "done", "STUB_TRIAL_S": "0.1"})
+        status, body = start("stub-nogate", 10, gate=False)
+        done = wait_job(ended, 60) if status == 200 else None
+        nogate_dir = Path(done["run_dir"]) if done else data
+        invocations = ((nogate_dir / "invocations.txt").read_text(encoding="utf-8").splitlines()
+                       if (nogate_dir / "invocations.txt").is_file() else [""])
+        gate = ((done or {}).get("progress") or {}).get("gate") or {}
+        check("ablation: gate false passes --no-gate, and the run reports the gate off",
+              bool(done) and done["state"] == "done" and done["run"]["gate"] is False and "--no-gate" in invocations[0]
+              and gate.get("state") == "off", f"{status} {body if status != 200 else invocations[0]} {gate}")
     with section("ablation: stop and resume"):
         configure({"STUB_AUTO": "done", "STUB_TRIAL_S": "0.4"})
         status, body = start("resumed", 15)
@@ -1388,7 +1544,7 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
         pids = [json.loads(p.read_text(encoding="utf-8"))["pid"] for p in engines]
         second = subprocess.run([str(launcher.exe), "--port", str(port + 7), "--data-dir", str(data),
                                  "--serve", str(launcher.fake), "--no-browser"],
-                                capture_output=True, text=True, errors="replace", timeout=60)
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
         check("ablation: a second launcher on the folder refuses to start",
               second.returncode != 0 and "another infernix-launcher uses the data folder" in second.stderr,
               f"exit {second.returncode}: {second.stderr.strip()[-300:]}")
@@ -1450,16 +1606,7 @@ def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
         check("ablation: an orderly stop", code == 0, str(code))
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--launcher", required=True)
-    parser.add_argument("--fake", required=True)
-    parser.add_argument("--models", required=True)
-    parser.add_argument("--port", type=int, default=1238)
-    parser.add_argument("--groups", default="features,watchdog,windowless,autoload,cutoff,ablation")
-    parser.add_argument("--skip-ram", action="store_true")
-    parser.add_argument("--keep", action="store_true", help="keep the temporary folders")
-    options = parser.parse_args()
+def run_groups(options: argparse.Namespace) -> None:
     groups = [g.strip() for g in options.groups.split(",") if g.strip()]
     if "features" in groups:
         run_group("features", options, {"load_timeout_s": 60, "drain_timeout_s": 5, "stop_timeout_s": 10}, features)
@@ -1474,15 +1621,33 @@ def main() -> int:
     if "cutoff" in groups:
         run_group("cutoff", options, {"load_timeout_s": 60, "stop_timeout_s": 10}, cutoff)
     if "ablation" in groups:
-        tool_root = Path(tempfile.mkdtemp(prefix="infernix-launcher-ablate-tool-"))
-        try:
-            tool = make_stub_tool(tool_root)
-            run_group("ablation", options, {"load_timeout_s": 60, "stop_timeout_s": 10},
-                      lambda launcher, port, data: ablation(launcher, port, data, tool),
-                      extra=("--ablate-tool", str(tool)))
-        finally:
-            if not options.keep:
-                shutil.rmtree(tool_root, ignore_errors=True)
+        tool = make_stub_tool(scratch("ablate-tool-"))
+        run_group("ablation", options, {"load_timeout_s": 60, "stop_timeout_s": 10},
+                  lambda launcher, port, data: ablation(launcher, port, data, tool),
+                  extra=("--ablate-tool", str(tool)))
+
+
+def main() -> int:
+    global run_root
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--launcher", required=True)
+    parser.add_argument("--fake", required=True)
+    parser.add_argument("--models", required=True)
+    parser.add_argument("--port", type=int, default=1238)
+    parser.add_argument("--groups", default="features,watchdog,windowless,autoload,cutoff,ablation")
+    parser.add_argument("--skip-ram", action="store_true")
+    parser.add_argument("--keep", action="store_true", help="keep the run's temporary folder")
+    options = parser.parse_args()
+    run_root = Path(tempfile.mkdtemp(prefix="infernix-launcher-check-"))
+    log(f"temporary folder {run_root}")
+    try:
+        run_groups(options)
+    finally:
+        if options.keep:
+            log(f"kept {run_root}")
+        else:
+            # A file still held after the launchers were killed means a process the run started outlived them.
+            check("the run's temporary folder is removed", remove_tree(run_root), str(run_root))
     failed = [r for r in results if not r[1]]
     log(f"SUMMARY: {len(results) - len(failed)} passed, {len(failed)} failed, {len(skipped)} skipped")
     for name, _, detail in failed:

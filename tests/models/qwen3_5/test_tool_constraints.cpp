@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -273,12 +274,16 @@ void quoted_calls(infernix::text::GrammarCompiler& compiled) {
                                           "````markdown\n```xml\n" + call("a") + "\n```\n````\nDone.",
                                           "Use `" + call("a") + "` like this.",
                                           "Example:\n\n    " + call("a") + "\n\nDone.",
-                                          "> Format:\n> ```xml\n" + in_quote + "\n> ```\nDone."};
+                                          "> Format:\n> ```xml\n" + in_quote + "\n> ```\nDone.",
+                                          "```xml" + call("a") + "\n```\nDone.", "``` " + call("a") + "\n```"};
     // A span left open by a stray backtick on an earlier line does not reach the call at a line's start
-    // (Strata #4923); a list item's continuation paragraph four columns in is the item's text, not code.
+    // (Strata #4923); a list item's continuation paragraph four columns in is the item's text, not code. The
+    // model's token straight after a fence run opens a call, whether the run would open a fence or close one.
     const std::vector<std::string> real{"```\ncode\n```\n" + call("a"), "Example:\n    " + call("a"),
                                         "Use `x` then " + call("a"), "Let me use `run_commands to check.\n" + call("a"),
-                                        "- Step one.\n\n    " + call("a")};
+                                        "- Step one.\n\n    " + call("a"), "```" + call("a"),
+                                        "```\ncode\n```" + call("a"),
+                                        "```notes.md\n```tool_call\nx\n```\n\nMore.\n```" + call("a")};
     for (const bool strict : {false, true}) {
         const auto bound = contract(schema({{"type", "string"}}), strict);
         for (const std::string& text : quoted) {
@@ -300,6 +305,9 @@ void quoted_calls(infernix::text::GrammarCompiler& compiled) {
         }
         require(!accepts(compiled, *bound, "Use it: " + std::string(frontend::kToolCallOpen) + "` here."),
                 "a call token outside Markdown code did not open a call");
+        // The cost of that reading: a call token quoted in a three-backtick span at a line's start opens a call.
+        require(!accepts(compiled, *bound, "```" + std::string(frontend::kToolCallOpen) + "``` opens a call."),
+                "a call token straight after a fence run did not open a call");
         // Drafts through a quoted token: after it the answer's text goes on (inside a call the
         // backtick that follows would be refused).
         auto matcher      = frontend::compile_tool_grammar(compiled, *bound, kToolCall, {}, {});
@@ -639,6 +647,112 @@ void second_call_framing(infernix::text::GrammarCompiler& compiled) {
     }
 }
 
+// The session's grammar reads no call: inside one its masks are the companion's (every byte token a free-text value
+// may take, no token without bytes but the turn's end where the calls may end). A strict tool's constrained values
+// are the values grammar's, whose object requires nothing: a call may give any parameter first, and the companion
+// keeps the required ones.
+void values_grammar() {
+    constexpr std::int32_t kSpecial = 259; // a special token (no bytes)
+    std::vector<std::string> vocabulary;
+    for (int i = 0; i < 256; ++i) vocabulary.emplace_back(1, static_cast<char>(i));
+    vocabulary.emplace_back();
+    vocabulary.emplace_back(frontend::kToolCallOpen);
+    vocabulary.emplace_back("</think>");
+    vocabulary.emplace_back();
+    infernix::text::GrammarCompiler compiled(std::move(vocabulary), {kEos}, 32 * 1024 * 1024);
+
+    const auto open = contract(schema({{"type", "string"}}), false);
+    const auto mask = [&](const frontend::ToolCallOutputContract& bound, std::string_view text) {
+        auto matcher = frontend::compile_tool_grammar(compiled, bound, kToolCall, {}, {});
+        std::vector<std::uint32_t> words(matcher->mask_words());
+        for (const std::int32_t token : tokens(text)) {
+            matcher->accept(token);
+            matcher->confirm();
+        }
+        require(matcher->masks({}, words) == 0, "a walk of the values pins found a dead end");
+        return words;
+    };
+    const auto allowed = [](const std::vector<std::uint32_t>& words, std::int32_t token) {
+        return (words[static_cast<std::size_t>(token) / 32] >> (token % 32) & 1U) != 0;
+    };
+    const std::string value = "<tool_call>\n<function=call>\n<parameter=x>\nsome ";
+    const auto in_value     = mask(*open, value);
+    for (int byte = 0x20; byte < 0x7F; ++byte) {
+        require(allowed(in_value, byte), "a free-text value refused a printable byte token");
+    }
+    require(!allowed(in_value, kSpecial) && !allowed(in_value, kEos), "a call took a token without bytes");
+    const auto after_call = mask(*open, call("text") + "\n");
+    require(!allowed(after_call, kSpecial) && !allowed(after_call, kEos) && allowed(after_call, kToolCall),
+            "after a call's line break the turn could end, a token without bytes was taken or the next call refused");
+    require(allowed(mask(*open, call("text")), kEos), "the turn could not end after a complete call");
+
+    const Json optional{{"type", "object"},
+                        {"properties",
+                         {{"a", {{"type", "string"}, {"pattern", "^[a-z]+$"}}},
+                          {"b", {{"type", "integer"}, {"minimum", 5}}},
+                          {"c", {{"type", "integer"}}}}},
+                        {"required", {"c"}},
+                        {"additionalProperties", false}};
+    const auto strict = contract(optional, true);
+    const auto parameters = [](std::initializer_list<std::pair<const char*, const char*>> values) {
+        std::string text = "<tool_call>\n<function=call>\n";
+        for (const auto& [name, value] : values) {
+            text += "<parameter=" + std::string(name) + ">\n" + value + "\n</parameter>\n";
+        }
+        return text + "</function>\n</tool_call>";
+    };
+    require(accepts(compiled, *strict, parameters({{"c", "1"}})), "a strict call could not give a later parameter first");
+    require(accepts(compiled, *strict, parameters({{"b", "7"}, {"c", "1"}})), "a strict call could not skip a parameter");
+    require(accepts(compiled, *strict, parameters({{"a", "word"}, {"c", "1"}})), "a patterned value was refused");
+    require(!accepts(compiled, *strict, parameters({{"b", "3"}, {"c", "1"}})), "a value below its minimum was taken");
+    require(!accepts(compiled, *strict, parameters({{"a", "Word"}, {"c", "1"}})), "a value outside its pattern was taken");
+    require(!accepts(compiled, *strict, parameters({{"c", "\"1\""}})), "a string was taken for an integer");
+    require(!accepts(compiled, *strict, parameters({{"b", "7"}})), "a strict call closed without a required parameter");
+
+    // The observation's cache access covers the values grammar: a request whose session grammar another request
+    // compiles (or compiled) but whose values grammar is new built a grammar.
+    auto fresh          = compiler();
+    const auto deferred = infernix::text::GrammarCompiler::Compile::Deferred;
+    const auto first    = contract(schema({{"type", "integer"}}), true);
+    const auto second   = contract(schema({{"type", "integer"}, {"minimum", 1}}), true);
+    const auto observe  = [&](const frontend::ToolCallOutputContract& bound) {
+        return frontend::compile_tool_grammar(fresh, bound, kToolCall, {}, {}, {}, deferred)->observation().cache;
+    };
+    require(observe(*first) == infernix::ConstraintCacheAccess::Built, "a request's new grammars were not built");
+    require(observe(*second) == infernix::ConstraintCacheAccess::Built,
+            "a new values grammar beside a known session grammar was reported as a cache hit");
+    require(observe(*second) != infernix::ConstraintCacheAccess::Built, "a known values grammar was reported as built");
+}
+
+// A JSON answer beside the calls is the request's schema whether or not its grammar compiles (with required calls it
+// does not): an invalid one is refused with its own error every time, as alone; a valid one is taken every time.
+void answer_schemas() {
+    auto compiled = compiler();
+    const auto invalid =
+        infernix::OutputConstraint::json_schema(R"({"type":"object","properties":{"a":{"type":"strin"}}})");
+    const auto valid = infernix::OutputConstraint::json_schema(R"({"type":"object","properties":{"a":{"type":"string"}}})");
+    std::optional<infernix::RequestError> alone;
+    try {
+        (void)compiled.compile(invalid, {}, {});
+    } catch (const infernix::RequestError& error) { alone = error; }
+    require(alone.has_value(), "the invalid answer schema was accepted alone");
+    infernix::ToolChoice required;
+    required.mode = infernix::ToolChoiceMode::Required;
+    for (const auto& bound : {contract(schema({{"type", "string"}}), false),
+                              contract(schema({{"type", "string"}}), false, required)}) {
+        for (int round = 0; round < 2; ++round) {
+            std::optional<infernix::RequestError> beside;
+            try {
+                (void)frontend::compile_tool_grammar(compiled, *bound, kToolCall, {}, {}, invalid);
+            } catch (const infernix::RequestError& error) { beside = error; }
+            require(beside && beside->kind() == alone->kind() && beside->pointer() == alone->pointer(),
+                    "an invalid answer schema beside tools lost its request error");
+            require(frontend::compile_tool_grammar(compiled, *bound, kToolCall, {}, {}, valid) != nullptr,
+                    "a valid answer schema beside tools was refused");
+        }
+    }
+}
+
 // A parameter a declared non-strict tool does not declare counts as a schema mismatch on the constrained
 // (streamed) route, as the whole-text route counts it (candidates QA-14).
 void undeclared_parameters() {
@@ -677,10 +791,255 @@ void withdrawn_declarations() {
             "a contract whose declarations were all withdrawn was not empty");
 }
 
+// Calls quoted inside a free-text value (a file or an edit that documents the call format, each `<tool_call>` the
+// model's token). A quoted call is its value's text up to its closing lines, so its other parameter lines and a second
+// quoted call right after it stay text, and an output cut right after its closing lines leaves the call cut. A snippet
+// that never opens a quoted parameter, or a quoted call without parameters, leaves the value's own lines as they
+// were, and inside a quoted parameter a line naming a parameter the outer call may still give opens it (the
+// tolerant free route's reading). Every prefix reads alike in the grammar and the decoder, ended by the model or cut,
+// and continues to the same calls as a client's prefix, which is refused where the model could end its turn (a
+// quoted call's closing lines last, as any closing lines).
+enum class Names { Open, Declared, Strict };
+
+std::shared_ptr<const frontend::ToolCallOutputContract> quoting_tools(Names names, bool parallel = true) {
+    const auto tool = [&](const char* name, const Json& properties) {
+        Json parameters{{"type", "object"}, {"properties", properties}};
+        if (names == Names::Strict) {
+            Json required = Json::array();
+            for (auto item = properties.begin(); item != properties.end(); ++item) required.push_back(item.key());
+            parameters["required"]             = required;
+            parameters["additionalProperties"] = false;
+        }
+        return Json{{"type", "function"},
+                    {"function", {{"name", name}, {"parameters", parameters}, {"strict", names == Names::Strict}}}}
+            .dump();
+    };
+    const Json text{{"type", "string"}};
+    const std::vector<std::string> definitions{
+        tool("edit", {{"old_string", text}, {"new_string", text}}),
+        tool("write_file", {{"path", text}, {"content", text}}),
+        tool("get_weather", {{"city", text}}),
+        tool("search", {{"query", text}, {"limit", {{"type", "integer"}}}})};
+    infernix::ToolChoice choice;
+    choice.parallel = parallel;
+    return frontend::select_tool_call_contract(
+        frontend::build_tool_call_output_contract(definitions, {}, false, names == Names::Declared), choice);
+}
+
+std::string tool_call(std::string_view name, const std::vector<std::pair<std::string, std::string>>& parameters) {
+    std::string text = "<tool_call>\n<function=" + std::string(name) + ">\n";
+    for (const auto& [key, value] : parameters) text += "<parameter=" + key + ">\n" + value + "\n</parameter>\n";
+    return text + "</function>\n</tool_call>";
+}
+
+struct DecodedCalls {
+    std::vector<std::pair<std::string, Json>> calls;
+    bool streamed_whole = true; // each complete call's streamed steps concatenate to its arguments
+};
+
+DecodedCalls decode_calls(const std::shared_ptr<const frontend::ToolCallOutputContract>& bound, const std::string& text,
+                          std::size_t width, infernix::FinishReason reason = infernix::FinishReason::StopToken) {
+    frontend::ToolCallOutputDecoder decoder(bound, 64);
+    std::vector<std::string> streamed;
+    const auto take = [&] {
+        for (const infernix::ToolCallDelta& delta : decoder.take_call_deltas()) {
+            if (streamed.size() <= delta.index) streamed.resize(delta.index + 1);
+            streamed[delta.index] += delta.arguments;
+        }
+    };
+    for (std::size_t at = 0; at < text.size(); at += width) {
+        (void)feed(decoder, text, at, width);
+        take();
+    }
+    const auto terminal = decoder.finish(reason);
+    take();
+    DecodedCalls result;
+    for (std::size_t index = 0; index < terminal.tool_calls.size(); ++index) {
+        const auto& call = terminal.tool_calls[index];
+        result.calls.emplace_back(call.name, Json::parse(call.arguments_json));
+        result.streamed_whole = result.streamed_whole && index < streamed.size() && streamed[index] == call.arguments_json;
+    }
+    return result;
+}
+
+// Every prefix of `text`: the grammar admits its next token, and the decoder reads it, cut there or (where the grammar
+// admits the end) ended by the model, without disagreeing with the grammar.
+void prefixes_agree(infernix::text::GrammarCompiler& compiled,
+                    const std::shared_ptr<const frontend::ToolCallOutputContract>& bound, const std::string& text,
+                    const char* message) {
+    auto matcher = frontend::compile_tool_grammar(compiled, *bound, kToolCall, {}, {});
+    std::vector<std::uint32_t> words(matcher->mask_words());
+    const auto allowed = [&](std::int32_t token) {
+        return (words[static_cast<std::size_t>(token) / 32] >> (token % 32) & 1U) != 0;
+    };
+    const auto ids = tokens(text);
+    std::string prefix;
+    for (std::size_t at = 0;; ++at) {
+        require(matcher->masks({}, words) == 0, message);
+        for (const auto reason : {infernix::FinishReason::OutputLimit, infernix::FinishReason::StopToken}) {
+            if (reason == infernix::FinishReason::StopToken && !allowed(kEos)) continue;
+            frontend::ToolCallOutputDecoder decoder(bound, 64);
+            (void)feed(decoder, prefix);
+            try {
+                (void)decoder.finish(reason);
+            } catch (const std::logic_error&) { require(false, message); }
+        }
+        if (at == ids.size()) break;
+        require(allowed(ids[at]), message);
+        matcher->accept(ids[at]);
+        matcher->confirm();
+        prefix += ids[at] == kToolCall ? std::string(frontend::kToolCallOpen) : std::string(1, static_cast<char>(ids[at]));
+    }
+}
+
+// `text` as a client's prefix (a continuation) cut after each of its tokens: the decoder refuses the prefix exactly
+// where it holds a complete call (an output cut there keeps one) or the grammar lets the model end its turn (closing
+// lines last), and otherwise the grammar and the decoder continue from it to `calls`. Returns the first disagreement,
+// or nothing.
+std::string continuation_failure(infernix::text::GrammarCompiler& compiled,
+                                 const std::shared_ptr<const frontend::ToolCallOutputContract>& bound,
+                                 const std::string& text, const std::vector<std::pair<std::string, Json>>& calls) {
+    const auto ids    = tokens(text);
+    std::size_t split = 0;
+    for (std::size_t count = 1; count < ids.size(); ++count) {
+        split += ids[count - 1] == kToolCall ? frontend::kToolCallOpen.size() : 1;
+        const std::string prefix = text.substr(0, split);
+        const std::string where  = " after " + std::to_string(split) + " bytes";
+        auto matcher             = frontend::compile_tool_grammar(compiled, *bound, kToolCall, {}, tokens(prefix));
+        std::vector<std::uint32_t> words(matcher->mask_words());
+        if (matcher->masks({}, words) != 0) return "the grammar found a dead end" + where;
+        const bool ends = (words[kEos / 32] >> (kEos % 32) & 1U) != 0 ||
+                          !decode_calls(bound, prefix, prefix.size(), infernix::FinishReason::OutputLimit).calls.empty();
+        frontend::ToolCallOutputDecoder decoder(bound, 64);
+        bool refused = false;
+        try {
+            decoder.initialize_continuation(prefix);
+        } catch (const infernix::RequestError& error) {
+            if (error.kind() != infernix::RequestErrorKind::InvalidToolConstraint) throw;
+            refused = true;
+        }
+        if (refused != ends) {
+            return std::string(refused ? "refused a continuation the model could not end" : "continued past an end") + where;
+        }
+        if (refused) continue;
+        for (std::size_t at = count; at < ids.size(); ++at) {
+            if (matcher->masks({}, words) != 0 || (words[static_cast<std::size_t>(ids[at]) / 32] >> (ids[at] % 32) & 1U) == 0) {
+                return "the continued grammar refused byte " + std::to_string(at) + where;
+            }
+            matcher->accept(ids[at]);
+            matcher->confirm();
+        }
+        (void)feed(decoder, text, split);
+        const auto terminal = decoder.finish();
+        std::vector<std::pair<std::string, Json>> decoded;
+        for (const auto& call : terminal.tool_calls) decoded.emplace_back(call.name, Json::parse(call.arguments_json));
+        if (decoded != calls) return "the continued decoder read " + std::to_string(decoded.size()) + " calls" + where;
+    }
+    return {};
+}
+
+void quoted_calls_in_values(infernix::text::GrammarCompiler& compiled) {
+    const auto weather = [](const char* city) { return tool_call("get_weather", {{"city", city}}); };
+    const std::string search = tool_call("search", {{"query", "x"}, {"limit", "3"}});
+    const std::string opener = "<tool_call>\n<function=get_weather>";
+    const std::string in_parameter = opener + "\n<parameter=city>\nParis";
+    const std::string two = "Two calls in one turn:\n" + weather("Paris") + "\n" + weather("Rome") + "\nEach is a call.";
+    struct Case {
+        const char* what;
+        std::string text;
+        std::vector<std::pair<std::string, Json>> calls;
+    };
+    const std::vector<Case> cases{
+        // What the quoted calls change.
+        {"two quoted calls back to back stay the value's text",
+         tool_call("write_file", {{"path", "d.md"}, {"content", two}}),
+         {{"write_file", {{"path", "d.md"}, {"content", two}}}}},
+        {"a quoted call's second parameter stays the value's text",
+         tool_call("write_file", {{"path", "d.md"}, {"content", "Search:\n" + search + "\nDone."}}),
+         {{"write_file", {{"path", "d.md"}, {"content", "Search:\n" + search + "\nDone."}}}}},
+        {"a snippet past a quoted parameter's closer keeps the next quoted line as text",
+         tool_call("edit", {{"old_string", in_parameter + "\n</parameter>\n<parameter=limit>\n3"}, {"new_string", "X"}}),
+         {{"edit", {{"old_string", in_parameter + "\n</parameter>\n<parameter=limit>\n3"}, {"new_string", "X"}}}}},
+        // What stays as it was.
+        {"an opener-only snippet, then the call's next parameter",
+         tool_call("edit", {{"old_string", opener}, {"new_string", "X"}}),
+         {{"edit", {{"old_string", opener}, {"new_string", "X"}}}}},
+        {"a snippet ending inside a quoted parameter, then the call's next parameter",
+         tool_call("edit", {{"old_string", in_parameter}, {"new_string", "Lyon"}}),
+         {{"edit", {{"old_string", in_parameter}, {"new_string", "Lyon"}}}}},
+        {"a quoted call without parameters, then the call's next parameter",
+         tool_call("edit", {{"old_string", "<tool_call>\n<function=ping>\n</function>\n</tool_call>"}, {"new_string", "X"}}),
+         {{"edit", {{"old_string", "<tool_call>\n<function=ping>\n</function>\n</tool_call>"}, {"new_string", "X"}}}}},
+        {"a quoted call, text, and a real call after the value's own closers",
+         tool_call("write_file", {{"path", "a.md"}, {"content", "See:\n" + weather("Rome") + "\nend"}}) + "\n" +
+             weather("Paris"),
+         {{"write_file", {{"path", "a.md"}, {"content", "See:\n" + weather("Rome") + "\nend"}}},
+          {"get_weather", {{"city", "Paris"}}}}},
+        {"an opener-only snippet, then a real call",
+         tool_call("edit", {{"old_string", opener}, {"new_string", "X"}}) + "\n" + weather("Paris"),
+         {{"edit", {{"old_string", opener}, {"new_string", "X"}}}, {"get_weather", {{"city", "Paris"}}}}},
+        {"the model ends its turn right after a quoted call's closing lines",
+         "<tool_call>\n<function=write_file>\n<parameter=path>\na.md\n</parameter>\n<parameter=content>\nSee:\n" +
+             weather("Rome"),
+         {{"write_file", {{"path", "a.md"}, {"content", "See:\n<tool_call>\n<function=get_weather>\n<parameter=city>\nRome"}}}}},
+        {"a whole quoted call in the call's first parameter, then its next parameter",
+         tool_call("edit", {{"old_string", weather("Paris")}, {"new_string", "X"}}),
+         {{"edit", {{"old_string", weather("Paris")}, {"new_string", "X"}}}}},
+        {"a value that ends on a quoted call's closing lines",
+         tool_call("write_file", {{"path", "a.md"}, {"content", "See:\n" + weather("Rome")}}),
+         {{"write_file", {{"path", "a.md"}, {"content", "See:\n" + weather("Rome")}}}}},
+        {"closing lines without a quoted call in the call's first parameter, then its next parameter",
+         tool_call("edit", {{"old_string", "Ends with:\n</parameter>\n</function>\n</tool_call>\nmore"}, {"new_string", "X"}}),
+         {{"edit", {{"old_string", "Ends with:\n</parameter>\n</function>\n</tool_call>\nmore"}, {"new_string", "X"}}}}},
+    };
+    // Every failure is listed (names, parallel, case, what failed) before the test fails.
+    std::vector<std::string> failures;
+    for (const Names names : {Names::Open, Names::Declared, Names::Strict}) {
+        for (const bool parallel : {true, false}) {
+            const auto bound      = quoting_tools(names, parallel);
+            const std::string tag = std::string(names == Names::Open ? "open" : names == Names::Declared ? "declared" : "strict") +
+                                    (parallel ? " parallel: " : " single: ");
+            for (const Case& item : cases) {
+                if (!parallel && item.calls.size() > 1) continue;
+                if (!accepts(compiled, *bound, item.text)) failures.push_back(tag + item.what + " (grammar refused it)");
+                for (const std::size_t width : {std::size_t{1}, std::size_t{7}, item.text.size()}) {
+                    try {
+                        const DecodedCalls decoded = decode_calls(bound, item.text, width);
+                        if (decoded.calls != item.calls || !decoded.streamed_whole) {
+                            failures.push_back(tag + item.what + " (decoded " + std::to_string(decoded.calls.size()) +
+                                               " calls" + (decoded.calls.empty() ? "" : ", first " + decoded.calls[0].second.dump()) +
+                                               ")");
+                            break;
+                        }
+                    } catch (const std::exception& error) {
+                        failures.push_back(tag + item.what + " (decoder: " + error.what() + ")");
+                        break;
+                    }
+                }
+                try {
+                    prefixes_agree(compiled, bound, item.text, "a prefix disagreed or found a dead end");
+                    const std::string continued = continuation_failure(compiled, bound, item.text, item.calls);
+                    if (!continued.empty()) failures.push_back(tag + item.what + " (continuation: " + continued + ")");
+                } catch (const std::exception& error) { failures.push_back(tag + item.what + " (" + error.what() + ")"); }
+            }
+            // An output cut right after a quoted call's closing lines leaves the call cut, not complete.
+            const std::string cut =
+                "<tool_call>\n<function=write_file>\n<parameter=path>\na.md\n</parameter>\n<parameter=content>\nSee:\n" +
+                weather("Rome");
+            if (!decode_calls(bound, cut, cut.size(), infernix::FinishReason::OutputLimit).calls.empty()) {
+                failures.push_back(tag + "an output cut right after a quoted call's closing lines published the call");
+            }
+        }
+    }
+    for (const std::string& failure : failures) std::cerr << "quoted calls in values: " << failure << '\n';
+    require(failures.empty(), "calls quoted in values were misread (listed above)");
+}
+
 void run() {
     auto compiled = compiler();
     withdrawn_declarations();
     undeclared_parameters();
+    answer_schemas();
     basic_contracts(compiled);
     selected_contracts(compiled);
     quoted_calls(compiled);
@@ -690,6 +1049,8 @@ void run() {
     unclosed_values(compiled);
     declared_parameter_lines(compiled);
     second_call_framing(compiled);
+    quoted_calls_in_values(compiled);
+    values_grammar();
     infernix::ToolChoice required;
     required.mode = infernix::ToolChoiceMode::Required;
     auto fixed =
@@ -854,6 +1215,62 @@ void run() {
         require(decodes(bound, "null").is_null() && decodes(bound, text) == text,
                 ("a bounded nullable string decoded wrongly: " + parameters.dump()).c_str());
     }
+    // A nullable string in a parameter object that is not the schema document's root: beside a property
+    // prepare_json_schema normalizes (numeric bounds, an allOf of two; the normalized root is a reference to a
+    // definition), or in an object the root reaches through a reference or a single allOf. The nullable string
+    // stays raw text and the other property keeps its domain.
+    const auto with_count = [](const Json& count) {
+        return Json{{"type", "object"},
+                    {"properties", {{"x", {{"type", {"string", "null"}}}}, {"n", count}}},
+                    {"required", {"x", "n"}},
+                    {"additionalProperties", false}};
+    };
+    const auto call_with = [](std::string_view x, std::string_view n, std::string_view child = {}) {
+        std::string text = "<tool_call>\n<function=call>\n<parameter=x>\n" + std::string(x) +
+                           "\n</parameter>\n<parameter=n>\n" + std::string(n) + "\n</parameter>\n";
+        if (!child.empty()) text += "<parameter=child>\n" + std::string(child) + "\n</parameter>\n";
+        return text + "</function>\n</tool_call>";
+    };
+    const auto arguments_of = [](const auto& bound, const std::string& text) {
+        frontend::ToolCallOutputDecoder decoder(bound, 64);
+        (void)feed(decoder, text);
+        return Json::parse(decoder.finish().tool_calls.at(0).arguments_json);
+    };
+    const Json small{{"type", "integer"}, {"enum", {1, 2, 3}}};
+    for (const auto& [parameters, fits, refused] :
+         {std::tuple{with_count({{"type", "integer"}, {"minimum", 1}, {"maximum", 9}}), "5", "10"},
+          std::tuple{with_count({{"allOf", {{{"type", "integer"}}, {{"maximum", 9}}}}}), "5", "10"},
+          std::tuple{Json{{"$ref", "#/$defs/Parameters"}, {"$defs", {{"Parameters", with_count(small)}}}},
+                     "2", "4"},
+          std::tuple{Json{{"allOf", {with_count(small)}}}, "2", "4"}}) {
+        const auto bound = contract(parameters, true, required);
+        require(accepts(compiled, *bound, call_with("a.txt", fits)) &&
+                    accepts(compiled, *bound, call_with("null", fits)) &&
+                    !accepts(compiled, *bound, call_with("a.txt", refused)),
+                ("a nullable string beside a normalized or referenced object lost its text, its null "
+                 "or the other property's domain: " + parameters.dump())
+                    .c_str());
+        require(arguments_of(bound, call_with("null", fits)) ==
+                        Json{{"x", nullptr}, {"n", std::stoi(fits)}} &&
+                    arguments_of(bound, call_with("a.txt", fits))["x"] == "a.txt",
+                ("a nullable string beside a normalized or referenced object decoded wrongly: " +
+                 parameters.dump())
+                    .c_str());
+    }
+    // A recursive value shares the normalized root's definition: its nullable string is JSON there, and
+    // null stays null (the raw-text rewrite is the parameter object's alone).
+    Json recursive = with_count({{"type", "integer"}, {"maximum", 9}});
+    recursive["properties"]["child"] = {{"anyOf", {{{"$ref", "#"}}, {{"type", "null"}}}}};
+    recursive["required"].push_back("child");
+    const auto shared = contract(recursive, true, required);
+    const std::string inner_null = call_with("null", "1", R"({"x": null, "n": 2, "child": null})");
+    require(accepts(compiled, *shared, inner_null) &&
+                accepts(compiled, *shared, call_with("a", "1", R"({"x": "b", "n": 2, "child": null})")) &&
+                !accepts(compiled, *shared, call_with("a", "1", R"({"x": b, "n": 2, "child": null})")),
+            "a recursive value's nullable string lost its JSON reading beside the raw parameter");
+    require(arguments_of(shared, inner_null) ==
+                Json{{"x", nullptr}, {"n", 1}, {"child", {{"x", nullptr}, {"n", 2}, {"child", nullptr}}}},
+            "a recursive value's null decoded wrongly beside the raw parameter");
     // The string "null" beside null has no raw text of its own.
     for (const Json& ambiguous :
          {schema({{"type", {"string", "null"}}, {"enum", {"null", "a", nullptr}}}),

@@ -1,14 +1,15 @@
 // Prefill-shape benchmark of offloaded_sparse_moe's routed experts (moe_experts) for the
 // Qwen3.8-Flash-Next layer (512 experts, top-10, H = 2560, I = 640) or, with --geometry 122b, the
-// Qwen3.5-122B-A10B layer (256 experts, top-8, H = 3072, I = 1024; W4A16 only), `nvfp4_expert_rg16_v1`
+// Qwen3.5-122B-A10B layer (256 experts, top-8, H = 3072, I = 1024; W4A16 only), with --geometry 35b the
+// Qwen4-35B-A3B layer (256 experts, top-8, H = 2048, I = 512; W4A16, and W4A4 with --activation a4), `nvfp4_expert_rg16_v1`
 // records, or with --bank ggml GGUF records (Flash-Next's geometry; gate/up and down formats from --formats).
 //
 // Each point routes T columns with a fixed skewed expert popularity (a Zipf-like law, so a few
 // experts are wide over several 64-column tiles and the tail stays narrow), then times one
 // moe_experts call as the prefill path issues it: 64 staging slots with the double-buffered
 // overlap stream. Experts with more than eight columns take the wide route; the rest the narrow
-// one (W4A4: the tensor-core narrow kernels in calls of at most eight columns, else, or with --split-scales, the
-// one-column kernels, a pass per column; W4A16: those in calls of at most four
+// one (W4A4: the tensor-core narrow kernels in calls of at most eight columns, and at --geometry 35b in every call; else,
+// or with --split-scales, the one-column kernels, a pass per column; W4A16: those in calls of at most four
 // columns, the multi-column kernels above). --cold flushes the L2 before each
 // call, as decode finds a layer's experts (a small T's few experts would otherwise stay L2-resident
 // across repeats). Placement:
@@ -17,7 +18,8 @@
 //            (the cold-layer case, bound by the staging copy).
 // The FLOP figure counts the wide entries' gate/up and down products only. --activation a16 gives
 // the experts W4A16 arithmetic (no input scales, design §16.2.1); a16x2 and a16x3 run their wide calls
-// on the two- and three-term A4 fast paths (design §19.3.23), at either geometry; a8 runs them on
+// on the two- and three-term A4 fast paths (design §19.3.23), at either geometry; a16b runs every job of the call on
+// the BF16 prompt route (WideA16::kBf16, the 35B geometry only; frames or staging, no overlap); a8 runs them on
 // --a8-activations (NarrowA16::kA8 with WideA16::kA8: calls of at most 128 columns on the 8-bit narrow
 // kernels, wider calls' wide experts on the 8-bit grouped GEMM); --narrow a4r (with a W4A16 activation,
 // Flash-Next geometry only) runs the experts of at most eight columns on expert-a4-residual-decode's
@@ -27,11 +29,12 @@
 // Decode shapes: --tokens 1,2,4,8 --cold (one call is a layer's routed experts of one decode or MTP round).
 //
 //   infernix_offloaded_moe_wide_bench [--tokens 64,256,1024,4096] [--placement frames|staged|both]
-//                                   [--activation a4|a16|a16x2|a16x3|a8] [--narrow exact|a4r] [--cold] [--warmup 3]
+//                                   [--activation a4|a16|a16b|a16x2|a16x3|a16x3h2|a8] [--narrow exact|a4r] [--cold] [--warmup 3]
 //                                   [--repeat 10] [--seed N]
-//                                   [--columns-per-expert C] [--split-scales] [--geometry flash-next|122b]
+//                                   [--columns-per-expert C] [--split-scales] [--geometry flash-next|122b|35b]
 //                                   [--bank nvfp4|ggml] [--formats iq3_s,iq4_nl] [--ggml-wide exact|bf16|a8]
 //                                   [--staging-slots 64] [--graph] [--dump <prefix>] [--realistic-scales] [--csf]
+//                                   [--layer-input-scales] [--distinct N]
 //
 // --realistic-scales gives each row's block scales codes near a centre of its own (as NVIDIA's exports have them);
 // --csf also compresses the host bank's records (csf_record.h, MoeExpertSource::host_csf: staged records are
@@ -42,7 +45,10 @@
 // (moe_experts_prepare, which the engine runs on a side stream beside the router) done before the timed interval.
 // --columns-per-expert C routes uniformly instead (every used expert gets exactly C columns while
 // 10 T / C <= 512); --split-scales gives every expert distinct gate and up input scales, which keeps
-// experts of more than eight columns off the wide route (W4A4 only).
+// experts of more than eight columns off the wide route (W4A4 only). --layer-input-scales gives every expert the first one's
+// input scales (Qwen4-35B-A3B's checkpoint: one gate/up and one down value a layer; at --geometry 35b the call then
+// quantizes A4(x) once per column, MoeExpertSource::a4_layer_input). --distinct N draws N distinct records (default 16,
+// repeated over the experts, so most weight reads hit L2); the expert count (256 at 35b) reads every record from DRAM.
 
 #include "infernix/ops/offloaded_sparse_moe.h"
 
@@ -74,7 +80,7 @@ namespace csf = infernix::ops::offloaded_moe::csf;
 
 namespace {
 
-constexpr int kDistinct      = 16; // distinct random records, repeated over the experts
+int g_distinct = 16; // distinct random records, repeated over the experts (--distinct N; the layer's expert count: no repeats)
 constexpr int kStagingSlots  = 64;
 
 struct Options {
@@ -91,7 +97,8 @@ struct Options {
     int fill_workspace    = -1;     // --fill-workspace <byte>: the workspace set to that byte before each width's calls
     int columns_per_expert = 0;     // > 0: uniform routing, every used expert has exactly this many columns
     bool split_scales      = false; // distinct gate and up input scales: no expert takes the wide route
-    bool geometry_122b     = false;
+    bool layer_input       = false; // one gate/up and one down input scale for every expert (Qwen4-35B-A3B's checkpoint)
+    std::string geometry   = "flash-next"; // --geometry: flash-next, 122b or 35b
     bool ggml              = false; // --bank ggml: GGUF records
     QType ggml_gate_up     = QType::GGML_IQ3_S;
     QType ggml_down        = QType::GGML_IQ4_NL;
@@ -171,13 +178,15 @@ Options parse_options(int argc, char** argv) {
             options.repeat = std::stoi(value());
         } else if (arg == "--activation") {
             const std::string v = value();
-            if (v != "a4" && v != "a16" && v != "a16x2" && v != "a16x3" && v != "a8") {
-                throw std::invalid_argument("--activation takes a4, a16, a16x2, a16x3 or a8");
+            if (v != "a4" && v != "a16" && v != "a16b" && v != "a16x2" && v != "a16x3" && v != "a16x3h2" && v != "a8") {
+                throw std::invalid_argument("--activation takes a4, a16, a16b, a16x2, a16x3, a16x3h2 or a8");
             }
             options.a16      = v != "a4";
-            options.wide_a16 = v == "a16x2"   ? moe::WideA16::kA4Residual
-                               : v == "a16x3" ? moe::WideA16::kA4Residual3
+            options.wide_a16 = v == "a16x2"     ? moe::WideA16::kA4Residual
+                               : v == "a16x3"   ? moe::WideA16::kA4Residual3
+                               : v == "a16x3h2" ? moe::WideA16::kA4Residual3H2
                                : v == "a8"    ? moe::WideA16::kA8
+                               : v == "a16b"  ? moe::WideA16::kBf16
                                               : moe::WideA16::kExact;
             if (v == "a8") { options.narrow_a16 = moe::NarrowA16::kA8; }
         } else if (arg == "--narrow") {
@@ -195,12 +204,19 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--columns-per-expert") {
             options.columns_per_expert = std::stoi(value());
             if (options.columns_per_expert < 1) { throw std::invalid_argument("--columns-per-expert must be positive"); }
+        } else if (arg == "--distinct") {
+            g_distinct = std::stoi(value());
+            if (g_distinct < 1) { throw std::invalid_argument("--distinct must be positive"); }
+        } else if (arg == "--layer-input-scales") {
+            options.layer_input = true;
         } else if (arg == "--split-scales") {
             options.split_scales = true;
         } else if (arg == "--geometry") {
             const std::string v = value();
-            if (v != "flash-next" && v != "122b") { throw std::invalid_argument("--geometry takes flash-next or 122b"); }
-            options.geometry_122b = v == "122b";
+            if (v != "flash-next" && v != "122b" && v != "35b") {
+                throw std::invalid_argument("--geometry takes flash-next, 122b or 35b");
+            }
+            options.geometry = v;
         } else if (arg == "--bank") {
             const std::string v = value();
             if (v != "nvfp4" && v != "ggml") { throw std::invalid_argument("--bank takes nvfp4 or ggml"); }
@@ -238,7 +254,7 @@ Options parse_options(int argc, char** argv) {
         throw std::invalid_argument("--staging-slots 0 takes --placement frames (no record is staged)");
     }
     if (options.ggml) {
-        if (options.geometry_122b || options.a16 || options.narrow_a16 != moe::NarrowA16::kExact) {
+        if (options.geometry != "flash-next" || options.a16 || options.narrow_a16 != moe::NarrowA16::kExact) {
             throw std::invalid_argument("--bank ggml takes Flash-Next's geometry and --ggml-wide, not --activation or --narrow");
         }
         options.a16      = true; // GGUF banks take the A16 workspace
@@ -250,11 +266,11 @@ Options parse_options(int argc, char** argv) {
     if ((options.csf || options.realistic_scales) && options.ggml) {
         throw std::invalid_argument("--csf and --realistic-scales take NVFP4 banks");
     }
-    if (options.geometry_122b && !options.a16) {
+    if (options.geometry == "122b" && !options.a16) {
         throw std::invalid_argument("--geometry 122b registers W4A16 experts only: add --activation a16, a16x2, a16x3 or a8");
     }
-    if (options.narrow_a16 == moe::NarrowA16::kA4Residual && (!options.a16 || options.geometry_122b)) {
-        throw std::invalid_argument("--narrow a4r takes Flash-Next's W4A16 experts: add --activation a16");
+    if (options.narrow_a16 == moe::NarrowA16::kA4Residual && (!options.a16 || options.geometry == "122b")) {
+        throw std::invalid_argument("--narrow a4r takes Flash-Next's or the 35B's W4A16 experts: add --activation a16");
     }
     return options;
 }
@@ -264,10 +280,10 @@ Options parse_options(int argc, char** argv) {
 // random GGUF blocks with finite binary16 scales of the imports' range.
 std::vector<std::uint8_t> random_records(std::mt19937& rng, bool realistic) {
     const std::size_t stride = g_geometry.record_stride();
-    std::vector<std::uint8_t> records(static_cast<std::size_t>(kDistinct) * stride, 0);
+    std::vector<std::uint8_t> records(static_cast<std::size_t>(g_distinct) * stride, 0);
     std::uniform_int_distribution<int> byte(0, 255), scale(40, 80);
     for (auto& b : records) { b = static_cast<std::uint8_t>(byte(rng)); }
-    for (int r = 0; r < kDistinct; ++r) {
+    for (int r = 0; r < g_distinct; ++r) {
         std::uint8_t* record = records.data() + static_cast<std::size_t>(r) * stride;
         if (g_geometry.ggml) {
             const auto fix = [&](std::uint8_t* rows, int count, int k, QType q) {
@@ -357,7 +373,7 @@ struct Fixture {
     bool a16 = false;
     bool ggml_a8 = false;
 
-    Fixture(std::uint32_t seed, bool a16, bool split_scales, bool ggml_a8, bool realistic, bool csf)
+    Fixture(std::uint32_t seed, bool a16, bool split_scales, bool ggml_a8, bool realistic, bool csf, bool layer_input)
         : a16(a16), ggml_a8(ggml_a8) {
         std::mt19937 rng(seed);
         const auto records = random_records(rng, realistic);
@@ -367,7 +383,7 @@ struct Fixture {
         CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&host), bank, cudaHostAllocMapped));
         CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&host_device), host, 0));
         for (int e = 0; e < g_geometry.experts; ++e) {
-            const std::uint8_t* source = records.data() + static_cast<std::size_t>(e % kDistinct) * stride;
+            const std::uint8_t* source = records.data() + static_cast<std::size_t>(e % g_distinct) * stride;
             std::memcpy(host + static_cast<std::size_t>(e) * stride, source, stride);
         }
         bench::upload(frames_memory.p, host, bank); // the frames keep the expanded records
@@ -380,15 +396,15 @@ struct Fixture {
             std::size_t bytes = 0;
             for (int e = 0; e < g_geometry.experts; ++e) {
                 std::uint8_t* record = host + static_cast<std::size_t>(e) * stride;
-                if (e < kDistinct) {
+                if (e < g_distinct) {
                     bytes += csf::compress_record(g_geometry.shape, record, record, csf_tables + words * e);
                 } else {
-                    std::memcpy(record, host + static_cast<std::size_t>(e % kDistinct) * stride, stride);
-                    std::memcpy(csf_tables + words * e, csf_tables + words * (e % kDistinct), words * sizeof(std::uint32_t));
+                    std::memcpy(record, host + static_cast<std::size_t>(e % g_distinct) * stride, stride);
+                    std::memcpy(csf_tables + words * e, csf_tables + words * (e % g_distinct), words * sizeof(std::uint32_t));
                 }
             }
             std::printf("CSF host bank: %.4f of the expanded bytes\n",
-                        static_cast<double>(bytes) / static_cast<double>(kDistinct * g_geometry.record_bytes()));
+                        static_cast<double>(bytes) / static_cast<double>(g_distinct * g_geometry.record_bytes()));
         }
         std::vector<std::int32_t> table(g_geometry.experts), none(g_geometry.experts, -1);
         for (int e = 0; e < g_geometry.experts; ++e) { table[static_cast<std::size_t>(e)] = e; }
@@ -402,6 +418,10 @@ struct Fixture {
             e.input_gate = e.input_up = std::exp2(lg(rng));
             if (split_scales) { e.input_up = 1.5F * e.input_gate; }
             e.input_down              = std::exp2(lg(rng));
+            if (layer_input) { // the first expert's input scales for every expert (the same random stream)
+                e.input_gate = e.input_up = s[0].input_gate;
+                e.input_down              = s[0].input_down;
+            }
             e.alpha_gate = e.alpha_up = std::exp2(lg(rng)) * e.input_gate;
             e.alpha_down              = std::exp2(lg(rng)) * e.input_down;
             if (a16) { // W4A16: no input scales, the multipliers alone
@@ -497,6 +517,7 @@ void run_point(Fixture& fixture, int tokens, const Options& options, bench::L2Fl
         // W4A4 experts sharing their input scales (the default here, as in NVIDIA's exports) take the tensor-core
         // narrow kernels in calls of at most eight columns (--split-scales: the one-column kernels).
         source.a4_shared_input = !options.a16 && !options.split_scales;
+        source.a4_layer_input  = source.a4_shared_input && options.layer_input && options.geometry == "35b";
         source.narrow_a16           = options.narrow_a16;
         Tensor tx(x.p, DType::BF16, {g_geometry.shape.hidden, tokens});
         Tensor out(outputs.p, DType::BF16, {g_geometry.shape.hidden, entries});
@@ -576,9 +597,11 @@ const char* wide_name(moe::WideA16 wide) {
     switch (wide) {
     case moe::WideA16::kA4Residual: return "a4x2";
     case moe::WideA16::kA4Residual3: return "a4x3";
+    case moe::WideA16::kA4Residual3H2: return "a4x3h2";
     case moe::WideA16::kGgmlBf16: return "ggml-bf16";
     case moe::WideA16::kA8: return "a8";
     case moe::WideA16::kLossless: return "lossless";
+    case moe::WideA16::kBf16: return "bf16";
     default: return "exact";
     }
 }
@@ -588,7 +611,8 @@ const char* wide_name(moe::WideA16 wide) {
 int main(int argc, char** argv) {
     try {
         const Options options = parse_options(argc, argv);
-        if (options.geometry_122b) { g_geometry = {256, 8, moe::kQwen3_5_122BShape}; }
+        if (options.geometry == "122b") { g_geometry = {256, 8, moe::kQwen3_5_122BShape}; }
+        if (options.geometry == "35b") { g_geometry = {256, 8, moe::kQwen4_35BShape}; }
         if (options.ggml) {
             g_geometry.ggml    = true;
             g_geometry.gate_up = options.ggml_gate_up;
@@ -597,7 +621,7 @@ int main(int argc, char** argv) {
         DeviceContext context;
         std::printf("# gpu=%s geometry=%s bank=%s timed=moe_experts (routing and dispatch untimed%s%s) activation=%s narrow=%s "
                     "wide=%s staging_slots=%d\n",
-                    context.props.name, options.geometry_122b ? "122b" : "flash-next", options.ggml ? "ggml" : "nvfp4",
+                    context.props.name, options.geometry.c_str(), options.ggml ? "ggml" : "nvfp4",
                     options.cold ? ", L2 flushed before each call" : "",
                     options.graph ? ", a CUDA graph replay, x prepared before it" : "", options.a16 ? "a16" : "a4",
                     options.narrow_a16 == moe::NarrowA16::kA4Residual ? "a4r"
@@ -605,7 +629,7 @@ int main(int argc, char** argv) {
                                                                                     : "exact",
                     wide_name(options.wide_a16), options.staging_slots);
         Fixture fixture(options.seed, options.a16, options.split_scales, options.ggml_a8, options.realistic_scales,
-                        options.csf);
+                        options.csf, options.layer_input);
         std::unique_ptr<bench::L2FlushBuffer> flush;
         if (options.cold) { flush = std::make_unique<bench::L2FlushBuffer>(256ULL << 20); }
         for (const int tokens : options.tokens) { run_point(fixture, tokens, options, flush.get(), context.stream); }

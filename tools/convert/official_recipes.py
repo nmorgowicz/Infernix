@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .methods import (
     cast_direct,
+    cast_exact,
     fp8_row_maxabs,
     grouped_absmax,
     grouped_mse,
@@ -97,6 +98,17 @@ def _dflash2_nvfp4_gate_up(model, recipe):
             method=nvfp4_mse,
             activation_policy="A16Only",
         )
+
+
+def _dflash2_nvfp4_mlp(model, recipe):
+    """Store each DFlash2 layer's whole MLP (gate/up parent and down) as NVFP4 with 16-bit activations (``nvfp4_mse``),
+    as Inkling 2 Mini's recommended companion stores it (a grafted drafter keeps its stored form)."""
+    if "dflash2" not in model.components or "dflash2" in model.grafted:
+        return
+    _dflash2_nvfp4_gate_up(model, recipe)
+    layers = model.components["dflash2"]["config"]["num_hidden_layers"]
+    recipe.assign([f"dflash2/layers/{layer}/mlp/down" for layer in range(layers)], format="nvfp4", method=nvfp4_mse,
+                  activation_policy="A16Only")
 
 
 def _dense_groupwise(model, recipe, vocabulary, gate_up=Q4, *, method=grouped_absmax):
@@ -352,7 +364,8 @@ def qwen3_8_27b_nvfp4_nvidia_exact(model, recipe, sources):
             or not parameter.projection
             or name.endswith(("/gdn/a_projection", "/gdn/b_projection"))
         ):
-            recipe.assign(name, source=source)
+            # Kept values: a source that would round (an FP32 tensor BF16 cannot hold) fails the conversion.
+            recipe.assign(name, source=source, method=cast_exact)
             continue
         stored = _stored_modelopt_format(model, name, quantized)
         if name == "text/output_head" and stored != "nvfp4":
@@ -537,10 +550,11 @@ def qwen3_8_flash_next_nvfp4(model, recipe, sources):
     ModelOpt input scale; the FP8 n-gram table is written to its own volume) and every BF16 or FP32
     tensor keeps its dtype. Only the MTP drafter is re-quantized (``_flash_next_drafter``)."""
     from .expert_banks import import_expert_bank, weight_only_bank
-    from .qwen4_exp import Fp8ExpertBankSource
+    from .qwen4 import Fp8ExpertBankSource, is_qwen4_artifact
 
-    if model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
-        raise ValueError("this official recipe requires Qwen4Exp mathematics")
+    # Qwen3.8-Flash-Next's mathematics, also Qwen4-35B-A3B's (Qwen4MoeForCausalLM: its recipes build on this one).
+    if not is_qwen4_artifact(model.config):
+        raise ValueError("this official recipe requires Qwen4 mathematics")
     if any(name.endswith("/moe/shared_expert") for name in model.parameters):
         raise ValueError("NVFP4 shared experts take the NVFP4-QAD recipe (qwen3_8_flash_next_nvfp4_qad)")
     for name, parameter in model.parameters.items():
@@ -599,10 +613,10 @@ def qwen3_8_flash_next_fp8(model, recipe, sources):
     drafter is re-quantized (``_flash_next_drafter``), its routed experts in ``q2_g64_fp16``: the
     0.63 GB saved against ``q4_g64_fp16`` goes to expert-cache frames."""
 
-    from .qwen4_exp import Fp8ExpertBankSource, import_fp8_expert_bank
+    from .qwen4 import Fp8ExpertBankSource, import_fp8_expert_bank
 
     if model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
-        raise ValueError("this official recipe requires Qwen4Exp mathematics")
+        raise ValueError("this official recipe requires Qwen4 mathematics")
     banks = [name for name in model.parameters if name.startswith("text/layers/") and name.endswith("/moe/experts")]
     if not banks or not all(isinstance(model.parameters[name].source, Fp8ExpertBankSource) for name in banks):
         raise ValueError("the FP8 recipe imports Qwen's block-FP8 experts (Qwen/Qwen3.8-Flash-Next-FP8)")
@@ -622,7 +636,7 @@ def qwen3_8_flash_next_nvfp4_orcarouter(model, recipe, sources):
     and the row-scaled FP8 GDN, QSA and shared-expert projections (W8A16). Its BF16 classes follow
     recipe B: the hyper-connection mixers, the PLE projections and ``lm_head`` in ``q8_g32_fp16``;
     the router, shared-expert gate, GDN a/b, QSA indexer, embedding and vision tower stay BF16. The
-    n-gram table is quantized per tensor (qwen4_exp.NgramTable), which reproduces NVIDIA's FP8 table
+    n-gram table is quantized per tensor (qwen4.NgramTable), which reproduces NVIDIA's FP8 table
     of the same base model word for word. The drafter is recipe A's, from the checkpoint's BF16 MTP.
 
     The QSA query/gate/key/value projections (FP8) and the indexer (BF16) form two parents, which the
@@ -631,7 +645,7 @@ def qwen3_8_flash_next_nvfp4_orcarouter(model, recipe, sources):
     from .expert_banks import import_expert_bank, weight_only_bank
 
     if model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
-        raise ValueError("this official recipe requires Qwen4Exp mathematics")
+        raise ValueError("this official recipe requires Qwen4 mathematics")
     banks = [name for name in model.parameters if name.startswith("text/layers/") and name.endswith("/moe/experts")]
     if not banks or not all(weight_only_bank(model.parameters[name].source) for name in banks):
         raise ValueError("recipe C imports weight-only compressed-tensors experts (W4A16 banks)")
@@ -715,7 +729,7 @@ def qwen3_8_flash_next_fp4_local(model, recipe, sources):
     from .expert_banks import ExpertBankSource, import_expert_bank, weight_only_bank
 
     if model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
-        raise ValueError("this official recipe requires Qwen4Exp mathematics")
+        raise ValueError("this official recipe requires Qwen4 mathematics")
     banks = [name for name in model.parameters if name.startswith("text/layers/") and name.endswith("/moe/experts")]
     if not banks or not all(
         isinstance(model.parameters[name].source, ExpertBankSource) and not weight_only_bank(model.parameters[name].source)
@@ -784,7 +798,7 @@ def qwen3_8_flash_next_nvfp4_qad(model, recipe, sources):
     from .expert_banks import ExpertBankSource, import_expert_bank
 
     if model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
-        raise ValueError("this official recipe requires Qwen4Exp mathematics")
+        raise ValueError("this official recipe requires Qwen4 mathematics")
     banks = [name for name in model.parameters if name.startswith("text/layers/") and name.endswith("/moe/experts")]
     shared = [name for name in model.parameters if name.startswith("text/layers/") and name.endswith("/moe/shared_expert")]
     w4a4 = lambda name: isinstance(model.parameters[name].source, ExpertBankSource) and \
@@ -837,6 +851,75 @@ def qwen3_8_flash_next_nvfp4_qad_dense8(model, recipe, sources):
         _assign(recipe, name, Q8)
 
 
+def qwen4_35b_a3b_nvfp4(model, recipe, sources):
+    """RadixArk/Qwen4-35B-A3B-NVFP4 (docs/maintainer/qwen4_35b_a3b-design.md §6.1), bit-exact: Qwen4-35B-A3B's
+    routed experts in ModelOpt NVFP4 (post-training quantized, calibrated static input scales) imported as
+    ``nvfp4_mul`` banks in ``nvfp4_expert_rg16_v1``, the FP8 n-gram table written to its own volume, and every BF16
+    tensor kept in its dtype, as recipe A builds Qwen3.8-Flash-Next (the same mathematics at other widths). The banks
+    keep their activation scales and permit 4-bit activations; ``expert_a4_activations: optional`` makes 16-bit
+    expert activations the default (``--expert-a4-activations`` opts into the checkpoint's W4A4), since nothing says
+    the model was trained in 4-bit. Only the drafters are re-quantized: the MTP drafter's fused BF16 experts as
+    ``q4_g64_fp16``, and a bundled DFlash2 drafter (``--components ...,dflash2 --source dflash2=PATH``, RadixArk's
+    Qwen4-35B-A3B-Dflash2) as Inkling 2 Mini's recommended companion stores its drafter: each layer's MLP (gate/up and
+    down) NVFP4 at 16-bit activations (``_dflash2_nvfp4_mlp``), the other projections Q8 and the kernel projections,
+    selector projection, norms and codebooks BF16 (``_dflash_drafters``). A drafter changes acceptance, never
+    output."""
+
+    qwen3_8_flash_next_nvfp4(model, recipe, sources)
+    if model.config["ngram_table"]["format"] != "fp8_e4m3fn":
+        raise ValueError("the Qwen4-35B-A3B NVFP4 recipe binds the checkpoint's FP8 n-gram table")
+    model.config["expert_a4_activations"] = "optional"
+    if "dflash2" in model.components:
+        _dflash_drafters(model, recipe)
+        _dflash2_nvfp4_mlp(model, recipe)
+
+
+def qwen4_35b_a3b_nvfp4_dense8(model, recipe, sources):
+    """The Qwen4-35B-A3B NVFP4 recipe plus recipe B's dense projection classes in ``q8_g32_fp16`` (W8A16): the GDN
+    q/k/v/z and output projections, the QSA output projection, the shared experts, the hyper-connection mixers, the
+    PLE projections, the final mixer and ``lm_head``. The router, shared-expert gate, GDN a/b, the QSA
+    query/gate/key/value/indexer group (one parent with the selection-sensitive indexer) and the embedding stay BF16,
+    and the experts and n-gram table keep their words."""
+
+    qwen4_35b_a3b_nvfp4(model, recipe, sources)
+    _flash_next_dense8(model, recipe)
+
+
+def qwen4_35b_a3b_fp8(model, recipe, sources):
+    """Qwen/Qwen4-35B-A3B-FP8 (docs/maintainer/qwen4_35b_a3b-design.md §6.1), Qwen's official FP8 checkpoint bit-exact,
+    run with the routed experts offloaded (RAM, SSD and a VRAM expert cache, as the Flash-Next FP8 artifact: 32 GB of
+    FP8 experts do not fit beside the model on a 32 GB card).
+
+    - The routed experts keep their E4M3FN codes and 128 x 128 tile scales (``fp8_e4m3fn_b128`` in
+      ``fp8_expert_b128_v1``, run W8A16 with exact arithmetic). The checkpoint stores the scales as F32 whose every
+      value is a BF16 value; the import takes each as its BF16 word, the same value, and refuses any that is not.
+    - Every BF16 tensor (GDN, QSA, indexer, shared expert, router, hyper-connections, PLE projections, final mixer,
+      ``lm_head``, embedding, vision tower, norms) keeps its dtype; the FP8 n-gram table keeps its words in its volume.
+    - Only the drafters are re-quantized, as in the RadixArk 35B artifacts: the MTP drafter's block-FP8 experts as
+      ``q4_g64_fp16`` with MSE-chosen group scales and its projections ``q8_g32_fp16`` (``_flash_next_drafter``), and a
+      bundled DFlash2 drafter (``--components ...,dflash2 --source dflash2=PATH``, RadixArk's Qwen4-35B-A3B-Dflash2)
+      with each layer's MLP NVFP4 at 16-bit activations and its other projections Q8 (``_dflash_drafters``,
+      ``_dflash2_nvfp4_mlp``). A drafter changes acceptance, never output."""
+
+    from .qwen4 import Fp8ExpertBankSource, import_fp8_expert_bank
+
+    if model.config.get("architectures") != ["Qwen4MoeForCausalLM"]:
+        raise ValueError("this official recipe requires Qwen4-35B-A3B (Qwen4MoeForCausalLM)")
+    banks = [name for name in model.parameters if name.startswith("text/layers/") and name.endswith("/moe/experts")]
+    if not banks or not all(isinstance(model.parameters[name].source, Fp8ExpertBankSource) for name in banks):
+        raise ValueError("the Qwen4-35B-A3B FP8 recipe imports Qwen's block-FP8 experts (Qwen/Qwen4-35B-A3B-FP8)")
+    if model.config["ngram_table"]["format"] != "fp8_e4m3fn":
+        raise ValueError("the Qwen4-35B-A3B FP8 recipe binds the checkpoint's FP8 n-gram table")
+    for name in banks:
+        recipe.assign(name, format="fp8_e4m3fn_b128", layout="fp8_expert_b128_v1", method=import_fp8_expert_bank,
+                      activation_policy="A16Only")
+        recipe.group(name, shape=model.parameters[name].shape)
+    _flash_next_drafter(model, recipe)
+    if "dflash2" in model.components:
+        _dflash_drafters(model, recipe)
+        _dflash2_nvfp4_mlp(model, recipe)
+
+
 # FP4-Local's weight-only NVFP4 vision matrices: each layer's MLP and the merger.
 _FP4_LOCAL_VISION_NVFP4 = ("/mlp/fc1", "/mlp/fc2", "/merger/fc1", "/merger/fc2")
 
@@ -871,7 +954,7 @@ def qwen3_8_flash_next_gsq_rco_iq3s(model, recipe, sources):
     ggml format; the routed experts as ``ggml_expert_*_v1`` banks (gate/up format, the layout naming
     the down format), the one Q8_0 tensor as the identical ``q8_g32_fp16`` words, BF16 and FP32
     tensors in their dtype, and the zero-centred norms as the BF16 values llama.cpp shifted by one
-    (qwen4_exp_gguf checks every one is exact). The arithmetic is A16 everywhere. Only the MTP
+    (qwen4_gguf checks every one is exact). The arithmetic is A16 everywhere. Only the MTP
     drafter, which the GGUF lacks, is built from Qwen's checkpoint and re-quantized as recipes A-C
     build it (``_flash_next_drafter``), its routed experts in ``q2_g64_fp16`` (Strata's 2.25-bit
     drafter precision): the drafter only proposes tokens, and against ``q4_g64_fp16`` experts MTP 4
@@ -881,11 +964,11 @@ def qwen3_8_flash_next_gsq_rco_iq3s(model, recipe, sources):
 
     from tools.artifact.layouts import GGML_TILES16_FORMATS
 
-    from .qwen4_exp_gguf import GgmlExpertBank, import_ggml_expert_bank
+    from .qwen4_gguf import GgmlExpertBank, import_ggml_expert_bank
     from .methods import import_ggml_rows
 
     if model.config.get("architectures") != ["Qwen4ExpForCausalLM"] or model.config.get("gdn_a") != "direct":
-        raise ValueError("this recipe requires a Qwen4Exp model built from a GGUF (tools.convert --gguf)")
+        raise ValueError("this recipe requires a Qwen4 model built from a GGUF (tools.convert --gguf)")
     for name, parameter in model.parameters.items():
         if not name.startswith("text/"):
             continue
@@ -913,8 +996,10 @@ def qwen3_8_flash_next_dflash2(model, recipe, sources):
     projection, which stay BF16 with the norms, base kernels and codebooks. The drafter only
     proposes tokens the main model verifies, so its precision changes acceptance, never output."""
 
-    if set(model.components) != {"dflash2"} or model.config.get("architectures") != ["Qwen4ExpForCausalLM"]:
-        raise ValueError("this recipe converts a Qwen4Exp DFlash2 companion (--components dflash2)")
+    from .qwen4 import is_qwen4_artifact
+
+    if set(model.components) != {"dflash2"} or not is_qwen4_artifact(model.config):
+        raise ValueError("this recipe converts a Qwen4 DFlash2 companion (--components dflash2)")
     _optional(model, recipe)
 
 
@@ -1101,10 +1186,7 @@ def inkling2_mini_dflash2_nvfp4_mlp(model, recipe, sources):
     (``nvfp4_mse``), the rest as ``inkling2_mini_dflash2`` stores it."""
 
     inkling2_mini_dflash2(model, recipe, sources)
-    _dflash2_nvfp4_gate_up(model, recipe)
-    layers = model.components["dflash2"]["config"]["num_hidden_layers"]
-    recipe.assign([f"dflash2/layers/{layer}/mlp/down" for layer in range(layers)], format="nvfp4", method=nvfp4_mse,
-                  activation_policy="A16Only")
+    _dflash2_nvfp4_mlp(model, recipe)
 
 
 RECIPES = {
@@ -1136,6 +1218,9 @@ RECIPES = {
     "gemma4_31b_q4_qat": gemma4_31b_q4_qat,
     "gemma4_q4_a8": gemma4_q4_a8,
     "gemma4_fp8_a8": gemma4_fp8_a8,
+    "qwen4_35b_a3b_nvfp4": qwen4_35b_a3b_nvfp4,
+    "qwen4_35b_a3b_nvfp4_dense8": qwen4_35b_a3b_nvfp4_dense8,
+    "qwen4_35b_a3b_fp8": qwen4_35b_a3b_fp8,
     "qwen3_8_27b_dspine_q8": qwen3_8_27b_dspine_q8,
     "qwen3_8_27b_dspine_nvfp4_mlp": qwen3_8_27b_dspine_nvfp4_mlp,
     "qwen3_8_27b_dspine_nvfp4": qwen3_8_27b_dspine_nvfp4,

@@ -93,6 +93,13 @@ private:
     std::vector<ToolCallDelta> tool_calls_;
 };
 
+// The output positions a thinking budget needs past itself with a control of `control_tokens` (PromptSummary::
+// thinking_close_tokens): the thinking block's two-token header (<|message_model|><|content_thinking|>), which the
+// budget does not count, the control and one model token after it. validate_generation_capacity refuses less.
+[[nodiscard]] constexpr std::uint32_t thinking_close_tokens(std::size_t control_tokens) noexcept {
+    return static_cast<std::uint32_t>(2U + control_tokens + 1U);
+}
+
 class OutputSession {
 public:
     struct Settings {
@@ -148,9 +155,10 @@ public:
     void observe_constraint(bool timings, double prepare_seconds) noexcept;
     void constraint_uploaded(std::size_t bytes) noexcept;
     [[nodiscard]] std::optional<ConstraintObservation> constraint_observation() const;
-    // The legal tokens of the committed position and of each draft's after it (text::GrammarSession::masks); waits
-    // for a compile still running beside the prefill.
-    [[nodiscard]] std::uint64_t grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words);
+    // The legal tokens of the committed position and of each draft's after it (text::GrammarSession::masks, `held` as
+    // there); waits for a compile still running beside the prefill.
+    [[nodiscard]] runtime::MaskFill grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
+                                                  std::span<const std::uint32_t*> held);
     [[nodiscard]] bool constraint_pending() const noexcept;
     [[nodiscard]] std::exception_ptr constraint_failure() const noexcept;
 

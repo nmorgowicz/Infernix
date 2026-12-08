@@ -33,6 +33,19 @@ artifact's name. The startup log names the adapter, what it adapts and its VRAM:
 LoRA adapter C:\adapters\my-adapter: 64 attention and 192 MLP projections in 64 layers, rank 32, scale 2, BF16 factors, base Qwen/Qwen3.8-27B; 304 MiB of VRAM
 ```
 
+A recurrent-depth loop adapter (`--loop-adapter`, [Looped Qwen3.8-27B](looped-qwen.md)) uses the same machinery for
+its per-pass updates, and the two run together on the Qwen3.8-27B: every visit of a stored layer (each pass of a core
+layer, the prelude and coda) takes that layer's adapter terms, and a projection both adapt runs one term whose rank holds
+the loop's update and then, from the next multiple of 16, the adapter's (its `B` multiplied by its scale over the loop's,
+in FP32 before the factors' BF16 rounding), so the loop's arithmetic stays its own. The two ranks together, the loop's
+padded to 16, must fit 128 (the Looped Qwen3.8-27B's rank 16 leaves 112 for the adapter). The startup log then has a
+line for each, and the loop adapter's VRAM counts both. Each projection's factors are padded to its own rank (16 where
+only the loop adapts it, 16 plus the adapter's where both do), and a visit's `A` is stored once for all passes and
+depth variants. `B` is stored in two parts: the loop's columns once per visit, because each pass gates the loop's update
+differently, and the adapter's columns once per stored layer, shared by every pass and depth variant. With three passes,
+the rank-96 adapter and an ablation sidecar the loop adapter's VRAM is 1,333 MiB (the adapter alone takes 912 MiB); the
+adapter's `A` is still held in each visit's `A`, about 180 MiB of that.
+
 ## What an adapter may adapt
 
 For a projection `y = W x` the adapter makes `y = W x + s B (A x)`, with `A` its `lora_A` ([r, in]), `B` its
@@ -108,10 +121,17 @@ to `out_proj`'s output, as PEFT adds them.
 
 ## Inkling 2
 
-Inkling 2 Mini takes an adapter on its text layers' linear projections. No public adapter for this model exists yet,
-so the module paths below are derived from the Transformers implementation (`modeling_inkling2_loop.py`) and have not
-been checked against a real adapter's files. Paths start `model.language_model.layers.N.` (or a text-only export's
-`model.layers.N.`):
+Inkling 2 Mini takes an adapter on its text layers' linear projections. The module paths below are the Transformers
+implementation's (`modeling_inkling2_loop.py`), checked on 2026-12-01 against public adapters:
+[harness-hub/Inkling-2-Mini-pi-adapted](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted) (rank 32, its
+q/k/v/o projections) was loaded and its effect on every layer compared with a CPU implementation of PEFT's arithmetic
+on the same weights. Of the 36 repositories on Hugging Face that then held a PEFT adapter of the base model with
+`adapter_config.json` and `adapter_model.safetensors` at their root, the module names in the headers of 11 are all in
+this table. The other 25 name modules this loader refuses: most carry the original checkpoint's names (`attn.wq_du`,
+`attn.wo_ud`, ..., written by other training frameworks), which Infernix does not read, and some adapt the routed
+experts, the output head or token embeddings. Some repositories hold a second copy under other names: in the one above,
+the folder `vllm/` holds the same factors under vLLM's names (refused); give `--lora` the files at the root. Paths
+start `model.language_model.layers.N.` (or a text-only export's `model.layers.N.`):
 
 | Module | Maps | Where |
 |---|---|---|
@@ -214,6 +234,12 @@ Every adapted kernel has two instances, chosen by the adapter's rank (padded to 
 the narrow one, which holds the term's operands for 64; above, to 128, the wide one, which holds them for 128. They
 compute the same chain (a rank-32 adapter padded with zeros to 128 gives the same bits through either), and the narrow
 instances do not depend on the wide class, so supporting wide adapters costs a narrow adapter nothing.
+
+A projection that both a loop adapter and `--lora` adapt runs a third instance, the two-part one, which reads the
+term's `B` columns below the split from the visit's own part and the rest from the shared part. It runs the same MMA
+chain, so it gives the same bits as one array, and the narrow and wide instances are unchanged by it (an adapter
+without a loop adapter runs exactly the kernels it did). Its extra address arithmetic costs the loop-plus-adapter
+route 0.3–0.7 % of decode on the Qwen3.8-27B (official NVFP4, `--reproducible` served decode, 2026-12-07).
 
 The cost of a rank-32 adapter on all seven projections, against the same artifact without one (RTX 5090,
 `infernix_bench` with INT8 KV, one run of three repetitions each, 2026-11-21; the term's cost depends on the rank and

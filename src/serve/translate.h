@@ -66,6 +66,16 @@ ContractDeclarations contract_declarations(const GenerationRequest& req);
 // Engine tool-schema error back to the request.
 std::vector<std::string> tool_declaration_params(const GenerationRequest& req);
 
+// The sampler's candidates: the largest top_k the Engine takes, and what it cuts to on the models whose top_k 0 is
+// not the whole vocabulary.
+inline constexpr int kMaximumTopK = 20;
+
+// Whether a request's top_k is above the sampler's candidates, so it samples among kMaximumTopK. Clients set values
+// such as 40, 50 or 64 as a matter of course; they are narrowed rather than refused.
+[[nodiscard]] inline bool narrows_top_k(const SamplingParams& sampling) {
+    return sampling.top_k && *sampling.top_k > kMaximumTopK;
+}
+
 // Build public request options (output budget, thinking, stop policy, sampler). The
 // sampler is resolved from the request's SamplingParams over the server defaults;
 // --greedy on the server forces exact argmax regardless of the request. Prefix-reuse
@@ -91,14 +101,16 @@ std::optional<std::uint32_t> thinking_answer_room_budget(const ServeOptions& ser
 
 // The budget a thinking request runs with once its effective output limit is known. The answer
 // room is the budget of a request with none, caps --default-thinking-budget, and replaces a
-// request's own budget at or above output_limit (the limit would end thinking first, with no
-// answer); a request's own budget below output_limit stands. Where the answer room is empty, the
-// budget is the request's own, else the server default, else none.
-// The budget a thinking request runs with: its own (or the answer room where it reaches the output limit), else the
-// server's default within the answer room, else the answer room; at most --max-thinking-budget when that is set.
+// request's own budget that reaches output_limit: one at or above it (the limit would end thinking
+// first, with no answer) or one that leaves fewer than close_tokens (PromptSummary::
+// thinking_close_tokens) before it, where thinking could not close; any other budget of the
+// request's own stands. Where the answer room is empty, the budget is the request's own, else the
+// server default, else none. At most --max-thinking-budget when that is set. The result is never
+// one the request cannot close: a budget that would leave fewer than close_tokens comes down to
+// output_limit - close_tokens.
 std::optional<std::uint32_t> settle_thinking_budget(const ServeOptions& server,
                                                     std::optional<std::uint32_t> request_budget,
-                                                    std::uint32_t output_limit);
+                                                    std::uint32_t output_limit, std::uint32_t close_tokens);
 
 // The thinking controls a thinking request runs with (before its budget is settled): the request's budget or the
 // server's default, the reasoning-loop guard (not under a token constraint) and --end-in-thinking.

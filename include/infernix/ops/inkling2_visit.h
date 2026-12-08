@@ -42,6 +42,9 @@ inline constexpr std::int32_t kRelDim         = 16;
 inline constexpr std::int32_t kRingPositions  = 32;
 inline constexpr std::int32_t kMaxLaneColumns = kRingPositions - 3;
 inline constexpr std::int32_t kMaxSources     = 5; // a mix's sources: <= 4 completed blocks and the partial
+// Calls of at most this many columns take the visit kernels' narrow instances (and write the message mixes to memory); wider
+// calls take the instances that fit two CTAs an SM and may recompute the message mixes (message_scales).
+inline constexpr std::int32_t kNarrowColumns  = 256;
 
 // Each column's lane and absolute position, and each lane's first position (the conv history below it is 0).
 struct ColumnMap {
@@ -121,16 +124,30 @@ struct EntryArgs {
     const std::uint16_t* message_sources[2] = {};
     float* mixed              = nullptr;
     float* message            = nullptr;
+    // Instead of message (calls wider than kNarrowColumns; both sources rows BF16 [T][H]): kind k's message mix is
+    // p1 (r1 s1) + p0 (r0 s0), each operation rounded, with the scales {r0, r1, p0, p1} at message_scales[k][t] (FP32
+    // [3][T][4]); gate_exit recomputes the mix from them and the two sources.
+    float* message_scales     = nullptr;
     std::uint16_t* gate_input = nullptr;
+    // Instead of gate_input (nq == 1: the kinds' gates share their first H inputs, the normed mix): the inputs as two planes,
+    // gate_x BF16 [T][H] once and gate_m BF16 [3][T][H] a kind (the projections' x and x_tail).
+    std::uint16_t* gate_x = nullptr;
+    std::uint16_t* gate_m = nullptr;
 };
 void visit_entry(const EntryArgs& args, cudaStream_t stream);
 
 // --ablate (docs/ablate.md): a unit direction and its strength. A cut write y (a BF16 conv output) becomes
 // y - fl32(alpha c) d in FP32, c = d . y summed in the pinned order (visit_math.h: one CTA a column), each element one
 // FMA and unrounded: the residual sum it joins keeps its one BF16 rounding. A column's bits depend only on that column.
+//
+// --dynamic-ablation on: `lane_on` (null: every column is cut) is one byte a lane ([max lanes], device memory), read
+// after the kernel's dependency wait; a column whose lane's byte is 0 skips the cut entirely (no dot, no FMA), so its
+// bits are the plain instance's. The byte changes only between calls (on the call's stream), so captured graphs read
+// the current lanes' choice.
 struct ResidualCut {
-    const float* direction = nullptr; // FP32 [H], unit length, 16-byte aligned
-    float alpha            = 0.0F;    // in (0, 4]
+    const float* direction      = nullptr; // FP32 [H], unit length, 16-byte aligned
+    float alpha                 = 0.0F;    // in (0, 4]
+    const std::uint8_t* lane_on = nullptr;
     [[nodiscard]] bool active() const noexcept { return direction != nullptr && alpha != 0.0F; }
 };
 
@@ -175,6 +192,7 @@ struct MlpEntryArgs {
     const std::uint16_t* message_sources[2] = {};
     float* mixed              = nullptr;
     float* message            = nullptr;
+    float* message_scales     = nullptr; // as EntryArgs::message_scales (one kind: [1][T][4])
     std::uint16_t* gate_input = nullptr;
 };
 void mlp_entry(const MlpEntryArgs& args, cudaStream_t stream);
@@ -191,7 +209,10 @@ struct GateExitArgs {
     std::int32_t kinds   = 1;          // 3 (attention: q, k, v) or 1 (mlp)
     const float* mixed   = nullptr;    // FP32 [kinds][T][H], or [1][T][H] shared by the kinds (shared_x)
     bool shared_x        = false;
-    const float* message = nullptr;    // FP32 [kinds][T][H]
+    const float* message = nullptr;    // FP32 [kinds][T][H]; or, with message_scales, null: the mix is recomputed
+    // The message mixes' scales ([kinds][T][4], EntryArgs::message_scales) and the two sources (BF16 [T][H]) they scale.
+    const float* message_scales              = nullptr;
+    const std::uint16_t* message_sources[2]  = {};
     const float* fg      = nullptr;    // FP32 [kinds][T][2H]: the forget projection, then the gain projection
     const std::uint16_t* norms[3] = {}; // per kind (a sliding layer passes its one norm three times)
     std::uint16_t* x[3]           = {}; // per kind [T][H]

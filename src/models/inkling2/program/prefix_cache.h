@@ -3,7 +3,7 @@
 // Physical binding of the generic prefix index (runtime/prefix_cache) to Inkling 2's full-visit page pool, lane state
 // images and pinned Host slab pool (design docs/maintainer/inkling2_mini-design.md §7.4; the hybrid prefix cache spec,
 // docs/maintainer/hybrid-prefix-cache-spec.md). The index decides; this class holds what its opaque ids name and moves
-// the bytes its decisions imply. It follows Qwen3.8-Flash-Next's binding (models/qwen4_exp/program/prefix):
+// the bytes its decisions imply. It follows Qwen3.8-Flash-Next's binding (models/qwen4/program/prefix):
 //
 // - A block id owns one Device page lease: a cached full block, or a snapshot's Device tail. Lanes map cached pages
 //   into their block-table rows without a lease of their own; the index's path pins keep a mapped page's node (and so
@@ -239,13 +239,16 @@ public:
 
     // ---- persistence (runtime/prefix_cache/persist_file.h) ------------------------------------
     // Writes every Host-backed snapshot and its block path to `path` (through `path.tmp`). Requires idle transfers.
+    // `extra`: the Program's own bytes the file keeps beside the index (persist_file.h, PersistBinding::extra).
     [[nodiscard]] runtime::prefix_cache::PersistResult save(const std::filesystem::path& path,
                                                             std::string_view fingerprint,
-                                                            const CancellationView& abandoned);
+                                                            const CancellationView& abandoned,
+                                                            std::vector<std::byte> extra = {});
     // Rebuilds a saved cache into this empty cache when the fingerprint and geometry match.
-    [[nodiscard]] runtime::prefix_cache::PersistResult load(const std::filesystem::path& path,
-                                                            std::string_view fingerprint,
-                                                            const StartupObserver& observer);
+    // `take_extra` gets the file's own bytes once it loaded (it must not throw).
+    [[nodiscard]] runtime::prefix_cache::PersistResult load(
+        const std::filesystem::path& path, std::string_view fingerprint, const StartupObserver& observer,
+        std::function<void(std::span<const std::byte>)> take_extra = {});
 
     // PrefixIndexBackend
     void release_device_block(std::uint32_t device_id) noexcept override;

@@ -882,8 +882,9 @@ void OutputSession::validate_generation_capacity(std::uint32_t effective_output_
     const std::optional<std::uint32_t> budget = impl_->s.thinking.budget;
     if (!budget || impl_->raw || effective_output_tokens <= *budget) { return; }
     // The budget is reached after its block's two-token header (<|message_model|><|content_thinking|>) and *budget
-    // thinking tokens; the control and one model token follow.
-    const std::uint64_t required = static_cast<std::uint64_t>(*budget) + 2U + impl_->s.thinking_control->size() + 1U;
+    // thinking tokens; the control and one model token follow (thinking_close_tokens).
+    const std::uint64_t required =
+        static_cast<std::uint64_t>(*budget) + thinking_close_tokens(impl_->s.thinking_control->size());
     if (effective_output_tokens < required) {
         throw std::invalid_argument(
             "effective output capacity after the thinking budget must fit the complete control suffix and one "
@@ -966,9 +967,11 @@ std::optional<ConstraintObservation> OutputSession::constraint_observation() con
     return result;
 }
 
-std::uint64_t OutputSession::grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words) {
+runtime::MaskFill OutputSession::grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
+                                               std::span<const std::uint32_t*> held) {
     if (!constrained()) { throw std::logic_error("mask requested for unconstrained output"); }
-    return impl_->s.grammar->masks(drafts, words);
+    const text::GrammarSession::Masks masks = impl_->s.grammar->masks(drafts, words, held);
+    return {.dead = masks.dead, .written = masks.written};
 }
 
 bool OutputSession::constraint_pending() const noexcept { return constrained() && impl_->s.grammar->pending(); }

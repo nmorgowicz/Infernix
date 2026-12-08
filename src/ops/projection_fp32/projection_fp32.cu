@@ -2,6 +2,7 @@
 #include "ops/projection_fp32/projection_fp32_route.h"
 #include "ops/projection_fp32/projection_fp32_mma.h"
 #include "ops/projection_fp32/projection_fp32_p12.h"
+#include "ops/projection_fp32/projection_fp32_q8_mma.h"
 #include "ops/common/bytes.cuh"
 #include "ops/common/memory.cuh"
 #include "core/device.h"
@@ -25,6 +26,11 @@ constexpr int kWarps       = kThreads / 32;
 constexpr int kRowsPerWarp = 4;
 constexpr int kRowsPerCta  = kWarps * kRowsPerWarp;
 constexpr int kColumns     = 8; // columns staged per CTA
+// The widest call on the one-row-per-warp mapping (two column groups at 9-16: a verification round of up to 16
+// columns keeps its routers' latency of one DRAM trip). Qwen4-35B-A3B's [257, 2048] routers at 16 columns, 25.5 us
+// a call on the four-rows-per-warp mapping -> 16.7 on this one (13.0 at 8 columns; nsys node traces of eight-row
+// rounds, kernel spans with their PDL wait, RTX 5090, 2026-12-06).
+constexpr int kNarrowMaxColumns = 2 * kColumns;
 constexpr int kMaxSegments = 4;
 constexpr int kMaxK        = 3072;
 constexpr int kMaxLaneChunks = kMaxK / 8 / 32; // 8-element chunks one lane reads per row
@@ -76,9 +82,10 @@ __device__ __forceinline__ void load_row(const Segments& segments, int row, int 
 // chunks l, l + 32, ... in order and the warp reduces by a fixed butterfly, so an output's bits
 // depend only on K. A lane issues all of a row's chunk loads before its FMAs, and the first row's
 // loads before x is staged, so the weights' DRAM trip overlaps the staging instead of following
-// it. Decode-width calls give each warp one row (Threads = 128, RowsPerWarp = 1: 129 CTAs for a
-// 513-row router instead of 17), so a router's latency is one DRAM round trip instead of ~40; wide
-// calls keep four rows per warp, which stages x in fewer CTAs. Both mappings produce the same bits.
+// it. Decode and verification widths (up to kNarrowMaxColumns) give each warp one row (Threads = 128,
+// RowsPerWarp = 1: 129 CTAs for a 513-row router instead of 17), so a router's latency is one DRAM
+// round trip instead of ~40; wider calls keep four rows per warp, which stages x in fewer CTAs. Both
+// mappings produce the same bits.
 template <int Threads, int RowsPerWarp>
 __global__ void __launch_bounds__(Threads)
     projection_kernel(const bf16* __restrict__ x, int k, int columns, Segments segments, float* __restrict__ out) {
@@ -597,7 +604,20 @@ void detail::projection_fp32_route(const Tensor& x, const Weight& weight, Tensor
             "out must be FP32 [N, T]");
     const dim3 grid((rows + kRowsPerCta - 1) / kRowsPerCta, (columns + kColumns - 1) / kColumns);
     const std::size_t staged = static_cast<std::size_t>(std::min(kColumns, columns)) * k * sizeof(bf16);
-    if (!q4 && columns <= kTallMaxColumns && tall_route(rows, columns, kTallMinColumnsQ8, route)) {
+    // A K 2,048 q8 vocabulary head (Qwen4-35B-A3B's [248320, 2048]) runs on BF16 tensor cores at every width
+    // (projection_fp32_q8_mma.cu: each group's exact products summed in FP32, then its scale; other bits than the SIMT
+    // kernels', column-invariant, within the same FP32 bound). Its call stays at the DRAM floor at every width (RTX
+    // 5090, 2026-12-04: 324.7 / 325.6 / 327.5 us at 1 / 8 / 16 columns against the narrow and tall kernels' 303.6 /
+    // 490.2 / 1,115.3); Qwen4-35B-A3B Dense8, INT8 KV, 16 x (512 + 256), two runs each: plain decode 15.30-15.31 ->
+    // 15.30 s, DFlash2 one request 9.44-9.45 -> 9.34-9.38, four requests 4.971 -> 4.865-4.877. (Its first form, which
+    // read each lane's MMA bytes directly, 32-byte pieces of eight rows a load, was 4-14 % slower in those runs.)
+    static_assert(kTallMinRows == detail::kQ8MmaMinRows);
+    if (!q4 && route == detail::ProjectionRoute::Automatic &&
+        detail::projection_q8_mma_route_supported(rows, k, padded_k, columns)) {
+        detail::projection_q8_mma(static_cast<const bf16*>(x.data), k, padded_k, columns, rows,
+                                  static_cast<const std::int8_t*>(weight.qdata),
+                                  static_cast<const __half*>(weight.scales), static_cast<float*>(out.data), stream);
+    } else if (!q4 && columns <= kTallMaxColumns && tall_route(rows, columns, kTallMinColumnsQ8, route)) {
         launch_tall(x, k, columns, rows,
                     TallQ8{static_cast<const std::int8_t*>(weight.qdata), static_cast<const __half*>(weight.scales),
                            padded_k},
@@ -659,7 +679,7 @@ void detail::projection_fp32_route(const Tensor& x, std::span<const Tensor* cons
         projection_wide_kernel<<<dim3((rows + kWideRows - 1) / kWideRows, (columns + kWideColumns - 1) / kWideColumns),
                                  kWideThreads, kWideSharedBytes, stream>>>(
             static_cast<const bf16*>(x.data), k, columns, segments, static_cast<float*>(out.data), 0);
-    } else if (columns <= kColumns) {
+    } else if (columns <= kNarrowMaxColumns) {
         constexpr int threads = 128, rows_per_warp = 1, rows_per_cta = threads / 32 * rows_per_warp;
         CUDA_CHECK(pdl::launch_consumer({dim3((rows + rows_per_cta - 1) / rows_per_cta, column_groups.y), dim3(threads),
                                          staged, stream},

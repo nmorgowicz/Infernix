@@ -198,6 +198,10 @@ void refusals() {
     with_config("pattern alpha as text", [](Json& c) { c["alpha_pattern"] = {{"q_proj", "x"}}; },
                 "states alpha_pattern['q_proj'] as \"x\"");
     with_config("bias as boolean", [](Json& c) { c["bias"] = true; }, "states bias as true");
+    with_config("peft_type as number", [](Json& c) { c["peft_type"] = 3; }, "states peft_type as 3, not a string");
+    with_config("peft_type null", [](Json& c) { c["peft_type"] = nullptr; }, "adapter of no stated type");
+    with_config("base model as number", [](Json& c) { c["base_model_name_or_path"] = 27; },
+                "states base_model_name_or_path as 27, not a string");
 
     const auto with_tensors = [](const std::string& label, std::vector<TensorSpec> tensors, const std::string& needle) {
         Dir dir("tensors");
@@ -255,6 +259,18 @@ void safetensors_validation() {
     rejects([&] { SafetensorsFile f(file); }, "'a'", "shape against bytes");
     write_safetensors(file, two, [](Json& h) { h["a"]["dtype"] = "Q9"; });
     rejects([&] { SafetensorsFile f(file); }, "'a'", "unknown dtype");
+    // Members of the wrong type are refused naming the tensor (nlohmann's type error named neither it nor the file),
+    // and a fractional extent is not truncated to a shape the bytes happen to match (2.5 x 2 read as 2 x 2).
+    write_safetensors(file, two, [](Json& h) { h["a"]["dtype"] = 7; });
+    rejects([&] { SafetensorsFile f(file); }, "'a': dtype is not a string", "a numeric dtype");
+    write_safetensors(file, two, [](Json& h) { h["a"]["shape"] = "2,2"; });
+    rejects([&] { SafetensorsFile f(file); }, "'a': shape is not a list", "a string shape");
+    write_safetensors(file, two, [](Json& h) { h["a"]["shape"] = Json::array({2.5, 2}); });
+    rejects([&] { SafetensorsFile f(file); }, "'a': shape is not a list", "a fractional extent");
+    write_safetensors(file, two, [](Json& h) { h["a"]["shape"] = Json::array({-2, -2}); });
+    rejects([&] { SafetensorsFile f(file); }, "'a': shape is not a list", "a negative extent");
+    write_safetensors(file, two, [](Json& h) { h["b"]["data_offsets"] = Json::array({"16", "24"}); });
+    rejects([&] { SafetensorsFile f(file); }, "'b': data_offsets is not a [begin, end] pair", "string data offsets");
     // A shape whose element count wraps 64 bits (2^62 x 4 F32 elements read as 0) stated with no bytes.
     write_safetensors(file, two, [](Json& h) {
         h["z"] = {{"dtype", "F32"}, {"shape", {std::uint64_t{1} << 62, 4}}, {"data_offsets", {24, 24}}};
@@ -271,11 +287,26 @@ void safetensors_validation() {
     }
 }
 
+// PEFT writes base_model_name_or_path as null for an adapter trained on no named model (and older PEFT versions leave
+// peft_version null): such an adapter loads, the null strings read as empty.
+void null_strings() {
+    Dir dir("null_strings");
+    write_safetensors(dir.path / "adapter_model.safetensors", factors("BF16"));
+    Json c                       = config();
+    c["base_model_name_or_path"] = nullptr;
+    c["peft_version"]            = nullptr;
+    write_json(dir.path / "adapter_config.json", c);
+    const PeftLoraAdapter adapter(dir.path);
+    require(adapter.modules().size() == 2, "null strings: two modules expected");
+    require(adapter.base_model().empty(), "null strings: base model should read as empty");
+}
+
 } // namespace
 
 int main() {
     try {
         valid_adapters();
+        null_strings();
         refusals();
         safetensors_validation();
     } catch (const std::exception& error) {

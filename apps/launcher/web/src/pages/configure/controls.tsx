@@ -5,19 +5,24 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CircleHelp } from "lucide-react";
 
+import { BrowseButton } from "@/components/PathPicker";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Hint } from "@/components/ui/tooltip";
 import { getFlag, getFlagValues, setFlag, setFlagValues, type TakesValue } from "@/lib/args";
-import { cn } from "@/lib/utils";
+import { cleanPath, cn } from "@/lib/utils";
 
 export const UNSET = "__unset__";
 
 interface Base {
   flag: string;
   label: string;
+  /** What the option does and what it changes (its default included): 1-3 short sentences. */
   help: string;
+  /** How and when to use it: when to turn it on or change it, the trade-off, the recommended value, or that it is
+   * for debugging or qualification and should stay unset. Shown under `help` in the tooltip. */
+  usage?: string;
   /** A less common option: listed under the section's "More options" (open while one is set). */
   more?: boolean;
 }
@@ -25,7 +30,9 @@ interface Base {
 export type Control =
   | (Base & { kind: "switch" })
   | (Base & { kind: "number"; placeholder?: string; min?: number; max?: number; step?: number })
-  | (Base & { kind: "text"; placeholder?: string; mono?: boolean; wide?: boolean })
+  /** `path`: the value is a file the server reads ("file"), a file it writes ("new-file") or a folder: committed
+   * through cleanPath (a pasted "Copy as path" loses its quotes), with Browse beside the box. */
+  | (Base & { kind: "text"; placeholder?: string; mono?: boolean; wide?: boolean; path?: "file" | "new-file" | "folder" })
   | (Base & { kind: "select"; options: { value: string; label: string }[]; unsetLabel: string })
   /** "auto" or a number. */
   | (Base & { kind: "auto"; placeholder?: string; autoDefault?: boolean })
@@ -41,12 +48,14 @@ export interface FormContext {
 function Row({
   label,
   help,
+  usage,
   flag,
   children,
   wide = false,
 }: {
   label: string;
   help: string;
+  usage?: string;
   flag: string;
   children: ReactNode;
   wide?: boolean;
@@ -56,8 +65,23 @@ function Row({
       <div className="min-w-0 sm:max-w-[58%]">
         <div className="flex items-center gap-1.5 text-sm font-medium">
           {label}
-          <Hint label={<span className="block max-w-xs leading-relaxed">{help}</span>}>
-            <CircleHelp className="size-3.5 cursor-help text-muted-foreground/70" aria-label={help} />
+          <Hint
+            label={
+              <span className="block max-w-sm leading-relaxed">
+                {help}
+                {usage ? (
+                  <span className="mt-1.5 block text-muted-foreground">
+                    <span className="font-medium text-foreground">When to use: </span>
+                    {usage}
+                  </span>
+                ) : null}
+              </span>
+            }
+          >
+            <CircleHelp
+              className="size-3.5 cursor-help text-muted-foreground/70"
+              aria-label={usage ? `${help} When to use: ${usage}` : help}
+            />
           </Hint>
         </div>
         <code className="mt-0.5 block font-mono text-[11px] text-muted-foreground">{flag}</code>
@@ -70,12 +94,13 @@ function Row({
 /** A text box that commits its value on blur or Enter, so typing does not rewrite args per key. `onCommit`
  * returns false when it ignores the text, or a promise that rejects when the save is refused: the box then shows
  * the saved value again (an unchanged value prop would not reset it). Text equal to the value, or already being
- * committed (Enter, then blur), is not committed again. */
+ * committed (Enter, then blur), is not committed again. A `path` box commits its text through cleanPath. */
 export function CommitInput({
   value,
   onCommit,
   placeholder,
   mono = false,
+  path = false,
   type = "text",
   min,
   max,
@@ -88,6 +113,7 @@ export function CommitInput({
   onCommit: (value: string) => unknown;
   placeholder?: string;
   mono?: boolean;
+  path?: boolean;
   type?: "text" | "number";
   min?: number;
   max?: number;
@@ -102,7 +128,7 @@ export function CommitInput({
   latest.current = value;
   const committing = useRef<string | null>(null);
   const commit = () => {
-    const text = local.trim();
+    const text = path ? cleanPath(local) : local.trim();
     if (text === value) {
       if (local !== value) setLocal(value);
       return;
@@ -163,7 +189,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
   switch (control.kind) {
     case "switch":
       return (
-        <Row label={control.label} help={control.help} flag={control.flag}>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag}>
           <div className="flex sm:justify-end">
             <Switch checked={current !== undefined} onCheckedChange={(checked) => set(checked)} aria-label={control.label} />
           </div>
@@ -171,7 +197,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
       );
     case "number":
       return (
-        <Row label={control.label} help={control.help} flag={control.flag}>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag}>
           <CommitInput
             type="number"
             value={typeof current === "string" ? current : ""}
@@ -184,23 +210,41 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
           />
         </Row>
       );
-    case "text":
+    case "text": {
+      const text = typeof current === "string" ? current : "";
+      const box = (
+        <CommitInput
+          value={text}
+          placeholder={control.placeholder ?? "unset"}
+          mono={control.mono}
+          path={control.path !== undefined}
+          ariaLabel={control.label}
+          onCommit={(value) => set(value.length > 0 ? value : null)}
+        />
+      );
       return (
-        <Row label={control.label} help={control.help} flag={control.flag} wide={control.wide}>
-          <CommitInput
-            value={typeof current === "string" ? current : ""}
-            placeholder={control.placeholder ?? "unset"}
-            mono={control.mono}
-            ariaLabel={control.label}
-            onCommit={(value) => set(value.length > 0 ? value : null)}
-          />
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag} wide={control.wide}>
+          {control.path ? (
+            <div className="flex gap-2">
+              {box}
+              <BrowseButton
+                value={text}
+                title={control.label}
+                files={control.path === "folder" ? undefined : { newFile: control.path === "new-file" }}
+                onSelect={(path) => set(path)}
+              />
+            </div>
+          ) : (
+            box
+          )}
         </Row>
       );
+    }
     case "select": {
       const value = typeof current === "string" ? current : UNSET;
       const known = control.options.some((option) => option.value === value);
       return (
-        <Row label={control.label} help={control.help} flag={control.flag}>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag}>
           <Select value={value} onValueChange={(next) => set(next === UNSET ? null : next)}>
             <SelectTrigger aria-label={control.label}>
               <SelectValue />
@@ -221,7 +265,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
     case "list": {
       const values = getFlagValues(args, control.flag, takesValue);
       return (
-        <Row label={control.label} help={control.help} flag={control.flag} wide>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag} wide>
           <CommitInput
             value={values.join(" ")}
             placeholder={control.placeholder ?? "none"}
@@ -238,7 +282,7 @@ export function ControlField({ control, form }: { control: Control; form: FormCo
       const text = typeof current === "string" ? current : "";
       const isAuto = text === "auto";
       return (
-        <Row label={control.label} help={control.help} flag={control.flag}>
+        <Row label={control.label} help={control.help} usage={control.usage} flag={control.flag}>
           <div className="flex items-center gap-2">
             <CommitInput
               value={isAuto ? "" : text}

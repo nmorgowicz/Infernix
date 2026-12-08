@@ -1,6 +1,7 @@
 #include "infernix/ops/hyper_connection.h"
 
 #include "ops/hyper_connection/hyper_connection_mix_fused.h"
+#include "ops/hyper_connection/hyper_connection_prefill.h"
 #include "ops/hyper_connection/hyper_connection_up_collapse.h"
 #include "ops/linear/bf16_p12/bf16_p12_dispatch.h"
 
@@ -411,10 +412,17 @@ void compose_up(const Tensor& m, const Weight& up_bf16, const Tensor& normalized
 
 } // namespace
 
+bool hyper_connection_mix_takes_inject(const Weight& down, const Weight* inject_rows, const Weight& up,
+                                       LinearPolicy policy, std::int32_t streams, std::int32_t rank,
+                                       std::int32_t columns) noexcept {
+    return streams > 0 &&
+           detail::hc_prefill_supported(down, inject_rows, up, up.n / streams, streams, rank, columns, policy);
+}
+
 void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, const Weight& down,
                           const Weight& up, LinearPolicy policy, std::int32_t streams,
                           std::int32_t rank, float eps, Tensor& x, Tensor* inject,
-                          WorkspaceArena& workspace, cudaStream_t stream) {
+                          WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes) {
     require(contiguous_2d(residual, DType::BF16) && contiguous_2d(x, DType::BF16) &&
                 (contiguous_2d(norm_weight, DType::BF16) || contiguous_2d(norm_weight, DType::FP32)) && streams > 0 &&
                 rank > 0,
@@ -429,29 +437,59 @@ void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, con
                 "mix inject output must be FP32 [S, T]");
     }
     require(eps > 0, "mix epsilon must be positive");
+    const bool prefill = hyper_connection_mix_takes_inject(down, nullptr, up, policy, streams, rank, T);
     auto scope = workspace.scope();
     if (detail::hc_mix_fused_supported(down, up, hidden, streams, rank, T)) {
         const DeviceSpan partials = workspace.alloc_bytes(detail::hc_mix_fused_workspace_bytes(down.n, streams, T));
         detail::hc_mix_fused(residual, norm_weight, down, up, streams, rank, eps, x, inject, partials.data, stream);
         return;
     }
+    if (prefill) {
+        Tensor r = residual; // the prefill route reads it (no pending inject)
+        detail::hc_prefill(r, norm_weight, eps, nullptr, nullptr, nullptr, down, nullptr, up, x, inject, routes, workspace, stream);
+        return;
+    }
+    detail::hc_mix_composed(residual, norm_weight, down, nullptr, up, policy, policy, streams, rank, eps, x, inject,
+                            workspace, stream);
+}
+
+namespace detail {
+
+void hc_mix_composed(const Tensor& residual, const Tensor& norm_weight, const Weight& down, const Weight* inject_rows,
+                     const Weight& up, LinearPolicy policy, LinearPolicy inject_policy, std::int32_t streams,
+                     std::int32_t rank, float eps, Tensor& x, Tensor* inject, WorkspaceArena& workspace,
+                     cudaStream_t stream) {
+    const std::int32_t T = residual.ne[1];
+    auto scope           = workspace.scope();
     // bf16_p12 weights past the fused route: decoded into the workspace (a mixer's matrices are a few MB), then the
     // BF16 steps, which give those BF16 weights' bits.
     const Weight down_bf16 = decoded_bf16(down, workspace, stream);
     const Weight up_bf16   = decoded_bf16(up, workspace, stream);
-    Tensor normalized = workspace.alloc(DType::BF16, {residual.ne[0], T});
+    Tensor normalized      = workspace.alloc(DType::BF16, {residual.ne[0], T});
     hyper_connection_norm(residual, norm_weight, streams, eps, normalized, stream);
-    Tensor z = workspace.alloc(DType::BF16, {down.n, T});
-    linear(normalized, down_bf16, z, policy, workspace, stream);
     Tensor m = workspace.alloc(DType::BF16, {rank, T});
-    hyper_connection_gates(z, rank, streams, m, inject, stream);
+    if (inject_rows == nullptr) {
+        Tensor z = workspace.alloc(DType::BF16, {down.n, T});
+        linear(normalized, down_bf16, z, policy, workspace, stream);
+        hyper_connection_gates(z, rank, streams, m, inject, stream);
+    } else {
+        const Weight inject_bf16 = decoded_bf16(*inject_rows, workspace, stream);
+        Tensor z_mix             = workspace.alloc(DType::BF16, {rank, T});
+        Tensor z_inject          = workspace.alloc(DType::BF16, {streams, T});
+        linear(normalized, down_bf16, z_mix, policy, workspace, stream);
+        linear(normalized, inject_bf16, z_inject, inject_policy, workspace, stream);
+        hyper_connection_gates_split(z_mix, z_inject, rank, streams, m, *inject, stream);
+    }
     compose_up(m, up_bf16, normalized, policy, streams, x, workspace, stream);
 }
+
+} // namespace detail
 
 void hyper_connection_mix_split(const Tensor& residual, const Tensor& norm_weight, const Weight& down,
                                 const Weight& inject_rows, const Weight& up, LinearPolicy policy,
                                 LinearPolicy inject_policy, std::int32_t streams, std::int32_t rank, float eps,
-                                Tensor& x, Tensor& inject, WorkspaceArena& workspace, cudaStream_t stream) {
+                                Tensor& x, Tensor& inject, WorkspaceArena& workspace, cudaStream_t stream,
+                                LinearRoutes routes) {
     require(contiguous_2d(residual, DType::BF16) && contiguous_2d(x, DType::BF16) &&
                 (contiguous_2d(norm_weight, DType::BF16) || contiguous_2d(norm_weight, DType::FP32)) && streams > 0 &&
                 rank > 0,
@@ -464,19 +502,67 @@ void hyper_connection_mix_split(const Tensor& residual, const Tensor& norm_weigh
     require(contiguous_2d(inject, DType::FP32) && inject.ne[0] == streams && inject.ne[1] == T,
             "split mix inject output must be FP32 [S, T]");
     require(eps > 0, "split mix epsilon must be positive");
+    const bool prefill = policy == inject_policy &&
+                         hyper_connection_mix_takes_inject(down, &inject_rows, up, policy, streams, rank, T);
+    (void)hidden;
     auto scope = workspace.scope();
-    const Weight down_bf16   = decoded_bf16(down, workspace, stream);
-    const Weight inject_bf16 = decoded_bf16(inject_rows, workspace, stream);
-    const Weight up_bf16     = decoded_bf16(up, workspace, stream);
-    Tensor normalized = workspace.alloc(DType::BF16, {residual.ne[0], T});
-    hyper_connection_norm(residual, norm_weight, streams, eps, normalized, stream);
-    Tensor z_mix    = workspace.alloc(DType::BF16, {rank, T});
-    Tensor z_inject = workspace.alloc(DType::BF16, {streams, T});
-    linear(normalized, down_bf16, z_mix, policy, workspace, stream);
-    linear(normalized, inject_bf16, z_inject, inject_policy, workspace, stream);
-    Tensor m = workspace.alloc(DType::BF16, {rank, T});
-    hyper_connection_gates_split(z_mix, z_inject, rank, streams, m, inject, stream);
-    compose_up(m, up_bf16, normalized, policy, streams, x, workspace, stream);
+    if (prefill) {
+        Tensor r = residual; // the prefill route reads it (no pending inject)
+        detail::hc_prefill(r, norm_weight, eps, nullptr, nullptr, nullptr, down, &inject_rows, up, x, &inject, routes, workspace,
+                           stream);
+        return;
+    }
+    detail::hc_mix_composed(residual, norm_weight, down, &inject_rows, up, policy, inject_policy, streams, rank, eps, x,
+                            &inject, workspace, stream);
+}
+
+void hyper_connection_inject_mix(const Tensor& y, const Tensor& pending, Tensor& residual, const Tensor& norm_weight,
+                                 const Weight& down, const Weight* inject_rows, const Weight& up, LinearPolicy policy,
+                                 std::int32_t streams, std::int32_t rank, float eps, Tensor& x, Tensor* inject,
+                                 WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes) {
+    require(contiguous_2d(y, DType::BF16) && contiguous_2d(pending, DType::FP32) && contiguous_2d(residual, DType::BF16) &&
+                contiguous_2d(x, DType::BF16) &&
+                (contiguous_2d(norm_weight, DType::BF16) || contiguous_2d(norm_weight, DType::FP32)) && eps > 0,
+            "inject mix requires contiguous tensors, a BF16 or FP32 norm weight and eps > 0");
+    const std::int32_t T = residual.ne[1];
+    require(hyper_connection_mix_takes_inject(down, inject_rows, up, policy, streams, rank, T),
+            "inject mix serves the prefill route's calls only");
+    require(y.ne[1] == T && pending.ne[0] == streams && pending.ne[1] == T && x.ne[1] == T &&
+                residual.ne[0] == static_cast<std::int64_t>(streams) * y.ne[0] && x.ne[0] == y.ne[0] &&
+                norm_weight.ne[0] == residual.ne[0] && down.k == residual.ne[0] && up.n == residual.ne[0] &&
+                (inject == nullptr || (contiguous_2d(*inject, DType::FP32) && inject->ne[0] == streams && inject->ne[1] == T)),
+            "inject mix shapes disagree");
+    auto scope = workspace.scope();
+    detail::hc_prefill(residual, norm_weight, eps, &y, &pending, nullptr, down, inject_rows, up, x, inject, routes, workspace,
+                       stream);
+}
+
+bool hyper_connection_combine_mix_supported(const Weight& down, const Weight* inject_rows, const Weight& up,
+                                            LinearPolicy policy, std::int32_t streams, std::int32_t rank,
+                                            std::int32_t columns, std::int32_t top_k) noexcept {
+    return top_k == kHyperConnectionCombineTopK &&
+           hyper_connection_mix_takes_inject(down, inject_rows, up, policy, streams, rank, columns);
+}
+
+void hyper_connection_combine_mix(const MoeCombinePending& moe, const Tensor& pending, Tensor& residual,
+                                  const Tensor& norm_weight, const Weight& down, const Weight* inject_rows,
+                                  const Weight& up, LinearPolicy policy, std::int32_t streams, std::int32_t rank, float eps,
+                                  Tensor& x, Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream,
+                                  LinearRoutes routes) {
+    require(contiguous_2d(pending, DType::FP32) && contiguous_2d(residual, DType::BF16) && contiguous_2d(x, DType::BF16) &&
+                (contiguous_2d(norm_weight, DType::BF16) || contiguous_2d(norm_weight, DType::FP32)) && eps > 0,
+            "combine mix requires contiguous tensors, a BF16 or FP32 norm weight and eps > 0");
+    const std::int32_t T = residual.ne[1];
+    require(hyper_connection_combine_mix_supported(down, inject_rows, up, policy, streams, rank, T,
+                                                   kHyperConnectionCombineTopK),
+            "combine mix serves the prefill route's calls only");
+    require(pending.ne[0] == streams && pending.ne[1] == T && x.ne[1] == T && norm_weight.ne[0] == residual.ne[0] &&
+                down.k == residual.ne[0] && up.n == residual.ne[0] &&
+                (inject == nullptr || (contiguous_2d(*inject, DType::FP32) && inject->ne[0] == streams && inject->ne[1] == T)),
+            "combine mix shapes disagree");
+    auto scope = workspace.scope();
+    detail::hc_prefill(residual, norm_weight, eps, nullptr, &pending, &moe, down, inject_rows, up, x, inject, routes,
+                       workspace, stream);
 }
 
 bool hyper_connection_mix_a8_encoded(const Tensor& residual, const Tensor& norm_weight, const Weight& down,
@@ -504,10 +590,13 @@ bool hyper_connection_bf16_p12_supported(std::int32_t n, std::int32_t k) noexcep
     return n > 0 && k > 0 && k % 8 == 0 && k < 65536;
 }
 
-std::size_t hyper_connection_mix_workspace_capacity_bytes(const Weight& down, const Weight& up, LinearPolicy policy,
-                                                          std::int32_t streams, std::int32_t rank,
-                                                          std::int32_t max_tokens) {
-    require(max_tokens > 0 && streams > 0 && rank > 0, "mix workspace needs positive T, streams and rank");
+namespace {
+
+// The composed route's workspace for every T in [1, max_tokens] (with `inject_rows`, the split route's: their z, their
+// linear's scratch and their decoded copy besides).
+std::size_t composed_capacity(const Weight& down, const Weight* inject_rows, const Weight& up, LinearPolicy policy,
+                              LinearPolicy inject_policy, std::int32_t streams, std::int32_t rank,
+                              std::int32_t max_tokens) {
     // Calls of up to 96 columns compose W_up m as u; wider ones keep it on chip where the up + collapse route serves
     // them (hc_up_collapse_supported: a Q8 W_up past 96 columns, whatever the width beyond).
     constexpr std::int32_t kComposedUpColumns = 96;
@@ -518,25 +607,55 @@ std::size_t hyper_connection_mix_workspace_capacity_bytes(const Weight& down, co
         bytes = std::max(bytes, composed_bytes(down, up, policy, streams, rank, max_tokens, collapse));
     }
     bytes += decoded_bytes(down) + decoded_bytes(up);
-    for (std::int32_t T = 1; T <= std::min(max_tokens, detail::kHcMixFusedMaxColumns); ++T) {
-        bytes = std::max(bytes, detail::hc_mix_fused_workspace_bytes(down.n, streams, T) + 256);
+    if (inject_rows != nullptr) {
+        const auto format = [](const Weight& w) { return w.qtype == QType::BF16_P12 ? QType::BF16 : w.qtype; };
+        bytes += align256(static_cast<std::size_t>(streams) * static_cast<std::size_t>(max_tokens) * 2) +
+                 decoded_bytes(*inject_rows) +
+                 linear_workspace_capacity_bytes(format(*inject_rows), inject_rows->n, inject_rows->k, inject_policy, 1,
+                                                 max_tokens);
     }
     return bytes;
+}
+
+// hyper_connection_mix's (inject_rows null) or hyper_connection_mix_split's workspace for every T in [1, max_tokens]:
+// the fused route's, the composed route's up to the prefill route's first width (every width without it), and the
+// prefill route's beyond (without its own normalized residual where the caller gives it, `normalized`).
+std::size_t mix_capacity(const Weight& down, const Weight* inject_rows, const Weight& up, LinearPolicy policy,
+                         LinearPolicy inject_policy, std::int32_t streams, std::int32_t rank, std::int32_t max_tokens,
+                         LinearRoutes routes) {
+    const bool prefill = (inject_rows == nullptr || policy == inject_policy) &&
+                         hyper_connection_mix_takes_inject(down, inject_rows, up, policy, streams, rank, max_tokens);
+    const std::int32_t composed = prefill ? std::min(max_tokens, detail::kHcPrefillMinColumns) : max_tokens;
+    std::size_t bytes = composed_capacity(down, inject_rows, up, policy, inject_policy, streams, rank, composed);
+    if (prefill) {
+        bytes = std::max(bytes, detail::hc_prefill_workspace_bytes(down, inject_rows, up, max_tokens, routes) + 256);
+    }
+    if (inject_rows == nullptr) {
+        for (std::int32_t T = 1; T <= std::min(max_tokens, detail::kHcMixFusedMaxColumns); ++T) {
+            bytes = std::max(bytes, detail::hc_mix_fused_workspace_bytes(down.n, streams, T) + 256);
+        }
+    }
+    return bytes;
+}
+
+} // namespace
+
+std::size_t hyper_connection_mix_workspace_capacity_bytes(const Weight& down, const Weight& up, LinearPolicy policy,
+                                                          std::int32_t streams, std::int32_t rank,
+                                                          std::int32_t max_tokens, LinearRoutes routes) {
+    require(max_tokens > 0 && streams > 0 && rank > 0, "mix workspace needs positive T, streams and rank");
+    return mix_capacity(down, nullptr, up, policy, policy, streams, rank, max_tokens, routes);
 }
 
 std::size_t hyper_connection_mix_split_workspace_capacity_bytes(const Weight& down, const Weight& inject_rows,
                                                                 const Weight& up, LinearPolicy policy,
                                                                 LinearPolicy inject_policy, std::int32_t streams,
-                                                                std::int32_t rank, std::int32_t max_tokens) {
+                                                                std::int32_t rank, std::int32_t max_tokens,
+                                                                LinearRoutes routes) {
     require(max_tokens > 0 && streams > 0 && rank > 0, "split mix workspace needs positive T, streams and rank");
-    // hyper_connection_mix's over down alone (a call without injects runs it), then the injection rows' z, their
-    // linear's scratch and their decoded copy.
-    const auto format = [](const Weight& w) { return w.qtype == QType::BF16_P12 ? QType::BF16 : w.qtype; };
-    const auto T      = static_cast<std::size_t>(max_tokens);
-    return hyper_connection_mix_workspace_capacity_bytes(down, up, policy, streams, rank, max_tokens) +
-           align256(static_cast<std::size_t>(streams) * T * 2) + decoded_bytes(inject_rows) +
-           linear_workspace_capacity_bytes(format(inject_rows), inject_rows.n, inject_rows.k, inject_policy, 1,
-                                           max_tokens);
+    // hyper_connection_mix's over down alone (a call without injects runs it), and the split route's.
+    return std::max(mix_capacity(down, nullptr, up, policy, policy, streams, rank, max_tokens, routes),
+                    mix_capacity(down, &inject_rows, up, policy, inject_policy, streams, rank, max_tokens, routes));
 }
 
 void hyper_connection_inject(const Tensor& y, const Tensor& inject, Tensor& residual,

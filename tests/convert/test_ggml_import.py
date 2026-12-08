@@ -154,7 +154,7 @@ def test_plain_inject_beside_a_q8_0_down_is_stored_exactly(tmp_path):
     blocks, so the recipe stores them as two parents and the engine runs inject as its own projection."""
 
     from tools.convert.model import Model
-    from tools.convert.qwen4_exp_gguf import _Builder
+    from tools.convert.qwen4_gguf import _Builder
 
     rng = np.random.default_rng(9)
     streams, hidden, rank = 2, 64, 4
@@ -190,7 +190,7 @@ def test_gdn_output_moves_every_native_format_to_hugging_face_order(tmp_path):
     their input); Q8_0 and plain values are native projections read as stored, so their columns move to
     Hugging Face order, exactly: a plain F32 ssm_out left tiled would run silently wrong."""
 
-    from tools.convert.qwen4_exp_gguf import gdn_output
+    from tools.convert.qwen4_gguf import gdn_output
     from tools.convert.sources.gguf_logical import value_head_slots
 
     rng = np.random.default_rng(13)
@@ -336,7 +336,7 @@ def test_mmproj_vision_tower_is_exact(tmp_path):
     """The mmproj's tensors under the checkpoint's names: the Conv3d patch kernel reassembled from
     its two temporal slices, BF16 and F32 values exact, the metadata checked against vision_config."""
 
-    from tools.convert.qwen4_exp_gguf import _mmproj_checks, vision_source
+    from tools.convert.qwen4_gguf import _mmproj_checks, vision_source
     from tools.convert.sources.gguf import GGUFSource
 
     rng = np.random.default_rng(5)
@@ -366,10 +366,41 @@ def test_mmproj_vision_tower_is_exact(tmp_path):
             vision_source(mmproj, _VISION).read_flat("model.visual.blocks.0.norm1.bias")
 
 
+@pytest.mark.parametrize("gate_type, down_type, message", [
+    ("Q4_K", "IQ4_NL", "gate/up format Q4_K is not one of IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS"),
+    ("IQ3_S", "Q4_K", "down format Q4_K is not one of IQ4_NL, Q2_0, Q5_0"),
+])
+def test_expert_bank_refuses_formats_the_kernels_do_not_decode(tmp_path, gate_type, down_type, message):
+    """A bank whose gate/up or down format no expert kernel decodes is refused by name, with the accepted set."""
+
+    from tools.convert.qwen4_gguf import GgmlExpertBank
+
+    rng = np.random.default_rng(12)
+    experts, hidden, inter = 2, 256, 256
+    gate_fmt, down_fmt = getattr(ggml, gate_type), getattr(ggml, down_type)
+    gate_row = hidden // gate_fmt.block_elems * gate_fmt.block_bytes
+    down_row = inter // down_fmt.block_elems * down_fmt.block_bytes
+    path = tmp_path / "experts.gguf"
+    writer = gguf.GGUFWriter(str(path), "test")
+    for name in ("gate", "up"):
+        blocks = _random_blocks(gate_fmt, experts * inter * hidden // gate_fmt.block_elems, rng)
+        writer.add_tensor(f"blk.0.ffn_{name}_exps.weight", blocks.reshape(experts, inter, gate_row),
+                          raw_dtype=getattr(gguf.GGMLQuantizationType, gate_type))
+    down = _random_blocks(down_fmt, experts * hidden * inter // down_fmt.block_elems, rng)
+    writer.add_tensor("blk.0.ffn_down_exps.weight", down.reshape(experts, hidden, down_row),
+                      raw_dtype=getattr(gguf.GGMLQuantizationType, down_type))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    with GgufStore([path]) as store, pytest.raises(ValueError, match=message):
+        GgmlExpertBank(store, 0, (experts, hidden, inter))
+
+
 def test_expert_bank_import_is_verbatim(tmp_path):
     """Each record is the expert's gate rows, up rows and down rows, as stored, padded to 4 KiB."""
 
-    from tools.convert.qwen4_exp_gguf import GgmlExpertBank, import_ggml_expert_bank
+    from tools.convert.qwen4_gguf import GgmlExpertBank, import_ggml_expert_bank
     from tools.convert.methods import MethodInput, PrepareRequest
     from tools.artifact.schema import TensorSpec
 

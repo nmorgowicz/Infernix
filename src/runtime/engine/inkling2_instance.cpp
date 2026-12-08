@@ -67,6 +67,25 @@ models::inkling2::FrontendOptions frontend_options(const models::inkling2::Model
             .grammar_cache_bytes     = options.grammar_cache_bytes};
 }
 
+// The fast paths registered for this configuration (docs/maintainer/model-quality.md 6.7): prompt-int8-scores on the default route
+// over INT8 KV (2026-12-02: paired mean KLD -1.3e-4 [-3.6e-4, +7.3e-5], 32K-context perplexity +0.015 % [-0.034, +0.065]; a 32K prompt
+// call -7 %). The 16-bit, 8-bit and Q8-weight routes and the lossless and reference routes register none.
+bool registered(const EngineOptions& options, FastPath path) {
+    return path == FastPath::PromptInt8Scores && options.kv_cache == KvCacheStorage::Int8Group64 && !options.lossless &&
+           !options.reference && !options.a8_activations && !options.expert_a16_activations && !options.q8_weights;
+}
+
+bool listed(const std::vector<FastPath>& paths, FastPath path) {
+    return std::find(paths.begin(), paths.end(), path) != paths.end();
+}
+
+// A fast path this engine runs: a candidate (--fast-path), or one registered for the configuration while the fast paths are on
+// and --no-fast-path does not leave it out.
+bool selects(const EngineOptions& options, FastPath path) {
+    return listed(options.fast_path_candidates, path) ||
+           (options.fast_paths && registered(options, path) && !listed(options.fast_path_exclusions, path));
+}
+
 // The sliding windows' storage: --kv-window-dtype's, or --kv-dtype's default (normalize_inkling2_options refuses a
 // format the windows do not take).
 ops::inkling2::KvCodec window_codec(const EngineOptions& options) {
@@ -102,7 +121,10 @@ models::inkling2::ProgramOptions program_options(const EngineOptions& options, s
             .shortlist_head    = options.speculative.proposal_head == ProposalHead::Optimized,
             .expert_a16        = options.expert_a16_activations,
             .a8                = options.a8_activations,
+            .prompt_pv16        = selects(options, FastPath::PromptPv16),
+            .prompt_int8_scores = selects(options, FastPath::PromptInt8Scores),
             .lora_rank         = lora_rank,
+            .dynamic_ablation  = options.dynamic_ablation,
             .vision            = options.enable_vision,
             .vision_max_cells  = options.enable_vision ? vision_max_cells(options) : 0U,
             .kv_codec          = models::inkling2::kv_codec(options.kv_cache).value_or(ops::inkling2::KvCodec::Bf16),
@@ -265,11 +287,15 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
         refuse(options.kv_window_cache.has_value() && *options.kv_window_cache != KvCacheStorage::BFloat16,
                "--lossless keeps the sliding windows' K and V exactly (--kv-window-dtype bf16 or auto)");
         refuse(options.fast_paths, "--lossless has no fast paths");
+        refuse(!options.fast_path_candidates.empty(), "--lossless runs no fast path (no --fast-path)");
     }
-    refuse(options.expert_a4_activations, "--expert-a4-activations belongs to Qwen3.8-Flash-Next's FP4-Local artifact");
+    refuse(options.expert_a4_activations,
+           "--expert-a4-activations belongs to Qwen3.8-Flash-Next's FP4-Local artifact and Qwen4-35B-A3B");
     // As every model (validate_engine_options, which this family's start does not run): the lossless route computes
     // the model's own forward correctly rounded, and a cut is not part of it.
     refuse(!options.ablate_sidecar_path.empty() && options.lossless, "--ablate does not combine with --lossless (docs/ablate.md)");
+    refuse(options.dynamic_ablation && options.ablate_sidecar_path.empty(),
+           "--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");
     // As every model (validate_engine_options): the design reference and the noise twin are the lossless route's
     // causal scoring.
     refuse(options.reference && options.purpose != EnginePurpose::CausalScoring,
@@ -280,15 +306,40 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
            "lossless_noise_scale must be in (0, 1]");
     // The other families' options, which nothing on Inkling 2's path reads (docs/inkling2-mini.md, "Not supported").
     // Options that take a default are refused when they differ from it: a default given explicitly asks for nothing.
+    // The loop adapter is the Qwen3.8-27B's (docs/looped-qwen.md); its options ask for nothing here.
+    constexpr const char* kQwenLoop = "applies the Looped Qwen3.8-27B adapter to the dense Qwen3.5-family models only";
+    refuse_option(!options.loop_adapter_path.empty(), "--loop-adapter", kQwenLoop);
+    refuse_option(options.loop_passes != 0, "--loop-passes", kQwenLoop);
+    refuse_option(options.loop_default_passes != 0, "--loop-default-passes", kQwenLoop);
+    refuse_option(options.loop_cd_omega != 0.0F, "--loop-cd-omega", kQwenLoop);
+    refuse_option(options.loop_prompt_split, "--loop-prompt-split", kQwenLoop);
     refuse_option(options.original_int8_prefill_kernel, "--use-original-int8-prefill-kernel", kQwenPromptKernel);
     refuse_option(options.original_nvfp4_prefill_kernel, "--use-original-nvfp4-prefill-kernel", kQwenPromptKernel);
     refuse_option(options.prefill_split_workspace_mib != kDefaultPrefillSplitWorkspaceMiB, "--prefill-split-workspace-mib",
                   "sizes the Qwen3.5 prompt-attention split; Inkling 2's prompt attention takes no split workspace");
-    refuse_option(!options.fast_path_candidates.empty(), "--fast-path",
-                  "selects a registered fast path; Inkling 2 registers none (its approximate routes are --q8-weights and "
-                  "--a8-activations)");
-    refuse_option(!options.fast_path_exclusions.empty(), "--no-fast-path",
-                  "leaves out a registered fast path; Inkling 2 registers none");
+    for (const FastPath path : options.fast_path_candidates) {
+        refuse_option(path != FastPath::PromptPv16 && path != FastPath::PromptInt8Scores, "--fast-path",
+                      "names a path of another model; Inkling 2's are prompt-pv16 and prompt-int8-scores (and its approximate "
+                      "routes --q8-weights and --a8-activations)");
+        if (path == FastPath::PromptInt8Scores && options.kv_cache != KvCacheStorage::Int8Group64) {
+            throw std::invalid_argument("--fast-path prompt-int8-scores needs --kv-dtype int8: its scores read the pool's key codes");
+        }
+        report(options, path == FastPath::PromptPv16
+                            ? "Inkling 2: --fast-path prompt-pv16: prompts accumulate attention's P x V in FP16 over each 64-key unit "
+                              "(changes the output; perplexity +0.06 % [+0.02, +0.11] at 32K contexts measured with it alone)"
+                            : "Inkling 2: --fast-path prompt-int8-scores: prompts compute full attention's scores on the INT8 KV pool's "
+                              "own key codes with the queries rounded to 8 bits (changes the output; no measurable quality change)");
+    }
+    for (const FastPath path : options.fast_path_exclusions) {
+        refuse_option(!options.fast_paths || !registered(options, path) || listed(options.fast_path_candidates, path), "--no-fast-path",
+                      "leaves out a fast path this configuration registers; Inkling 2 registers prompt-int8-scores on the default route "
+                      "with --kv-dtype int8");
+    }
+    if (selects(options, FastPath::PromptInt8Scores) && !listed(options.fast_path_candidates, FastPath::PromptInt8Scores)) {
+        report(options, "Inkling 2: prompt-int8-scores (registered for --kv-dtype int8): prompts compute full attention's scores on the "
+                        "INT8 KV pool's own key codes with the queries rounded to 8 bits (no measurable quality change; --reproducible or "
+                        "--no-fast-path prompt-int8-scores leave it out)");
+    }
     refuse_option(options.expert_tail_skip != 0, "--expert-tail-skip", kResidentExperts);
     refuse_option(options.expert_ram_bytes.has_value(), "--expert-ram-mib", kResidentExperts);
     refuse_option(options.expert_ram_layout.has_value(), "--expert-ram-layout", kResidentExperts);
@@ -318,8 +369,9 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
         report(options, "Inkling 2: --a8-activations: 8-bit activations (int8 codes with an FP32 scale per 32 values, as "
                         "llama.cpp's Q8_1) in every call: the attention input and output projections and the head (on "
                         "8-bit weights, --q8-weights) and the NVFP4 layers' routed experts (instead of the checkpoint's "
-                        "4-bit activations); the MXFP8 experts keep their 8-bit arithmetic, the message gates and the "
-                        "router 16-bit activations, as Basalt runs them (approximate: changes the output)");
+                        "4-bit activations; two 4-bit terms a value in prompts); the MXFP8 experts keep their 8-bit arithmetic, the "
+                        "message gates and the router 16-bit activations, as Basalt runs them (approximate: changes the "
+                        "output)");
     }
     if (options.expert_a16_activations) {
         report(options, "Inkling 2: --a16-activations: the routed experts take 16-bit activations instead of the "
@@ -546,10 +598,11 @@ Inkling2Instance::~Inkling2Instance() = default;
 
 namespace {
 
-// The largest context one request may hold: the KV pool of that one context fits beside the weights in `free_bytes`
-// less the display headroom (the --max-concurrency lanes share the pool, so a lone request may fill it), up to the
-// model's positions and an explicit --kv-capacity, on the 64-position page grid; empty when none fits. `vision_host`: the
-// tower's pinned groups, as the Program plans them.
+// The largest context one request may hold: the KV pool of that one context (an explicit --kv-capacity's pool, which
+// the start allocates whatever the context: pool_pages) fits beside the weights in `free_bytes` less the display
+// headroom (the --max-concurrency lanes share the pool, so a lone request may fill it), up to the model's positions
+// and an explicit --kv-capacity, on the 64-position page grid; empty when none fits. `vision_host`: the tower's pinned
+// groups, as the Program plans them.
 std::optional<std::uint32_t> largest_context(const EngineOptions& options, const models::inkling2::Config& config,
                                              const models::inkling2::VisionHostWeights* vision_host,
                                              std::uint32_t lora_rank, std::uint64_t free_bytes, std::uint64_t headroom) {
@@ -558,6 +611,9 @@ std::optional<std::uint32_t> largest_context(const EngineOptions& options, const
         trial.max_context                        = context;
         models::inkling2::ProgramOptions program = program_options(trial, lora_rank);
         program.vision_host                      = vision_host;
+        if (options.kv_capacity.mode == KvCapacityMode::Explicit && !program.causal_scoring) {
+            program.kv_pages = pool_pages(trial, program, config, free_bytes, headroom);
+        }
         return models::inkling2::Program::plan_device(program, config).fixed_bytes() + headroom <= free_bytes;
     };
     std::uint32_t upper = config.text.max_position_embeddings;
@@ -592,10 +648,12 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         return inkling2_kv_fit_bytes(s, automatic, headroom, retry, adapter_bytes);
     };
     if (planned != nullptr) {
-        // Engine::plan: the memory a start reads after its weights, so the largest context and the pool are the start's.
+        // Engine::plan: the memory a start reads after its weights (their allocations in whole pages, and the kernel
+        // images), so the largest context and the pool are the start's.
+        const std::vector<std::uint64_t> allocations = plan.device_allocations();
         const std::uint64_t sizing_after =
             planned_free_after_weights(kv_sizing_bytes(vram, automatic, static_cast<std::size_t>(headroom), 0),
-                                       plan.device_bytes(), adapter_bytes);
+                                       planned_start_device_bytes(allocations), adapter_bytes);
         const auto* vision_host        = plan.vision_host() ? &*plan.vision_host() : nullptr;
         planned->max_context = largest_context(options, plan.config(), vision_host, lora_rank, sizing_after, headroom);
         if (options.max_context_auto) {
@@ -623,13 +681,15 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         // --kv-capacity or --max-concurrency that does not fit is refused here, as its start would fail).
         const HostMemorySnapshot host = host_memory_snapshot();
         plan_readings(*planned, device.props.name, vram, host, options);
-        // Against what the pool was sized in (inkling2_kv_fit_bytes, before the weights and adapters).
-        const std::uint64_t free_now = inkling2_kv_fit_bytes(vram, automatic, headroom, 0, 0);
-        const std::uint64_t used     = planned->vram.planned_bytes + headroom;
-        planned->vram.left_bytes     = free_now > used ? free_now - used : 0;
-        if (used > free_now) {
-            plan_refuse(*planned, "the weights, KV cache and workspaces need " + std::to_string(used >> 20U) +
-                                      " MiB with the display headroom, and " + std::to_string(free_now >> 20U) +
+        // Against what the pool was sized in, as the start checks it: the memory after the weights' pages and the
+        // adapters (checked against the weights' bytes alone, a plan passed a context the start then refused).
+        const std::uint64_t needed = device_plan.fixed_bytes() + headroom;
+        planned->vram.left_bytes   = sizing_after > needed ? sizing_after - needed : 0;
+        if (needed > sizing_after) {
+            // Needed rounded up and free rounded down, so a shortfall under 1 MiB still reads as one.
+            plan_refuse(*planned, "the KV pool, the lanes' state and the workspaces need " +
+                                      std::to_string((needed + (1ULL << 20U) - 1) >> 20U) + " MiB with the display "
+                                      "headroom beside the weights, and " + std::to_string(sizing_after >> 20U) +
                                       " MiB of VRAM is free");
         }
         // RAM: the weights the load pins (the vision tower offloaded with --vision-offload on) and the Host tier.
@@ -704,7 +764,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
             throw std::runtime_error(
                 "Inkling 2: the KV pool (" + std::to_string(pool_tokens(sized.kv_pages)) + " tokens, " +
                 std::to_string(sized.kv / mib) + " MiB), the lanes' state and the workspaces need " +
-                std::to_string((sized.fixed_bytes() + headroom) / mib) + " MiB with the display headroom beside the " +
+                std::to_string((sized.fixed_bytes() + headroom + mib - 1) / mib) + " MiB with the display headroom beside the " +
                 "weights, and " + std::to_string(free_now / mib) + " MiB of VRAM is free: lower --max-context or " +
                 "--kv-capacity (--max-context auto takes the largest that fits)");
         }
@@ -760,6 +820,30 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         models::inkling2::FrontendResources resources = instance->model->resources();
         resources.chat_template_jinja                 = template_override;
         instance->frontend = models::inkling2::Frontend(resources, frontend_options(*instance->model, options));
+    }
+    // --dynamic-ablation on: the sidecar's gate, and the token that ends a message (a gated prompt's probe reads its
+    // last one).
+    if (program.dynamic_ablation) {
+        const auto* ablate = instance->model->ablate();
+        if (ablate == nullptr || !ablate->sidecar.gate) {
+            throw std::invalid_argument("--dynamic-ablation on needs a sidecar with a gate (" +
+                                        options.ablate_sidecar_path.string() +
+                                        " has none; tools/ablate's gate command adds one, docs/ablate.md)");
+        }
+        const auto& tokenizer = instance->model->resources().tokenizer;
+        const auto* user        = tokenizer->find_added_token("<|message_user|>");
+        const auto* end_message = tokenizer->find_added_token("<|end_message|>");
+        if (user == nullptr || end_message == nullptr) {
+            throw std::invalid_argument("--dynamic-ablation: the tokenizer lacks <|message_user|> or <|end_message|>");
+        }
+        program.gate_user_token = static_cast<TokenId>(user->id);
+        program.gate_end_token  = static_cast<TokenId>(end_message->id);
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "--dynamic-ablation on: each request runs on the stock model unless its gate score (%zu "
+                           "layer(s), at the end of one of its user messages) reaches %.6g with thinking off or %.6g on, "
+                           "and then with the sidecar's cut (its conversation's later requests too)",
+                           ablate->sidecar.gate->layers.size(), ablate->sidecar.gate->threshold_off,
+                           ablate->sidecar.gate->threshold_on);
     }
     std::size_t free_before_program = 0, device_total = 0;
     (void)cudaMemGetInfo(&free_before_program, &device_total);
@@ -837,6 +921,8 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         signature += ";q8=" + std::to_string(options.q8_weights ? 1 : 0);
         signature += ";a16=" + std::to_string(options.expert_a16_activations ? 1 : 0);
         signature += ";vision=" + std::to_string(options.enable_vision ? 1 : 0);
+        // The prompt attention's paths change the KV and state that prompts write.
+        signature += ";prompt=" + std::to_string(program.prompt_pv16 ? 1 : 0) + std::to_string(program.prompt_int8_scores ? 1 : 0);
         signature += ";window=" + std::to_string(static_cast<int>(program.window_codec)); // the windows' storage
         // A DFlash2 drafter's rings ride in every snapshot: they belong to that companion artifact.
         if (const auto& draft = instance->model->info().draft_artifact_id) {
@@ -886,6 +972,10 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     if (instance->model->packed().source_bytes != 0) { summary.weight_formats.push_back("bf16_p12"); }
     if (instance->model->q8().source_bytes != 0) { summary.weight_formats.push_back("q8_g32_fp16"); }
     summary.fast_paths_disabled  = !options.fast_paths;
+    for (const FastPath path : kFastPaths) {
+        if (selects(options, path)) { summary.fast_paths.push_back(fast_path_name(path)); }
+        if (registered(options, path)) { summary.fast_paths_applicable.push_back(fast_path_name(path)); }
+    }
     summary.request_invariant    = true; // every route is column-invariant and the decode rows independent
     summary.prefix_cache         = std::move(restore);
     if (const auto* lora = instance->model->lora()) {
@@ -894,6 +984,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
     if (const auto* ablate = instance->model->ablate()) {
         summary.ablate_sidecar = ablate->path.string() + ": " + ablate->describe();
     }
+    summary.dynamic_ablation = options.dynamic_ablation;
 
     ModelMetadata metadata;
     metadata.model_id       = instance->model->info().name;

@@ -2,6 +2,7 @@
 #include "product/config/config_file.h"
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
+#include "product/loop_options.h"
 #include "product/speculative_options.h"
 
 #include <algorithm>
@@ -86,7 +87,13 @@ constexpr std::array kCliOptions{
     CliOption{"--messages"},
     CliOption{"--chat-template"},
     CliOption{"--lora"},
+    CliOption{"--loop-adapter"},
+    CliOption{"--loop-passes"},
+    CliOption{"--loop-cd-omega"},
+    CliOption{"--loop-default-passes"},
+    CliOption{"--loop-prompt-split", false},
     CliOption{"--ablate"},
+    CliOption{"--dynamic-ablation"},
     CliOption{"--ngram-volume"},
     CliOption{"--ngram-residency"},
     CliOption{"--expert-state"},
@@ -217,7 +224,9 @@ std::string usage_text(const char* argv0) {
            "       [--temperature F] [--top-p F] [--top-k N] [--min-p F]\n"
            "       [--presence-penalty F] [--frequency-penalty F] [--seed N] [--greedy]\n"
            "       [--stop-token-id N]... [--stop <text>]... [--reasoning-stop <text>]...\n"
-           "       [--chat-template FILE] [--lora PATH] [--ablate FILE] [--ngram-volume FILE]\n"
+           "       [--chat-template FILE] [--lora PATH] [--loop-adapter PATH] [--loop-passes N]\n"
+           "       [--loop-cd-omega X] [--loop-default-passes N] [--loop-prompt-split]\n"
+           "       [--ablate FILE] [--dynamic-ablation on|off] [--ngram-volume FILE]\n"
            "       [--ngram-residency auto|ram|volume]\n"
            "       [--expert-state FILE|off] [--expert-stripe FILE] [--expert-a4-activations] [--a16-activations]\n"
            "       [--a8-activations] [--q8-weights]\n"
@@ -255,8 +264,10 @@ std::string usage_text(const char* argv0) {
            "                           9216..131072/native and needs --kv-capacity auto\n"
            "  --rope-yarn-factor F     startup-fixed YaRN, finite [1,4] (default 1);\n"
            "                           extends allowed ceiling only, not --max-context\n"
-           "  --prefill-chunk N|auto   positive multiple of 128; auto is Gemma4-only\n"
-           "                           (default: Gemma4 128, offloaded Qwen 16384, other Qwen 1024)\n"
+           "  --prefill-chunk N|auto   prefill chunk size in tokens, multiple of 128\n"
+           "                           (auto is Gemma4-only; default: Gemma4 128, offloaded\n"
+           "                           Qwen 16384, 4096 on Inkling 2 and on Qwen4-35B-A3B with\n"
+           "                           resident experts, 1024 otherwise)\n"
            "  --max-new N              cap on generated tokens\n"
            "  --device N               CUDA device ordinal (default 0)\n"
            "  --ram-free-mib N         physical Host RAM in MiB that Infernix's weights,\n"
@@ -394,13 +405,20 @@ std::string usage_text(const char* argv0) {
            "  --a16-activations        16-bit activations where the checkpoint specifies fewer\n"
            "                           bits: Flash-Next routed experts that are NVIDIA's W4A4\n"
            "                           NVFP4 (Dense8, recipe A, NVFP4-QAD and its shared\n"
-           "                           experts), and the NVFP4 and FP8 layers of NVIDIA's NVFP4\n"
-           "                           Qwen3.8-27B. Changes the output; the default is recommended\n"
-           "  --expert-a4-activations  nvidia/Qwen3.8-Flash-Next-FP4-Local only: run its\n"
-           "                           routed experts with 4-bit (NVFP4) activations, using\n"
-           "                           the activation scales NVIDIA calibrated for them.\n"
-           "                           Changes the output. No other artifact supports it\n"
-           "                           (default: 16-bit activations, as NVIDIA serves it)\n"
+           "                           experts) and the NVFP4 and FP8 layers of NVIDIA's NVFP4\n"
+           "                           Qwen3.8-27B; Qwen4-35B-A3B's NVFP4 prompt experts\n"
+           "                           (three A4 terms by default). Changes the output; the\n"
+           "                           default is recommended\n"
+           "  --expert-a4-activations  nvidia/Qwen3.8-Flash-Next-FP4-Local and Qwen4-35B-A3B\n"
+           "                           (resident experts) only: run the routed experts with\n"
+           "                           4-bit (NVFP4) activations, using the checkpoint's\n"
+           "                           calibrated static activation scales (FP4-Local: every\n"
+           "                           call; Qwen4-35B-A3B: prompts only, with Dense8's\n"
+           "                           dense prompt projections on 8-bit activations as\n"
+           "                           --a8-activations; decode and verification stay\n"
+           "                           16-bit). Lossier; changes the\n"
+           "                           output. No other artifact supports it (default:\n"
+           "                           16-bit activations)\n"
            "  --a8-activations         8-bit activations where they measured faster: decode\n"
            "                           and verification calls of GGUF dense projections and\n"
            "                           routed experts (GGUF and NVFP4 W4A16 banks, CPU-served\n"
@@ -435,7 +453,7 @@ std::string usage_text(const char* argv0) {
            "\n"
            "SPECULATIVE DECODING (auto by default)\n"
            "  --spec auto|off|mtp|dflash|dflash2|dspark|dspine\n"
-           "                           speculative backend. auto (the default, with\n"
+           "                           speculative backend. auto (the default; it implies\n"
            "                           --draft-tokens auto): the drafter measured fastest for\n"
            "                           the artifact: Inkling 2 dspark (faster in agentic\n"
            "                           use), dflash2 with --draft-model (faster on short\n"
@@ -465,6 +483,19 @@ std::string usage_text(const char* argv0) {
            "                           dspark; Qwen3.5/3.6 artifacts bundle theirs; Inkling 2\n"
            "                           then loads no DSpark); dspine: the DSpine drafter\n"
            "                           artifact (required)\n"
+           "  --loop-adapter PATH      apply a recurrent-depth loop adapter at runtime (a\n"
+           "                           Looped Qwen adapter's directory or .safetensors);\n"
+           "                           Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next\n"
+           "                           (docs/looped-qwen.md)\n"
+           "  --loop-passes N          passes over its core (1-8; default the adapter's own; 1:\n"
+           "                           the base model)\n"
+           "  --loop-cd-omega X        LoopCD-Hidden on the last pass, weight X (default 0, off;\n"
+           "                           the release uses 0.15); requests that think only\n"
+           "  --loop-default-passes N  passes the prompt runs (1 to --loop-passes; default\n"
+           "                           --loop-passes)\n"
+           "  --loop-prompt-split      prompt chunks run the core once and give the later\n"
+           "                           passes that state; decode runs every pass. Faster\n"
+           "                           prompts, changes the output; Qwen4-35B-A3B only\n"
            "  --lora PATH              apply a LoRA adapter at runtime: a Hugging Face PEFT\n"
            "                           adapter directory (or its adapter_model.safetensors,\n"
            "                           adapter_config.json beside it); Qwen3.5 dense models\n"
@@ -473,6 +504,10 @@ std::string usage_text(const char* argv0) {
            "  --ablate FILE            apply an ablation sidecar at runtime: its sidecar.json,\n"
            "                           the direction file beside it; Qwen and Inkling 2 only;\n"
            "                           refused with --lossless (docs/ablate.md)\n"
+           "  --dynamic-ablation on|off  on (Inkling 2, Qwen4-35B-A3B; gated): the prompt runs\n"
+           "                           on the stock model unless the gate, read at the end of one\n"
+           "                           of its user messages, sends it to the cut; off (default):\n"
+           "                           --ablate cuts every request (docs/ablate.md)\n"
            "  --lm-head-draft          use the optimized proposal head\n"
            "  --spec-min-p P           mtp (on Qwen3.8-Flash-Next with a fixed --draft-tokens N\n"
            "                           only), Qwen3.8-Flash-Next dflash2: one-request rounds\n"
@@ -569,8 +604,22 @@ Options parse_options(int argc, char** argv) {
             options.chat_template_path = value(arg);
         } else if (arg == "--lora") {
             options.lora_path = value(arg);
+        } else if (arg == "--loop-adapter") {
+            options.loop_adapter_path = value(arg);
+        } else if (arg == "--loop-passes") {
+            options.loop_passes = product::parse_loop_depth(arg, value(arg));
+        } else if (arg == "--loop-cd-omega") {
+            options.loop_cd_omega = product::parse_loop_cd_omega(value(arg));
+        } else if (arg == "--loop-default-passes") {
+            options.loop_default_passes = product::parse_loop_depth(arg, value(arg));
+        } else if (arg == "--loop-prompt-split") {
+            options.loop_prompt_split = true;
         } else if (arg == "--ablate") {
             options.ablate_sidecar_path = value(arg);
+        } else if (arg == "--dynamic-ablation") {
+            const std::string mode = value(arg);
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--dynamic-ablation must be on or off"); }
+            options.dynamic_ablation = mode == "on";
         } else if (arg == "--ngram-volume") {
             options.ngram_volume_path = value(arg);
         } else if (arg == "--ngram-residency") {

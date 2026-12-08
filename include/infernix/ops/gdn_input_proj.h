@@ -110,13 +110,17 @@ void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& valu
  * F16Accumulate first where both are set; include/infernix/ops/linear.h) at the same widths, so qkv and
  * z still hold the bits of linear's rows under the same flags; every other parent ignores
  * Fp8A8PairBlock32, and LinearRoutes::Q8SlicedK acts as in the routes overload below.
+ * The Q8 [12288,2048] parent (Qwen4-35B-A3B) takes LinearRoutes::Q8DualInt8 and Q8Int8 as linear does
+ * (any policy but A16ColumnInvariant): its activations encoded in the workspace, whose bytes the query
+ * reports under those `routes`.
  * The convenience overload selects A16Only and requires no
  * transient workspace.
  */
 [[nodiscard]] std::size_t
 gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int32_t parent_rows,
                                         std::int32_t input_rows, LinearPolicy policy,
-                                        std::int32_t min_tokens, std::int32_t max_tokens);
+                                        std::int32_t min_tokens, std::int32_t max_tokens,
+                                        LinearRoutes routes = LinearRoutes::Exact);
 
 void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Tensor& qkv, Tensor& z,
                     LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream,
@@ -139,6 +143,33 @@ void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Ten
  */
 void gdn_input_proj(const Tensor& x, const Weight& query_key_value_z_weight, Tensor& qkv, Tensor& z,
                     cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
+
+/**
+ * Op: gdn_input_proj_conv_prefill
+ *
+ * The q8-dual-int8 / a8-activations projection of the Q8_G32_FP16 RowSplit [12288,2048] parent
+ * (Qwen4-35B-A3B; LinearRoutes::Q8DualInt8 or Q8Int8) with the causal convolution in its epilogue, for
+ * one sequence's prompt call of T >= 1 columns: x [2048,T], conv_weight [8192,4], conv_state_in and
+ * conv_state_out [8192,3] (disjoint or the same storage), query/key [2048,T], value/z [4096,T], all BF16
+ * and contiguous. It writes exactly what gdn_input_proj under the same routes followed by
+ * causal_conv1d_silu_split over its qkv writes, bit for bit (z, the convolution of the BF16 projected qkv
+ * with its SiLU, and the new state), without writing qkv. Operands, outputs and the live workspace must not
+ * overlap, except for the state alias. T is at most gdn_input_proj_conv_prefill's launch limit (8,388,480);
+ * the query returns 0 and `_supported` false where the problem is not admitted.
+ */
+[[nodiscard]] bool gdn_input_proj_conv_prefill_supported(QType parent_qtype, std::int32_t parent_rows,
+                                                         std::int32_t input_rows, std::int32_t tokens,
+                                                         LinearRoutes routes) noexcept;
+
+[[nodiscard]] std::size_t gdn_input_proj_conv_prefill_workspace_capacity_bytes(
+    QType parent_qtype, std::int32_t parent_rows, std::int32_t input_rows, std::int32_t max_tokens,
+    LinearRoutes routes);
+
+void gdn_input_proj_conv_prefill(const Tensor& x, const Weight& query_key_value_z_weight,
+                                 const Tensor& conv_weight, const Tensor& conv_state_in,
+                                 Tensor& conv_state_out, Tensor& query, Tensor& key, Tensor& value,
+                                 Tensor& z, LinearRoutes routes, WorkspaceArena& workspace,
+                                 cudaStream_t stream);
 
 /**
  * Returns the transient capacity required by the registered two-parent Q4/Q5 or single-parent Q8

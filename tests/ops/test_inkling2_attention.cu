@@ -1323,6 +1323,24 @@ void run_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec::Bf
         prologue_check(odd, call, flagged, "full bf16p: a key row with no packed form (emulation)");
     }
     fu.exact(one_fused.vring.data(), got.vring.data(), got.vring.size());
+    // Fused groups of 6, 7 and 8 columns (8 is the fused kernel's widest group: a unit's 3 heads x 8 columns = 24 rows),
+    // lane 1's first columns alone: the same bits as the prologue kernel.
+    for (const int n : {6, 7, 8}) {
+        std::vector<int> group;
+        for (int t = 0; t < T && static_cast<int>(group.size()) < n; ++t) {
+            if (call.lane[t] == 1) { group.push_back(t); }
+        }
+        reset_state(p, d);
+        const Outputs plain_n = run(p, call, group, d);
+        reset_state(p, d);
+        const Outputs fused_n = run(p, call, group, d, true);
+        fu.exact(fused_n.out.data(), plain_n.out.data(), plain_n.out.size());
+        fu.exact(fused_n.q.data(), plain_n.q.data(), plain_n.q.size());
+        fu.exact(fused_n.r.data(), plain_n.r.data(), plain_n.r.size());
+        same_pools(fu, fused_n, plain_n);
+        fu.exact(fused_n.kring.data(), plain_n.kring.data(), plain_n.kring.size());
+        fu.exact(fused_n.vring.data(), plain_n.vring.data(), plain_n.vring.size());
+    }
     fu.report();
 
     for (void* x : {static_cast<void*>(d.q), static_cast<void*>(d.r), static_cast<void*>(d.k), static_cast<void*>(d.v),
@@ -1340,18 +1358,31 @@ void run_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec::Bf
 
 // ---------------------------------------------------------------------------- the prompt route
 
+// A row's q as attention_prompt's int8 scores represent it: per 64 values codes rne(v fl32(127 / m)) times fl32(m / 127).
+std::vector<double> q8_row(const std::uint16_t* q) {
+    std::vector<double> out(D);
+    for (int grp = 0; grp < D / 64; ++grp) {
+        unsigned key = 0;
+        for (int e = 0; e < 64; ++e) { key = std::max(key, unsigned{q[64 * grp + e]} & 0x7FFFU); }
+        const infernix::ggml::a8::SliceScale sc = infernix::ggml::a8::slice_scale(key);
+        for (int e = 0; e < 64; ++e) { out[64 * grp + e] = double(infernix::ggml::a8::code(q[64 * grp + e], sc.inv)) * sc.d; }
+    }
+    return out;
+}
+
 // attention_prompt on one lane's prompt call of 150 columns at positions 1000-1149 (three CTA tiles of up to 64 columns;
 // sliding windows across 17 units, full rows over all units from the lane's first position 37). Sliding KV is a
 // staging ring of staging_ring_pages(150) pages (the forward's for a wide call); the conv inputs before the call come
 // from a history snapshot (as the forward's for a wide call). Criteria (fixed before the first run): each output
-// within half a BF16 ulp of FP64 (scores over the kernel's stored q, r and represented K/V, the bias at its pinned
-// BF16 boundary, softmax with the sink) plus sigmoid(gate) times (one ulp of the inner BF16 a + 2^-11 of the row's
+// within half a BF16 ulp of FP64 (scores over the kernel's stored q, r and represented K/V, the bias bf16 of the FP64 sum
+// r.P, which the kernel forms by one BF16 MMA step in FP32, softmax with the sink) plus sigmoid(gate) times (one ulp of the inner BF16 a + 2^-11 of the row's
 // largest |v|: p is rounded to FP16 for P x V) plus 2^-16 of the row's largest |v|; the call as calls of 37, 64 and 49
 // columns from the same initial state gives the same bits; a repeated call the same bits. A quantized full pool
 // (`codec`): the same criteria over its decoded represented values, and the chunked calls' codes and side records the
 // one call's. `P0` moves the call deeper: at 3,000 a full row's first units lie wholly past the relative table (the
 // kernels' far units, no bias), and most units are open (every key visible to every row of a warp).
-void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec::Bf16, int P0 = 1000) {
+void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec::Bf16, int P0 = 1000, bool int8_scores = false,
+                 bool pv16 = false) {
     constexpr int T = 150, First = 37;
     const int pages = ik::staging_ring_pages(T);
     std::mt19937 gen(seed);
@@ -1391,10 +1422,10 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
         encode_pool(kform, kv_k, k_side, false);
         encode_pool(vform, kv_v, v_side, true);
     }
-    char kind[32];
-    std::snprintf(kind, sizeof kind, "%s%s%s%s", full ? "full" : "sliding", quantized ? " " : "",
-                  quantized ? codec_name(codec) : "", P0 != 1000 ? " deep" : "");
-    char names[3][96];
+    char kind[64];
+    std::snprintf(kind, sizeof kind, "%s%s%s%s%s%s", full ? "full" : "sliding", quantized ? " " : "",
+                  quantized ? codec_name(codec) : "", P0 != 1000 ? " deep" : "", int8_scores ? " int8 scores" : "", pv16 ? " pv16" : "");
+    char names[3][128];
     std::snprintf(names[0], sizeof names[0], "%s prompt attention vs FP64", kind);
     std::snprintf(names[1], sizeof names[1], "  %s: repeated prompt call", kind);
     std::snprintf(names[2], sizeof names[2], "  %s: calls of 37, 64, 49 = one call", kind);
@@ -1473,6 +1504,8 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
         a.kv.unpackable     = codec == ik::KvCodec::Bf16Packed ? dflags : nullptr;
         a.ws                = ik::carve_attention_workspace(dws, T);
         a.out               = dout;
+        a.int8_scores       = int8_scores;
+        a.pv16              = pv16;
         ik::attention_prompt(a, nullptr);
         cuda_check(cudaDeviceSynchronize(), "attention_prompt");
         Got g;
@@ -1486,8 +1519,22 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
     };
     reset();
     const Got got = run_prompt(0, T);
-    const std::vector<float> keys   = represented(kform, got.kk, got.ks, false);
+    std::vector<float> keys         = represented(kform, got.kk, got.ks, false);
     const std::vector<float> values = represented(vform, got.vv, got.vs, true);
+    // Under int8_scores (full visits over an int8 G64 pool): the keys' exact code x scale (no BF16 rounding) and the rows' quantized q. PV16 (FP16 partials
+    // over a unit's four k16 steps): 2^-9 of the largest |v| more.
+    const bool q8 = full && codec == ik::KvCodec::Int8G64 && int8_scores;
+    if (q8) {
+        for (std::size_t at = 0; at < keys.size(); at += D) {
+            const std::uint8_t* codes = codes_of(got.kk, kform, at);
+            const std::uint8_t* side  = got.ks.data() + at / D * side_bytes(kform);
+            for (int e = 0; e < D; ++e) {
+                std::uint16_t scale;
+                std::memcpy(&scale, side + 2 * (e / 64), 2);
+                keys[at + e] = static_cast<float>(static_cast<std::int8_t>(codes[e])) * infernix::ggml::a8::f16_to_f32(scale);
+            }
+        }
+    }
     // A rotated pool (fixed before the first run): as attention_check's, the FP16 p term over the original domain's
     // largest |v| (its error is linear in p: sum dp v'_rot -> sum dp v_orig), the FP32 term 2^-13 of the rotated one.
     const bool rot = full && rotated(codec);
@@ -1500,6 +1547,12 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
             const int kvh = h / G;
             const std::uint16_t* qv = got.q.data() + (std::size_t(t) * NH + h) * D;
             const std::uint16_t* rv = got.r.data() + (std::size_t(t) * NH + h) * RD;
+            std::vector<double> qr(D);
+            if (q8) {
+                qr = q8_row(qv);
+            } else {
+                for (int e = 0; e < D; ++e) { qr[e] = f(qv[e]); }
+            }
             const int lo = std::max(First, full ? 0 : std::max(0, pos - (ik::kWindow - 1)));
             std::vector<double> score;
             std::vector<std::size_t> rows;
@@ -1507,15 +1560,15 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
             for (int j = lo; j <= pos; ++j) {
                 const std::size_t at = row_of(kvh, j);
                 double dot = 0;
-                for (int e = 0; e < D; ++e) { dot += double{f(qv[e])} * keys[at + e]; }
+                for (int e = 0; e < D; ++e) { dot += qr[e] * keys[at + e]; }
                 const int dist = pos - j;
                 double bias    = 0;
                 if (dist < ik::kRelativeExtent) {
-                    float acc = 0;
+                    double b64 = 0; // each product of two BF16 values is exact in FP64 and the sum of 16 errs by about 2^-50
                     for (int i = 0; i < RD; ++i) {
-                        acc = canon::fma_rn(f(rv[i]), f(table[std::size_t(i) * ik::kRelativeExtent + dist]), acc);
+                        b64 += double{f(rv[i])} * double{f(table[std::size_t(i) * ik::kRelativeExtent + dist])};
                     }
-                    bias = bf(acc);
+                    bias = bf(static_cast<float>(b64));
                 }
                 score.push_back(dot / std::sqrt(128.0) + bias);
                 rows.push_back(at);
@@ -1541,7 +1594,7 @@ void prompt_case(bool full, std::uint32_t seed, ik::KvCodec codec = ik::KvCodec:
                 const double a64 = accs[e] / den;
                 const double sg  = 1.0 / (1.0 + std::exp(-double{f(gate[std::size_t(t) * QW + h * D + e])}));
                 const double y   = f(got.out[std::size_t(t) * QW + h * D + e]);
-                tally.ratio(std::fabs(y - a64 * sg) / (0.5 * ulp_bf16(a64 * sg) + sg * (ulp_bf16(a64) + 0x1p-11 * omax) +
+                tally.ratio(std::fabs(y - a64 * sg) / (0.5 * ulp_bf16(a64 * sg) + sg * (ulp_bf16(a64) + (pv16 ? 0x1.4p-9 * std::max(omax, vmax) : 0x1p-11 * omax)) +
                                                        (rot ? 0x1p-13 : 0x1p-16) * vmax));
             }
         }
@@ -1612,6 +1665,26 @@ INFERNIX_OP_TEST(inkling2_attention) {
     // Deep prompt rows (positions 3,000-3,149 from the lane's first position 37): far and open units in the prompt
     // kernel, in BF16 and INT8 pools.
     for (const ik::KvCodec codec : {ik::KvCodec::Bf16, ik::KvCodec::Int8G64}) { prompt_case(true, seed++, codec, 3000); }
+    // The candidate paths (AttentionArgs::int8_scores, pv16): the int8 scores over the full int8 pool (at two depths, alone and with
+    // pv16), pv16 over each instance's pool (BF16, int8 and a generic quantized one; sliding rows too). A sliding visit keeps the BF16
+    // scores under int8_scores.
+    for (const int P0 : {1000, 3000}) {
+        prompt_case(true, seed++, ik::KvCodec::Int8G64, P0, true, false);
+        prompt_case(true, seed++, ik::KvCodec::Int8G64, P0, true, true);
+        prompt_case(true, seed++, ik::KvCodec::Int8G64, P0, false, true);
+    }
+    prompt_case(false, seed++, ik::KvCodec::Int8G64, 1000, true, false);
+    prompt_case(false, seed++, ik::KvCodec::Int8G64, 1000, false, true);
+    prompt_case(false, seed++, ik::KvCodec::Bf16, 1000, false, true);
+    prompt_case(true, seed++, ik::KvCodec::Bf16, 1000, false, true);
+    prompt_case(true, seed++, ik::KvCodec::Fp8Row, 1000, false, true);
+    prompt_case(true, seed++, ik::KvCodec::Vq2, 1000, false, true);
+    // The relative table's slice starts at p_first - j0 - 63 (per CTA tile and unit) mod 8: every residue, the sliding BF16 and the
+    // full INT8 instance (positions 1,000 + 0 .. 7; an odd start unaligned in 8 both ways).
+    for (int offset = 1; offset < 8; ++offset) {
+        prompt_case(false, seed++, ik::KvCodec::Bf16, 1000 + offset);
+        prompt_case(true, seed++, ik::KvCodec::Int8G64, 1000 + offset);
+    }
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -19,6 +19,7 @@ class Tokenizer;
 namespace infernix::models::qwen3_5 {
 namespace frontend {
 struct ToolCallOutputContract;
+struct ReasoningFormat;
 
 // The added tokens whose identity marks a turn's phases: `</think>` ends the reasoning and
 // `<tool_call>` opens a call. The same spellings from ordinary text tokens are text.
@@ -73,6 +74,13 @@ private:
     std::vector<ToolCallDelta> tool_calls_;
 };
 
+// The output positions a thinking budget needs past itself with a control of `control_tokens` (PromptSummary::
+// thinking_close_tokens): the control, which ends with the close, and one model token after it.
+// validate_generation_capacity refuses less.
+[[nodiscard]] constexpr std::uint32_t thinking_close_tokens(std::size_t control_tokens) noexcept {
+    return static_cast<std::uint32_t>(control_tokens + 1U);
+}
+
 class OutputSession {
 public:
     OutputSession() noexcept;
@@ -102,9 +110,11 @@ public:
     void observe_constraint(bool timings, double prepare_seconds) noexcept;
     void constraint_uploaded(std::size_t bytes) noexcept;
     [[nodiscard]] std::optional<ConstraintObservation> constraint_observation() const;
-    // Waits for a grammar compile still running beside the prefill (GrammarCompiler::Compile).
-    [[nodiscard]] std::uint64_t grammar_masks(std::span<const TokenId> drafts,
-                                              std::span<std::uint32_t> words);
+    // The legal tokens of the committed position and of each draft's after it (text::GrammarSession::masks, `held` as
+    // there: empty, or what each position's slot holds); waits for a grammar compile still running beside the prefill
+    // (GrammarCompiler::Compile).
+    [[nodiscard]] runtime::MaskFill grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
+                                                  std::span<const std::uint32_t*> held);
     // Whether the grammar's compile is still running (grammar_masks would wait for it).
     [[nodiscard]] bool constraint_pending() const noexcept;
     // The grammar compile's error once grammar_masks met it (the masks then report a dead end).
@@ -119,7 +129,8 @@ public:
 private:
     class Impl;
     OutputSession(std::shared_ptr<const text::Tokenizer> tokenizer,
-                  frontend::OutputMarkerTokens markers, StopPolicy policy, OutputOptions output,
+                  frontend::OutputMarkerTokens markers, const frontend::ReasoningFormat& reasoning_format,
+                  StopPolicy policy, OutputOptions output,
                   bool starts_in_reasoning, ThinkingControlOptions thinking,
                   std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens,
                   std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output,

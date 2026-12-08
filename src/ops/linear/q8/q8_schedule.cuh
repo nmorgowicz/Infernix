@@ -68,7 +68,9 @@ struct Q8A16StreamSchedule {
     static_assert(KSplit == 1 || KSplit == 2 || KSplit == 4 || KSplit == 8);
     static_assert(K % (64 * KSplit) == 0, "every K warp owns the same whole scale pairs");
     static_assert(RowsPerWarp > 0 && Warps > 0 && Warps % KSplit == 0);
-    static_assert(ColsPerPass > 0 && ColsPerPass <= 8 && MaxCols % ColsPerPass == 0 && MaxCols <= 16);
+    // A pass's accumulators (RowsPerWarp x ColsPerPass) and widened weights (RowsPerWarp x 8) stay in registers.
+    static_assert(ColsPerPass > 0 && ColsPerPass <= 16 && RowsPerWarp * ColsPerPass <= 32 &&
+                  MaxCols % ColsPerPass == 0 && MaxCols <= 16);
     static_assert(MinBlocksPerSm > 0);
     static constexpr int kK              = K;
     static constexpr int kRowsPerWarp    = RowsPerWarp;
@@ -157,7 +159,7 @@ template <int BlockTokens, int KWarps, int Stages, int MinBlocksPerSm, Q8ScaleAc
 struct Q8A16SlicedKMmaSchedule {
     static_assert(KWarps == 2 || KWarps == 4 || KWarps == 8 || KWarps == 16);
     static_assert(BlockTokens >= 8 && BlockTokens % 8 == 0);
-    static_assert(Stages == 1 || Stages == 2);
+    static_assert(Stages >= 1 && Stages <= 3); // three: two blocks in flight ahead (q8_a16_sliced_k_mma)
     static_assert(MinBlocksPerSm > 0);
     static_assert(TokenCapacity > 0 && TokenCapacity <= BlockTokens);
     static_assert(StaticK == 0 || (StaticK > 0 && StaticK % (KWarps * 64) == 0));

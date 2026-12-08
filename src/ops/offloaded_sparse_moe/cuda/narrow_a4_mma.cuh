@@ -1,6 +1,7 @@
 // The tensor-core narrow route of NVFP4 W4A4 experts (design §16.2's arithmetic), included by moe_layer.cu after the
 // A16 tensor-core route: the jobs of a call of at most moe::kMaxColumns columns (decode and verification at one
-// lane) at Qwen3.8-Flash-Next's geometry, for banks whose experts all share their gate and up input scales
+// lane) at Qwen3.8-Flash-Next's and Qwen4-35B-A3B's geometries (a4_shape), and at Qwen4-35B-A3B's the narrow jobs of
+// wider calls too, for banks whose experts all share their gate and up input scales
 // (a4_nmma_call). Every row sum S = sum_b P_b e4m3_scaled(w_b) e4m3_scaled(a_b), with P_b the block's exact sum of
 // doubled E2M1 code products, is the same int64 as the one-column kernels' (unit_sums) and the CPU engine's, so the
 // outputs are theirs bit for bit wherever an expert runs.
@@ -50,11 +51,22 @@ struct Nmma4Shape {
 // Whether a call's W4A4 jobs take these kernels (launch_pass decides it): calls of at most kMaxColumns columns, which
 // have no wide jobs. (Wider calls' narrow jobs here instead of on the one-column kernels: op -12 to -44 %, but
 // FP4-Local's prefill measured 0.2-1.0 % slower at pp1024 and pp4096 in two of three blocks and level in the third,
-// 2026-11-02.)
+// 2026-11-02.) One-column calls stay here although the one-column kernels are a little faster alone (2026-12-03,
+// frames, cold L2, CUDA graph, same output: event medians 34.8 / 34.8 against 33.4 / 33.9 us; traced from the stage
+// kernel's start 31.7-31.8 against 31.0-31.1 us), because decode did not resolve it (infernix_bench --spec none, two
+// runs of each, the one-column kernels' tok/s over these: QAD 0.987x at 2K and 1.008x at 32K, Dense8 inside the
+// spread) and the row pairs at one column fell into bc8bd7da's slow state under VRAM pressure, which neither
+// measurement can see. Moving them back needs that probe (served Dense8, drafting on, another process taking 400 MiB,
+// fresh processes).
 inline bool a4_nmma_call(const MoeExpertSource& source, int columns, const moe::wide::ExpertsWorkspace& layout) {
+    // Qwen4-35B-A3B's wider calls run their narrow jobs here too (the same bits as the one-column kernels): RTX 5090,
+    // offloaded_moe_wide_bench --geometry 35b --activation a4, frames, 2026-12-05, with them on the one-column kernels a
+    // 512-column call took 769 us against 415-451 us for the two-term route's (whose narrow jobs take the A16
+    // tensor-core kernels), its 92 narrow jobs a pass per column.
     return source.activation == moe::ExpertActivation::kA4 && source.a4_shared_input && !ggml_bank(source) &&
-           source.wide_a16 != moe::WideA16::kLossless && source.shape == moe::kFlashNextShape &&
-           columns <= moe::kMaxColumns && layout.h_blocks != nullptr && layout.x_acts == nullptr;
+           source.wide_a16 != moe::WideA16::kLossless && moe::a4_shape(source.shape) &&
+           (columns <= moe::kMaxColumns || source.shape == moe::kQwen4_35BShape) && layout.h_blocks != nullptr &&
+           layout.x_acts == nullptr;
 }
 
 struct Nmma4Args {
@@ -250,7 +262,7 @@ __global__ void __launch_bounds__(kNmma4GuThreads) gate_up_nmma4_kernel(Nmma4Arg
             for (int i = 0; i < 4; ++i) {
                 const int c = 2 * t + (i & 1);
                 const int k = rg * 8 + g / 2 + (i < 2 ? 0 : 4); // rows g, g + 8: intermediates g / 2, g / 2 + 4
-                if (c < count) { sm.h[c][k] = canon::gate_mul_bf16<G::kGate>(y[i], up[i]); }
+                if (c < count) { sm.h[c][k] = canon::swiglu_bf16(y[i], up[i]); }
             }
         }
     }
@@ -366,15 +378,16 @@ void launch_prepare_a4_nmma(int max_jobs, const moe::wide::ExpertsWorkspace& lay
     check_launch("A4 tensor-core prepare");
 }
 
-// One pass of the tensor-core narrow kernels: a gate/up CTA per kNmma4Warps row groups and a down CTA per
-// kNmma4Warps output row groups of each job.
-void launch_expert_pass_a4_nmma(const bf16* x, int columns, const MoeDispatch& dispatch, const MoeExpertSource& source,
-                                int top_k, const std::uint8_t* const* job_records, const std::int32_t* flags, int base,
-                                int jobs, const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream,
-                                PassPhase phase, PassPart part) {
-    using G = moe::FlashNextExperts;
+// One pass of the tensor-core narrow kernels at geometry G (a4_shape): a gate/up CTA per kNmma4Warps row groups and a
+// down CTA per kNmma4Warps output row groups of each job. Flash-Next: 20 gate/up and 40 down CTAs a job; Qwen4-35B-A3B:
+// 16 and 32.
+template <class G>
+void launch_expert_pass_a4_nmma_g(const bf16* x, int columns, const MoeDispatch& dispatch, const MoeExpertSource& source,
+                                  int top_k, const std::uint8_t* const* job_records, const std::int32_t* flags, int base,
+                                  int jobs, const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream,
+                                  PassPhase phase, PassPart part) {
     using S = Nmma4Shape<G>;
-    static_assert(S::kXRowBytes == moe::wide::kXRowBytes, "the encoded rows are the workspace's x plane rows");
+    static_assert(S::kXRowBytes == moe::wide::W4A4Planes<G>::kXRowBytes, "the encoded rows are the workspace's x plane rows");
     // Calls of kNmma4EncodeMinColumns columns or more encode each job's x once (encode_nmma4_kernel); narrower ones in
     // each gate/up CTA. FP4-Local with per-job x (2026-11-02, DFlash2 auto, three interleaved runs each): never encoding
     // lost 0.4-0.6 % on every workload, encoding at every width was level (conv +0.2 %, after a 16K prompt +0.2 %,
@@ -424,4 +437,25 @@ void launch_expert_pass_a4_nmma(const bf16* x, int columns, const MoeDispatch& d
                                 {dim3(S::kDownCtas, jobs), dim3(kNmma4Threads), down_bytes, stream},
                                 down_nmma4_kernel<G>, args));
     check_launch("A4 tensor-core down");
+}
+
+// Qwen4-35B-A3B's narrow jobs take the block-scaled FP4 kernels (narrow_a4_fp4.cuh), defined after this header.
+void launch_expert_pass_a4_fp4(const bf16* x, int columns, const MoeDispatch& dispatch, const MoeExpertSource& source,
+                               int top_k, const std::uint8_t* const* job_records, const std::int32_t* flags, int base,
+                               int jobs, const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream,
+                               PassPhase phase, PassPart part);
+
+void launch_expert_pass_a4_nmma(const bf16* x, int columns, const MoeDispatch& dispatch, const MoeExpertSource& source,
+                                int top_k, const std::uint8_t* const* job_records, const std::int32_t* flags, int base,
+                                int jobs, const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream,
+                                PassPhase phase, PassPart part) {
+    if (source.shape == moe::kQwen4_35BShape) {
+        launch_expert_pass_a4_fp4(x, columns, dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs,
+                                  stream, phase, part);
+        return;
+    }
+    moe::with_nmma_geometry(source.shape, [&]<class G>() { // a4_shape (a4_nmma_call)
+        launch_expert_pass_a4_nmma_g<G>(x, columns, dispatch, source, top_k, job_records, flags, base, jobs, layout,
+                                        outputs, stream, phase, part);
+    });
 }

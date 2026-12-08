@@ -1008,6 +1008,52 @@ int test_reasoning_and_extensions() {
     failures +=
         check(api_error([&] { (void)parse(body); }).code == "mm_processor_kwargs_not_supported",
               "non-empty media processor kwargs rejected");
+
+    // loop_passes (a loop adapter's per-request depth, docs/looped-qwen.md): 1 to 8 reaches the Engine, which refuses
+    // one above its --loop-passes; absent or null leaves the server's depth; anything else is refused on the field.
+    body = base_request();
+    failures += check(!parse(body).generation.loop_passes.has_value(), "no loop_passes leaves the server's depth");
+    body["loop_passes"] = 2;
+    failures += check(parse(body).generation.loop_passes == 2u, "loop_passes 2 did not reach the Engine");
+    body["loop_passes"] = 8;
+    failures += check(parse(body).generation.loop_passes == 8u, "loop_passes 8 did not reach the Engine");
+    body["loop_passes"] = nullptr;
+    failures += check(!parse(body).generation.loop_passes.has_value(), "a null loop_passes is not neutral");
+    for (const Json& bad : {Json(0), Json(9), Json(-1), Json(2.5), Json("3"), Json(true)}) {
+        body                = base_request();
+        body["loop_passes"] = bad;
+        const ApiError error = api_error([&] { (void)parse(body); });
+        failures += check(error.param == "loop_passes" && error.type == "invalid_request_error",
+                          "loop_passes " + bad.dump() + " was accepted");
+    }
+
+    // vLLM's sampler-shaping fields: neutral values accepted, behavior-requesting ones refused (HB-01).
+    body                      = base_request();
+    body["min_tokens"]        = 0;
+    body["bad_words"]         = Json::array();
+    body["allowed_token_ids"] = nullptr;
+    failures += check(parse(body).generation.messages.size() == 1, "neutral vLLM sampler fields accepted");
+    body["min_tokens"] = Json::parse("0");
+    failures += check(parse(body).generation.messages.size() == 1, "parsed min_tokens 0 accepted");
+    body["min_tokens"] = 200;
+    failures += check(api_error([&] { (void)parse(body); }).code == "min_tokens_not_supported",
+                      "min_tokens above 0 refused");
+    for (const Json& bad : {Json(-1), Json(2.5), Json("10")}) {
+        body["min_tokens"] = bad;
+        const ApiError error = api_error([&] { (void)parse(body); });
+        failures += check(error.param == "min_tokens" && error.code.empty(), "malformed min_tokens rejected");
+    }
+    body = base_request();
+    body["bad_words"] = Json::array({"forbidden"});
+    failures += check(api_error([&] { (void)parse(body); }).code == "bad_words_not_supported",
+                      "non-empty bad_words refused");
+    body = base_request();
+    body["allowed_token_ids"] = Json::array({1, 2});
+    failures += check(api_error([&] { (void)parse(body); }).code == "allowed_token_ids_not_supported",
+                      "non-empty allowed_token_ids refused");
+    body["allowed_token_ids"] = "1";
+    failures += check(api_error([&] { (void)parse(body); }).param == "allowed_token_ids",
+                      "non-array allowed_token_ids rejected");
     return failures;
 }
 
@@ -1101,52 +1147,50 @@ int test_stops_and_ranges() {
     failures +=
         check(api_error([&] { (void)parse(body); }).param == "stop", "empty stop string rejected");
 
-    body = base_request();
-    // The translator forwards any non-negative top_k; the loaded model's ceiling clamps it in Engine.
-    for (const int top_k : {0, 20, 21, 64, 65, 100, 500}) {
-        body["top_k"] = top_k;
-        failures += check(options(parse(body).generation).execution.sampling.top_k == top_k,
-                          "common Engine translator forwards a non-negative top_k for Engine to clamp");
+    // vLLM's stop controls reach the Engine's stop policy (HB-01).
+    body                               = base_request();
+    body["stop"]                       = "END";
+    body["include_stop_str_in_output"] = true;
+    body["stop_token_ids"]             = Json::array({151645, 0});
+    const infernix::RequestOptions kept = options(parse(body).generation);
+    failures += check(kept.stop.strings.size() == 1 && kept.stop.strings[0].include_in_output &&
+                          kept.stop.token_ids == std::vector<infernix::TokenId>{151645, 0} &&
+                          kept.stop.include_model_defaults,
+                      "include_stop_str_in_output keeps the stop string; stop_token_ids add to the defaults");
+    body.erase("include_stop_str_in_output");
+    body.erase("stop_token_ids");
+    failures += check(!options(parse(body).generation).stop.strings[0].include_in_output &&
+                          options(parse(body).generation).stop.token_ids.empty(),
+                      "a stop string is left out of the answer by default");
+    body["stop_token_ids"] = nullptr;
+    failures += check(options(parse(body).generation).stop.token_ids.empty(), "null stop_token_ids is none");
+    for (const Json& bad : {Json(5), Json::array({-1}), Json::array({1.5}), Json::array({"7"}),
+                            Json::array({std::uint64_t{1} << 40})}) {
+        body["stop_token_ids"] = bad;
+        failures += check(api_error([&] { (void)parse(body); }).param == "stop_token_ids",
+                          "malformed stop_token_ids rejected");
     }
-    body["top_k"] = -1;
-    failures += check(options(parse(body).generation).execution.sampling.top_k == -1,
-                      "common Engine translator forwards top_k -1 (disabled) for Engine to resolve as 0");
+    body                              = base_request();
+    body["stop_token_ids"]            = Json::array({7});
+    body["structured_outputs"]        = Json{{"choice", {"yes", "no"}}};
+    failures += check(api_error([&] { (void)parse(body); }).param == "stop_token_ids",
+                      "stop_token_ids refused beside an output constraint");
+    body.erase("structured_outputs");
+    body["include_stop_str_in_output"] = "yes";
+    failures += check(api_error([&] { (void)parse(body); }).param == "include_stop_str_in_output",
+                      "include_stop_str_in_output must be a boolean");
+
+    body                                  = base_request();
     body["top_k"]                         = -2;
     const GenerationRequest invalid_top_k = parse(body).generation;
     failures += check(api_error([&] { (void)options(invalid_top_k); }).param == "top_k",
-                      "Engine translator refuses a top_k below -1");
-    body = base_request();
-    for (const double temperature : {0.0, 0.7, 2.0, 5.0, 10.0}) {
-        body["temperature"] = temperature;
-        failures += check(options(parse(body).generation).execution.sampling.temperature ==
-                              static_cast<float>(temperature),
-                          "temperature inside [0,10] must reach Engine unchanged");
+                      "Engine translator owns sampler value range");
+    for (const auto& [sent, sampled] : {std::pair{-1, 0}, std::pair{0, 0}, std::pair{20, 20},
+                                         std::pair{21, 20}, std::pair{1000000, 20}}) {
+        body["top_k"] = sent;
+        failures += check(options(parse(body).generation).execution.sampling.top_k == sampled,
+                          "top_k -1 is no limit and values above 20 are 20");
     }
-    for (const double temperature : {-0.1, 10.5, 100.0}) {
-        body["temperature"]                     = temperature;
-        const GenerationRequest bad_temperature = parse(body).generation;
-        failures += check(api_error([&] { (void)options(bad_temperature); }).param == "temperature",
-                          "temperature outside [0,10] rejected by the common Engine translator");
-    }
-    body = base_request();
-    for (const double penalty : {-5.0, -2.5, 0.0, 3.0, 5.0}) {
-        body["presence_penalty"]  = penalty;
-        body["frequency_penalty"] = -penalty;
-        const auto sampling = options(parse(body).generation).execution.sampling;
-        failures += check(sampling.presence_penalty == static_cast<float>(penalty) &&
-                              sampling.frequency_penalty == static_cast<float>(-penalty),
-                          "penalties inside [-5,5] must reach Engine unchanged");
-    }
-    for (const char* field : {"presence_penalty", "frequency_penalty"}) {
-        for (const double penalty : {-5.5, 5.5, 50.0}) {
-            body                                = base_request();
-            body[field]                         = penalty;
-            const GenerationRequest bad_penalty = parse(body).generation;
-            failures += check(api_error([&] { (void)options(bad_penalty); }).param == field,
-                              "penalty outside [-5,5] rejected by the common Engine translator");
-        }
-    }
-    body                                  = base_request();
     body["top_k"]                         = 5;
     body["min_p"]                         = 1.1;
     const GenerationRequest invalid_min_p = parse(body).generation;

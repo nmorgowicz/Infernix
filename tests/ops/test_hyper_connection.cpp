@@ -7,7 +7,8 @@
 //   Rn = R * (mean R^2 + eps)^-1/2 * (1 + w) per stream; z = W_down Rn; m = SiLU(z[:rank] / S);
 //   inject = 2 sigmoid(z[rank:] / S); u = W_up m; x = (1/S) sum_s sigmoid(u[sH + d]) Rn[sH + d].
 //
-// Cases: Flash-Next's geometry (S = 4, H = 2560, rank 320) with and without injects at T = 1, 4, 5,
+// Cases: Flash-Next's geometry (S = 4, H = 2560, rank 320) and Qwen4-35B-A3B's (H = 2048, rank 256) with and
+// without injects at T = 1, 4, 5,
 // 8, 9, 16 (the fused route) and 17, 64, 96, 97, 129, 193 (the composed route; with Q8 weights and
 // more than 96 columns its up projection and collapse run as one kernel, whose tile changes at 129
 // columns and leaves partial token tiles at 97, 129 and 193); column invariance of the fused route
@@ -31,12 +32,23 @@
 // projection): the composed route against the same oracle over down's rows then the injection rows, at T = 1, 5, 16,
 // 17, 97 and 129, its workspace capacity covering each T; a call that asks for no injects runs hyper_connection_mix
 // over down alone.
+//
+// The prefill route (Qwen4-35B-A3B's geometry past 96 columns; its widths 97, 129 and 193 are also in the sweep above)
+// against the oracle at 97 to 16,384 columns under its own criteria (kPrefill16, kPrefill8 below), for Dense8's form
+// (Q8 down with the injection rows; the default operand and --a8-activations' LinearRoutes::Q8Int8), BF16 and bf16_p12 forms
+// with the injection rows under down, and
+// the bit-exact artifact's (bf16_p12 down, injection rows of their own and up), with and without injects; one
+// arithmetic at every width (a wide call's first 97 and last 129 columns alone give its bits); repeated calls under
+// a side stream's traffic give the same bits; hyper_connection_inject_mix (the residual gets hyper_connection_inject's
+// bits, the mix of it within the criteria, its injects written over the pending coefficients).
 
 #include "core/weight_view.h"
 #include "infernix/ops/bf16_p12.h"
 #include "infernix/ops/hyper_connection.h"
+#include "infernix/ops/offloaded_sparse_moe.h"
 #include "ops/ggml/ggml_a8.h"
 #include "ops/op_family.h"
+#include "ops/hyper_connection/hyper_connection_prefill.h"
 #include "ops/hyper_connection/hyper_connection_up_collapse.h"
 #include "ops/linear/linear_test_common.h"
 #include "ops/op_tester.h"
@@ -61,7 +73,9 @@ namespace t = infernix::test;
 using infernix::DType;
 using infernix::Tensor;
 
-constexpr int kS = 4, kH = 2560, kRank = 320, kW = kS * kH;
+constexpr int kS = 4;
+// The geometry under test: Flash-Next's (H 2560, rank 320) or Qwen4-35B-A3B's (H 2048, rank 256).
+int kH = 2560, kRank = 320, kW = kS * kH;
 constexpr float kEps = 1e-6F;
 
 int failures = 0;
@@ -292,8 +306,9 @@ struct Result {
     std::vector<float> inject;
 };
 
+// `composed`: the composed route (detail::hc_mix_composed) in place of hyper_connection_mix's choice.
 Result run(Problem& p, const std::vector<std::uint16_t>& r, int T, bool inject, infernix::WorkspaceArena& ws,
-           cudaStream_t stream, bool graph = false, bool fp32_norm = false) {
+           cudaStream_t stream, bool graph = false, bool fp32_norm = false, bool composed = false) {
     Device rd(r.size() * 2), xd(static_cast<std::size_t>(kH) * T * 2), id(static_cast<std::size_t>(kS) * T * 4);
     t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
     const Tensor R(rd.p, DType::BF16, {kW, T});
@@ -301,8 +316,14 @@ Result run(Problem& p, const std::vector<std::uint16_t>& r, int T, bool inject, 
     Tensor x(xd.p, DType::BF16, {kH, T});
     Tensor inj(id.p, DType::FP32, {kS, T});
     const auto call = [&] {
-        infernix::ops::hyper_connection_mix(R, w, p.down_w, p.up_w, infernix::ops::LinearPolicy::A16Only, kS, kRank, kEps,
-                                          x, inject ? &inj : nullptr, ws, stream);
+        constexpr auto policy = infernix::ops::LinearPolicy::A16Only;
+        if (composed) {
+            infernix::ops::detail::hc_mix_composed(R, w, p.down_w, nullptr, p.up_w, policy, policy, kS, kRank, kEps, x,
+                                                   inject ? &inj : nullptr, ws, stream);
+            return;
+        }
+        infernix::ops::hyper_connection_mix(R, w, p.down_w, p.up_w, policy, kS, kRank, kEps, x, inject ? &inj : nullptr,
+                                            ws, stream);
     };
     if (graph) {
         cudaGraph_t g = nullptr;
@@ -627,6 +648,396 @@ void split_inject(cudaStream_t stream) {
     }
 }
 
+// ---- The prefill route (Qwen4-35B-A3B's geometry past 96 columns) ----------------------------------------------------
+//
+// Its criteria, by the operand of its down GEMM (hc_prefill_activations). The 16-bit operands (BF16 Rn, or the
+// q8-dual-int8 codec's two limbs on a Q8 W_down) round Rn (BF16: 2^-9 relative; limbs: 2^-16 of the group's largest)
+// and m to BF16 for the GEMMs, and the Q8 matrices to bf16(code * scale) where BF16 tensor cores read them, with FP32
+// z, u and f: a subset of the composed route's roundings (Rn, z, m, u), so the composed route's bound 2^-5 |ref| +
+// 2^-6 rms(ref). (A tighter 2^-7 |ref| + 2^-9 rms(ref), set without that analysis, was exceeded up to 2.2x by every
+// 16-bit form, BF16 and bf16_p12 included, 2026-12-05.) The 8-bit operand (--a8-activations, LOSSY) rounds Rn and m
+// to one int8 code per 32 values (half a step: 2^-8 of the group's largest, against BF16's 2^-9 of the value: about 8x
+// a typical value's error at a quarter of its group's largest), so 8x the 16-bit bound: 2^-2 |ref| + 2^-3 rms(ref).
+// The injects are FP32 dots over FP32 f with the injection rows' exact values on every operand: 1e-5 relative + 1e-6.
+// No output may be non-finite. The RMS error against the oracle is printed beside the composed route's.
+struct PrefillCriterion {
+    const char* name;
+    double rel, abs_rms, inject_rel, inject_abs;
+};
+constexpr PrefillCriterion kPrefill16{"16-bit operand", 0x1p-5, 0x1p-6, 1e-5, 1e-6};
+constexpr PrefillCriterion kPrefill8{"8-bit operand", 0x1p-2, 0x1p-3, 1e-5, 1e-6};
+
+// The oracle over the listed columns of a call (their x [cols][H] and injects [cols][S]).
+Reference oracle_columns(const std::vector<std::uint16_t>& r, const std::vector<double>& w, const std::vector<float>& down,
+                         int down_rows, const std::vector<float>& up, const std::vector<int>& columns) {
+    std::vector<std::uint16_t> picked(columns.size() * static_cast<std::size_t>(kW));
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+        std::copy_n(r.begin() + static_cast<std::ptrdiff_t>(columns[i]) * kW, kW,
+                    picked.begin() + static_cast<std::ptrdiff_t>(i) * kW);
+    }
+    return oracle(picked, w, down, down_rows, up, static_cast<int>(columns.size()));
+}
+
+// The columns of a T-column call the oracle checks: all up to 200, else the first 9, each side of the 64- and 128-column
+// tile seams near the start, the middle and the last 9 (a partial last tile included).
+std::vector<int> checked_columns(int T) {
+    std::vector<int> out;
+    if (T <= 200) {
+        for (int c = 0; c < T; ++c) { out.push_back(c); }
+        return out;
+    }
+    for (int c = 0; c < 9; ++c) { out.push_back(c); }
+    for (const int c : {63, 64, 65, 127, 128, 129, T / 2, T / 2 + 1}) { out.push_back(c); }
+    for (int c = T - 9; c < T; ++c) { out.push_back(c); }
+    return out;
+}
+
+void compare_prefill(const Result& got, const std::vector<int>& columns, const Reference& ref, bool inject,
+                     const PrefillCriterion& criterion, const std::string& label) {
+    double ss = 0;
+    for (const double v : ref.x) { ss += v * v; }
+    const double abs = std::sqrt(ss / static_cast<double>(ref.x.size())) * criterion.abs_rms;
+    double worst = 0, err2 = 0;
+    std::size_t bad = 0;
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+        for (int d = 0; d < kH; ++d) {
+            const double want = ref.x[i * kH + d];
+            const double have = t::bf16_to_f32(got.x[static_cast<std::size_t>(columns[i]) * kH + d]);
+            const double e    = std::isfinite(have) ? std::fabs(have - want) : INFINITY;
+            worst             = std::max(worst, e / (criterion.rel * std::fabs(want) + abs));
+            err2 += e * e;
+            bad += e > criterion.rel * std::fabs(want) + abs ? 1U : 0U;
+        }
+    }
+    check(bad == 0, label + ": x within the " + criterion.name + " bound (" + std::to_string(bad) + " outside, worst " +
+                        std::to_string(worst) + " of the bound)");
+    std::printf("  %s: x worst %.3f of the %s bound, RMS error %.3e of RMS x\n", label.c_str(), worst, criterion.name,
+                std::sqrt(err2 / ss));
+    if (inject) {
+        double iworst = 0;
+        for (std::size_t i = 0; i < columns.size(); ++i) {
+            for (int s = 0; s < kS; ++s) {
+                const double want = ref.inject[i * kS + s];
+                const double have = got.inject[static_cast<std::size_t>(columns[i]) * kS + s];
+                const double e    = std::isfinite(have) ? std::fabs(have - want) : INFINITY;
+                iworst = std::max(iworst, e / (criterion.inject_rel * std::fabs(want) + criterion.inject_abs));
+            }
+        }
+        check(iworst <= 1.0, label + ": injects within their bound (worst " + std::to_string(iworst) + ")");
+    }
+}
+
+// A prefill problem: Dense8's mixers (Q8 down with the injection rows, Q8 up), a BF16 one, or the bit-exact
+// artifact's (bf16_p12 down of the rank rows, bf16_p12 injection rows of their own, bf16_p12 up).
+enum class PrefillForm { Q8, Bf16, Packed, PackedSplit };
+
+struct PrefillProblem {
+    Problem p;
+    std::unique_ptr<PackedMatrix> down, up, rows;
+    std::unique_ptr<Device> rows_payload;
+    std::vector<float> all_down; // the oracle's down rows: down's, then the injection rows'
+    bool split = false;
+};
+
+PrefillProblem make_prefill(PrefillForm form, bool inject, cudaStream_t stream) {
+    PrefillProblem q;
+    q.split = form == PrefillForm::PackedSplit;
+    q.p     = make_problem(inject && !q.split, form == PrefillForm::Q8 ? Codec::Q8 : Codec::Bf16);
+    q.all_down = q.p.down_values;
+    if (form == PrefillForm::Packed) { // one bf16_p12 down holding the injection rows
+        q.down = pack_matrix(q.p.down_w, stream), q.up = pack_matrix(q.p.up_w, stream);
+        q.p.down_w = q.down->weight, q.p.up_w = q.up->weight;
+    }
+    if (q.split) {
+        auto rows = t::linear::make_bf16_weight(kS, kW, 523U);
+        randomize_bf16(rows, 623U);
+        const std::vector<float> rows_values = decode_bf16(rows);
+        q.rows_payload = std::make_unique<Device>(rows.payload.size());
+        t::cuda_check(cudaMemcpy(q.rows_payload->p, rows.payload.data(), rows.payload.size(), cudaMemcpyHostToDevice),
+                      "rows");
+        q.down = pack_matrix(q.p.down_w, stream), q.up = pack_matrix(q.p.up_w, stream);
+        q.rows = pack_matrix(rows.device_weight(q.rows_payload->p), stream);
+        q.p.down_w = q.down->weight, q.p.up_w = q.up->weight;
+        if (inject) { q.all_down.insert(q.all_down.end(), rows_values.begin(), rows_values.end()); }
+    }
+    return q;
+}
+
+// One call of the problem's mix (hyper_connection_mix, or hyper_connection_mix_split with injection rows of their own),
+// or hyper_connection_inject_mix with a pending inject (y, a) whose injects land in `a` itself; the residual's bits after
+// the call land in `updated`.
+Result run_prefill(PrefillProblem& q, const std::vector<std::uint16_t>& r, int T, bool inject, bool fp32_norm,
+                   infernix::ops::LinearRoutes routes, infernix::WorkspaceArena& ws, cudaStream_t stream,
+                   const std::vector<std::uint16_t>* y = nullptr, const std::vector<float>* a = nullptr,
+                   std::vector<std::uint16_t>* updated = nullptr) {
+    Device rd(r.size() * 2), xd(static_cast<std::size_t>(kH) * T * 2), id(static_cast<std::size_t>(kS) * T * 4),
+        yd(y != nullptr ? y->size() * 2 : 2);
+    t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
+    if (y != nullptr) {
+        t::cuda_check(cudaMemcpy(yd.p, y->data(), y->size() * 2, cudaMemcpyHostToDevice), "y");
+        t::cuda_check(cudaMemcpy(id.p, a->data(), a->size() * 4, cudaMemcpyHostToDevice), "pending");
+    }
+    Tensor R(rd.p, DType::BF16, {kW, T});
+    const Tensor w = fp32_norm ? Tensor(q.p.norm32_device->p, DType::FP32, {kW}) : Tensor(q.p.norm_device->p, DType::BF16, {kW});
+    Tensor x(xd.p, DType::BF16, {kH, T});
+    Tensor inj(id.p, DType::FP32, {kS, T});
+    const Tensor yt(yd.p, DType::BF16, {kH, T});
+    constexpr auto policy = infernix::ops::LinearPolicy::A16Only;
+    const infernix::Weight* rows = q.split && inject ? &q.rows->weight : nullptr;
+    if (y != nullptr) {
+        infernix::ops::hyper_connection_inject_mix(yt, inj, R, w, q.p.down_w, rows, q.p.up_w, policy, kS, kRank, kEps, x,
+                                                   inject ? &inj : nullptr, ws, stream, routes);
+    } else if (rows != nullptr) {
+        infernix::ops::hyper_connection_mix_split(R, w, q.p.down_w, *rows, q.p.up_w, policy, policy, kS, kRank, kEps, x,
+                                                  inj, ws, stream, routes);
+    } else {
+        infernix::ops::hyper_connection_mix(R, w, q.p.down_w, q.p.up_w, policy, kS, kRank, kEps, x, inject ? &inj : nullptr,
+                                            ws, stream, routes);
+    }
+    t::cuda_check(cudaStreamSynchronize(stream), "sync");
+    Result out;
+    out.x.resize(static_cast<std::size_t>(kH) * T);
+    t::cuda_check(cudaMemcpy(out.x.data(), xd.p, out.x.size() * 2, cudaMemcpyDeviceToHost), "x");
+    if (inject) {
+        out.inject.resize(static_cast<std::size_t>(kS) * T);
+        t::cuda_check(cudaMemcpy(out.inject.data(), id.p, out.inject.size() * 4, cudaMemcpyDeviceToHost), "inject");
+    }
+    if (updated != nullptr) {
+        updated->resize(r.size());
+        t::cuda_check(cudaMemcpy(updated->data(), rd.p, r.size() * 2, cudaMemcpyDeviceToHost), "updated residual");
+    }
+    return out;
+}
+
+std::size_t prefill_capacity(const PrefillProblem& q, bool inject, int max_tokens, infernix::ops::LinearRoutes routes) {
+    constexpr auto policy = infernix::ops::LinearPolicy::A16Only;
+    return q.split && inject ? infernix::ops::hyper_connection_mix_split_workspace_capacity_bytes(
+                                   q.p.down_w, q.rows->weight, q.p.up_w, policy, policy, kS, kRank, max_tokens, routes)
+                             : infernix::ops::hyper_connection_mix_workspace_capacity_bytes(q.p.down_w, q.p.up_w, policy, kS,
+                                                                                            kRank, max_tokens, routes);
+}
+
+// The prefill route against the FP64 oracle at 97 to 16,384 columns (checked_columns of the wide calls), every
+// production operand (the default routes; a Q8 problem also with LinearRoutes::Q8Int8), a BF16 and (at 129 columns) an
+// FP32 norm weight; one arithmetic at every width (a call's first 97 and last 129 columns alone give the wide call's
+// bits); repeated calls under a side stream's traffic give the same bits; the workspace capacity covers each call.
+void prefill_oracle(PrefillForm form, bool inject, cudaStream_t stream) {
+    const char* name = form == PrefillForm::Q8     ? "q8"
+                       : form == PrefillForm::Bf16 ? "bf16"
+                       : form == PrefillForm::Packed ? "bf16_p12"
+                                                     : "bf16_p12 split";
+    PrefillProblem q = make_prefill(form, inject, stream);
+    std::vector<infernix::ops::LinearRoutes> route_sets{infernix::ops::LinearRoutes::Exact};
+    if (form == PrefillForm::Q8) { route_sets.push_back(infernix::ops::LinearRoutes::Q8Int8); }
+    constexpr int kMaxTokens = 16384;
+    const std::vector<double> norm = q.p.norm_values(false), norm32 = q.p.norm_values(true);
+    for (const auto routes : route_sets) {
+        const bool a8 = routes == infernix::ops::LinearRoutes::Q8Int8;
+        const PrefillCriterion& criterion = a8 ? kPrefill8 : kPrefill16;
+        const std::string tag = std::string("prefill ") + name + (inject ? " inject" : " no inject") + (a8 ? " a8" : "");
+        std::printf("%s\n", tag.c_str());
+        const std::size_t capacity = prefill_capacity(q, inject, kMaxTokens, routes);
+        infernix::WorkspaceArena ws(capacity);
+        for (const int T : {97, 128, 129, 200, 1000, 4096, kMaxTokens}) {
+            for (const bool fp32_norm : {false, true}) {
+                if (fp32_norm && T != 129) { continue; }
+                const std::string label = tag + (fp32_norm ? " fp32-norm" : "") + " T=" + std::to_string(T);
+                const auto r      = residual(T, 7000U + static_cast<std::uint32_t>(T));
+                const Result got  = run_prefill(q, r, T, inject, fp32_norm, routes, ws, stream);
+                const auto cols   = checked_columns(T);
+                compare_prefill(got, cols, oracle_columns(r, fp32_norm ? norm32 : norm, q.all_down,
+                                                          kRank + (inject ? kS : 0), q.p.up_values, cols),
+                                inject, criterion, label);
+                check(ws.peak_used() <= capacity, label + ": the workspace capacity covers it");
+                if (T < 1000 || fp32_norm) { continue; }
+                // One arithmetic at every width: the first 97 columns and the last 129 alone.
+                for (const auto [first, count] : {std::pair{0, 97}, std::pair{T - 129, 129}}) {
+                    const std::vector<std::uint16_t> part(r.begin() + static_cast<std::ptrdiff_t>(first) * kW,
+                                                          r.begin() + static_cast<std::ptrdiff_t>(first + count) * kW);
+                    const Result alone = run_prefill(q, part, count, inject, false, routes, ws, stream);
+                    const bool same =
+                        std::equal(alone.x.begin(), alone.x.end(), got.x.begin() + static_cast<std::ptrdiff_t>(first) * kH) &&
+                        (!inject || std::equal(alone.inject.begin(), alone.inject.end(),
+                                               got.inject.begin() + static_cast<std::ptrdiff_t>(first) * kS));
+                    check(same, label + ": columns [" + std::to_string(first) + ", " + std::to_string(first + count) +
+                                    ") alone give the wide call's bits");
+                }
+            }
+        }
+        // Repeated calls under a side stream's traffic (the TMA and cp.async rings).
+        constexpr int T = 4096;
+        const auto r = residual(T, 7700U);
+        Device rd(r.size() * 2), xd(static_cast<std::size_t>(kH) * T * 2), id(static_cast<std::size_t>(kS) * T * 4);
+        t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
+        const Tensor R(rd.p, DType::BF16, {kW, T});
+        const Tensor w(q.p.norm_device->p, DType::BF16, {kW});
+        Tensor x(xd.p, DType::BF16, {kH, T}), inj(id.p, DType::FP32, {kS, T});
+        const auto policy = infernix::ops::LinearPolicy::A16Only;
+        const int bad = t::verify_repeatable(
+            tag + " repeat", 4, stream,
+            [&] {
+                auto scope = ws.scope();
+                if (q.split && inject) {
+                    infernix::ops::hyper_connection_mix_split(R, w, q.p.down_w, q.rows->weight, q.p.up_w, policy, policy,
+                                                              kS, kRank, kEps, x, inj, ws, stream, routes);
+                } else {
+                    infernix::ops::hyper_connection_mix(R, w, q.p.down_w, q.p.up_w, policy, kS, kRank, kEps, x,
+                                                        inject ? &inj : nullptr, ws, stream, routes);
+                }
+            },
+            {{xd.p, static_cast<std::size_t>(kH) * T * 2}, {id.p, inject ? static_cast<std::size_t>(kS) * T * 4 : 0}});
+        check(bad == 0, tag + ": repeated calls give the same bits");
+    }
+}
+
+// hyper_connection_inject_mix: the residual after the call has hyper_connection_inject's bits (bf16(R + a y)), and x and
+// the injects (written over the pending coefficients) are the mix of that residual within the prefill criteria, for
+// Dense8's form (with and without --a8-activations' route) and the bit-exact artifact's split form.
+void inject_mix_oracle(cudaStream_t stream) {
+    std::printf("inject mix\n");
+    for (const PrefillForm form : {PrefillForm::Q8, PrefillForm::PackedSplit}) {
+        PrefillProblem q = make_prefill(form, true, stream);
+        std::vector<infernix::ops::LinearRoutes> route_sets{infernix::ops::LinearRoutes::Exact};
+        if (form == PrefillForm::Q8) { route_sets.push_back(infernix::ops::LinearRoutes::Q8Int8); }
+        const std::vector<double> norm = q.p.norm_values(false);
+        for (const auto routes : route_sets) {
+            const bool a8 = routes == infernix::ops::LinearRoutes::Q8Int8;
+            for (const int T : {97, 1000}) {
+                const std::string label = std::string("inject mix ") + (form == PrefillForm::Q8 ? "q8" : "bf16_p12 split") +
+                                          (a8 ? " a8" : "") + " T=" + std::to_string(T);
+                infernix::WorkspaceArena ws(prefill_capacity(q, true, T, routes));
+                std::uint32_t state = 4600U + static_cast<std::uint32_t>(T);
+                const auto r = residual(T, 4500U + static_cast<std::uint32_t>(T));
+                std::vector<std::uint16_t> y(static_cast<std::size_t>(kH) * T), updated;
+                std::vector<float> a(static_cast<std::size_t>(kS) * T);
+                for (auto& v : y) { v = t::f32_to_bf16(2.0F * uniform(state)); }
+                for (auto& v : a) { v = 1.0F + uniform(state); }
+                const Result got = run_prefill(q, r, T, true, false, routes, ws, stream, &y, &a, &updated);
+                std::vector<std::uint16_t> want(r.size());
+                for (int c = 0; c < T; ++c) {
+                    for (int s = 0; s < kS; ++s) {
+                        for (int d = 0; d < kH; ++d) {
+                            const std::size_t i = static_cast<std::size_t>(c) * kW + static_cast<std::size_t>(s) * kH + d;
+                            // The kernels' contracted a * y + R (one rounding before the BF16 one).
+                            const float v = std::fma(a[static_cast<std::size_t>(c) * kS + s],
+                                                     t::bf16_to_f32(y[static_cast<std::size_t>(c) * kH + d]),
+                                                     t::bf16_to_f32(r[i]));
+                            want[i] = t::f32_to_bf16(v);
+                        }
+                    }
+                }
+                check(updated == want, label + ": the residual has hyper_connection_inject's bits");
+                const auto cols = checked_columns(T);
+                compare_prefill(got, cols, oracle_columns(updated, norm, q.all_down, kRank + kS, q.p.up_values, cols), true,
+                                a8 ? kPrefill8 : kPrefill16, label);
+            }
+        }
+    }
+}
+
+// hyper_connection_combine_mix: moe_combine_inject then the mix, in one pass. The residual, x and the injects have the
+// separate Ops' bits exactly (both operand forms, both norm weight dtypes, Dense8's form with its injection rows in down,
+// the bit-exact artifact's split form and a BF16 form without injects), the shared output as its own tensor and as the
+// routed outputs' tail; calls of 96 columns or fewer are not served (the predicate), so they keep the separate Ops.
+void combine_mix_identity(cudaStream_t stream) {
+    std::printf("combine mix\n");
+    constexpr int kTopK = infernix::ops::kHyperConnectionCombineTopK;
+    for (const PrefillForm form : {PrefillForm::Q8, PrefillForm::PackedSplit, PrefillForm::Bf16}) {
+        const bool inject = form != PrefillForm::Bf16;
+        PrefillProblem q  = make_prefill(form, inject, stream);
+        std::vector<infernix::ops::LinearRoutes> route_sets{infernix::ops::LinearRoutes::Exact};
+        if (form == PrefillForm::Q8) { route_sets.push_back(infernix::ops::LinearRoutes::Q8Int8); }
+        constexpr auto policy        = infernix::ops::LinearPolicy::A16Only;
+        const infernix::Weight* rows = q.split && inject ? &q.rows->weight : nullptr;
+        // 9-17: the decode-sized calls either side of the fused mix route's 16 columns keep the separate Ops; 96 / 97:
+        // the fold's own boundary.
+        for (const int T : {2, 9, 13, 16, 17, 37, 96, 97, 300, 4096}) {
+            const std::string name = std::string(form == PrefillForm::Q8 ? "q8" : form == PrefillForm::Bf16 ? "bf16" : "split") +
+                                     " T=" + std::to_string(T);
+            const bool served = infernix::ops::hyper_connection_combine_mix_supported(q.p.down_w, rows, q.p.up_w, policy, kS,
+                                                                                       kRank, T, kTopK);
+            check(served == (T > 96), "combine mix " + name + ": served exactly past 96 columns");
+            check(!infernix::ops::hyper_connection_combine_mix_supported(q.p.down_w, rows, q.p.up_w, policy, kS, kRank, T, 10),
+                  "combine mix " + name + ": a top-k of 10 is not served");
+            if (!served) { continue; }
+            for (const auto routes : route_sets) {
+                for (const bool fp32_norm : {false, true}) {
+                    if (fp32_norm && (T != 300 || routes != infernix::ops::LinearRoutes::Exact)) { continue; }
+                    for (const bool tail : {false, true}) {
+                        if (tail && T != 300 && T != 4096) { continue; }
+                        const std::string label = "combine mix " + name + (routes != infernix::ops::LinearRoutes::Exact ? " a8" : "") +
+                                                  (fp32_norm ? " fp32 norm" : "") + (tail ? " shared tail" : "");
+                        std::uint32_t state = 9100U + static_cast<std::uint32_t>(T);
+                        const auto r = residual(T, 9200U + static_cast<std::uint32_t>(T));
+                        std::vector<std::uint16_t> outputs(static_cast<std::size_t>(kH) * (kTopK + 1) * T);
+                        std::vector<float> weights(static_cast<std::size_t>(kTopK) * T), gate(static_cast<std::size_t>(T)),
+                            a(static_cast<std::size_t>(kS) * T);
+                        for (auto& v : outputs) { v = t::f32_to_bf16(2.0F * uniform(state)); }
+                        for (auto& v : weights) { v = 0.5F * (1.0F + uniform(state)); }
+                        for (auto& v : gate) { v = 1.0F / (1.0F + std::exp(-uniform(state))); }
+                        for (auto& v : a) { v = 1.0F + uniform(state); }
+                        Device rd(r.size() * 2), rr(r.size() * 2), od(outputs.size() * 2), sd(static_cast<std::size_t>(kH) * T * 2),
+                            wd(weights.size() * 4), gd(gate.size() * 4), ad(a.size() * 4), ar(a.size() * 4),
+                            xd(static_cast<std::size_t>(kH) * T * 2), xr(static_cast<std::size_t>(kH) * T * 2),
+                            oi(a.size() * 4);
+                        t::cuda_check(cudaMemcpy(rd.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual");
+                        t::cuda_check(cudaMemcpy(rr.p, r.data(), r.size() * 2, cudaMemcpyHostToDevice), "residual ref");
+                        t::cuda_check(cudaMemcpy(od.p, outputs.data(), outputs.size() * 2, cudaMemcpyHostToDevice), "outputs");
+                        t::cuda_check(cudaMemcpy(sd.p, outputs.data() + static_cast<std::size_t>(kH) * kTopK * T,
+                                                 static_cast<std::size_t>(kH) * T * 2, cudaMemcpyHostToDevice),
+                                      "shared");
+                        t::cuda_check(cudaMemcpy(wd.p, weights.data(), weights.size() * 4, cudaMemcpyHostToDevice), "weights");
+                        t::cuda_check(cudaMemcpy(gd.p, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice), "gate");
+                        t::cuda_check(cudaMemcpy(ad.p, a.data(), a.size() * 4, cudaMemcpyHostToDevice), "pending");
+                        t::cuda_check(cudaMemcpy(ar.p, a.data(), a.size() * 4, cudaMemcpyHostToDevice), "pending ref");
+                        const Tensor all(od.p, DType::BF16, {kH, (kTopK + 1) * T});
+                        infernix::ops::MoeCombinePending moe{all.slice(1, 0, kTopK * T),
+                                                             Tensor(wd.p, DType::FP32, {kTopK, T}),
+                                                             Tensor(gd.p, DType::FP32, {T}),
+                                                             tail ? all.slice(1, kTopK * T, T)
+                                                                  : Tensor(sd.p, DType::BF16, {kH, T})};
+                        const Tensor w = fp32_norm ? Tensor(q.p.norm32_device->p, DType::FP32, {kW})
+                                                   : Tensor(q.p.norm_device->p, DType::BF16, {kW});
+                        Tensor R(rd.p, DType::BF16, {kW, T}), Rr(rr.p, DType::BF16, {kW, T});
+                        Tensor x(xd.p, DType::BF16, {kH, T}), xref(xr.p, DType::BF16, {kH, T});
+                        Tensor pending(ad.p, DType::FP32, {kS, T}), pending_ref(ar.p, DType::FP32, {kS, T});
+                        Tensor out_ref(oi.p, DType::FP32, {kS, T});
+                        infernix::WorkspaceArena ws(prefill_capacity(q, inject, T, routes));
+                        // The separate Ops.
+                        infernix::ops::MoeRouting routing{};
+                        routing.weights     = moe.weights;
+                        routing.shared_gate = moe.shared_gate;
+                        infernix::ops::moe_combine_inject(moe.routed, routing, moe.shared, pending_ref, Rr, stream);
+                        if (rows != nullptr) {
+                            infernix::ops::hyper_connection_mix_split(Rr, w, q.p.down_w, *rows, q.p.up_w, policy, policy, kS,
+                                                                      kRank, kEps, xref, out_ref, ws, stream, routes);
+                        } else {
+                            infernix::ops::hyper_connection_mix(Rr, w, q.p.down_w, q.p.up_w, policy, kS, kRank, kEps, xref,
+                                                                inject ? &out_ref : nullptr, ws, stream, routes);
+                        }
+                        // The combined Op, its injects written over the pending coefficients.
+                        infernix::ops::hyper_connection_combine_mix(moe, pending, R, w, q.p.down_w, rows, q.p.up_w, policy, kS,
+                                                                    kRank, kEps, x, inject ? &pending : nullptr, ws, stream,
+                                                                    routes);
+                        t::cuda_check(cudaStreamSynchronize(stream), "sync");
+                        const auto fetch = [](const void* p, std::size_t bytes) {
+                            std::vector<unsigned char> v(bytes);
+                            t::cuda_check(cudaMemcpy(v.data(), p, bytes, cudaMemcpyDeviceToHost), "fetch");
+                            return v;
+                        };
+                        check(fetch(rd.p, r.size() * 2) == fetch(rr.p, r.size() * 2), label + ": the residual has the combine's bits");
+                        check(fetch(xd.p, static_cast<std::size_t>(kH) * T * 2) == fetch(xr.p, static_cast<std::size_t>(kH) * T * 2),
+                              label + ": x has the separate Ops' bits");
+                        if (inject) {
+                            check(fetch(ad.p, a.size() * 4) == fetch(oi.p, a.size() * 4), label + ": the injects have the separate Ops' bits");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(hyper_connection) {
@@ -637,18 +1048,23 @@ INFERNIX_OP_TEST(hyper_connection) {
         }
         cudaStream_t stream = nullptr;
         t::cuda_check(cudaStreamCreate(&stream), "stream");
-        // Both codecs, with a BF16 norm weight and with an FP32 one (NVIDIA FP4-Local's).
-        for (const Codec codec : {Codec::Q8, Codec::Bf16})
+        // Both geometries and codecs, with a BF16 norm weight and with an FP32 one (NVIDIA FP4-Local's).
+        for (const auto [hidden, rank] : {std::pair{2560, 320}, std::pair{2048, 256}})
+        for (const Codec codec : {Codec::Q8, Codec::Bf16}) {
+            kH = hidden, kRank = rank, kW = kS * hidden;
         for (const bool fp32_norm : {false, true})
         for (const bool inject : {true, false}) {
             Problem p = make_problem(inject, codec);
             const std::size_t capacity = infernix::ops::hyper_connection_mix_workspace_capacity_bytes(
                 p.down_w, p.up_w, infernix::ops::LinearPolicy::A16Only, kS, kRank, 193);
             infernix::WorkspaceArena ws(capacity);
-            const std::string tag = std::string(codec == Codec::Q8 ? "q8 " : "bf16 ") +
+            const std::string tag = "H=" + std::to_string(kH) + " " + std::string(codec == Codec::Q8 ? "q8 " : "bf16 ") +
                                     (fp32_norm ? "fp32-norm " : "") + (inject ? "inject" : "no inject");
+            std::printf("%s\n", tag.c_str());
             const std::vector<double> norm = p.norm_values(fp32_norm);
-            for (const int T : {1, 4, 5, 8, 9, 16, 17, 64, 96, 97, 129, 193}) {
+            // The up kernel's token groups (four, then two and one at two halves; two, then one at one half) and their
+            // tails: 6, 10 and 14 end on a group of two, 7, 11 and 15 on two and one.
+            for (const int T : {1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15, 16, 17, 64, 96, 97, 129, 193}) {
                 const auto r     = residual(T, 1000U + static_cast<std::uint32_t>(T));
                 const Result got = run(p, r, T, inject, ws, stream, false, fp32_norm);
                 compare(got, oracle(r, norm, p.down_values, p.down_rows, p.up_values, T), T <= 16, inject,
@@ -671,9 +1087,26 @@ INFERNIX_OP_TEST(hyper_connection) {
             const std::vector<std::uint16_t> r5(r16.begin(), r16.begin() + 5 * kW);
             const Result five = run(p, r5, 5, inject, ws, stream, false, fp32_norm);
             check(std::equal(five.x.begin(), five.x.end(), all.x.begin()), tag + ": a 5-column call equals the first five");
+            for (const int T : {6, 7, 11, 15}) {
+                const std::vector<std::uint16_t> head(r16.begin(), r16.begin() + static_cast<std::ptrdiff_t>(T) * kW);
+                const Result part = run(p, head, T, inject, ws, stream, false, fp32_norm);
+                check(std::equal(part.x.begin(), part.x.end(), all.x.begin()),
+                      tag + ": a " + std::to_string(T) + "-column call equals the first " + std::to_string(T));
+            }
             const Result captured = run(p, r5, 5, inject, ws, stream, true, fp32_norm);
             check(captured.x == five.x && captured.inject == five.inject, tag + ": a graph-captured call equals the eager call");
         }
+        }
+        kH = 2048, kRank = 256, kW = kS * kH; // the prefill route: Qwen4-35B-A3B's geometry
+        for (const bool inject : {true, false}) {
+            prefill_oracle(PrefillForm::Q8, inject, stream);
+            prefill_oracle(PrefillForm::PackedSplit, inject, stream);
+        }
+        prefill_oracle(PrefillForm::Bf16, true, stream);
+        prefill_oracle(PrefillForm::Packed, true, stream);
+        inject_mix_oracle(stream);
+        combine_mix_identity(stream);
+        kH = 2560, kRank = 320, kW = kS * kH; // the remaining checks: Flash-Next's geometry
         up_collapse_bit_identity(Codec::Q8, stream);
         repack_q8(true, stream);
         repack_q8(false, stream);

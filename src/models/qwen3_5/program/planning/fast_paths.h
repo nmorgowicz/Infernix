@@ -78,9 +78,14 @@ struct FastPathConfiguration {
     case FastPath::BlockVerification:
     case FastPath::UniverTrees:
     case FastPath::GdnTreeClosedForm:
+    case FastPath::PromptPv16:
+    case FastPath::PromptInt8Scores:
+    case FastPath::Q8DualInt8:
+    case FastPath::ExpertFp8Pair:
     case FastPath::GumbelSampling: return false;
     case FastPath::ExpertA4Residual:
     case FastPath::ExpertA4Residual3:
+    case FastPath::ExpertA4Residual3H2:
     case FastPath::ExpertA4ResidualDecode:
     case FastPath::BatchedDecode:
     case FastPath::BatchedA8Decode:
@@ -96,6 +101,7 @@ struct FastPathConfiguration {
     case FastPath::AdaptiveMtp:
     case FastPath::AdaptiveDFlash:
     case FastPath::DFlash2Pairs:
+    case FastPath::DFlash2Rows:
     case FastPath::IdleWidePrefill:
     case FastPath::GgmlBf16Prefill:
     case FastPath::F16AccumulatePrefill:

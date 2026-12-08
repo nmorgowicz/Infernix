@@ -43,10 +43,10 @@ using Json   = nlohmann::json;
 using Clock  = std::chrono::steady_clock;
 namespace fi = frontend;
 
+// The canonical thinking control's text, which the template's reasoning close (ReasoningFormat::close) ends.
 constexpr std::string_view kThinkingControl =
     "\n\n Considering the limited time by the user, I have to give the solution based on the "
-    "thinking directly now.\n</think>\n\n";
-static_assert(kThinkingControl.ends_with(fi::kCanonicalReasoningCloseSerialization));
+    "thinking directly now.";
 
 // The output phases are marked by the identity of these added tokens, so the tokenizer must hold
 // each as an ordinary (non-special) added token: generation and constraints read them as text.
@@ -219,6 +219,9 @@ fi::ProcessorOptions processor_options(const FrontendResources& resources) {
         throw std::invalid_argument(
             "video_preprocessor_config.json does not match registered sampling defaults");
     }
+    // Qwen4's processor (processing_qwen4.py) splices a video's frame groups in place of the template's pad alone,
+    // inside the template's own vision pair.
+    options.video_keeps_wrapper = video.value("processor_class", std::string()) == "Qwen4VLProcessor";
 
     return options;
 }
@@ -660,7 +663,9 @@ public:
         : chat_template(compile_chat_template(resources, options.chat_template_path)),
           tokenizer(resources.tokenizer),
           processor(options.vision_enabled ? processor_options(resources) : fi::ProcessorOptions{}),
-          vision_enabled(options.vision_enabled), max_context(options.max_context) {
+          vision_enabled(options.vision_enabled), max_context(options.max_context), loop_cd(options.loop_cd),
+          loop_max_passes(options.loop_max_passes), loop_default_passes(options.loop_default_passes),
+          loop_fixed_depth(options.loop_fixed_depth) {
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
         }
@@ -692,9 +697,6 @@ public:
                 "Frontend requires the parsed model tokenizer and public token domain");
         }
         markers               = output_marker_tokens(*tokenizer);
-        if (const text::AddedToken* open = tokenizer->find_added_token("<think>"); open != nullptr) {
-            reasoning_open = static_cast<TokenId>(open->id);
-        }
         ngram_sources_enabled = options.ngram_sources_enabled;
         ngram_archive_enabled = options.ngram_archive_enabled;
         if (ngram_archive_enabled) {
@@ -720,14 +722,23 @@ public:
         for (std::size_t i = 0; i < markers.turn_ends.size() && i < defaults.token_ids.size(); ++i) {
             markers.turn_ends[i] = defaults.token_ids[i];
         }
-        std::string control_suffix(kThinkingControl);
+        // The control closes the thinking as the template does (its reasoning close), so a re-rendered turn
+        // repeats it.
+        const fi::ReasoningFormat& reasoning = chat_template.reasoning_format();
+        std::string control_suffix = std::string(kThinkingControl) + reasoning.close;
         const char* control_name = "canonical thinking control suffix";
         if (!options.thinking_budget_message.empty()) {
             control_name = "thinking budget message";
             control_suffix = options.thinking_budget_message;
-            if (!control_suffix.ends_with(fi::kCanonicalReasoningCloseSerialization)) {
-                control_suffix += fi::kCanonicalReasoningCloseSerialization;
+            // A message that already ends with a close, in any template's spelling (Qwen3.5's "\n</think>\n\n" given
+            // to Qwen4, which closes with a bare `</think>`), ends with this template's instead.
+            const std::size_t last = control_suffix.rfind(fi::kReasoningCloseMarker);
+            if (last != std::string::npos &&
+                control_suffix.find_first_not_of(" \t\r\n", last + fi::kReasoningCloseMarker.size()) ==
+                    std::string::npos) {
+                control_suffix.resize(last > 0 && control_suffix[last - 1] == '\n' ? last - 1 : last);
             }
+            control_suffix += reasoning.close;
         }
         std::vector<TokenId> encoded = tokenizer->encode(control_suffix);
         if (encoded.empty()) {
@@ -745,7 +756,7 @@ public:
         }
         if (std::find(close + 1, encoded.end(), markers.reasoning_close) != encoded.end() ||
             tokenizer->decode(std::span<const int>(close + 1, encoded.end())) !=
-                fi::kReasoningCloseSeparator) {
+                reasoning.separator()) {
             throw std::invalid_argument(std::string(control_name) +
                                         " may contain </think> only as its final close");
         }
@@ -767,7 +778,6 @@ public:
     fi::CompiledChatTemplate chat_template;
     std::shared_ptr<const text::Tokenizer> tokenizer;
     fi::OutputMarkerTokens markers;
-    TokenId reasoning_open = -1; // `<think>`
     fi::ProcessorOptions processor;
     std::shared_ptr<fi::MediaPreprocessCache> media_cache;
     StopPolicy defaults;
@@ -779,7 +789,38 @@ public:
     std::vector<TokenId> ngram_boundaries;
     bool vision_enabled             = true;
     std::uint32_t max_context       = 0;
+    bool loop_cd                    = false;
+    std::uint32_t loop_max_passes     = 0;
+    std::uint32_t loop_default_passes = 0;
+    bool loop_fixed_depth             = false;
     std::size_t grammar_cache_bytes = 0;
+
+    // The loop depth a prompt runs (FrontendOptions::loop_max_passes; 0 without a loop adapter) and its block keys'
+    // mark (the depth when shallower than the visits, else 0). A single pass is the base model: no depth to carry.
+    void assign_loop_depth(PreparedPromptData& prompt, const PromptOptions* options) const {
+        if (loop_fixed_depth) {
+            // Every request runs the server's depth (FrontendOptions::loop_fixed_depth).
+            if (options != nullptr && options->loop_passes &&
+                (loop_max_passes == 0 || *options->loop_passes != loop_max_passes)) {
+                throw std::invalid_argument("loop_passes " + std::to_string(*options->loop_passes) +
+                                            ": this model's loop adapter runs every request at the server's depth (" +
+                                            std::to_string(loop_max_passes) + ") for now");
+            }
+            return;
+        }
+        if (loop_max_passes == 0) { return; }
+        std::uint32_t depth = loop_default_passes;
+        if (options != nullptr && options->loop_passes) {
+            depth = *options->loop_passes;
+            if (depth < 1 || depth > loop_max_passes) {
+                throw std::invalid_argument("loop_passes " + std::to_string(depth) + " is outside 1 to " +
+                                            std::to_string(loop_max_passes) + " (the server's --loop-passes)");
+            }
+        }
+        if (loop_max_passes == 1) { return; }
+        prompt.loop_passes = depth;
+        prompt.loop_mark   = depth != loop_max_passes ? depth : 0U;
+    }
     mutable std::once_flag grammar_once;
     mutable std::unique_ptr<text::GrammarCompiler> grammar_compiler;
 
@@ -941,7 +982,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     }
     const auto tool_call_output =
         fi::build_tool_call_output_contract(options.tool_jsons, options.deferred_tool_jsons, options.open_tool_names,
-                                            options.declared_parameter_names, options.withdrawn_tool_names);
+                                            options.declared_parameter_names, options.withdrawn_tool_names,
+                                            impl_->chat_template.calls_joined());
     std::vector<PromptCacheMarker> rendered_markers = cache_hints.markers;
     std::optional<std::size_t> engine_tool_marker_index;
     if (cache_hints.allow_engine_automatic_shared_prefixes && !options.tool_jsons.empty()) {
@@ -1073,15 +1115,6 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         result.reply_frontiers = std::move(encoded.reply_frontiers);
         assign_text_positions(result);
     }
-    // A generation prompt that opens the reasoning (`<think>` "\n"): a reply that closes it at once with
-    // `</think>` comes back as `<think>\n\n</think>` (the template writes an empty reasoning with its
-    // inner newline), so its next turn departs from the reply's endpoint at this prompt's end.
-    const std::size_t prompt_ids = result.token_ids.size();
-    if (result.starts_in_reasoning && result.continuation_content.empty() && impl_->reasoning_open >= 0 &&
-        prompt_ids >= 2 && result.token_ids[prompt_ids - 2U] == impl_->reasoning_open &&
-        impl_->tokenizer->decode_token_bytes(result.token_ids[prompt_ids - 1U]) == "\n") {
-        result.prompt_end_tap_token = impl_->markers.reasoning_close;
-    }
     (void)checked_token_count(result.token_ids.size());
     if (impl_->ngram_archive_enabled) {
         const std::span<const TokenId> tokens(result.token_ids);
@@ -1143,6 +1176,9 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     result.tap_hints = prepare_tap_hints(cache_hints, message_boundaries, cache_boundaries, engine_tool_marker_index,
                                          leading_boundary, result.identity.rewrite_checkpoint, media_end);
     validate_context_cache_hints(cache_hints, message_count, rendered_markers, cache_boundaries);
+    // A chat prompt that does not open in reasoning runs without LoopCD-Hidden (its block keys say so).
+    result.loop_cd_off = impl_->loop_cd && !result.starts_in_reasoning;
+    impl_->assign_loop_depth(result, &options);
     detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
     if (impl_->ngram_sources_enabled) {
         fi::check_preparation_control(control, "ngram index");
@@ -1226,6 +1262,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
         result.ngram_archive_sources.push_back({result.token_ids, NgramSourceKind::Text});
     }
     assign_text_positions(result);
+    impl_->assign_loop_depth(result, nullptr);
     detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
     result.identity.reusable = allow_prefix_identity;
     result.prepare.seconds = std::chrono::duration<double>(Clock::now() - start).count();
@@ -1245,6 +1282,11 @@ std::string Frontend::detokenize(std::span<const TokenId> token_ids) const {
 std::string Frontend::detokenize_bytes(std::span<const TokenId> token_ids) const {
     if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
     return impl_->tokenizer->decode_bytes(token_ids);
+}
+
+std::uint32_t Frontend::thinking_close_tokens() const {
+    if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
+    return qwen3_5::thinking_close_tokens(impl_->thinking_control_tokens->size());
 }
 
 ChatTokens Frontend::tokenize_chat(PromptInput input) const {
@@ -1331,7 +1373,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                 .close_token = prompt.data_->starts_in_reasoning
                                    ? std::optional<std::int32_t>(impl_->markers.reasoning_close)
                                    : std::nullopt,
-                .separator   = fi::kReasoningCloseSeparator};
+                .separator   = impl_->chat_template.reasoning_format().separator()};
             // A new grammar's token-mask compile runs beside the prefill; its errors of
             // validation and conversion are still raised here (GrammarCompiler::Compile).
             constexpr auto deferred = text::GrammarCompiler::Compile::Deferred;
@@ -1361,8 +1403,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                error.what());
         }
     }
-    return OutputSession(impl_->tokenizer, impl_->markers, std::move(policy), output,
-                         prompt.data_->starts_in_reasoning, thinking,
+    return OutputSession(impl_->tokenizer, impl_->markers, impl_->chat_template.reasoning_format(),
+                         std::move(policy), output, prompt.data_->starts_in_reasoning, thinking,
                          impl_->thinking_control_tokens, std::move(tool_contract),
                          std::move(matcher), prompt.data_->continuation_content, combined);
 }

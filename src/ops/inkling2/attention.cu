@@ -145,22 +145,6 @@ __device__ __forceinline__ void kv_history(const AttentionArgs& a, const Column&
     }
 }
 
-// kv_history's rows and the conv taps (kv_conv_weights') into L2: the fused attention's new rows, before its PDL wait,
-// holding no registers over the unit loop.
-__device__ __forceinline__ void kv_prefetch(const AttentionArgs& a, const Column& col, int kv, int which, int lane) {
-    const Ring& ring           = which == 0 ? a.key_ring : a.value_ring;
-    const std::uint16_t* conv  = which == 0 ? a.layer.key_conv : a.layer.value_conv;
-    const int ch               = kv * kD + 4 * lane;
-#pragma unroll
-    for (int k = 1; k < 4; ++k) {
-        if (history_source(a.map, col, k) == Source::Ring) {
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(history_row(ring, col.lane, col.pos - k) + ch));
-        }
-    }
-#pragma unroll
-    for (int lag = 0; lag < 4; ++lag) { asm volatile("prefetch.global.L2 [%0];" ::"l"(conv + lag * kKvWidth + ch)); }
-}
-
 // KvView::encode: a new row of a BF16 view standing in for a quantized window ring. Its codes and side record (at the
 // view's encode planes) from the lane's four stored values `held` and their BF16 source words
 // `bits`; returns the represented words the view stores (those a ring of the codec decodes the codes to).
@@ -329,8 +313,10 @@ __device__ __forceinline__ void qr_scales(const AttentionArgs& a, int head, int 
 // A CTA per (column, KV head): warps 0 and 1 its new K and V rows, warps 2-4 its 3 query heads' q and r into the
 // workspace. Padding columns write zero outputs and nothing else. Encode: a staging ring's view (KvView::encode).
 // Rotated, Form: as new_kv's.
-template <bool Quantized, int Encode, bool Rotated, int Form = 0>
-__global__ void __launch_bounds__(kPrologueThreads) prologue_kernel(const AttentionArgs a) {
+// Blocks: at least that many CTAs an SM (__launch_bounds__): 8 (48 registers, up to 17 words of local memory, no loop inside) in wide calls,
+// which fill the SMs with the prologue's small CTAs; 1 elsewhere (a decode round's latency: no spills).
+template <bool Quantized, int Encode, bool Rotated, int Form = 0, int Blocks = 1>
+__global__ void __launch_bounds__(kPrologueThreads, Blocks) prologue_kernel(const AttentionArgs a) {
     const int t = static_cast<int>(blockIdx.x), kv = static_cast<int>(blockIdx.y);
     const int warp = static_cast<int>(threadIdx.x >> 5), lane = static_cast<int>(threadIdx.x & 31U);
     const int head = kv * kGroupHeads + (warp - 2);
@@ -398,6 +384,7 @@ struct Smem {
     float* r;             // [rows][16]
     float* p;             // [rows][64]
     std::uint16_t* ph;    // [q_rows(rows)][kPhStride]: a unit's p as two FP16 terms (hi: words 0-63, lo: 64-127)
+    std::uint16_t* nkv;   // fused: [2 x the group's columns][kD] its new K (even) and V rows' stored words
     RowState* rows;       // [rows]
 };
 constexpr int kPhStride = 2 * kKeyUnit + 8; // 16 bytes of padding: 17 16-byte chunks a row, ldmatrix without conflicts
@@ -410,17 +397,24 @@ constexpr int kStageBytes = 2 * kStagePlane;
 // q's rows, whole 16-row tiles (the score MMAs read a tile's padding rows; their outputs are discarded).
 __host__ __device__ constexpr int q_rows(int rows) { return (rows + 15) / 16 * 16; }
 
+// The fused instance's new rows: 2 a column (16-byte multiples, so the row states after them stay aligned).
+__host__ __device__ constexpr int new_rows_words(int rows, bool fused) { return fused ? 2 * (rows / kGroupHeads) * kD : 0; }
+
 // (The other quantized instances decode a unit's codes from global memory into k and v: no code stage.)
-std::size_t smem_bytes(int rows, bool staged = false) {
+std::size_t smem_bytes(int rows, bool staged = false, bool fused = false) {
     return 2 * std::size_t{kKeyUnit} * kRowStride * 2 + (staged ? std::size_t{kStageBytes} : 0U) +
            std::size_t(q_rows(rows)) * kRowStride * 2 + std::size_t(rows) * kRelDim * 4 +
-           std::size_t(rows) * kKeyUnit * 4 + std::size_t(q_rows(rows)) * kPhStride * 2 + std::size_t(rows) * sizeof(RowState);
+           std::size_t(rows) * kKeyUnit * 4 + std::size_t(q_rows(rows)) * kPhStride * 2 +
+           std::size_t(new_rows_words(rows, fused)) * 2 + std::size_t(rows) * sizeof(RowState);
 }
+
+// A fused call's groups: at most kFusedColumns columns (a warp a new K or V row).
+constexpr int kFusedColumns = kWarps / 2;
 
 __device__ __forceinline__ unsigned shared_address(const void* p) {
     return static_cast<unsigned>(__cvta_generic_to_shared(p));
 }
-__device__ __forceinline__ Smem carve(unsigned char* base, int rows, bool staged = false) {
+__device__ __forceinline__ Smem carve(unsigned char* base, int rows, bool staged = false, bool fused = false) {
     Smem s;
     s.k     = reinterpret_cast<std::uint16_t*>(base);
     s.v     = s.k + kKeyUnit * kRowStride;
@@ -429,7 +423,8 @@ __device__ __forceinline__ Smem carve(unsigned char* base, int rows, bool staged
     s.r    = reinterpret_cast<float*>(s.q + q_rows(rows) * kRowStride);
     s.p    = s.r + rows * kRelDim;
     s.ph   = reinterpret_cast<std::uint16_t*>(s.p + rows * kKeyUnit);
-    s.rows = reinterpret_cast<RowState*>(s.ph + q_rows(rows) * kPhStride);
+    s.nkv  = s.ph + q_rows(rows) * kPhStride;
+    s.rows = reinterpret_cast<RowState*>(s.nkv + new_rows_words(rows, fused));
     return s;
 }
 
@@ -454,7 +449,9 @@ __device__ __forceinline__ int full_split_units(int n) { return (n + kFullSplits
 // the unit before it computes, then decoded from the stage into k and v (kv_decode8_int8, the generic decode_unit's
 // words), without a unit's load latency on the chain (2026-11-26: the same bits as its unstaged decode from global
 // memory, which it replaced).
-template <bool Quantized, bool Rotated, int Form = 0>
+// Fused: the instance of a fused call (AttentionArgs::fused: the prologue inside the launch); the other calls' instances
+// carry none of its code.
+template <bool Quantized, bool Rotated, int Form = 0, bool Fused = false>
 __global__ void __launch_bounds__(kThreads, 1) attention_kernel(const AttentionArgs a) {
     constexpr bool Staged = Form == static_cast<int>(detail::KvForm::Int8);
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -471,7 +468,7 @@ __global__ void __launch_bounds__(kThreads, 1) attention_kernel(const AttentionA
     const int rows  = kGroupHeads * count;
     const int first = a.map.first[lane];
     const int pos0  = a.map.position[c0];
-    const Smem s    = carve(smem_raw, kGroupHeads * a.max_group_columns, Staged);
+    const Smem s    = carve(smem_raw, kGroupHeads * a.max_group_columns, Staged, Fused);
 
     // Rows: their units of this split (the call plan only).
     const int lane_lo = row_units(full, pos0, first).lo;
@@ -540,15 +537,31 @@ __global__ void __launch_bounds__(kThreads, 1) attention_kernel(const AttentionA
         }
     };
     // Fused: no kernel of the round writes the visit's past keys and values (the call's own rows are computed here and
-    // patched into the tile), so the first unit's pages are issued before the dependency wait.
+    // patched into the tile), so the first unit's pages are issued before the dependency wait. After the wait each
+    // warp computes its tasks, their operands loaded before it: warp w < rows the q and r of row w (its scales), and
+    // warp kWarps - 1 - i the call's new key (i even) or value (i odd) row of column c0 + i / 2 when this CTA reads the
+    // unit holding it (its conv taps, and its ring history when early_kv_history), beside the q and r; the row's
+    // stored words wait in nkv for that unit's tile.
     bool early = false;
-    if (a.fused) {
+    float qscale[4] = {0.0F, 0.0F, 0.0F, 0.0F}, qrscale = 0.0F;
+    int kv_task = -1;
+    float kw[4][4] = {};
+    uint2 khist[3] = {};
+    Column kcol{};
+    if constexpr (Fused) {
         __syncthreads();
         early = range[0] <= range[1];
         if (early) { issue_unit(range[0]); }
-        // The new rows' ring history (rows of earlier calls) and conv taps into L2.
-        if (early_kv_history(a)) {
-            for (int i = warp; i < 2 * count; i += kWarps) { kv_prefetch(a, column_of(a.map, c0 + (i >> 1)), kv, i & 1, wl); }
+        if (warp < rows) { qr_scales(a, kv * kGroupHeads + warp % kGroupHeads, wl, qscale, qrscale); }
+        const int i = kWarps - 1 - warp;
+        if (early && i < 2 * count) {
+            const int pos = a.map.position[c0 + (i >> 1)];
+            if (pos >= range[0] * kKeyUnit && pos < (range[1] + 1) * kKeyUnit) {
+                kv_task = i;
+                kcol    = column_of(a.map, c0 + (i >> 1));
+                kv_conv_weights(a, kv, i & 1, wl, kw);
+                if (early_kv_history(a)) { kv_history(a, kcol, kv, i & 1, wl, khist); }
+            }
         }
     }
     // A grid wider than half the SMs does not trigger in pdl::enter; trigger_at_entry lets the next kernel's CTAs launch
@@ -556,20 +569,24 @@ __global__ void __launch_bounds__(kThreads, 1) attention_kernel(const AttentionA
     if (a.trigger_at_entry) { pdl::trigger_dependents(); }
     pdl::enter();
     // The rows' q and r: from the prologue's workspace, or (fused) computed here in its arithmetic, a warp a row.
-    if (a.fused) {
+    if constexpr (Fused) {
         for (int row = warp; row < rows; row += kWarps) {
             const int t = c0 + row / kGroupHeads, head = kv * kGroupHeads + row % kGroupHeads;
-            float scale[4], rscale;
-            qr_scales(a, head, wl, scale, rscale);
+            if (row != warp) { qr_scales(a, head, wl, qscale, qrscale); } // a warp's later rows (none at 5 columns or fewer)
             uint2 q;
             std::uint16_t r;
-            new_qr<Quantized && Rotated>(a, column_of(a.map, t), head, wl, scale, rscale, q, r);
+            new_qr<Quantized && Rotated>(a, column_of(a.map, t), head, wl, qscale, qrscale, q, r);
             *reinterpret_cast<uint2*>(s.q + row * kRowStride + 4 * wl) = q;
             if (wl < kRelDim) { s.r[row * kRelDim + wl] = bf16f(r); }
             if (split == 0) { // the workspace's q and r too, as the prologue kernel leaves them
                 *reinterpret_cast<uint2*>(a.ws.q + (static_cast<std::size_t>(t) * kHeads + head) * kD + 4 * wl) = q;
                 if (wl < kRelDim) { a.ws.r[(static_cast<std::size_t>(t) * kHeads + head) * kRelDim + wl] = r; }
             }
+        }
+        if (kv_task >= 0) { // the prologue's arithmetic: stores the row's cache and ring rows, returns its stored words
+            if (!early_kv_history(a)) { kv_history(a, kcol, kv, kv_task & 1, wl, khist); }
+            const uint2 v = new_kv<Quantized, 0, Rotated, Form>(a, kcol, kv, kv_task & 1, wl, kw, khist);
+            *reinterpret_cast<uint2*>(s.nkv + kv_task * kD + 4 * wl) = v;
         }
     } else {
         for (int i = tid; i < rows * (kD / 8); i += kThreads) {
@@ -618,21 +635,15 @@ __global__ void __launch_bounds__(kThreads, 1) attention_kernel(const AttentionA
             cp_async_wait_all();
             __syncthreads();
         }
-        if (a.fused) {
-            // The group's new keys and values whose positions lie in this unit: computed here (the prologue's
-            // arithmetic: each stores its cache and ring rows; a full visit's unit read by two CTAs stores them twice,
-            // the same words) and patched into the tile, which the copy may have read before or after the store.
+        if constexpr (Fused) {
+            // The group's new keys and values whose positions lie in this unit (computed after the wait: each stored
+            // its cache and ring rows; a full visit's unit read by two CTAs stores them twice, the same words) patched
+            // into the tile, which the copy may have read before or after the store.
             for (int i = warp; i < 2 * count; i += kWarps) {
-                const int t = c0 + (i >> 1), which = i & 1;
-                const int pos = a.map.position[t];
+                const int pos = a.map.position[c0 + (i >> 1)];
                 if (pos < b * kKeyUnit || pos >= (b + 1) * kKeyUnit) { continue; }
-                float w[4][4];
-                kv_conv_weights(a, kv, which, wl, w);
-                const Column col = column_of(a.map, t);
-                uint2 hist[3];
-                kv_history(a, col, kv, which, wl, hist);
-                const uint2 v = new_kv<Quantized, 0, Rotated, Form>(a, col, kv, which, wl, w, hist);
-                *reinterpret_cast<uint2*>((which == 0 ? s.k : s.v) + (pos - b * kKeyUnit) * kRowStride + 4 * wl) = v;
+                *reinterpret_cast<uint2*>(((i & 1) == 0 ? s.k : s.v) + (pos - b * kKeyUnit) * kRowStride + 4 * wl) =
+                    *reinterpret_cast<const uint2*>(s.nkv + i * kD + 4 * wl);
             }
             __syncthreads();
         }
@@ -844,14 +855,26 @@ __global__ void __launch_bounds__(kThreads, 1) attention_kernel(const AttentionA
         const float c = wl < splits ? ex2(canon::add_rn(ms, -m)) : 0.0F;
         float l       = 0.0F;
         float o4[4]   = {0.0F, 0.0F, 0.0F, 0.0F};
-        for (int sidx = 0; sidx < splits; ++sidx) {
-            const float cs = __shfl_sync(kAll, c, sidx);
-            l              = canon::fma_rn(__shfl_sync(kAll, ls, sidx), cs, l);
-            const float4 v = __ldcg(reinterpret_cast<const float4*>(base + sidx * kStatWords + kAccOffset) + wl);
-            o4[0]          = canon::fma_rn(v.x, cs, o4[0]);
-            o4[1]          = canon::fma_rn(v.y, cs, o4[1]);
-            o4[2]          = canon::fma_rn(v.z, cs, o4[2]);
-            o4[3]          = canon::fma_rn(v.w, cs, o4[3]);
+        // The splits' partial sums in batches of kCombineBatch, each batch's loads issued together ahead of its merge (one L2 round
+        // trip a batch, not a split); the merge itself in split order, as before.
+        constexpr int kCombineBatch = 8;
+        for (int s0 = 0; s0 < splits; s0 += kCombineBatch) {
+            float4 v[kCombineBatch];
+#pragma unroll
+            for (int j = 0; j < kCombineBatch; ++j) {
+                v[j] = s0 + j < splits ? __ldcg(reinterpret_cast<const float4*>(base + (s0 + j) * kStatWords + kAccOffset) + wl)
+                                       : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+            }
+#pragma unroll
+            for (int j = 0; j < kCombineBatch; ++j) {
+                if (s0 + j >= splits) { break; } // uniform over the warp: one row's splits
+                const float cs = __shfl_sync(kAll, c, s0 + j);
+                l              = canon::fma_rn(__shfl_sync(kAll, ls, s0 + j), cs, l);
+                o4[0]          = canon::fma_rn(v[j].x, cs, o4[0]);
+                o4[1]          = canon::fma_rn(v[j].y, cs, o4[1]);
+                o4[2]          = canon::fma_rn(v[j].z, cs, o4[2]);
+                o4[3]          = canon::fma_rn(v[j].w, cs, o4[3]);
+            }
         }
         if constexpr (Quantized && Rotated) {
             if (detail::rotated_pool(a)) { detail::kv_hadamard128(o4, wl, 0x1p-4F); } // back from the rotated domain
@@ -959,6 +982,19 @@ void detail::check_attention_args(const AttentionArgs& a) {
     }
 }
 
+namespace {
+
+// Calls of more columns than this take the prologue's dense instance.
+constexpr std::int32_t kDensePrologueColumns = 256;
+
+template <bool Quantized, int Encode, bool Rotated, int Form = 0>
+void launch_prologue(const pdl::LaunchConfig& config, const AttentionArgs& a) {
+    CUDA_CHECK(a.columns > kDensePrologueColumns ? pdl::launch_consumer(config, prologue_kernel<Quantized, Encode, Rotated, Form, 8>, a)
+                                                 : pdl::launch_consumer(config, prologue_kernel<Quantized, Encode, Rotated, Form, 1>, a));
+}
+
+} // namespace
+
 void detail::launch_attention_prologue(const AttentionArgs& a, cudaStream_t stream) {
     const pdl::LaunchConfig config{dim3(static_cast<unsigned>(a.columns), kKvHeads), dim3(kPrologueThreads), 0, stream};
     if (a.kv.encode != KvCodec::Bf16 && (a.kv.encode_codes[0] == nullptr || a.kv.encode_codes[1] == nullptr ||
@@ -966,19 +1002,50 @@ void detail::launch_attention_prologue(const AttentionArgs& a, cudaStream_t stre
         throw std::invalid_argument("inkling2 attention: an encoding view needs its code and side planes");
     }
     if (quantized_pool(a)) {
-        CUDA_CHECK(rotated_pool(a)                    ? pdl::launch_consumer(config, prologue_kernel<true, 0, true>, a)
-                   : a.kv.codec == KvCodec::Int8G64    ? pdl::launch_consumer(config, prologue_kernel<true, 0, false, kInt8>, a)
-                   : a.kv.codec == KvCodec::Bf16Packed ? pdl::launch_consumer(config, prologue_kernel<true, 0, false, kBf16p>, a)
-                                                       : pdl::launch_consumer(config, prologue_kernel<true, 0, false>, a));
+        if (rotated_pool(a)) {
+            launch_prologue<true, 0, true>(config, a);
+        } else if (a.kv.codec == KvCodec::Int8G64) {
+            launch_prologue<true, 0, false, kInt8>(config, a);
+        } else if (a.kv.codec == KvCodec::Bf16Packed) {
+            launch_prologue<true, 0, false, kBf16p>(config, a);
+        } else {
+            launch_prologue<true, 0, false>(config, a);
+        }
         return;
     }
     switch (a.kv.encode) { // a staging ring's window codec: one encoder an instance
-    case KvCodec::Bf16: CUDA_CHECK(pdl::launch_consumer(config, prologue_kernel<false, 0, false>, a)); return;
-    case KvCodec::Int8G64: CUDA_CHECK(pdl::launch_consumer(config, prologue_kernel<false, kInt8, false>, a)); return;
-    case KvCodec::Bf16Packed: CUDA_CHECK(pdl::launch_consumer(config, prologue_kernel<false, kBf16p, false>, a)); return;
+    case KvCodec::Bf16: launch_prologue<false, 0, false>(config, a); return;
+    case KvCodec::Int8G64: launch_prologue<false, kInt8, false>(config, a); return;
+    case KvCodec::Bf16Packed: launch_prologue<false, kBf16p, false>(config, a); return;
     default: throw std::invalid_argument("inkling2 attention: a staging ring encodes bf16p or int8");
     }
 }
+
+namespace {
+
+// The instances' shared-memory attribute: an unfused launch's at kMaxRows rows, a fused one's at kFusedColumns columns.
+template <bool Fused>
+void set_attributes() {
+    constexpr int rows = Fused ? kGroupHeads * kFusedColumns : kMaxRows;
+    for (auto* kernel : {attention_kernel<false, false, 0, Fused>, attention_kernel<true, false, 0, Fused>,
+                         attention_kernel<true, true, 0, Fused>, attention_kernel<true, false, kBf16p, Fused>}) {
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(smem_bytes(rows, false, Fused))));
+    }
+    CUDA_CHECK(cudaFuncSetAttribute(attention_kernel<true, false, kInt8, Fused>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    static_cast<int>(smem_bytes(rows, true, Fused))));
+}
+
+template <bool Fused>
+void launch_kernel(const pdl::LaunchConfig& config, const AttentionArgs& b, bool quantized, bool rotated, bool int8, bool bf16p) {
+    CUDA_CHECK(!quantized ? pdl::launch_consumer(config, attention_kernel<false, false, 0, Fused>, b)
+               : rotated  ? pdl::launch_consumer(config, attention_kernel<true, true, 0, Fused>, b)
+               : int8     ? pdl::launch_consumer(config, attention_kernel<true, false, kInt8, Fused>, b)
+               : bf16p    ? pdl::launch_consumer(config, attention_kernel<true, false, kBf16p, Fused>, b)
+                          : pdl::launch_consumer(config, attention_kernel<true, false, 0, Fused>, b));
+}
+
+} // namespace
 
 void attention(const AttentionArgs& a, cudaStream_t stream) {
     if (a.columns <= 0 || a.columns > a.ws.capacity || a.groups < 0 ||
@@ -994,19 +1061,17 @@ void attention(const AttentionArgs& a, cudaStream_t stream) {
     if (a.fused && a.kv.encode != KvCodec::Bf16) {
         throw std::invalid_argument("inkling2 attention: a staging ring's call runs the prologue kernel (not fused)");
     }
+    if (a.fused && a.max_group_columns > kFusedColumns) {
+        throw std::invalid_argument("inkling2 attention: a fused call's groups hold at most 8 columns");
+    }
     if (a.out8 != nullptr && (reinterpret_cast<std::uintptr_t>(a.out8) % 16 != 0 || a.out8_stride * 4 < kQWidth + kQWidth / 8)) {
         throw std::invalid_argument("inkling2 attention: 8-bit outputs need 16-byte aligned rows of 3,072 codes and 96 scales");
     }
     if (!a.fused) { detail::launch_attention_prologue(a, stream); }
     if (a.groups == 0) { return; } // every column is padding: the prologue wrote their zero outputs
     static const bool attribute = [] {
-        for (auto* kernel : {attention_kernel<false, false>, attention_kernel<true, false>, attention_kernel<true, true>,
-                             attention_kernel<true, false, kBf16p>}) {
-            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(smem_bytes(kMaxRows))));
-        }
-        CUDA_CHECK(cudaFuncSetAttribute(attention_kernel<true, false, kInt8>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(smem_bytes(kMaxRows, true))));
+        set_attributes<false>();
+        set_attributes<true>();
         return true;
     }();
     (void)attribute;
@@ -1015,18 +1080,15 @@ void attention(const AttentionArgs& a, cudaStream_t stream) {
     const bool rotated    = detail::rotated_pool(a);
     const bool int8       = a.kv.codec == KvCodec::Int8G64;
     const bool bf16p      = a.kv.codec == KvCodec::Bf16Packed;
-    const std::size_t bytes = smem_bytes(kGroupHeads * a.max_group_columns, int8); // the int8 instance's code stage
+    const std::size_t bytes = smem_bytes(kGroupHeads * a.max_group_columns, int8, a.fused); // the int8 instance's code stage
     const auto launch = [&](std::int32_t g0, std::int32_t count, std::int32_t base) {
         AttentionArgs b   = a;
         b.groups_columns  = a.groups_columns + 3 * g0;
         b.groups          = count;
         b.stats_base      = base;
         const pdl::LaunchConfig config{dim3(splits, kKvHeads, static_cast<unsigned>(count)), dim3(kThreads), bytes, stream};
-        CUDA_CHECK(!quantized ? pdl::launch_consumer(config, attention_kernel<false, false>, b)
-                   : rotated  ? pdl::launch_consumer(config, attention_kernel<true, true>, b)
-                   : int8     ? pdl::launch_consumer(config, attention_kernel<true, false, kInt8>, b)
-                   : bf16p    ? pdl::launch_consumer(config, attention_kernel<true, false, kBf16p>, b)
-                              : pdl::launch_consumer(config, attention_kernel<true, false>, b));
+        a.fused ? launch_kernel<true>(config, b, quantized, rotated, int8, bf16p)
+                : launch_kernel<false>(config, b, quantized, rotated, int8, bf16p);
     };
     if (a.host_groups == nullptr) {
         launch(0, a.groups, 0);

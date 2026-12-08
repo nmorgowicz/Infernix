@@ -57,6 +57,29 @@ struct ScoreQueue {
     std::uint64_t next = 0;
 };
 
+std::uint32_t output_token_intervals(const GenerationOutcome& outcome) noexcept {
+    if (outcome.merged_output_intervals) { return *outcome.merged_output_intervals; }
+    return token_intervals(static_cast<std::uint32_t>(std::max(0, outcome.completion_tokens)));
+}
+
+std::optional<double> time_per_output_token(const GenerationOutcome& outcome) noexcept {
+    const std::uint32_t intervals = output_token_intervals(outcome);
+    if (intervals == 0 || !(outcome.timings.generation_wall_seconds > 0.0)) { return std::nullopt; }
+    return outcome.timings.generation_wall_seconds / static_cast<double>(intervals);
+}
+
+std::uint32_t prefilled_prompt_tokens(const infernix::GenerationResult& result) noexcept {
+    if (result.ablation_gate && result.ablation_gate->cut) {
+        return result.ablation_gate->stock_prefill_tokens + result.ablation_gate->cut_prefill_tokens;
+    }
+    return result.computed_prefill_tokens;
+}
+
+bool ran_ablated(const infernix::GenerationResult& result, const infernix::EngineOptions& engine) noexcept {
+    if (result.ablation_gate) { return result.ablation_gate->cut; }
+    return !engine.ablate_sidecar_path.empty() && !engine.dynamic_ablation;
+}
+
 std::string vision_overflow_note(const infernix::ContextLengthDetails& details) {
     if (!details.vision) { return {}; }
     return " (These are image and video tokens: the prompt's media together exceed the server's per-prompt vision "
@@ -398,7 +421,13 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     infernix::EngineOptions engine_options;
     engine_options.artifact_path            = options.artifact_path;
     engine_options.lora_path                = options.lora_path;
+    engine_options.loop_adapter_path        = options.loop_adapter_path;
+    engine_options.loop_passes              = options.loop_passes;
+    engine_options.loop_cd_omega            = options.loop_cd_omega;
+    engine_options.loop_default_passes      = options.loop_default_passes;
+    engine_options.loop_prompt_split        = options.loop_prompt_split;
     engine_options.ablate_sidecar_path      = options.ablate_sidecar_path;
+    engine_options.dynamic_ablation         = options.dynamic_ablation;
     engine_options.chat_template_path       = options.chat_template_path;
     engine_options.ngram_volume_path        = options.ngram_volume_path;
     engine_options.ngram_residency          = options.ngram_residency;
@@ -478,7 +507,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     : options_(std::move(options)) {
     engine_ = std::make_unique<infernix::Engine>(
         make_engine_options(options_, std::move(startup_observer), std::move(diagnostic_observer)));
-    options_.max_context = engine_->options().max_context;
+    resolve_model_defaults(options_, engine_->load_summary().architecture);
     // The bytes, not the validated text: a window starts and ends on a token, so its first and last
     // character are usually cut, and the tracker replaces those bytes itself. Always kept: the
     // `req#N done` line names a miss's kind, the request JSONL carries the whole record.
@@ -576,6 +605,20 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         const std::invalid_argument error("Vision is disabled for this server");
         throw_invalid_input(error, "vision_disabled");
     }
+    if (!request.stop_token_ids.empty()) {
+        const std::uint64_t vocabulary = engine_->model_metadata().vocab_size;
+        for (const infernix::TokenId id : request.stop_token_ids) {
+            if (id < 0 || static_cast<std::uint64_t>(id) >= vocabulary) {
+                ApiError error;
+                error.status  = 400;
+                error.param   = "stop_token_ids";
+                error.code    = "invalid_token_id";
+                error.message = "stop token id " + std::to_string(id) + " is outside the model's vocabulary of " +
+                                std::to_string(vocabulary) + " tokens";
+                throw ApiException(std::move(error));
+            }
+        }
+    }
     prepared.lifetime = acquire_request_lifetime(deadline_policy, admitted);
     prepared.started  = prepared.lifetime->started;
 
@@ -630,6 +673,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         // Engine takes the prompt; and its ids for the prefix-miss record (CF-08).
         if (const auto ids = prompt.token_ids(); !options_.request_log_jsonl.empty()) {
             prepared.prompt_ids.assign(ids.begin(), ids.end());
+            prepared.prompt_media = prompt.media_items();
             if (ids.size() >= 4) {
                 prepared.prompt_4grams.reserve(ids.size() - 3);
                 for (std::size_t i = 0; i + 4 <= ids.size(); ++i) {
@@ -790,6 +834,9 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.cache_created_prompt_tokens = result.cache_created_prompt_tokens;
     outcome.prefix_reuse_path           = result.prefix_reuse_path;
     outcome.speculative                 = std::move(result.speculative);
+    outcome.ablation_gate               = result.ablation_gate;
+    outcome.prefilled_tokens            = prefilled_prompt_tokens(result);
+    outcome.ablated                     = ran_ablated(result, engine_->options());
     outcome.expert_cache                = result.expert_cache;
     outcome.ngram_archive               = result.ngram_archive;
     if (prefix_misses_ != nullptr && !prepared.prompt_ids.empty()) {
@@ -797,7 +844,7 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
         // it gives up on, the finished generation and its own context stay intact.
         auto settlement = prefix_misses_->settle(outcome.engine_request_id, prepared.prompt_ids,
                                                  outcome.generated_token_ids, outcome.reused_prompt_tokens,
-                                                 outcome.computed_prefill_tokens);
+                                                 outcome.computed_prefill_tokens, prepared.prompt_media);
         outcome.prefix_miss                   = std::move(settlement.miss);
         outcome.prefix_miss_diagnostic_failed = settlement.diagnostic_failed;
     }
@@ -859,12 +906,16 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
     outcome.chat_template_applied = request.apply_chat_template;
     outcome.top_k                 = request.top_k;
     std::vector<infernix::TokenId> tokens;
+    bool prompt_thinking = false;
     try {
         if (request.apply_chat_template) {
             // The prompt /v1/chat/completions would prefill for the same turns, generation prompt
             // included: the same semantics, translation and Engine::prepare.
             const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request.chat, options_);
             outcome.enable_thinking                 = semantics.enable_thinking;
+            // --dynamic-ablation's form, as the frontend renders it: off for effort none, or thinking off without one.
+            prompt_thinking = semantics.reasoning_effort ? *semantics.reasoning_effort != infernix::ReasoningEffort::None
+                                                         : semantics.enable_thinking != false;
             infernix::PromptInput input = to_prompt_input(request.chat, semantics, [](const ContentPart&) -> infernix::OwnedMedia {
                 throw std::invalid_argument("scoring takes text only");
             });
@@ -894,6 +945,9 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
     infernix::ScoreOptions score_options;
     score_options.top_k                = request.top_k;
     score_options.prompt_hidden_states = request.hidden_states;
+    score_options.hidden_states_at_last_user_end = request.hidden_states_at_last_user_end;
+    score_options.prompt_templated     = request.apply_chat_template; // --dynamic-ablation reads a templated prompt
+    score_options.prompt_thinking      = prompt_thinking;
     infernix::ScoreResult result;
     {
         // The scoring Engine's turn, in arrival order (ScoreQueue): a request whose client disconnects, or that is
@@ -954,6 +1008,7 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
     }
     outcome.hidden_states       = std::move(result.hidden_states);
     outcome.hidden_state_layers = result.hidden_state_layers;
+    outcome.ablation_gate       = result.ablation_gate;
     return outcome;
 }
 

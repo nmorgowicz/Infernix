@@ -2,7 +2,7 @@
 
 // Engine::plan's shared steps (infernix::EnginePlan): the device and Host readings, the refusal a
 // start would give, the Qwen3.5 family's capacity resolution beside the weights, the RAM totals and
-// the largest --max-context. The architectures' constructions (construct_model, construct_qwen4_exp)
+// the largest --max-context. The architectures' constructions (construct_model, construct_qwen4)
 // run their own startup sequence up to the Program and fill the plan through these, so the sizing
 // formulas stay the start's own (resolve_kv_capacity, the RAM ledger, size_expert_frames).
 
@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 
 namespace infernix::runtime {
@@ -49,6 +50,29 @@ void plan_refuse(EnginePlan& plan, std::string refusal);
 // window borrows evicted chunks).
 [[nodiscard]] std::size_t planned_free_after_weights(std::size_t free_now, std::uint64_t weights_bytes,
                                                      std::uint64_t beside_weights_bytes = 0) noexcept;
+
+// Qwen3.5 family: the device memory a start has taken when it reads free memory to size its Program, from the bytes
+// of what it allocated (the weights' arena, the draft screen, the DSpine head-write table, the adapters' storage):
+// each takes whole 2 MiB pages, and the load's first kernel launches (their images load lazily) one 2 MiB block
+// more. Measured exactly on the RTX 5090 (2026-12-06, the official Qwen3.8-27B NVFP4 and Qwen3.6-35B-A3B, 29
+// configurations: lanes 1-8, the reproducible route, --lora, --ablate, the loop adapter at 2, 3 and 8 passes): the
+// start had 3,819,008 bytes less free than the bytes alone left on the 27B (689,664 + 1,032,192 bytes of pages for
+// its weights and screen, and the block), 4,000,256 on the 35B, plus each adapter's pages.
+[[nodiscard]] std::uint64_t planned_start_device_bytes(std::uint64_t weights_bytes, std::uint64_t screen_bytes,
+                                                       std::uint64_t dspine_bytes, std::uint64_t adapter_bytes) noexcept;
+// The same for any family: each allocation in whole 2 MiB pages, and the kernel images' 2 MiB block. Inkling 2's
+// start (LoadPlan::device_allocations; its adapters come later, with the Parameters, and both sides subtract their
+// bytes) took 6,192,664 bytes more than its weights' bytes on the RTX 5090 (2026-12-07), which this counts.
+[[nodiscard]] std::uint64_t planned_start_device_bytes(std::span<const std::uint64_t> allocations) noexcept;
+// Qwen4: the device memory a start has taken when its Program sizes the expert frames (or, with resident experts,
+// once its Program is built), from the allocations it made apart (the weights' arena, packed block and companion
+// arena, the 8-bit prompt copies, the adapters' storage, the Program's block, the expert cache's route log). The
+// driver's rule (measured on the RTX 5090 under Windows and WSL2 Linux, 2026-12-07, every allocation of six starts:
+// FP8 Qwen4-35B-A3B with and without --ablate, three Flash-Next artifacts, 2 and 8 lanes): one of 2 MiB or more takes
+// whole 2 MiB pages; smaller ones share 2 MiB chunks, one chunk for all of a start's (its expert scale tables, the
+// expert cache's tables, a sidecar's direction, the CPU service's counters: under 1 MiB together), counted whether
+// `allocations` lists any or not; the kernel images take one 2 MiB block more.
+[[nodiscard]] std::uint64_t planned_offload_start_device_bytes(std::span<const std::uint64_t> allocations) noexcept;
 
 // The device memory beside the weights' arena a plan counts in planned_bytes: the draft screen and the adapter
 // (EnginePlanVram::draft_screen_bytes, adapter_bytes).

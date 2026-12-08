@@ -655,6 +655,10 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::Q8SlicedK:
     case FastPath::GdnConvFused:
     case FastPath::QsaPrepareFused: return false; // Qwen3.8-Flash-Next kernels only
+    case FastPath::PromptPv16:
+    case FastPath::PromptInt8Scores: return false; // Inkling 2's prompt attention only
+    case FastPath::Q8DualInt8: return false;       // Qwen4-35B-A3B's Q8 dense projections only
+    case FastPath::ExpertFp8Pair: return false;    // Qwen4-35B-A3B FP8's block-FP8 experts only
     // It is --draft-tokens auto's policy, and runs only where speculation is adaptive
     // (adaptive-speculation selected), see ExecutionSchedule::adaptive_mtp. A fixed --draft-tokens N
     // drafts N.
@@ -677,16 +681,21 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // run only as a --fast-path candidate.
     case FastPath::ExpertA4Residual:
     case FastPath::ExpertA4Residual3: return configuration.offloaded_experts;
-    // The narrow form is Flash-Next's geometry only (its CPU engine and narrow A4 kernels).
-    case FastPath::ExpertA4ResidualDecode: return false;
+    // The narrow form is Flash-Next's geometry only (its CPU engine and narrow A4 kernels); three x terms with two h
+    // terms are Qwen4-35B-A3B's opt-in.
+    case FastPath::ExpertA4ResidualDecode:
+    case FastPath::ExpertA4Residual3H2: return false;
     // Qwen3.8-Flash-Next's two-row DFlash2 rounds; Qwen3.5's several-row DFlash2 rounds are
     // adaptive-speculation's.
-    case FastPath::DFlash2Pairs: return false;
+    case FastPath::DFlash2Pairs:
+    case FastPath::DFlash2Rows: return false; // Qwen4-35B-A3B's several-row DFlash2 rounds
     // Prompts admitted together prefill their last passes in one call (KJ-02): text prompts of resident models
-    // without MTP, two or more lanes.
+    // without MTP, two or more lanes. A looping loop adapter (--loop-adapter, two or more passes; 0 is the default
+    // 3) is not: the group's call runs the stored layers' order, not a depth's visits with their entry and mixers.
     case FastPath::PrefillGroups:
         return options.max_concurrency > 1 && !configuration.offloaded_experts &&
-               options.speculative.backend != SpeculativeBackend::Mtp;
+               options.speculative.backend != SpeculativeBackend::Mtp &&
+               (options.loop_adapter_path.empty() || options.loop_passes == 1);
     // MTP rounds with resident experts and no n-gram copies (its sparse proposal rides the MTP
     // drafts' window; --ngram-draft-tokens auto keeps copies off beside MTP). A candidate only: timed
     // 2026-11-03 (sampled MTP auto, -p 512 -n 1024, top-k 20 top-p 0.95, BF16 KV, 4 ABBA blocks; its

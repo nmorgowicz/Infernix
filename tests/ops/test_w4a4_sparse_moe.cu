@@ -36,6 +36,9 @@
 #include "ops/offloaded_sparse_moe/nvfp4_a8.h"
 #include "ops/op_family.h"
 #include "ops/op_tester.h"
+#include "ops/w4a4_sparse_moe/expert_math.cuh"
+#include "ops/w4a4_sparse_moe/swiglu_batch.cuh"
+#include "ops/common/four_over_six.cuh"
 
 #include <cuda_runtime.h>
 
@@ -57,6 +60,19 @@ namespace {
 
 constexpr int E = 128, H = 2304, I = 1152, K = moe::kTopK;
 int g_failures = 0;
+
+// The softcaps of the banks the cases build (a CapsGuard sets others: the SwiGLU instances the launches pick by the caps).
+float g_gate_cap = 4.0F, g_up_cap = 25.0F;
+struct CapsGuard {
+    CapsGuard(float gate, float up) {
+        g_gate_cap = gate;
+        g_up_cap   = up;
+    }
+    ~CapsGuard() {
+        g_gate_cap = 4.0F;
+        g_up_cap   = 25.0F;
+    }
+};
 
 void check(bool ok, const char* what) {
     if (!ok) {
@@ -256,12 +272,12 @@ std::vector<double> down64(const HostBank& b, const Matrix& dn, int e, const std
 
 std::uint16_t swiglu(std::uint16_t g, std::uint16_t u, float gamma) {
     const float gate = canon::bf16_to_f32(g), up = canon::bf16_to_f32(u);
-    const float a    = canon::mul_rn(canon::softcap_c(gate, 4.0F), canon::sigmoid_c(gate));
-    return canon::f32_to_bf16_rn(canon::mul_rn(canon::mul_rn(a, canon::softcap_c(up, 25.0F)), gamma));
+    const float a    = canon::mul_rn(canon::softcap_c(gate, g_gate_cap), canon::sigmoid_c(gate));
+    return canon::f32_to_bf16_rn(canon::mul_rn(canon::mul_rn(a, canon::softcap_c(up, g_up_cap)), gamma));
 }
 
 double swiglu64(double g, double u, double gamma) {
-    return 4.0 * std::tanh(g / 4.0) / (1.0 + std::exp(-g)) * 25.0 * std::tanh(u / 25.0) * gamma;
+    return g_gate_cap * std::tanh(g / g_gate_cap) / (1.0 + std::exp(-g)) * g_up_cap * std::tanh(u / g_up_cap) * gamma;
 }
 
 EntryResult oracle(const HostBank& b, const Matrix& gu, const Matrix& dn, int e, const QuantRow& x, float gamma) {
@@ -524,10 +540,11 @@ Result run(const HostBank& b, const DeviceBank& db, const Call& call, void* work
     std::uint16_t* d_out = nullptr;
     const std::size_t entries = std::size_t(call.columns) * K;
     cuda_check(cudaMalloc(&d_out, entries * H * 2), "cudaMalloc");
-    const moe::Workspace ws = moe::carve_workspace(workspace, E, I, capacity,
+    moe::Workspace ws = moe::carve_workspace(workspace, E, I, capacity,
                                                    a8x   ? moe::ExpertActivation::A8
                                                    : a16 ? moe::ExpertActivation::A16
                                                          : moe::ExpertActivation::Checkpoint);
+    moe::moe_fill_swiglu_tables(ws, nullptr);
     const moe::Routing routing{d_exp, d_gamma};
     moe::Bank bank;
     bank.records       = db.records;
@@ -538,6 +555,8 @@ Result run(const HostBank& b, const DeviceBank& db, const Call& call, void* work
     bank.experts       = E;
     bank.hidden        = H;
     bank.intermediate  = I;
+    bank.gate_softcap  = g_gate_cap;
+    bank.up_softcap    = g_up_cap;
     moe::moe_dispatch(routing, call.columns, E, ws, nullptr);
     moe::moe_experts(act, routing, bank, ws, d_out, nullptr);
     cuda_check(cudaDeviceSynchronize(), "moe call");
@@ -632,13 +651,13 @@ std::vector<std::uint16_t> oracle_a8(const HostBank& b, const Matrix& gu, const 
     return out;
 }
 
-// Criteria (fixed before the first run): every output equals the order's bits at widths 1, 5, 32, 128 and 300 (graph
+// Criteria (fixed before the first run): every output equals the order's bits at widths 1, 5, 32 and 128 (graph
 // replays included, in run()), a non-finite column gives the canonical NaN in all its outputs, and a column alone gives
 // the bits it gets in a wider call. (The order's accuracy: one FP32 chain of exact block terms, K / 16 roundings.)
 void a8_case() {
     const HostBank b = make_bank(false, 43U);
     DeviceBank db{upload(b.records), upload(b.amax), upload(std::vector<float>{b.den[0], b.den[1]})};
-    constexpr int kCapacity = 300;
+    constexpr int kCapacity = 300, kWidest = moe::kMaxColumns; // a prefill engine's workspace, the widest narrow call
     const std::size_t bytes = moe::workspace_bytes(E, I, kCapacity, moe::ExpertActivation::A8);
     void* workspace = nullptr;
     cuda_check(cudaMalloc(&workspace, bytes), "cudaMalloc");
@@ -648,7 +667,7 @@ void a8_case() {
     int differ = 0, checked = 0;
     Result wide;
     Call wide_call;
-    for (const int columns : {1, 5, 32, 128, kCapacity}) {
+    for (const int columns : {1, 5, 32, kWidest}) {
         Call call = make_call(columns, 950U + static_cast<std::uint32_t>(columns), columns == 32 ? 16.0F : 1.0F);
         if (columns == 32) { call.x[3][100] = INFINITY; } // a non-finite column
         const Result got = run(b, db, call, workspace, kCapacity, false, moe::Nvfp4Core::Native, true);
@@ -674,13 +693,13 @@ void a8_case() {
                 check(all_nan, "A8: a non-finite column's outputs are not the canonical NaN");
             }
         }
-        if (columns == kCapacity) {
+        if (columns == kWidest) {
             wide      = got;
             wide_call = call;
         }
     }
     int alone_differ = 0;
-    for (const int t : {0, 9, 150, 299}) {
+    for (const int t : {0, 9, 70, 127}) {
         Call one;
         one.columns = 1;
         one.x       = {wide_call.x[t]};
@@ -690,65 +709,10 @@ void a8_case() {
         for (int i = 0; i < K * H; ++i) { alone_differ += alone.out[i] != wide.out[std::size_t(t) * K * H + i] ? 1 : 0; }
     }
     std::printf("NVFP4 A8: %d of %d outputs differ from the order's bits; %d outputs of 4 columns alone differ from the "
-                "300-column call\n",
+                "128-column call\n",
                 differ, checked, alone_differ);
     check(differ == 0, "A8 outputs differ from the order's bits");
     check(alone_differ == 0, "an A8 column alone differs from the column in a wider call");
-    // The prompt route (moe_experts_prompt: the grouped 8-bit GEMM) on the 300-column call and on one column: the
-    // narrow route's bits, every output (the same order and terms), and a repeated call the same.
-    const auto run_prompt = [&](const Call& call) {
-        std::vector<std::uint16_t> x16;
-        for (const auto& x : call.x) {
-            for (const float v : x) { x16.push_back(canon::f32_to_bf16_rn(v)); }
-        }
-        std::uint16_t* d_x16 = upload(x16);
-        std::uint8_t* d_a8   = nullptr;
-        cuda_check(cudaMalloc(&d_a8, std::size_t(call.columns) * moe::kA8XRowBytes), "cudaMalloc");
-        moe::moe_encode_a8(d_x16, call.columns, d_a8, nullptr);
-        std::int32_t* d_exp = upload(call.experts);
-        float* d_gamma      = upload(call.gamma);
-        const std::size_t entries = std::size_t(call.columns) * K;
-        std::uint16_t* d_out      = nullptr;
-        cuda_check(cudaMalloc(&d_out, entries * H * 2), "cudaMalloc");
-        const moe::Workspace ws = moe::carve_workspace(workspace, E, I, kCapacity, moe::ExpertActivation::A8);
-        moe::Bank bank;
-        bank.records       = db.records;
-        bank.record_stride = b.stride;
-        bank.format        = moe::ExpertFormat::Nvfp4FourOverSix;
-        bank.amax          = db.amax;
-        bank.denominators  = db.den;
-        bank.experts       = E;
-        bank.hidden        = H;
-        bank.intermediate  = I;
-        const moe::Routing routing{d_exp, d_gamma};
-        moe::Activations act{d_a8, nullptr, call.columns};
-        act.activation = moe::ExpertActivation::A8;
-        moe::moe_dispatch(routing, call.columns, E, ws, nullptr);
-        moe::moe_experts_prompt(act, routing, bank, ws, d_out, nullptr);
-        cuda_check(cudaDeviceSynchronize(), "A8 prompt call");
-        std::vector<std::uint16_t> out = download(d_out, entries * H);
-        for (void* p : {static_cast<void*>(d_x16), static_cast<void*>(d_a8), static_cast<void*>(d_exp),
-                        static_cast<void*>(d_gamma), static_cast<void*>(d_out)}) {
-            cuda_check(cudaFree(p), "cudaFree");
-        }
-        return out;
-    };
-    const std::vector<std::uint16_t> prompt = run_prompt(wide_call), prompt_again = run_prompt(wide_call);
-    int prompt_differ = 0;
-    for (std::size_t i = 0; i < prompt.size(); ++i) { prompt_differ += prompt[i] != wide.out[i] ? 1 : 0; }
-    Call one;
-    one.columns = 1;
-    one.x       = {wide_call.x[150]};
-    one.experts.assign(wide_call.experts.begin() + 150 * K, wide_call.experts.begin() + 151 * K);
-    one.gamma.assign(wide_call.gamma.begin() + 150 * K, wide_call.gamma.begin() + 151 * K);
-    const std::vector<std::uint16_t> prompt_one = run_prompt(one);
-    int one_differ = 0;
-    for (int i = 0; i < K * H; ++i) { one_differ += prompt_one[i] != wide.out[std::size_t(150) * K * H + i] ? 1 : 0; }
-    std::printf("NVFP4 A8 prompt route: %d of %zu outputs of the 300-column call differ from the narrow route, %d of %d "
-                "of a 1-column call; a repeated call %s\n",
-                prompt_differ, prompt.size(), one_differ, K * H, prompt == prompt_again ? "the same" : "DIFFERS");
-    check(prompt_differ == 0 && one_differ == 0, "the A8 prompt route differs from the narrow route");
-    check(prompt == prompt_again, "a repeated A8 prompt call differs");
     for (void* p : {static_cast<void*>(db.records), static_cast<void*>(db.amax), static_cast<void*>(db.den), workspace}) {
         cuda_check(cudaFree(p), "cudaFree");
     }
@@ -790,7 +754,7 @@ std::vector<std::uint16_t> oracle_a16(const HostBank& b, const Matrix& gu, const
 void a16_case() {
     const HostBank b = make_bank(false, 41U);
     DeviceBank db{upload(b.records), upload(b.amax), upload(std::vector<float>{b.den[0], b.den[1]})};
-    constexpr int kCapacity = 300; // a prefill-width call too
+    constexpr int kCapacity = 300, kWidest = moe::kMaxColumns; // a prefill engine's workspace, the widest narrow call
     const std::size_t bytes = moe::workspace_bytes(E, I, kCapacity, moe::ExpertActivation::A16);
     void* workspace = nullptr;
     cuda_check(cudaMalloc(&workspace, bytes), "cudaMalloc");
@@ -800,7 +764,7 @@ void a16_case() {
     int differ = 0, checked = 0;
     Result wide;
     Call wide_call;
-    for (const int columns : {1, 5, 32, 128, kCapacity}) {
+    for (const int columns : {1, 5, 32, kWidest}) {
         Call call = make_call(columns, 900U + static_cast<std::uint32_t>(columns), columns == 32 ? 16.0F : 1.0F);
         if (columns == 32) { call.x[3][100] = INFINITY; } // a non-finite column
         const Result got = run(b, db, call, workspace, kCapacity, true);
@@ -823,14 +787,14 @@ void a16_case() {
                 check(all_nan, "A16: a non-finite column's outputs are not the canonical NaN");
             }
         }
-        if (columns == kCapacity) {
+        if (columns == kWidest) {
             wide      = got;
             wide_call = call;
         }
     }
     // Columns of the widest call alone.
     int alone_differ = 0;
-    for (const int t : {0, 9, 150, 299}) {
+    for (const int t : {0, 9, 70, 127}) {
         Call one;
         one.columns = 1;
         one.x       = {wide_call.x[t]};
@@ -840,7 +804,7 @@ void a16_case() {
         for (int i = 0; i < K * H; ++i) { alone_differ += alone.out[i] != wide.out[std::size_t(t) * K * H + i] ? 1 : 0; }
     }
     std::printf("NVFP4 A16: %d of %d outputs differ from the exact arithmetic; %d outputs of 4 columns alone differ "
-                "from the 300-column call\n",
+                "from the 128-column call\n",
                 differ, checked, alone_differ);
     check(differ == 0, "A16 outputs differ from the exact arithmetic");
     check(alone_differ == 0, "an A16 column alone differs from the column in a wider call");
@@ -1048,6 +1012,73 @@ void mx_a16_case() {
     check(worst_h <= std::ldexp(1.0, -6), "MXFP8 A16: h is further from FP64 than its criterion");
     check(worst_y <= 1.0, "MXFP8 A16: an output is outside its bound");
     check(alone_differ == 0, "MXFP8 A16: a column alone differs from the column in a wider call");
+    // The prompt route (moe_experts_prompt: the grouped W8A16 GEMM) on the 300-column call (experts 0-3 take jobs of 300
+    // entries: several 64-entry tiles, a partial last one), a 32-column call with a non-finite column and one column:
+    // the narrow route's bits, every output, and a repeated call the same.
+    const auto run_prompt = [&](const Call& call) {
+        std::vector<std::uint16_t> x16;
+        for (const auto& x : call.x) {
+            for (const float v : x) { x16.push_back(canon::f32_to_bf16_rn(v)); }
+        }
+        std::uint16_t* d_x16 = upload(x16);
+        std::int32_t* d_exp  = upload(call.experts);
+        float* d_gamma       = upload(call.gamma);
+        const std::size_t entries = std::size_t(call.columns) * K;
+        std::uint16_t* d_out      = nullptr;
+        cuda_check(cudaMalloc(&d_out, entries * H * 2), "cudaMalloc");
+        moe::Workspace ws = moe::carve_workspace(workspace, E, I, kCapacity, moe::ExpertActivation::A16);
+        moe::moe_fill_swiglu_tables(ws, nullptr);
+        moe::Bank bank;
+        bank.records       = db.records;
+        bank.record_stride = b.stride;
+        bank.format        = moe::ExpertFormat::Mxfp8;
+        bank.amax          = db.amax;
+        bank.denominators  = db.den;
+        bank.experts       = E;
+        bank.hidden        = H;
+        bank.intermediate  = I;
+        bank.gate_softcap  = g_gate_cap;
+        bank.up_softcap    = g_up_cap;
+        const moe::Routing routing{d_exp, d_gamma};
+        moe::Activations act{nullptr, nullptr, call.columns};
+        act.activation = moe::ExpertActivation::A16;
+        act.x16        = d_x16;
+        moe::moe_dispatch(routing, call.columns, E, ws, nullptr);
+        moe::moe_experts_prompt(act, routing, bank, ws, d_out, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "MXFP8 A16 prompt call");
+        std::vector<std::uint16_t> out = download(d_out, entries * H);
+        for (void* p : {static_cast<void*>(d_x16), static_cast<void*>(d_exp), static_cast<void*>(d_gamma),
+                        static_cast<void*>(d_out)}) {
+            cuda_check(cudaFree(p), "cudaFree");
+        }
+        return out;
+    };
+    const auto count_differ = [](const std::vector<std::uint16_t>& a, const std::uint16_t* b, std::size_t n) {
+        int d = 0;
+        for (std::size_t i = 0; i < n; ++i) { d += a[i] != b[i] ? 1 : 0; }
+        return d;
+    };
+    const std::vector<std::uint16_t> prompt = run_prompt(wide_call), prompt_again = run_prompt(wide_call);
+    const int prompt_differ = count_differ(prompt, wide.out.data(), prompt.size());
+    Call nonfinite = make_call(32, 977U, 1.0F);
+    nonfinite.x[3][100] = INFINITY;
+    const Result narrow_nonfinite = run(b, db, nonfinite, workspace, kCapacity, true);
+    const std::vector<std::uint16_t> prompt_nonfinite = run_prompt(nonfinite);
+    const int nonfinite_differ = count_differ(prompt_nonfinite, narrow_nonfinite.out.data(), prompt_nonfinite.size());
+    Call one;
+    one.columns = 1;
+    one.x       = {wide_call.x[150]};
+    one.experts.assign(wide_call.experts.begin() + 150 * K, wide_call.experts.begin() + 151 * K);
+    one.gamma.assign(wide_call.gamma.begin() + 150 * K, wide_call.gamma.begin() + 151 * K);
+    const std::vector<std::uint16_t> prompt_one = run_prompt(one);
+    const int one_differ = count_differ(prompt_one, wide.out.data() + std::size_t(150) * K * H, prompt_one.size());
+    std::printf("MXFP8 A16 prompt route: %d of %zu outputs of the 300-column call differ from the narrow route, %d of %zu "
+                "of a 32-column call (a non-finite column), %d of %d of a 1-column call; a repeated call %s\n",
+                prompt_differ, prompt.size(), nonfinite_differ, prompt_nonfinite.size(), one_differ, K * H,
+                prompt == prompt_again ? "the same" : "DIFFERS");
+    check(prompt_differ == 0 && nonfinite_differ == 0 && one_differ == 0,
+          "the MXFP8 A16 prompt route differs from the narrow route");
+    check(prompt == prompt_again, "a repeated MXFP8 A16 prompt call differs");
     for (void* p : {static_cast<void*>(db.records), static_cast<void*>(db.amax), static_cast<void*>(db.den), workspace}) {
         cuda_check(cudaFree(p), "cudaFree");
     }
@@ -1063,12 +1094,14 @@ void mx_a16_case() {
 void prompt_case(bool a8) {
     const HostBank b = make_bank(a8, a8 ? 81U : 41U);
     DeviceBank db{upload(b.records), upload(b.amax), upload(std::vector<float>{b.den[0], b.den[1]})};
-    constexpr int kWide = 300;
-    void* workspace     = nullptr;
-    const std::size_t bytes = moe::workspace_bytes(E, I, kWide);
+    constexpr int kWide     = 300;
+    constexpr int kCapacity = 4096; // a call of 4,096 columns too (128-column tiles)
+    void* workspace         = nullptr;
+    const std::size_t bytes = moe::workspace_bytes(E, I, kCapacity);
     cuda_check(cudaMalloc(&workspace, bytes), "cudaMalloc");
     cuda_check(cudaMemset(workspace, 0, bytes), "cudaMemset");
-    const moe::Workspace ws = moe::carve_workspace(workspace, E, I, kWide);
+    moe::Workspace ws = moe::carve_workspace(workspace, E, I, kCapacity);
+    moe::moe_fill_swiglu_tables(ws, nullptr);
     moe::Bank bank;
     bank.records       = db.records;
     bank.record_stride = b.stride;
@@ -1078,6 +1111,8 @@ void prompt_case(bool a8) {
     bank.experts       = E;
     bank.hidden        = H;
     bank.intermediate  = I;
+    bank.gate_softcap  = g_gate_cap;
+    bank.up_softcap    = g_up_cap;
     struct Out {
         std::vector<std::uint16_t> out, h;
         std::vector<std::uint8_t> plane;
@@ -1212,19 +1247,93 @@ void prompt_case(bool a8) {
         const Out alone = run_prompt(one, false);
         for (int i = 0; i < K * H; ++i) { alone_differ += alone.out[i] != got.out[std::size_t(t) * K * H + i] ? 1 : 0; }
     }
+    // Wider calls (NVFP4: 128-column tiles from 3,072 columns; MXFP8: the pipelined kernel from its threshold; experts 0-3 take
+    // jobs of the call's columns, so their last tiles are partial: 76, 2 and 4 entries): sampled columns give the bits they
+    // get alone (64-column tiles).
+    int big_alone_differ = 0, big_columns = 0;
+    for (const int width : {1100, 2050, 3076, kCapacity}) {
+        const Call big = make_call(width, 17U + static_cast<std::uint32_t>(width), 1.0F);
+        const Out all  = run_prompt(big, false);
+        for (int n = 0; n < 12; ++n) {
+            const int t = n * (width - 1) / 11;
+            Call one;
+            one.columns = 1;
+            one.x       = {big.x[t]};
+            one.experts.assign(big.experts.begin() + t * K, big.experts.begin() + (t + 1) * K);
+            one.gamma.assign(big.gamma.begin() + t * K, big.gamma.begin() + (t + 1) * K);
+            const Out alone = run_prompt(one, false);
+            for (int i = 0; i < K * H; ++i) { big_alone_differ += alone.out[i] != all.out[std::size_t(t) * K * H + i] ? 1 : 0; }
+            ++big_columns;
+        }
+    }
     std::printf("%s prompt route (300 columns): h vs FP64 worst %.3e (criterion 2^-6 = %.3e); outputs vs FP64 over the "
                 "kernel's h worst %.3f of the bound (criterion 1); %d outputs of 5 columns differ from the columns alone; "
-                "%ld of %ld checked outputs differ from the narrow route (reported)\n",
-                a8 ? "MXFP8" : "NVFP4", worst_h, std::ldexp(1.0, -6), worst_y, alone_differ, narrow_differ, checked);
+                "%ld of %ld checked outputs differ from the narrow route (reported); calls of 1,100, 2,050, 3,076 and 4,096 columns: %d "
+                "outputs of %d columns differ from the columns alone\n",
+                a8 ? "MXFP8" : "NVFP4", worst_h, std::ldexp(1.0, -6), worst_y, alone_differ, narrow_differ, checked,
+                big_alone_differ, big_columns);
     check(worst_h <= std::ldexp(1.0, -6), "prompt route: h is further from FP64 than its criterion");
     check(worst_y <= 1.0, "prompt route: an output is outside its bound from FP64 over the kernel's h");
     check(alone_differ == 0, "prompt route: a column's outputs depend on the call's other columns");
+    check(big_alone_differ == 0, "prompt route: a column of a wide call differs from the column alone");
     for (void* p : {static_cast<void*>(db.records), static_cast<void*>(db.amax), static_cast<void*>(db.den), workspace}) {
         cuda_check(cudaFree(p), "cudaFree");
     }
 }
 
 // ---------------------------------------------------------------------------- router
+
+// The dispatch of wide calls (the 8-warp segmented form from 1,024 entries, the 32-warp one from 8,192) against a stable grouping on the host:
+// counts, offsets, entries ascending within each expert, jobs ascending. Skewed routing: some experts take many entries, some none.
+void dispatch_wide_case(int T) {
+    std::mt19937 rng(static_cast<unsigned>(91 + T));
+    std::vector<std::int32_t> experts(std::size_t(T) * K);
+    std::vector<int> pool(E);
+    for (int e = 0; e < E; ++e) { pool[e] = e; }
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    for (int t = 0; t < T; ++t) {
+        for (int j = 0; j < K; ++j) { // distinct experts of a column, the low ids likelier; ids 100 and up are never routed
+            const int limit = std::min(E, 100);
+            const int pick  = j + static_cast<int>(static_cast<double>(limit - j) * u(rng) * u(rng));
+            std::swap(pool[j], pool[std::min(pick, limit - 1)]);
+            experts[std::size_t(t) * K + j] = pool[j];
+        }
+    }
+    std::vector<float> gamma(std::size_t(T) * K, 0.1F);
+    std::int32_t* d_exp = upload(experts);
+    float* d_gamma      = upload(gamma);
+    void* workspace     = nullptr;
+    cuda_check(cudaMalloc(&workspace, moe::workspace_bytes(E, I, T)), "cudaMalloc");
+    cuda_check(cudaMemset(workspace, 0, moe::workspace_bytes(E, I, T)), "cudaMemset");
+    moe::Workspace ws = moe::carve_workspace(workspace, E, I, T);
+    moe::moe_dispatch(moe::Routing{d_exp, d_gamma}, T, E, ws, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "dispatch");
+    const auto counts    = download(ws.counts, E);
+    const auto offsets   = download(ws.offsets, E + 1);
+    const auto entries   = download(ws.entries, std::size_t(T) * K);
+    const auto jobs      = download(ws.jobs, E);
+    const auto job_count = download(ws.job_count, 1)[0];
+    std::vector<int> want_counts(E, 0);
+    for (const std::int32_t e : experts) { ++want_counts[e]; }
+    int bad = 0, next = 0;
+    std::vector<int> want_jobs;
+    for (int e = 0; e < E; ++e) {
+        bad += counts[e] != want_counts[e] ? 1 : 0;
+        bad += offsets[e] != next ? 1 : 0;
+        next += want_counts[e];
+        if (want_counts[e] != 0) { want_jobs.push_back(e); }
+    }
+    bad += offsets[E] != T * K || next != T * K ? 1 : 0;
+    std::vector<int> at(offsets.begin(), offsets.begin() + E);
+    for (int i = 0; i < T * K; ++i) { bad += entries[at[experts[i]]++] != i ? 1 : 0; } // the stable order
+    bad += job_count != static_cast<int>(want_jobs.size()) ? 1 : 0;
+    for (std::size_t i = 0; i < want_jobs.size() && bad == 0; ++i) { bad += jobs[i] != want_jobs[i] ? 1 : 0; }
+    std::printf("dispatch: %d columns (%d entries): %d differences from the stable grouping\n", T, T * K, bad);
+    check(bad == 0, "a wide call's dispatch differs from the stable grouping");
+    cudaFree(d_exp);
+    cudaFree(d_gamma);
+    cudaFree(workspace);
+}
 
 void router_case() {
     constexpr int T = 40; // three column tiles of the router's grid
@@ -1244,7 +1353,8 @@ void router_case() {
     void* workspace    = nullptr;
     cuda_check(cudaMalloc(&workspace, moe::workspace_bytes(E, I)), "cudaMalloc");
     cuda_check(cudaMemset(workspace, 0, moe::workspace_bytes(E, I)), "cudaMemset");
-    const moe::Workspace ws = moe::carve_workspace(workspace, E, I);
+    moe::Workspace ws = moe::carve_workspace(workspace, E, I);
+    moe::moe_fill_swiglu_tables(ws, nullptr);
     std::vector<std::int32_t> routed[2];
     std::vector<float> gamma[2];
     for (int call = 0; call < 2; ++call) {
@@ -1397,6 +1507,8 @@ void single_case(bool a8, bool a16 = false, moe::Nvfp4Core core = moe::Nvfp4Core
     bank.experts       = E;
     bank.hidden        = H;
     bank.intermediate  = I;
+    bank.gate_softcap  = g_gate_cap;
+    bank.up_softcap    = g_up_cap;
     std::mt19937 rng(a8 ? 97 : 47);
     std::normal_distribution<float> normal(0.0F, 1.0F);
     std::vector<std::uint16_t> w(std::size_t(E) * H);
@@ -1409,7 +1521,8 @@ void single_case(bool a8, bool a16 = false, moe::Nvfp4Core core = moe::Nvfp4Core
     const std::size_t ws_bytes = moe::workspace_bytes(E, I, moe::kMaxColumns, activation);
     cuda_check(cudaMalloc(&workspace, ws_bytes), "cudaMalloc");
     cuda_check(cudaMemset(workspace, 0, ws_bytes), "cudaMemset");
-    const moe::Workspace ws = moe::carve_workspace(workspace, E, I, moe::kMaxColumns, activation);
+    moe::Workspace ws = moe::carve_workspace(workspace, E, I, moe::kMaxColumns, activation);
+    moe::moe_fill_swiglu_tables(ws, nullptr);
     std::uint16_t *d_ref = nullptr, *d_one = nullptr;
     cuda_check(cudaMalloc(&d_ref, std::size_t(K) * H * 2), "cudaMalloc");
     cuda_check(cudaMalloc(&d_one, std::size_t(K) * H * 2), "cudaMalloc");
@@ -1671,9 +1784,16 @@ void native_core_case() {
 
 } // namespace
 
+#include "ops/test_w4a4_b16.inl"
+#include "ops/test_w4a4_terms.inl"
+#include "ops/test_w4a4_swiglu.inl"
+#include "ops/test_w4a4_quant.inl"
+#include "ops/test_canon_fast.inl"
+
 INFERNIX_OP_TEST(w4a4_sparse_moe) {
     native_core_case();
     router_case();
+    for (const int T : {128, 129, 1000, 1024, 1025, 2048, 4096, 4097, 8191}) { dispatch_wide_case(T); }
     single_case(false);
     single_case(false, false, moe::Nvfp4Core::Exact);
     single_case(true);
@@ -1685,8 +1805,26 @@ INFERNIX_OP_TEST(w4a4_sparse_moe) {
     a16_case();
     a8_case();
     mx_a16_case();
+    b16_case();
+    terms_case();
+    swiglu_fast_case();
+    quant_hw_case();
+    canon_fast_case();
     prompt_case(false);
     prompt_case(true);
+    { // softcaps other than the model's 4 and 25: the launches take the other SwiGLU instances (swiglu_caps_exact false)
+        const CapsGuard caps(3.0F, 20.0F);
+        std::printf("softcaps 3 and 20:\n");
+        bank_case(false);
+        bank_case(true);
+        a16_case();
+        a8_case();
+        mx_a16_case();
+        b16_case();
+        terms_case();
+        prompt_case(false);
+        prompt_case(true);
+    }
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

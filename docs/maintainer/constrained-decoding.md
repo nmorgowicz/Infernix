@@ -168,11 +168,15 @@ protocol/CLI translate the owning request
 Validation and conversion happen at the existing `make_output_session` preparation boundary on the
 calling thread, outside the Engine worker, without holding the queue/execution mutex, so every request
 error of a constraint still comes back from submit. The token-mask compile of a new grammar, the slow
-part (1.0-1.15 s for a new 20-tool set against 0.2 s of its 2K-token prefill, candidates §57.8), then
+part (1.0-1.15 s for a new 20-tool set against 0.2 s of its 2K-token prefill, candidates §57.8, when a
+Qwen tool grammar still held its tools; since 2026-12-03 a tool set compiles only its strict tools'
+values grammar, and since 2026-12-04 a tool request no session grammar at all, section 4.3), then
 runs on one of the compiler's two workers (`text::GrammarCompiler::Compile::Deferred`) while the
-request is admitted and prefilled; the request's first mask waits for it. A cache hit, an assistant
-continuation (checked against the grammar during submit) and a key another request is compiling take
-the synchronous path. Strict tools' argument-representation analysis is request preparation and uses
+request is admitted and prefilled; the request's first mask waits for it. A request whose key another
+request's deferred compile has taken (queued for a worker or running) shares that compile: its first mask
+waits for it, and it reports `waited` and no compile time of its own. A cache hit and an assistant
+continuation (checked against the grammar during submit) take the synchronous path, which also waits for
+such a shared compile. Strict tools' argument-representation analysis is request preparation and uses
 the same schema reduction as the grammar.
 
 Where the first mask is filled decides the overlap: both families fill it once the prompt's last pass
@@ -219,9 +223,10 @@ builds them on a startup thread beside model loading's end (`Frontend::warm_cons
 debug as `constraint vocabulary index built in N s`), so the first constrained request no longer pays them in
 its prepare; one that arrives while the build runs waits for it, as it would have built it itself
 (measured before the warm-up: `prepare` 0.85 s for the first constrained request against 0.00 s for
-every unconstrained one, the index and that tool set's grammar together). A tool set's grammar
-compiles at its first request, as the cache key above says. The ordinary tokenizer keeps its
-initialization.
+every unconstrained one, the index and that tool set's grammar together). A Qwen tool request
+compiles no session grammar (section 4.3): its values grammar compiles at the first request of its
+strict tools and a JSON answer's grammar beside its calls at the first request of that schema; a
+request with neither compiles nothing. The ordinary tokenizer keeps its initialization.
 
 The cache key combines the constraint kind and source, the compile options and the model's output
 framing. Different starting content phases can produce different framings; a continuation's concrete
@@ -240,7 +245,10 @@ key on kind, source text and model framing; choice uses the normalized literal s
 validation, conversion and framing run on the submit thread and only the vocabulary compilation on the
 worker; on a synchronous miss they all happen inside the same bounded build. A hit does not parse or
 convert again (the vendored compiler's `HasCachedGrammar` tells a hit or an in-flight key from a miss
-without building). Continuation bytes only initialize the matcher.
+without building). The library's in-flight entry exists only once a worker starts the compile, so the
+compiler also keeps each deferred compile's key from the moment it is queued until the cache holds the
+result: a request in that window shares the compile instead of building the key again and reporting a
+build of its own. Continuation bytes only initialize the matcher.
 
 The default compile-cache budget is 256 MiB, the Engine startup option `grammar_cache_bytes`. It bounds
 the compiled results the cache keeps; objects still used by requests outlive eviction, so it is not a
@@ -411,19 +419,67 @@ allowed_names, Required, None or parallel=false); ordinary Auto with non-strict 
 The non-strict base argument language allows any order and any representable argument name; it does
 not close the argument set from properties or enforce required or value assertions. Complex root
 schemas and open objects do not trigger the strict compiler. Argument values keep the existing
-normalization hints. A call names each argument once: an open name set has no context-free uniqueness
-rule, so the grammar session carries a companion (`text::GrammarStateConstraint`, the Qwen frontend's
-`ToolCallRules` in `tool_grammar.cpp`) that follows the canonical framing of the tokens the
-matcher accepts and clears, in every lookahead mask, the tokens that would complete a name the call
-has used. It shares the matcher's transaction (lookahead, accept, confirm, discard and the assistant
-continuation); the name rule runs only when a non-strict tool is declared. Strict arguments generate
-in declared order, which forbids repeats already.
+normalization hints.
+
+A tool request's session has no grammar matcher of its own (`GrammarCompiler::native_session`): its
+companion (`text::GrammarStateConstraint`, the Qwen frontend's `ToolCallRules` in `tool_call_rules.cpp`)
+reads the whole output and fills every mask (`fill`), and its own reading decides the turn's end
+(`terminated`) and where the output may end (`complete`). Outside the calls it reads the reasoning (any
+token with bytes and the close token, never the `<tool_call>` token and never the turn's end), then
+exactly the separator's bytes (the template's, below; a token that spells the separator's rest and goes
+on begins the answer when the answer reads its remaining bytes; an empty separator goes straight to the
+answer), free text (any token with bytes, or the turn's end; the
+`<tool_call>` token opens the calls), a required call's opening token, and a JSON answer beside the
+calls, which its own compiled grammar reads (`compile_tool_answer`; the companion holds its matcher, and
+the `<tool_call>` token opens the calls only as the output's first token, while in the answer's strings
+it is the answer's bytes). Masks outside the calls are copies of bitsets built once per vocabulary
+(`ToolMasks`, through `GrammarCompiler::derived`). Until 2026-12-04 a session grammar (free text or the
+JSON answer, and the calls as any tokens) read the output beside the companion: its matcher's mask cost
+most of each position's time and gave the same masks (RE-01's survey: 340,514 states, and its replays).
+In the calls the companion reads the tokens as the output decoder reads them: the canonical call framing with the decoder's own reader (`CallFraming`,
+`call_framing.h`); the decoder's decisions on names (`admits_parameter`, `takes_parameter`: an unknown
+tool, an empty or repeated parameter name, and a strict tool's undeclared or out-of-order parameter end
+the call there); and the route's rules on what the decoder reads anyway: a function name is a prefix of
+a declared tool's, a strict call names a parameter after its last one, skips no required one and closes
+only after every required one, raw values and names are UTF-8, the next call opens only with the
+model's token, and the turn ends only between calls or at closing lines whose call may close. Every
+lookahead mask is that reading's, so a token the decoder would read as no call is never allowed.
+Until 2026-12-03 an xgrammar grammar read the calls too and admitted a few such tokens, which the
+decoder then refused in the committed call (RE-01 stages 2 and 3).
+
+A strict tool's JSON values and constrained raw values (a pattern, a length bound or members) are read
+by a second compiled grammar, the values grammar (`GrammarCompiler::compile_part`, `tool_grammar.cpp`):
+`<function=T>\n` and each such tool's parameter object from the converter, with nothing required. Each
+value gets its own matcher, forked from one that read `<function=T>\n<parameter=P>`; it takes the
+value's bytes as written, from the line break after the name through the line break after the
+terminator, and must be complete there. In such a value the companion's mask is the value matcher's
+mask for the tokens that stay in the value, and the tokens that leave it are read whole. The values
+grammar and the JSON answer's grammar compile deferred beside the prefill, and the session's first use
+waits for them; building them checks every strict tool's schema and the answer's, so a request's schema
+errors are still the submit's (with required calls the answer's schema is checked without a grammar,
+once per schema: `GrammarCompiler::checked`). A tool request with neither compiles nothing. Waiting
+only when a strict value or the answer begins was considered (2026-12-04) and not built: a wait in the
+middle of decode would hold the whole round's batch, and no recorded agentic request had strict tools.
+
+How each vocabulary token reads from each framing state comes from a table built on first use and shared
+by every request (`CallFramingTable`, through `GrammarCompiler::derived`), which also lists the tokens
+that leave a value; a finite name set (function names, a strict call's next names, a declared call's
+names not given) is read through an index of the byte-sorted vocabulary. A mask reads live only the
+tokens whose reading depends on a decision: the table assumes each decision taken whose refusal the
+framing reads as invalid anyway (every one but a declared call's deferred line), so a token the framing
+refuses after it, such as `</div>` where `</function>` may come, is refused without a live read; the
+table stops at the deferred line, and at any question it no longer answers once an assumed decision
+chose the call's tool or a parameter. JSON values are delimited lexically there; their validity and nesting
+stay the values grammar's (and the decoder's). The companion carries the session's transaction
+(lookahead, accept, confirm, discard and the assistant continuation, which it refuses where the decoder
+would); its value and answer matchers' steps are undone with it. Strict arguments generate in declared order,
+which forbids repeats already.
 
 The same companion keeps a quoted call token in the answer's text. Before the first call of an Auto
 grammar without a JSON answer, it tracks the text's Markdown code (`MarkdownCodeTracker`, the rules
 the output decoder applies): a `<tool_call>` token inside a fence, an indented code block or a code
-span is `literal` there, so the session advances the companion alone and the matcher stays in free
-text (where the token is a dispatch tag the mask admits anyway). The decoder publishes its spelling
+span stays text there, while one straight after a fence run (`MarkdownCodeTracker::quotes_token`) opens a
+call. The decoder publishes its spelling
 as content, streamed or whole. Masking the token inside code instead would change what the model
 writes; until 2026-10-31 the grammar opened a call at any such token (candidates SY-01, TM-03).
 
@@ -450,8 +506,8 @@ mix them in one turn; even with `constraints=Automatic` the tool branch keeps ba
 Required / named generate calls this turn; after the tool results the next turn may use Auto to produce
 the JSON. Every turn still validates against the given JSON schema.
 
-A combination builds one CompiledGrammar and matcher, with the thinking framing outside the union. The
-OutputSession chooses the publication branch at the first committed content token: the tool branch
+A combination compiles the JSON answer alone and the companion reads it beside the calls, the thinking
+framing before both. The OutputSession chooses the publication branch at the first committed content token: the tool branch
 starts with the `<tool_call>` token, which no JSON value starts with. The JSON branch bypasses tool
 parsing, so `<tool_call>` inside a string stays as written. Preview/discard does not change the branch; a continuation
 initializes from its existing content prefix.
@@ -483,16 +539,27 @@ strict argument with the types the parameter's schema admits (`type`, enum/const
 
 A raw string argument ends at `\n</parameter>`, which occurs in the value only inside the whole
 call's closing lines, `\n</parameter>\n</function>\n</tool_call>`, that more value text follows (a
-document quoting them; candidates SY-04, Strata #4701). The free string rule is a segment without the
-delimiter, then any number of those closing lines and another segment (`xml_string` in the vendored
-converter), so the matcher keeps both readings after the closers until the next token decides: the
-end of the output or `\n` and the next call's `<tool_call>` token closes the call, other text
-continues the value. The `<tool_call>` token is the next call's opener only after that `\n` (and only
-when calls are parallel), while the raw string would read it as value text right after the closers:
-the companion, which every tool grammar has, masks it there (candidates QA-02). The companion and
-`ConstrainedToolStream` follow the same rule; the stream holds the call's last fragment until then. Strings with a length bound or a pattern keep the plain
-exclusion. Grammar and parser use the same delimiter rule and strict output generates only
-losslessly representable values; a
+document quoting them; candidates SY-04, Strata #4701). Only a free-text value (a string without a
+pattern, length bound or members; every non-strict value) goes on there: the end of the output or `\n`
+and the next call's `<tool_call>` token closes the call, other text continues the value. The
+`<tool_call>` token is the next call's opener only after that `\n` (and only when calls are parallel;
+candidates QA-02), or also straight after the closing lines where the chat template joins a turn's calls
+directly (`CompiledChatTemplate::calls_joined`, read from a two-call turn it renders; Qwen4's
+`</tool_call><tool_call>`, the contract's `joined_calls`, `CallFraming`'s `joined`). Such a template's
+calls are generable in its own join, and the `\n` join stays legal. Until 2026-12-08 Qwen4 could join
+calls only by `\n`, so the constrained route rarely generated a second call and could read one the model
+wrote as the first call's value. The companion and `ConstrainedToolStream` read the framing with the same
+`CallFraming`, so they apply one rule; the stream holds the call's last fragment until then. A
+free-text value may also quote whole calls (`CallFraming`'s class comment, candidates H1/H2 on the
+constrained route, 2026-12-05): the model's `<tool_call>` token and `\n<function=` open a quoted call,
+which is the value's text up to its closing lines; its `\n</parameter>` belongs to it only while one of
+its parameters is open, a parameter line after it that the outer call declares and has not given opens
+that parameter, any other line is the quoted call's text, and after its closing lines `\n` and the token
+open another quoted call. An output cut there leaves the call open, and an assistant continuation that
+stops after their `\n` is accepted. The quote's state is part of the framing's table key
+(`CallFraming::Key`). Strings with a length bound or a pattern exclude the delimiter in the values
+grammar. Masks and parser use the
+same delimiter rule and strict output generates only losslessly representable values; a
 required const/enum value that cannot be represented returns an explicit error instead of being
 changed. A string's pattern/length and the delimiter exclusion hold together. The outer framing has no
 optional whitespace, so value whitespace is never pushed outside the schema. Nested JSON uses the
@@ -509,15 +576,18 @@ A constrained tool's structured events come from fully parsed, committed calls. 
 and published at the terminal state; on truncation completed calls and the actual stop reason are kept,
 and an unfinished call produces no `arguments_json`.
 
-On the constrained route, a call the grammar confirmed complete but the parser cannot read under the
+On the constrained route, a call the constraint confirmed complete but the parser cannot read under the
 same contract is an implementation inconsistency, never masked by falling back to content. The free
 route keeps its existing handling of malformed text.
 
-Ownership: `tool_contract` parses declarations and selects the contract; `tool_grammar` compiles it
-into the model language; `tool_call_parser` decodes committed text with the same argument encoding.
-Compiled grammars share the Frontend's budget and cold-compile limit. A non-strict grammar's identity
-uses only the names and the framing/call policy; schema normalization hints stay in the per-request
-contract and are not part of the shared grammar's meaning. A continuation may advance to the first
+Ownership: `tool_contract` parses declarations and selects the contract; `tool_grammar` makes the
+native session and compiles the values grammar and the JSON answer's grammar (and, for tool choice
+None, the free text without the `<tool_call>` token or the answer); `tool_call_rules` reads the output;
+`tool_call_parser` decodes committed text with the same argument encoding. Compiled grammars share the
+Frontend's budget and cold-compile limit. The answer grammar's identity holds only its schema, so
+requests with different tools share it; the values grammar's holds the strict tools' names and
+schemas. Schema normalization hints stay in the per-request contract and
+are not part of a shared grammar's meaning. A continuation may advance to the first
 unfinished call; a raw assistant prefix containing completed calls is rejected so history calls are
 never published again.
 
@@ -576,11 +646,20 @@ For constrained Chat:
 
 The reasoning ends at the model's `</think>` token, recognized by its id, never by its spelling. The
 grammar's reasoning branch is token-level: any token except `</think>` (`ExcludeToken`), then the
-`</think>` token (`Token`) and exactly the separator `\n\n`. The close token and the separator are
-model framing, not user content; grammar and decoder both recognize them by the same rule, and the
-content bytes after the separator publish as generated, with no unbounded trimming of leading
-whitespace. A line break directly before the close token is framing too (the canonical serialization
-is `\n</think>\n\n`) and is not published as reasoning.
+`</think>` token (`Token`) and exactly the separator the chat template writes after it. The close
+token and the separator are model framing, not user content; grammar and decoder both recognize them
+by the same rule, and the content bytes after the separator publish as generated, with no unbounded
+trimming of leading whitespace. The framing is read from the template while it loads
+(`ReasoningFormat`, `CompiledChatTemplate::reasoning_format`, from one assistant turn it renders):
+Qwen3.5, Qwen3.6 and Qwen3.8 write `<think>\n` ... `\n</think>\n\n`, so the separator is `\n\n` and a
+line break directly before the close token is framing too, not published as reasoning; Qwen4 writes
+`<think>` ... `</think>` with the answer or the first call straight after it, so the separator is empty
+and a line break before the close is reasoning. A template whose turn cannot be read keeps Qwen3.5's
+framing. The thinking budget's control closes with the same close. The model generates what the next
+request's history renders (the template re-renders the turn from its reasoning and answer), so the
+prefix cache resumes from the reply's end; until 2026-12-08 the grammar required Qwen3.5's `\n\n` after
+Qwen4's close too, and every continuing turn prefilled the previous reply again
+(`test_qwen4_reply_echo_real.cpp`).
 
 A Qwen tool grammar also withholds the `<tool_call>` token from the reasoning branch
 (`ReasoningFraming::withheld_token`): a call written there would never run, and since EOS is refused
@@ -594,7 +673,9 @@ span is reasoning that passes the same grammar).
 Free reasoning cannot reach a different phase in decoder and matcher: `</think>` spelled with ordinary
 tokens is reasoning in both, and the close token without the separator is refused by the grammar. The
 separator is matched at the byte level after the token, so a token that holds both the end of the
-separator and the start of the content is legal.
+separator and the start of the content is legal. The output session (its channels, its thinking count
+and controls, and the token after which a re-rendered prompt leaves the output) and the tool grammar's
+companion read this framing with the same `ReasoningCursor` (`reasoning_framing.h`).
 
 For example, when a user grammar requires content to start with a space, that space after the
 separator belongs to the content and is kept. JSON mode uses the same boundary rather than relying on
@@ -602,8 +683,9 @@ JSON's ignorable whitespace.
 
 The tool grammars open every call with the model's `<tool_call>` token: Auto's free text is a
 `TokenTagDispatch` on that token (outside Markdown code: the companion above takes a token inside
-code as text), Required and the JSON union start with `Token`, and each further call is `\n` and the
-token. A `<tool_call>` spelled with ordinary tokens is free text, as the output decoder reads it. With a content constraint, tool-marker extraction is off and a legal `<tool_call>`
+code as text), Required and the JSON union start with `Token`, and the companion opens each further
+call only with `\n` and the token. A `<tool_call>` spelled with ordinary tokens is free text, as the
+output decoder reads it. With a content constraint, tool-marker extraction is off and a legal `<tool_call>`
 string in the content publishes as content. Chat content/tool constraints cannot be combined with `output.raw=true` or
 options that publish special-token text; a raw token/text grammar publishes all its new text and hides
 the terminating EOS.
@@ -1073,7 +1155,11 @@ small per-position state and draft ids. This is a capacity estimate, not transfe
 The main optimizations: vocabulary and compile reuse; matchers advanced per request; no per-round
 replay of the whole output; preallocated mask buffers; bitmasks consumed directly on the GPU;
 speculative CPU masks overlapped with the target forward (Qwen3.5); constrained and unconstrained rows
-sharing one execution.
+sharing one execution. The Qwen programs' mask slots (row, position) remember which of the
+vocabulary's fixed masks they hold (a tool request's reasoning and free text,
+`GrammarStateConstraint::constant`): a position whose mask is the one its slot holds is neither
+filled nor uploaded (`runtime::TokenMaskProvider::fill`'s `held`), so a row writing reasoning or text
+uploads its masks once rather than every round; each run of written positions is one upload.
 
 Row masks are produced sequentially on the worker. Ordinary decode prepares them before sampling;
 speculative decode after the Forward is submitted (Qwen3.5) or just before acceptance
@@ -1094,8 +1180,10 @@ execution contract.
 accepted. A continuation prefix takes part in both. Complete content stopping at the output limit may
 show complete=true, terminated=false with the finish reason unchanged.
 
-The same object records compile-cache hit/built/waited, the positions masks were actually computed for
-and the mask H2D bytes of successful commits. With `phase_timings` it also records CPU seconds for
+The same object records compile-cache hit/built/waited (for a Qwen tool request, built when its values
+grammar or its JSON answer's grammar was built, and the longer of their deferred compiles; hit when it
+compiles neither), the positions masks were actually computed for
+and the mask H2D bytes uploaded (positions whose slot held their fixed mask upload none). With `phase_timings` it also records CPU seconds for
 OutputSession preparation, mask/lookahead/rollback and matcher accept/discard. Rolled-back lookahead is
 work already paid and its counts are not rolled back. The three HTTP entries and the inference bench
 enable these timings.

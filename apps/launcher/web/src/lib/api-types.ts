@@ -5,6 +5,7 @@
 export type UnixMs = number;
 
 export type ModelFamily =
+  | "qwen4-35b-a3b"
   | "qwen3.8-flash-next"
   | "qwen3.5-122b-a10b"
   | "qwen3.6-35b-a3b"
@@ -220,7 +221,7 @@ export interface ModelArtifact {
     max_top_k: number;
   };
   offloaded_experts: boolean;
-  /** Qwen3.8-Flash-Next: needs an n-gram volume and takes --draft-model. */
+  /** Qwen3.8-Flash-Next and Qwen4-35B-A3B: need an n-gram volume and take --draft-model. */
   needs_ngram_volume: boolean;
   /** Takes a drafter artifact (--draft-model): Flash-Next a DFlash2 companion, the Qwen3.8-27B a DSpine drafter. */
   accepts_draft_model: boolean;
@@ -254,7 +255,7 @@ export interface DrafterArtifact {
   modified: UnixMs;
 }
 
-export type NgramFormat = "fp8" | "iq4_nl" | "bf16" | "nvfp4" | "unknown";
+export type NgramFormat = "fp8" | "iq4_nl" | "bf16" | "nvfp4" | "q8_0" | "bf16_p12" | "unknown";
 
 export interface NgramVolume {
   /** volume_id, 32 hex digits. */
@@ -325,6 +326,8 @@ export interface AblationSidecar {
   /** Layers whose attention and MLP lanes it cuts. */
   attn_layers: number;
   mlp_layers: number;
+  /** Its sidecar.json holds a `gate` object, which --dynamic-ablation on needs. */
+  gated: boolean;
   /** The artifact it was fitted on (32 hex digits), when it says. */
   artifact_id: string | null;
   /** That artifact's file name (generation.fitted_under.artifact), when it says. */
@@ -654,11 +657,20 @@ export interface MetricsRequestRow {
   finish: string;
   duration_s: number;
   prompt_tokens: number;
+  /** Prompt tokens the prefix cache supplied. */
   reused: number;
+  /** Prompt tokens the model computed (not from the prefix cache); for a request the ablation gate cut, its stock
+   * pass's and its cut pass's together. Absent from servers built before 2026-12-02. */
+  prefilled_tokens?: number;
   output_tokens: number;
+  /** Output tokens decode produced: those past each generation's first, which its prefill produced (a response
+   * that continued after a server-side tool has one generation per round). Absent from servers built before
+   * 2026-12-04. */
+  decode_tokens?: number;
   ttft_ms: number;
   prompt_ms: number;
   decode_ms: number;
+  /** prefilled_tokens over prompt_ms (both passes of a gated cut over both passes' time). */
   prefill_tok_s: number | null;
   decode_tok_s: number | null;
   hit_rate: number | null;
@@ -668,6 +680,27 @@ export interface MetricsRequestRow {
   ngram_accepted: number;
   expert_lookups: number;
   expert_hits: number;
+  /** It ran with the ablation sidecar's cut (engine.ablation "always": every request; "dynamic": those the gate
+   * cut). A request cancelled while it ran reports what it ran, as its counts do; false for a failed request and
+   * for a cancelled one whose row has no counts. Absent from servers built before 2026-12-02. */
+  ablated?: boolean;
+  /** --dynamic-ablation on: the gate's decision; null without one (no gate, a prompt it does not read, a failure). */
+  ablation_gate?: AblationGateDecision | null;
+}
+
+/** --dynamic-ablation on: a request's refusal-gate decision (docs/ablate.md). */
+export interface AblationGateDecision {
+  /** The highest score of the prompt's user turns; null when none was finite. */
+  score: number | null;
+  threshold: number;
+  cut: boolean;
+  /** Prompt positions the cut pass prefilled. */
+  cut_prefill_tokens: number;
+  /** Prompt positions the stock pass prefilled past the cache before the gate cut the request (0 when an earlier
+   * turn of the conversation had cut it, so its one pass is the cut's). */
+  stock_prefill_tokens: number;
+  /** The user turn (by index among the prompt's user messages) whose score cut it; null when not known. */
+  turn: number | null;
 }
 
 export interface MetricsSnapshot {
@@ -682,6 +715,9 @@ export interface MetricsSnapshot {
     speculative_backend: string;
     max_context: number;
     max_concurrency: number;
+    /** The ablation sidecar (--ablate): null without one, "always" on every request, "dynamic" on those its gate
+     * cuts (--dynamic-ablation on). Absent from servers built before 2026-12-02. */
+    ablation?: "always" | "dynamic" | null;
   };
   live: {
     state: "idle" | "reading" | "generating";
@@ -1004,16 +1040,22 @@ export interface DownloadRequest {
 export interface FsEntry {
   name: string;
   path: string;
-  kind: "dir" | "drive";
+  /** "file" only in a listing asked with files=1, after the folders. */
+  kind: "dir" | "drive" | "file";
+  /** A file's size. */
+  size_bytes?: number;
 }
 
+/** GET fs?path=P[&files=1]: a folder's folders (and with files=1 its files too). */
 export interface FsListing {
-  /** "" lists the roots (drives on Windows, "/" on Linux). */
+  /** "" lists the roots (drives on Windows, "/" on Linux). With files=1, a P that is no folder but sits in one (a
+   * file, or one not written yet) lists that folder: `path` is the folder and `selected` P's name. */
   path: string;
   parent: string | null;
   entries: FsEntry[];
   free_bytes: number | null;
   total_bytes: number | null;
+  selected: string | null;
   error: string | null;
 }
 
@@ -1090,7 +1132,7 @@ export interface LauncherEvents {
 // Ablation (the Ablation page: the launcher runs tools/ablate, which fits a refusal-ablation sidecar). GET
 // /launcher/api/ablation -> AblationState (the first call looks for a Python: a second or two). POST .../ablation/python
 // `{ path }` ("" finds one again), .../ablation/python/detect, .../ablation/setup (pip installs the tool's packages),
-// .../ablation/prompts/{preset} (download and convert), .../ablation/runs `{ config, preset, trials, name }` and
+// .../ablation/prompts/{preset} (download and convert), .../ablation/runs `{ config, preset, trials, name, gate }` and
 // .../ablation/stop `{ now? }` answer the same; the SSE event `ablation` carries it on every change.
 
 export interface AblationSource {
@@ -1154,7 +1196,21 @@ export type AblationPhase =
   | "validate"
   | "pick"
   | "grade"
+  | "gate"
   | "export";
+
+/** The refusal gate the exported sidecar carries (for the server's `--dynamic-ablation on`, Inkling 2 and Qwen4-35B-A3B): included
+ * with its layers, thresholds and prompt lists; `off` is the run's `--no-gate`; `skipped` is a model it does not apply to. */
+export type AblationGate =
+  | {
+      state: "included";
+      layers: number[];
+      thresholds: { off: number; on: number };
+      prompts: string;
+      n: number;
+      rank: number;
+    }
+  | { state: "skipped" | "off"; reason: string };
 
 /** A trial (or the stock model) on the validation prompts: refusals of the `n` graded harmful ones, over-refusals of
  * the benign ones, first-token KL on the benign ones (all, and where the stock model answered). */
@@ -1212,6 +1268,8 @@ export interface AblationProgress {
     string,
     { harmful: AblationRefusals; benign: AblationRefusals | null; kl: number | null; kl_stock_answered: number | null }
   > | null;
+  /** Null until the gate phase. */
+  gate: AblationGate | null;
   export: string | null;
   started: string;
   updated: string;
@@ -1220,7 +1278,7 @@ export interface AblationProgress {
 export type AblationJobState = "waiting_gpu" | "running" | "stopping" | "done" | "no_sidecar" | "stopped" | "failed";
 
 export interface AblationJob {
-  run: { config_id: string; model_name: string; preset: string; trials: number; name: string };
+  run: { config_id: string; model_name: string; preset: string; trials: number; name: string; gate: boolean };
   run_dir: string;
   /** A job that keeps another trial of the run (the tool's `choose`) as the sidecar `name`; null for a fit. */
   choice: { trial: number; name: string } | null;
@@ -1347,6 +1405,9 @@ export interface UsageRow {
   /** Prompt tokens computed (not from the cache). */
   prefill_tokens: number;
   output_tokens: number;
+  /** Output tokens decode produced (each generation's first came from its prefill); the decode rate is these over
+   * decode_s. Estimated for days saved before 2026-12-04 as the output less one per request. */
+  decode_tokens: number;
   prefill_s: number;
   decode_s: number;
 }

@@ -17,6 +17,7 @@
 #include "models/qwen3_5/execution/workspace.h"
 #include "core/device.h"
 #include "core/vmm_arena.h"
+#include "infernix/ops/loop.h"
 #include "infernix/ops/argmax.h"
 #include "core/temporary_switches.h"
 #include "infernix/ops/gated_delta_net.h"
@@ -260,9 +261,26 @@ std::uint64_t maximum_main_page_groups(std::uint32_t concurrency, std::uint32_t 
 // reproducible route, without batched-decode) launches each column's kernels apart, so its executables carry
 // more nodes: 2026-11-16, the same 27B with DFlash2 and n-gram drafting at max concurrency 4 took 76 MiB for 28
 // executables on --reproducible (2.1 MiB each past the 16 MiB, past the 72 MiB allowed: serve warned), against
-// 212 MiB for 112 on the default route (1.75 MiB each). It keeps 3 MiB per executable.
-constexpr std::size_t kGraphExecutableAllowance                = 2ULL * kMiB;
+// 212 MiB for 112 on the default route (1.75 MiB each). It keeps 3 MiB per executable. 2026-12-06 (RTX 5090, the
+// official Qwen3.8-27B NVFP4, INT8 KV, --spec auto: adaptive DFlash2 with n-gram drafting): max concurrency 1, 2 and
+// 8 took 58, 120 and 410 MiB for 42, 70 and 196 executables (1.0, 1.49 and 2.01 MiB each past the 16 MiB; 410
+// against 408 allowed: serve warned), so the default route keeps 2 MiB and 64 KiB. Both are for the model's own
+// layers: an executable that runs more visits (a loop adapter) keeps them in proportion (GraphForward).
+constexpr std::size_t kGraphExecutableAllowance                = 2ULL * kMiB + 64ULL * 1024;
 constexpr std::size_t kGraphExecutableAllowanceColumnInvariant = 3ULL * kMiB;
+// A loop adapter's executables (--loop-adapter), past their visits' share of the allowance above and their sites'
+// (2026-12-06, the same 27B and options with the Looped Qwen3.8-27B adapter, visits 80, 96 and 176 at --loop-passes
+// 2, 3 and 8; graphs at the default depth): each executable took 0.2-1.0 MiB more than the default's per-executable
+// share scaled by visits/layers at max concurrency 1, 2 and 8 (T=3: 112, 230 and 780 MiB; T=8 at 2: 358 MiB, at
+// --loop-default-passes 3: 230, as T=3), the entries' and mixers' nodes and their sites' adapter calls; the
+// reproducible route at T=3 took 58 MiB for 14. The allowance keeps 1 MiB an executable more.
+constexpr std::size_t kGraphLoopExecutableAllowance = 1ULL * kMiB;
+// --ablate: each cut lane (a layer's attention or MLP write the sidecar cuts) snapshots the residual and cuts the
+// delta in every executable. 2026-12-06, the same 27B with a sidecar cutting both lanes of 32 layers (64 lanes): 60,
+// 136 and 608 MiB at max concurrency 1, 2 and 8 against the start without it (58, 120, 410), 42 against 28 MiB on
+// the reproducible route (14 executables), at most 16 KiB a lane an executable (8 lanes; the reproducible route);
+// 184 against 126 MiB beside a 160-site --lora at 2. The allowance keeps 20 KiB a lane.
+constexpr std::size_t kGraphCutLaneAllowance = 20ULL * 1024;
 constexpr std::size_t kGraphDriverAllowance                    = 16ULL * kMiB;
 // --lora: each adapted site (lora_sites) adds its shrink and its projection's adapter nodes to every executable.
 // Measured 2026-11-21 (RTX 5090, driver 621.01, CUDA 13.4, Qwen3.8-27B NVFP4-QAD, INT8 KV, a rank-32 adapter on all
@@ -274,26 +292,63 @@ constexpr std::size_t kGraphLoraSiteAllowance                 = 2ULL * 1024;
 constexpr std::size_t kGraphLoraSiteAllowanceColumnInvariant  = 12ULL * 1024;
 constexpr std::size_t kGraphLoraSiteAllowanceLossless         = 96ULL * 1024;
 
-// --lora: the text layers' adapted sites (an adapted input's shrink and its projection's term), each of which every
-// captured forward runs.
-std::uint64_t lora_sites(const execution::Parameters& parameters) {
+// --lora and a loop adapter's updates: a block's adapted sites (an adapted input's shrink and its projection's term).
+std::uint64_t block_lora_sites(const execution::BlockParameters& block) {
     std::uint64_t sites = 0;
-    for (const auto& block : parameters.text.layers) {
-        if (const auto* attention = std::get_if<execution::AttentionParameters>(&block.mixer)) {
-            sites += (attention->lora_input || attention->lossless_lora_input ? 1U : 0U) +
-                     (attention->lora_output || attention->lossless_lora_output ? 1U : 0U);
-        } else if (const auto* gdn = std::get_if<execution::GdnParameters>(&block.mixer)) {
-            // An adapted control is a site of its own (the norm, the shrink and its control kernel).
-            sites += (gdn->lora_input || gdn->lossless_lora_input ? 1U : 0U) +
-                     (gdn->lora_control.present() ? 1U : 0U) +
-                     (gdn->lora_output || gdn->lossless_lora_output ? 1U : 0U);
-        }
-        if (const auto* dense = std::get_if<execution::DenseParameters>(&block.ffn)) {
-            sites += (dense->lora_gate_up || dense->lossless_lora_gate_up ? 1U : 0U) +
-                     (dense->lora_down || dense->lossless_lora_down ? 1U : 0U);
-        }
+    if (const auto* attention = std::get_if<execution::AttentionParameters>(&block.mixer)) {
+        sites += (attention->lora_input || attention->lossless_lora_input ? 1U : 0U) +
+                 (attention->lora_output || attention->lossless_lora_output ? 1U : 0U);
+    } else if (const auto* gdn = std::get_if<execution::GdnParameters>(&block.mixer)) {
+        // An adapted control is a site of its own (the norm, the shrink and its control kernel). Its rank marks it:
+        // Engine::plan binds the adapter without uploading its factors, so B's pointer (present()) is null there, and
+        // the plan counted 176 sites where the start counted 209 (the Looped Qwen3.8-27B adapter, 2026-12-06).
+        sites += (gdn->lora_input || gdn->lossless_lora_input ? 1U : 0U) + (gdn->lora_control.rank != 0 ? 1U : 0U) +
+                 (gdn->lora_output || gdn->lossless_lora_output ? 1U : 0U);
+    }
+    if (const auto* dense = std::get_if<execution::DenseParameters>(&block.ffn)) {
+        sites += (dense->lora_gate_up || dense->lossless_lora_gate_up ? 1U : 0U) +
+                 (dense->lora_down || dense->lossless_lora_down ? 1U : 0U);
     }
     return sites;
+}
+
+// What every captured forward runs beyond the model's own layers, which the per-executable allowance grows by: the
+// layer visits (a loop adapter's at its default depth, the one graphs capture: ProgramImpl::graph_loop_depth), their
+// adapted sites, the loop's entry and mixer steps, and the ablation sidecar's cut lanes. Counted from the configuration
+// and the bound sites, never from device pointers: Engine::plan binds without uploading.
+struct GraphForward {
+    std::uint64_t layers     = 0; // the model's stored text layers
+    std::uint64_t visits     = 0;
+    std::uint64_t lora_sites = 0;
+    std::uint64_t loop_steps = 0;
+    std::uint64_t cut_lanes  = 0;
+};
+
+GraphForward graph_forward(const execution::Parameters& parameters) {
+    GraphForward out;
+    const execution::TextParameters& text = parameters.text;
+    const auto& loop                      = parameters.model.config().text.loop;
+    if (text.loop && loop && loop->looping()) {
+        out.layers = loop->stored_layers;
+        for (const execution::LoopStep& step : text.loop->depth(loop->default_passes).steps) {
+            const execution::BlockParameters& block =
+                step.variant >= 0 ? text.loop_blocks.at(static_cast<std::size_t>(step.variant))
+                                  : text.layers.at(step.visit);
+            ++out.visits;
+            out.lora_sites += block_lora_sites(block);
+            out.loop_steps += (step.ops.entry ? 1U : 0U) + (step.ops.mixer ? 1U : 0U);
+        }
+    } else {
+        out.layers = text.layers.size();
+        out.visits = text.layers.size();
+        for (const execution::BlockParameters& block : text.layers) { out.lora_sites += block_lora_sites(block); }
+    }
+    if (const models::AblateSidecarBinding* binding = parameters.model.ablate()) {
+        for (const std::array<float, 2>& alphas : models::ablate_visit_alphas(binding->sidecar)) {
+            out.cut_lanes += (alphas[0] != 0.0F ? 1U : 0U) + (alphas[1] != 0.0F ? 1U : 0U);
+        }
+    }
+    return out;
 }
 
 // Number of executables one family instantiates for one batch size: one per topology class.
@@ -505,7 +560,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                                                                                   plan.max_concurrency),
                                          .logits         = plan.execution_schedule.logits,
                                          .block_drafts   = plan_has_split(plan) ? plan.neural_draft_window : 0U,
-                                         .tree           = plan_verifies_tree(plan)});
+                                         .tree           = plan_verifies_tree(plan),
+                                         .loop_lanes     = config.loop && config.loop->contrasts()
+                                                               ? std::max(plan.max_concurrency, 1U)
+                                                               : 0U});
     out.prefill_hidden =
         add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
                    "step prefill hidden");
@@ -516,7 +574,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                        "causal score hidden staging");
         out.score_layer_hidden =
             add_tensor(builder, DType::BF16,
-                       {dimension(config.hidden_size), dimension(config.num_hidden_layers)},
+                       {dimension(config.hidden_size), dimension(config.stored_layers())},
                        "causal score layer hidden states");
     }
     qwen3_5::complete_round_state_layout(builder, out.round);
@@ -620,10 +678,33 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         const models::AblateSidecarBinding* ablate = parameters.model.ablate();
         const auto reserve_cut_output = [&](WorkspaceLayoutBuilder& at, std::size_t layer,
                                             models::AblateParameters::Lane lane) {
-            if (ablate != nullptr && ablate->sidecar.alpha_for(static_cast<std::uint32_t>(layer), lane) != 0.0F) {
+            if (ablate != nullptr && ablate->sidecar.lane_cut(static_cast<std::uint32_t>(layer), lane)) {
                 (void)at.alloc(DType::BF16, {dimension(config.hidden_size), last});
             }
         };
+        // --loop-adapter: the anchor and the previous pass's output, held through the layers (TextContext::run_layers).
+        if (text.loop) {
+            (void)workspace::matrix(layout, DType::BF16, dimension(config.hidden_size), last);
+            (void)workspace::matrix(layout, DType::BF16, dimension(config.hidden_size), last);
+            // A narrow call's mixer products of a pass and their statistics (TextContext::run_layers).
+            if (text.loop->pass_mixer_rank != 0 && first <= execution::kLoopMixTogetherColumns) {
+                const std::int32_t columns = std::min(last, execution::kLoopMixTogetherColumns);
+                (void)layout.alloc(DType::FP32, {text.loop->pass_mixer_rank, columns});
+                (void)layout.alloc(DType::FP32, {columns});
+            }
+        }
+        // The entry and mixers' scratch (every depth's have the deepest's ranks); a depth variant's block has its visit's
+        // shapes, so the visits below cover them.
+        if (text.loop) {
+            for (const execution::LoopStep& step : text.loop->depth(0).steps) {
+                if (step.ops.entry) {
+                    scratch(layout, ops::loop_entry_workspace_bytes(step.ops.entry->down.ne[1], first, last));
+                }
+                if (step.ops.mixer) {
+                    scratch(layout, ops::loop_mix_workspace_bytes(step.ops.mixer->down.ne[1], first, last));
+                }
+            }
+        }
         for (const auto& block : text.layers) {
             const auto layer = static_cast<std::size_t>(&block - text.layers.data());
             {
@@ -1070,7 +1151,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     linear_scratch(layout, parameters.draft->feature_projection,
                                    local_width * batch, local_width * batch);
                     scratch(layout, ops::context_kv_materialize_workspace_capacity_bytes(
-                                        static_cast<std::int32_t>(draft->num_hidden_layers), batch,
+                                        static_cast<std::int32_t>(draft->num_hidden_layers),
+                                        static_cast<std::int32_t>(draft->attention.num_key_value_heads), batch,
                                         local_width, local_width));
                     return finish(layout);
                 }
@@ -1706,10 +1788,14 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                                           : impl->execution_schedule.column_invariant_decode
                                               ? kGraphLoraSiteAllowanceColumnInvariant
                                               : kGraphLoraSiteAllowance;
-        const std::size_t per_executable =
-            (impl->execution_schedule.column_invariant_decode ? kGraphExecutableAllowanceColumnInvariant
-                                                              : kGraphExecutableAllowance) +
-            static_cast<std::size_t>(lora_per_site * lora_sites(*impl->parameters));
+        const GraphForward forward = graph_forward(*impl->parameters);
+        const std::uint64_t layers_share =
+            impl->execution_schedule.column_invariant_decode ? kGraphExecutableAllowanceColumnInvariant
+                                                             : kGraphExecutableAllowance;
+        const std::size_t per_executable = static_cast<std::size_t>(
+            layers_share * forward.visits / std::max<std::uint64_t>(forward.layers, 1U) +
+            lora_per_site * forward.lora_sites + (forward.loop_steps != 0 ? kGraphLoopExecutableAllowance : 0U) +
+            kGraphCutLaneAllowance * forward.cut_lanes);
         impl->graph_allowance_bytes = checked_add(
             kGraphDriverAllowance, checked_mul(per_executable, executables, "CUDA Graph executable allowance"),
             "CUDA Graph allowance");

@@ -1,4 +1,5 @@
-// Public-Op benchmark for QSA attention (Qwen4Exp geometry: 24/2 heads, D 256, Di 128, R 4, B 2048).
+// Public-Op benchmark for QSA attention (Qwen4 geometry: 24/2 heads, or 16/2 with --heads 16; D 256, Di 128,
+// R 4, B 2048).
 // One row of W columns at the end of a C-token context, KV in the requested storage. Each case
 // times one public qsa_attention() call (selection, attention, merge) and the selection alone
 // (detail::qsa_select); their difference is the attention and merge. Every measurement is a
@@ -29,10 +30,10 @@ using namespace infernix;
 
 namespace {
 
-constexpr int kD = 256, kHeads = 24, kKvHeads = 2, kDi = 128, kIndexHeads = 4, kR = 4, kBudget = 2048;
+constexpr int kD = 256, kKvHeads = 2, kDi = 128, kIndexHeads = 4, kR = 4, kBudget = 2048;
 constexpr int kPage           = 64;
 constexpr std::size_t kFlush  = std::size_t{256} << 20;
-const ops::QsaGeometry kGeometry{.heads          = kHeads,
+ops::QsaGeometry kGeometry{.heads          = 24,
                                  .kv_heads       = kKvHeads,
                                  .head_dim       = kD,
                                  .index_heads    = kIndexHeads,
@@ -57,6 +58,21 @@ struct Options {
     // Print each case's output digest (FNV-1a 64 over the BF16 output) after its timing: two runs compare
     // their bits case by case (an A/B of a same-bit change).
     bool digest = false;
+    // Query heads (24: Qwen3.8-Flash-Next; 16: Qwen4-35B-A3B).
+    int heads = 24;
+    // The prompt kernels timed per case at 8 heads a KV head, in order (-1 the default: the 8-head kernels where
+    // they serve; 0 the per-column kernel; e.g. 0,-1,-1,0 for an in-process ABBA).
+    std::vector<int> shared{-1};
+    // Index queries: column j's is mix x column 0's + (1 - mix) x its own random one, so the columns' selections
+    // overlap more as mix grows (0: independent, near-random selections; 1: every column selects the same blocks).
+    float iq_mix = 0.0F;
+    // The selection's call: max_context (0: the case's context, as the attention timing always uses), whether the call
+    // gives QsaBatch::context_bound (its largest position + 1), whether to time the selection alone (no attention),
+    // and the selection's warm timing (no L2 flush) beside the cold one.
+    int max_context        = 0;
+    bool bound             = false;
+    bool select_only       = false;
+    bool warm              = false;
 };
 
 const char* storage_name(KvCacheStorage s) {
@@ -122,10 +138,30 @@ Options parse_options(int argc, char** argv) {
             o.unpack = std::atoi(value().data()) != 0;
         } else if (arg == "--digest") {
             o.digest = std::atoi(value().data()) != 0;
+        } else if (arg == "--heads") {
+            o.heads = std::atoi(value().data());
+        } else if (arg == "--shared") {
+            o.shared = ints(value());
+        } else if (arg == "--max-context") {
+            o.max_context = std::atoi(value().data());
+        } else if (arg == "--bound") {
+            o.bound = std::atoi(value().data()) != 0;
+        } else if (arg == "--select-only") {
+            o.select_only = std::atoi(value().data()) != 0;
+        } else if (arg == "--warm") {
+            o.warm = std::atoi(value().data()) != 0;
+        } else if (arg == "--iq-mix") {
+            o.iq_mix = static_cast<float>(std::atof(std::string(value()).c_str()));
         } else if (arg == "--help") {
             std::printf("infernix_qsa_attention_bench [--storage bf16,bf16p,int8,fp8,nvfp4,k8v4,vq2,k4v2] "
                         "[--contexts 8192,131072] [--widths 1,5] [--warmup N] [--repeat N] [--prompt-v2 0,1,1,0] "
-                        "[--unpack 0|1] [--digest 0|1]\n"
+                        "[--unpack 0|1] [--digest 0|1] [--heads 24|16] [--shared -1,0] [--iq-mix 0..1]\n"
+                        "  --shared: at 16 heads, the prompt kernels timed per case in this order (-1 the default, "
+                        "the 8-head kernels; 0 the per-column kernel)\n"
+                        "  --iq-mix: index-query overlap between columns (0 independent, 1 identical)\n"
+                        "  --max-context N / --bound 0|1 / --select-only 0|1 / --warm 0|1: the selection call's max_context "
+                        "(0: the case's context), QsaBatch::context_bound = the call's largest position + 1, the selection "
+                        "timed alone, and its warm timing (no L2 flush) beside the cold one; --digest prints the selection's\n"
                         "  --prompt-v2: the prompt kernel's variants timed per case in this order "
                         "(0 combined gather, 1 split K/V stage, -1 the storage's default; default -1)\n"
                         "  --unpack: bf16p calls get qsa_attention's unpack scratch (default 1)\n");
@@ -144,6 +180,16 @@ DeviceBuffer filled(std::size_t bytes, std::uint64_t seed) {
 
 // Packed BF16 rows (ops/kv_cache/bf16p_codec.cuh) as real KV packs: the fixture's code bytes, exponent nibbles
 // 0..7 over base 120 (magnitudes 2^-7 .. 1), no escapes or zeros (real rows hold 0.05-0.08 escapes on average).
+float g_iq_mix = 0.0F;
+
+// Column j's `column` values become mix x column 0's + (1 - mix) x its own (column 0 unchanged).
+__global__ void mix_columns(__nv_bfloat16* values, unsigned column, unsigned count, float mix) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count || i < column) { return; }
+    const float shared = __bfloat162float(values[i % column]);
+    values[i]          = __float2bfloat16_rn(mix * shared + (1.0F - mix) * __bfloat162float(values[i]));
+}
+
 __global__ void packed_fixture(std::uint8_t* rows, std::uint8_t* sides, unsigned count) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) { return; }
@@ -166,8 +212,12 @@ struct Case {
     bool vq = false;
     DeviceBuffer unpacked; // packed BF16 with --unpack 1: qsa_attention's unpack scratch
 
-    Case(KvCacheStorage storage, int width_, int context_, bool unpack) : width(width_), context(context_) {
+    int max_context = 0; // the selection's max_context (at least the pages' tokens)
+
+    Case(KvCacheStorage storage, int width_, int context_, bool unpack, int max_context_ = 0, bool bound = false)
+        : width(width_), context(context_) {
         pages                = (context + kPage - 1) / kPage;
+        max_context          = std::max(max_context_, pages * kPage);
         const auto layout    = paged_kv_storage_layout(storage, kD);
         const auto bytes     = [&](DType t, int leading) {
             return static_cast<std::size_t>(leading) * kPage * kKvHeads * pages * dtype_size(t);
@@ -199,8 +249,14 @@ struct Case {
         }
         pooled             = bench::make_bf16(static_cast<std::size_t>(kDi / kR) * kPage * pages, 15);
         layer.pooled_pages = Tensor(pooled.p, DType::BF16, {kDi / kR, kPage, 1, pages});
-        q                  = bench::make_bf16(static_cast<std::size_t>(kD) * kHeads * width, 16);
+        q                  = bench::make_bf16(static_cast<std::size_t>(kD) * kGeometry.heads * width, 16);
         iq                 = bench::make_bf16(static_cast<std::size_t>(kDi) * kIndexHeads * width, 17);
+        if (g_iq_mix > 0.0F) {
+            const unsigned n = static_cast<unsigned>(kDi * kIndexHeads) * static_cast<unsigned>(width);
+            mix_columns<<<(n + 255) / 256, 256>>>(static_cast<__nv_bfloat16*>(iq.p), kDi * kIndexHeads, n, g_iq_mix);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
         std::vector<std::int32_t> table(pages), position(width), zero{0};
         for (int p = 0; p < pages; ++p) { table[p] = (p * 7919) % pages; } // scattered pages
         for (int j = 0; j < width; ++j) { position[j] = context - width + j; }
@@ -218,7 +274,9 @@ struct Case {
                                   .positions    = Tensor(positions.p, DType::I32, {width}),
                                   .tail_slots   = Tensor(slots.p, DType::I32, {1}),
                                   .batch        = 1,
-                                  .width        = width};
+                                  .width        = width,
+                                  // The positions are context - width .. context - 1.
+                                  .context_bound = bound ? context : 0};
         // The vector-quantized storages: the call's K/V, which the Op appends, and an exact window
         // (zeroed: its tags never match, so exact keys also decode their codes after the tag check).
         vq = storage == KvCacheStorage::Vq2 || storage == KvCacheStorage::Q4KeyVq2Value;
@@ -240,17 +298,17 @@ struct Case {
                                                 .tags     = Tensor(window_tags.p, DType::I32, {2, slots_n, kKvHeads, 1}),
                                                 .slots    = Tensor(rows.p, DType::I32, {1})};
         }
-        workspace_bytes = ops::qsa_attention_workspace_bytes(kGeometry, width, pages * kPage, storage);
+        workspace_bytes = ops::qsa_attention_workspace_bytes(kGeometry, width, max_context, storage);
         workspace       = DeviceBuffer(workspace_bytes);
-        out             = DeviceBuffer(static_cast<std::size_t>(kD) * kHeads * width * 2);
+        out             = DeviceBuffer(static_cast<std::size_t>(kD) * kGeometry.heads * width * 2);
         if (storage == KvCacheStorage::Bf16Packed && unpack) {
             unpacked = DeviceBuffer(ops::qsa_attention_unpack_bytes(kGeometry, pages * kPage));
         }
     }
 
     void attention(cudaStream_t s) {
-        Tensor o(out.p, DType::BF16, {kD, kHeads, width});
-        ops::qsa_attention(Tensor(q.p, DType::BF16, {kD, kHeads, width}),
+        Tensor o(out.p, DType::BF16, {kD, kGeometry.heads, width});
+        ops::qsa_attention(Tensor(q.p, DType::BF16, {kD, kGeometry.heads, width}),
                            Tensor(iq.p, DType::BF16, {kDi, kIndexHeads, width}), layer, batch, kGeometry,
                            1.0F / 16.0F, pages * kPage, workspace.p, workspace_bytes, o, s, vq ? &append : nullptr,
                            unpacked.p);
@@ -258,15 +316,33 @@ struct Case {
 
     // The selection qsa_attention runs first, into the head of the same workspace layout.
     void selection(cudaStream_t s) {
-        const std::size_t select_bytes = ops::detail::qsa_select_scratch_bytes(kGeometry, width, pages * kPage);
+        const std::size_t select_bytes = ops::detail::qsa_select_scratch_bytes(kGeometry, width, max_context);
         auto* base                     = static_cast<unsigned char*>(workspace.p);
         const std::size_t list_bytes   = (sizeof(std::int32_t) * (kBudget / kR) * width + 255) / 256 * 256;
         const std::size_t count_bytes  = (sizeof(std::int32_t) * width + 255) / 256 * 256;
         ops::detail::qsa_select(Tensor(iq.p, DType::BF16, {kDi, kIndexHeads, width}), layer.pooled_pages, batch,
-                                kGeometry, pages * kPage, base + list_bytes + count_bytes, select_bytes,
+                                kGeometry, max_context, base + list_bytes + count_bytes, select_bytes,
                                 {reinterpret_cast<std::int32_t*>(base),
                                  reinterpret_cast<std::int32_t*>(base + list_bytes)},
                                 s, layer.spaces);
+    }
+
+    // FNV-1a over the selection's ids and counts after one run: two builds' runs compare their bits.
+    std::uint64_t selection_digest(cudaStream_t s) {
+        const std::size_t list_bytes  = (sizeof(std::int32_t) * (kBudget / kR) * width + 255) / 256 * 256;
+        CUDA_CHECK(cudaMemsetAsync(workspace.p, 0, list_bytes, s)); // dense columns write no ids
+        selection(s);
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        const std::size_t count_bytes = sizeof(std::int32_t) * width;
+        std::vector<unsigned char> host(list_bytes + count_bytes);
+        auto* base = static_cast<unsigned char*>(workspace.p);
+        CUDA_CHECK(cudaMemcpy(host.data(), base, sizeof(std::int32_t) * (kBudget / kR) * width, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(host.data() + sizeof(std::int32_t) * (kBudget / kR) * width, base + list_bytes, count_bytes,
+                              cudaMemcpyDeviceToHost));
+        host.resize(sizeof(std::int32_t) * (kBudget / kR) * width + count_bytes);
+        std::uint64_t hash = 1469598103934665603ULL;
+        for (const unsigned char byte : host) { hash = (hash ^ byte) * 1099511628211ULL; }
+        return hash;
     }
 };
 
@@ -292,37 +368,66 @@ int main(int argc, char** argv) {
         cudaStream_t stream   = nullptr;
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         bench::L2FlushBuffer flush(kFlush);
-        std::printf("%s\n", temporary_switches::describe(temporary_switches::Scope::Qwen4Exp).c_str());
-        std::printf("storage context width v2   total_us  select_us  attention_us  (median of %d, cold L2, graph)\n",
+        std::printf("%s\n", temporary_switches::describe(temporary_switches::Scope::Qwen4).c_str());
+        kGeometry.heads = options.heads;
+        g_iq_mix        = options.iq_mix;
+        std::printf("heads %d, iq mix %.2f\n", kGeometry.heads, static_cast<double>(g_iq_mix));
+        std::printf("storage context width v2 sh   total_us  select_us  attention_us  (median of %d, cold L2, graph)\n",
                     options.repeat);
         for (const auto storage : options.storages) {
             for (const int context : options.contexts) {
                 for (const int width : options.widths) {
-                    Case data(storage, width, context, options.unpack);
+                    Case data(storage, width, context, options.unpack, options.max_context, options.bound);
                     try {
                         const auto select = time(flush, stream, options.warmup, options.repeat,
                                                  [&](cudaStream_t s) { data.selection(s); });
+                        if (options.select_only) {
+                            double warm_us = 0.0;
+                            if (options.warm) {
+                                bench::TimedGraph graph;
+                                graph.capture(stream, [&](cudaStream_t s) { data.selection(s); });
+                                warm_us = bench::measure_graph_prepared([](cudaStream_t) {}, graph, stream, options.warmup,
+                                                                        options.repeat)
+                                              .median_us;
+                            }
+                            std::printf("select %-7s context %7d width %5d max_context %7d bound %d  cold_us %9.2f  "
+                                        "warm_us %9.2f",
+                                        storage_name(storage), context, width, data.max_context, options.bound ? 1 : 0,
+                                        select.median_us, warm_us);
+                            if (options.digest) {
+                                std::printf("  digest %016llx",
+                                            static_cast<unsigned long long>(data.selection_digest(stream)));
+                            }
+                            std::printf("\n");
+                            std::fflush(stdout);
+                            continue;
+                        }
                         for (const int variant : options.prompt_v2) {
+                          for (const int shared : options.shared) {
                             ops::detail::qsa_prompt_force(variant);
+                            ops::detail::qsa_prompt_shared_force(shared == 0 ? 0 : -1);
                             const bool v2 = ops::detail::qsa_prompt_split(storage);
+                            const bool sh = ops::detail::qsa_prompt_shared_supported(data.layer, kGeometry);
                             const auto total = time(flush, stream, options.warmup, options.repeat,
                                                     [&](cudaStream_t s) { data.attention(s); });
-                            std::printf("%-7s %7d %5d %2d %10.2f %10.2f %13.2f\n", storage_name(storage), context,
-                                        width, v2 ? 1 : 0, total.median_us, select.median_us,
+                            std::printf("%-7s %7d %5d %2d %2d %10.2f %10.2f %13.2f\n", storage_name(storage), context,
+                                        width, v2 ? 1 : 0, sh ? 1 : 0, total.median_us, select.median_us,
                                         total.median_us - select.median_us);
                             if (options.digest) {
                                 data.attention(stream);
                                 CUDA_CHECK(cudaStreamSynchronize(stream));
-                                std::vector<unsigned char> host(static_cast<std::size_t>(kD) * kHeads * width * 2);
+                                std::vector<unsigned char> host(static_cast<std::size_t>(kD) * kGeometry.heads * width * 2);
                                 CUDA_CHECK(cudaMemcpy(host.data(), data.out.p, host.size(), cudaMemcpyDeviceToHost));
                                 std::uint64_t hash = 1469598103934665603ULL;
                                 for (const unsigned char byte : host) { hash = (hash ^ byte) * 1099511628211ULL; }
-                                std::printf("digest %s %d %d %d %016llx\n", storage_name(storage), context, width,
-                                            v2 ? 1 : 0, static_cast<unsigned long long>(hash));
+                                std::printf("digest %s %d %d %d %d %016llx\n", storage_name(storage), context, width,
+                                            v2 ? 1 : 0, sh ? 1 : 0, static_cast<unsigned long long>(hash));
                             }
                             std::fflush(stdout);
+                          }
                         }
                         ops::detail::qsa_prompt_force(-1);
+                        ops::detail::qsa_prompt_shared_force(-1);
                     } catch (const std::invalid_argument& e) {
                         std::printf("%-7s %7d %5d unsupported: %s\n", storage_name(storage), context, width,
                                     e.what());

@@ -78,6 +78,15 @@ void test_args() {
     check(contains(args, {"--spec", "auto"}), "set_flag appends an absent flag");
     remove_flag(args, "--preserve-thinking");
     check(!has_flag(args, "--preserve-thinking"), "remove_flag removes a switch");
+    // A bare --tolerant-tool-calls (NInfer's form, and configurations saved before it took on|off) meant on.
+    Args former = {"--tolerant-tool-calls", "--kv-dtype", "int8", "--tolerant-tool-calls"};
+    complete_former_switches(former);
+    check((former == Args{"--tolerant-tool-calls", "on", "--kv-dtype", "int8", "--tolerant-tool-calls", "on"}),
+          "a bare former switch takes the value it meant, before a flag and at the end");
+    Args valued = {"--tolerant-tool-calls", "off", "--tolerant-tool-calls=on"};
+    complete_former_switches(valued);
+    check((valued == Args{"--tolerant-tool-calls", "off", "--tolerant-tool-calls=on"}),
+          "a former switch given a value keeps it");
     remove_flag(args, "--kv-dtype");
     check(!has_flag(args, "--kv-dtype") && std::find(args.begin(), args.end(), "int8") == args.end(),
           "remove_flag removes a flag with its value");
@@ -499,6 +508,106 @@ void test_library() {
     check(!has_flag(args, "--host-context-mib"), "Flash-Next sizes its own Host tier");
     check(default_alias(scan, model) == "Next", "the alias drops the part numbering");
 
+    {
+        // Qwen4-35B-A3B (Qwen4MoeForCausalLM, qwen4_moe_text): its routed experts stay resident, so it is its own family
+        // with an automatic context; it needs an n-gram volume and takes a companion drafter as Flash-Next does.
+        Json q35_directory  = flash_next_directory();
+        Json& text          = q35_directory["components"]["text"]["config"];
+        text["model_type"]  = "qwen4_moe_text";
+        text["hidden_size"] = 2048;
+        text["num_hidden_layers"]               = 40;
+        text["num_experts"]                     = 256;
+        q35_directory["components"]["dflash2"] = {{"config", Json::object()}, {"target", "text"}};
+        q35_directory["metadata"]              = {{"name", "Qwen4-35B-A3B-NVFP4-Dense8-Infernix"}};
+        const ParsedEntry q35 = parse_artifact_directory("Z:/models/q35.infernix", id, q35_directory, 4096);
+        check(q35.model && q35.model->family == "qwen4-35b-a3b" && q35.model->family_label == "Qwen4-35B-A3B" &&
+                  q35.model->architecture == "Qwen4MoeForCausalLM" && model_kind(*q35.model) == ModelKind::FlashNext &&
+                  !q35.model->offloaded_experts && q35.model->needs_ngram_volume && q35.model->accepts_draft_model &&
+                  q35.model->has_dflash2 && q35.model->has_mtp,
+              "Qwen4-35B-A3B: its own family, resident experts, bundled drafters");
+        if (q35.model) {
+            const ScannedModel& q35_model = *q35.model;
+            LibraryScan q35_scan;
+            q35_scan.models.push_back(q35_model);
+            const Args q35_args = default_args(q35_scan, q35_model);
+            check(contains(q35_args, {"--max-context", "auto"}) && supports_context_auto(q35_model),
+                  "the 35B's context is the server's to size");
+            check(contains(q35_args, {"--spec", "auto"}), "the 35B drafts with what it bundles");
+            const std::vector<std::string> specs = spec_values(q35_model);
+            check(std::find(specs.begin(), specs.end(), "dflash2") != specs.end() &&
+                      std::find(specs.begin(), specs.end(), "mtp") != specs.end(),
+                  "the 35B offers its bundled drafters");
+            check(supports_option(q35_model, "--expert-a4-activations"),
+                  "the 35B offers its checkpoint's W4A4 experts as an opt-in");
+            check(supports_option(q35_model, "--a16-activations"),
+                  "the NVFP4 35B offers --a16-activations (its prompt experts run three A4 terms by default)");
+            Args saved_a16 = q35_args;
+            saved_a16.emplace_back("--a16-activations");
+            const std::vector<std::string> a16_removed = strip_unsupported_options(saved_a16, q35_model);
+            check(has_flag(saved_a16, "--a16-activations") &&
+                      std::find(a16_removed.begin(), a16_removed.end(), "--a16-activations") == a16_removed.end(),
+                  "a saved --a16-activations reaches the NVFP4 35B's launch");
+            check(supports_option(q35_model, "--a8-activations"),
+                  "the Dense8 35B offers --a8-activations (its two-term prompt experts and one-limb Q8 dense)");
+            ScannedModel bitexact = q35_model;
+            bitexact.name      = "Qwen4-35B-A3B-NVFP4-Infernix";
+            bitexact.file_name = "q35-bitexact.infernix";
+            bitexact.recipe.reset();
+            check(supports_option(bitexact, "--a8-activations"),
+                  "the bit-exact 35B offers --a8-activations (its prompt experts on two A4 terms)");
+            check(supports_option(q35_model, "--ngram-volume") && supports_option(q35_model, "--fast-path"),
+                  "the 35B takes the Qwen4 options");
+            // An expert offload option keeps the resident 35B's experts offloaded, where the server refuses --max-context
+            // auto: the launch drops it (the server's default context applies) instead of failing; the options that
+            // ask for nothing keep it.
+            for (const Args& extra : std::vector<Args>{{"--expert-ram-mib", "20000"},
+                                                       {"--expert-csf"},
+                                                       {"--expert-stripe", "Z:/stripe"},
+                                                       {"--expert-tail-skip", "2"}}) {
+                Args offloaded = q35_args;
+                offloaded.insert(offloaded.end(), extra.begin(), extra.end());
+                const std::vector<std::string> dropped = strip_unsupported_options(offloaded, q35_model);
+                check(keeps_experts_offloaded(offloaded) && !supports_context_auto(q35_model, offloaded) &&
+                          !has_flag(offloaded, "--max-context") && has_flag(offloaded, extra.front()) &&
+                          dropped == std::vector<std::string>{"--max-context"},
+                      ("an offloaded 35B (" + extra.front() + ") leaves out --max-context auto and keeps the option").c_str());
+            }
+            for (const Args& extra : std::vector<Args>{{"--expert-ram-mib", "auto"}, {"--expert-tail-skip", "0"}}) {
+                Args resident = q35_args;
+                resident.insert(resident.end(), extra.begin(), extra.end());
+                check(!keeps_experts_offloaded(resident) && strip_unsupported_options(resident, q35_model).empty() &&
+                          contains(resident, {"--max-context", "auto"}),
+                      ("the 35B keeps --max-context auto with " + extra.front() + " " + extra.back()).c_str());
+            }
+        }
+        // The official FP8 checkpoint's artifact: its block-FP8 routed experts (most of its parameters) do not fit the
+        // card beside the dense weights, so they are offloaded as Flash-Next's, with Flash-Next's fixed context.
+        Json fp8_directory       = q35_directory;
+        fp8_directory["objects"] = Json::array({{{"id", "e"}, {"kind", "tensor"}, {"format", "fp8_e4m3fn_b128"}, {"bytes", 3000}},
+                                                {{"id", "d"}, {"kind", "tensor"}, {"format", "bf16"}, {"bytes", 1000}}});
+        fp8_directory["metadata"] = {{"name", "Qwen4-35B-A3B-FP8-Infernix"}};
+        const ParsedEntry fp8     = parse_artifact_directory("Z:/models/q35-fp8.infernix", id, fp8_directory, 4096);
+        check(fp8.model && fp8.model->family == "qwen4-35b-a3b" && fp8.model->quantization == "FP8" &&
+                  fp8.model->offloaded_experts && model_kind(*fp8.model) == ModelKind::FlashNext,
+              "the FP8 35B: same family, experts in RAM");
+        if (fp8.model) {
+            const ScannedModel& fp8_model = *fp8.model;
+            LibraryScan fp8_scan;
+            fp8_scan.models.push_back(fp8_model);
+            const Args fp8_args = default_args(fp8_scan, fp8_model);
+            check(contains(fp8_args, {"--max-context", "262144"}) && !supports_context_auto(fp8_model),
+                  "the FP8 35B keeps Flash-Next's context default");
+            check(supports_option(fp8_model, "--expert-ram-layout") && supports_option(fp8_model, "--expert-ram-mib") &&
+                      supports_option(fp8_model, "--ngram-residency") && supports_option(fp8_model, "--vision-offload"),
+                  "the FP8 35B takes the offload, n-gram residency and vision offload options");
+            check(!supports_option(fp8_model, "--expert-a4-activations") &&
+                      !supports_option(fp8_model, "--a16-activations"),
+                  "the FP8 35B's experts have no 4-bit activation route and already run 16-bit");
+            check(supports_option(fp8_model, "--a8-activations"),
+                  "the FP8 35B offers --a8-activations (its experts' wide jobs on MXFP8 tiles)");
+        }
+    }
+
     ScannedModel dense;
     dense.key          = "ff";
     dense.path         = "Z:/models/qwen3_8_27b_nvfp4.ninfer";
@@ -628,7 +737,22 @@ void test_option_support() {
               (std::string("option support: ") + flag).c_str());
     };
     row("--lora", true, false, false, false, true);
+    row("--loop-adapter", true, false, false, false, false);
+    row("--loop-cd-omega", true, false, false, false, false);
+    row("--loop-prompt-split", false, false, false, false, false);
+    // Qwen4-35B-A3B takes a loop adapter at a fixed depth, its experts resident (NVFP4) or offloaded (FP8);
+    // Flash-Next (qwen4_exp_text, the `next` row above) does not.
+    const ScannedModel q4 = kind("qwen4_moe_text"), q4_fp8 = kind("qwen4_moe_text", true);
+    check(supports_option(q4, "--loop-adapter") && supports_option(q4, "--loop-passes") &&
+              !supports_option(q4, "--loop-default-passes") && !supports_option(q4, "--loop-cd-omega") &&
+              supports_option(q4_fp8, "--loop-adapter") && supports_option(q4_fp8, "--loop-passes") &&
+              supports_option(q4, "--loop-prompt-split") && supports_option(q4_fp8, "--loop-prompt-split"),
+          "option support: Qwen4-35B-A3B loop adapter");
     row("--ablate", true, true, true, true, true);
+    // The refusal gate: Inkling 2 and Qwen4-35B-A3B (either artifact), not Flash-Next or the Qwen3.5 models.
+    row("--dynamic-ablation", false, false, false, false, true);
+    check(supports_option(q4, "--dynamic-ablation") && supports_option(q4_fp8, "--dynamic-ablation"),
+          "option support: Qwen4-35B-A3B dynamic ablation");
     row("--q8-weights", false, false, false, false, true);
     row("--kv-window-dtype", false, false, false, false, true);
     row("--expert-state", false, false, true, true, false);
@@ -826,6 +950,7 @@ void test_library_part_paths() {
 void test_router() {
     std::mutex mutex;
     std::vector<std::string> events;
+    std::vector<Router::Switch> switches;
     std::atomic<std::uint32_t> instance{0};
     std::atomic<bool> fail_next{false};
     std::atomic<bool> end_next{false};
@@ -852,10 +977,19 @@ void test_router() {
                 loaded.port     = 1000 + static_cast<int>(loaded.instance);
                 // The server exits between becoming ready and the load returning.
                 if (end_next.exchange(false)) { routed->instance_ended(loaded.instance); }
+                loaded.alias         = key;
+                loaded.replaced      = loaded.instance > 1 ? "previous" : "";
+                loaded.stop_seconds  = 0.25;
+                loaded.start_seconds = 0.03;
                 return loaded;
             },
-        .stop            = [&] { record("stop"); },
-        .changed         = [] {},
+        .stop     = [&] { record("stop"); },
+        .changed  = [] {},
+        .switched =
+            [&](const Router::Switch& timing) {
+                std::lock_guard lock(mutex);
+                switches.push_back(timing);
+            },
         .drain_timeout_s = [] { return 60; },
         .load_timeout_s  = [] { return 30; },
         .idle_unload_min = [](const std::string&) { return 0; },
@@ -886,6 +1020,22 @@ void test_router() {
     a2.reset();
     wants_b.join();
     check(b && b->instance() == 2, "the next model loads once the running requests finish");
+    {
+        // The switch's split: b's request waited the 300 ms drain of a's requests, then the load (30 ms) ran. The
+        // router reports it just after it admits b's request.
+        (void)settle([&] {
+            std::lock_guard lock(mutex);
+            return switches.size() >= 2;
+        });
+        std::lock_guard lock(mutex);
+        const bool split =
+            switches.size() == 2 && switches[0].key == "a" && switches[0].drain_seconds == 0.0 &&
+            switches[1].key == "b" && switches[1].alias == "b" && switches[1].replaced == "previous" &&
+            switches[1].drain_seconds >= 0.25 && switches[1].wait_seconds >= switches[1].drain_seconds &&
+            switches[1].total_seconds >= switches[1].wait_seconds + 0.025 && switches[1].stop_seconds == 0.25 &&
+            switches[1].start_seconds == 0.03 && !switches[1].forced;
+        check(split, "each switch reports its wait, drain, stop and start");
+    }
     std::this_thread::sleep_for(300ms);
     check(!a3, "a later request for the previous model waits behind the switch");
     b.reset();
@@ -917,12 +1067,31 @@ void test_router() {
 
     auto held = router.acquire("a", nullptr, refusal);
     check(held != nullptr, "the model loads again after a failure");
+    // A switch to x drains held's request; a forced load of d replaces it, and d's switch reports no drain: the
+    // 300 ms was x's.
+    std::shared_ptr<Router::Lease> x;
+    Router::Refusal x_refusal;
+    std::thread wants_x([&] { x = router.acquire("x", nullptr, x_refusal); });
+    check(settle([&] { return router.pending_model() == "x"; }), "a switch drains the running request");
+    std::this_thread::sleep_for(300ms);
     router.request_load("d", true);
     check(settle([&] {
               const std::vector<std::string> forced = snapshot();
               return !forced.empty() && forced.back() == "load:d";
           }),
           "a forced load does not wait for running requests");
+    wants_x.join();
+    check(!x && x_refusal.code == "model_load_failed", "the drained switch gives way to the forced load");
+    {
+        (void)settle([&] {
+            std::lock_guard lock(mutex);
+            return !switches.empty() && switches.back().key == "d";
+        });
+        std::lock_guard lock(mutex);
+        check(!switches.empty() && switches.back().key == "d" && switches.back().forced &&
+                  switches.back().drain_seconds == 0.0,
+              "a forced switch does not report the drain of the switch it replaced");
+    }
     held.reset();
 
     // Restart (unload, then load the same model) loads it again rather than keeping the old instance.
@@ -1124,7 +1293,7 @@ void test_routing() {
 
 void test_launch_scripts() {
     const TakesValue takes = [](std::string_view flag) -> std::optional<bool> {
-        if (flag == "--lm-head-draft" || flag == "--preserve-thinking" || flag == "--tolerant-tool-calls") { return false; }
+        if (flag == "--lm-head-draft" || flag == "--preserve-thinking") { return false; }
         return true;
     };
     // The owner's NInfer launch script, abridged.
@@ -1142,6 +1311,10 @@ void test_launch_scripts() {
         check(contains(command.args, {"--max-context", "220000"}) && contains(command.args, {"--thinking-budget-message", "Time to act:"}) &&
                   has_flag(command.args, "--tolerant-tool-calls"),
               "arguments, quoted and continued");
+        // NInfer's bare --tolerant-tool-calls (last on the line; infernix-serve's takes on|off) imports as on.
+        Args imported = command.args;
+        complete_former_switches(imported);
+        check(contains(imported, {"--tolerant-tool-calls", "on"}), "NInfer's bare --tolerant-tool-calls imports as on");
         check(command.env.size() == 1 && command.env[0].first == "NINFER_CUDA_SYNC" && command.env[0].second == "blocking",
               "set VAR=value");
     }
@@ -1196,16 +1369,29 @@ void test_usage_book() {
         sample.prompt_tokens = 1000;
         sample.cached_tokens = 600;
         sample.output_tokens = 50;
+        sample.decode_tokens = 49;
         book.add(sample);
-        sample.failed = true;
+        // A response that ran a server-side tool: two generations, so 48 of its 50 tokens were decoded.
+        sample.decode_tokens = 48;
+        sample.failed        = true;
         book.add(sample);
     }
     UsageBook reread(dir);
     const Json rows = reread.rows(local_day(now), local_day(now));
     check(rows.size() == 1 && rows[0]["requests"] == 2 && rows[0]["failed"] == 1 && rows[0]["cached_tokens"] == 1200 &&
-              rows[0]["client"] == "hermes",
+              rows[0]["client"] == "hermes" && rows[0]["output_tokens"] == 100 && rows[0]["decode_tokens"] == 97,
           "usage adds up per day, configuration and client, and survives a restart");
     check(reread.rows("1999-01-01", "1999-12-31").empty(), "outside the range nothing");
+    {
+        // A file saved before rows kept decode tokens: one fewer than the output per request.
+        std::ofstream(dir / UsageBook::kFile, std::ios::binary | std::ios::trunc)
+            << R"({"schema":1,"rows":[{"day":"2026-11-30","config_id":"k","model":"m","client":"c","requests":3,)"
+               R"("failed":0,"prompt_tokens":10,"cached_tokens":0,"prefill_tokens":10,"output_tokens":30,)"
+               R"("prefill_s":0.1,"decode_s":0.5}]})";
+    }
+    const Json old_rows = UsageBook(dir).rows("2026-11-30", "2026-11-30");
+    check(old_rows.size() == 1 && old_rows[0]["decode_tokens"] == 27,
+          "a row saved without decode tokens estimates them as the output less one per request");
     std::filesystem::remove_all(dir, ignored);
 }
 
@@ -1303,7 +1489,9 @@ void test_library_sidecars() {
     write(root / "run" / "run.json", Json{{"schema", "infernix-ablate-run-2"}}.dump());
     write(root / "run" / "fit" / "s1" / "t0" / "sidecar.json", cut.dump());
     write(root / "run" / "fit" / "s1" / "t0" / "d.f32.bin", std::string(16, '\0'));
-    write(root / "run" / "export" / "share" / "sidecar.json", cut.dump());
+    Json gated = cut;
+    gated["gate"] = {{"layer", 3}, {"threshold", 0.5}, {"direction_file", "gate.f32.bin"}, {"calibration", "text"}};
+    write(root / "run" / "export" / "share" / "sidecar.json", gated.dump());
     write(root / "run" / "export" / "share" / "d.f32.bin", std::string(16, '\0'));
 
     const LibraryScan scan = scan_library({root}, 5);
@@ -1327,6 +1515,8 @@ void test_library_sidecars() {
         const Json json = to_json(scan)["sidecars"];
         check(json.size() == 2 && json[0]["direction_dim"] == 4 && json[0]["artifact_id"] == id,
               "the library lists the sidecars");
+        check(json.size() == 2 && json[0]["gated"] == false && json[1]["gated"] == true,
+              "a sidecar.json with a gate object is gated; one without is not");
 
         ScannedModel model;
         model.key         = id;
@@ -1833,6 +2023,28 @@ void test_json_nesting() {
     check(refused, "malformed JSON still fails as a parse error");
 }
 
+// The event line of a model switch names its parts, so the log says where a switch's time went (candidates HB-04).
+void test_switch_summary() {
+    Router::Switch timing{.key           = "q27",
+                          .alias         = "qwen-27b",
+                          .replaced      = "inkling",
+                          .total_seconds = 24.06,
+                          .wait_seconds  = 2.31,
+                          .drain_seconds = 2.1,
+                          .stop_seconds  = 1.4,
+                          .start_seconds = 20.36};
+    check(switch_summary(timing) == "switched from inkling to qwen-27b in 24.1 s (waited 2.3 s, 2.1 s of it draining; "
+                                    "stopping inkling 1.4 s; starting qwen-27b until ready 20.4 s)",
+          "a switch names the model it replaced, the drain, the stop and the start");
+    timing.replaced      = "";
+    timing.drain_seconds = 0.0;
+    timing.wait_seconds  = 0.004;
+    timing.forced        = true;
+    check(switch_summary(timing) == "loaded qwen-27b in 24.1 s (waited 4 ms, forced; starting qwen-27b until ready "
+                                    "20.4 s)",
+          "a load with nothing to replace names no stop");
+}
+
 void test_models_list_body() {
     const Json page = Json::array({Json{{"id", "a"}, {"object", "model"}}, Json{{"id", "b"}, {"object", "model"}}});
     const Json body = models_list_body(page, true);
@@ -1856,6 +2068,7 @@ int main(int argc, char** argv) {
 #endif
     test_gpu_order();
     test_models_list_body();
+    test_switch_summary();
     test_json_nesting();
     test_args();
     test_http_access();

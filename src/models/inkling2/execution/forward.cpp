@@ -26,6 +26,11 @@ constexpr std::int32_t kTaps     = ik::kKvHeads * 4;
 constexpr std::int32_t kSlice    = 8; // projection columns a call: the BF16 skinny route, whose column bits never
                                       // depend on the call's width
 constexpr std::int32_t kD        = ik::kHeadDim;
+// A16 prompt calls of at least this many columns take the MXFP8 layers' grouped W8A16 GEMM, narrower ones the narrow kernels,
+// faster there (the same bits either way; 2026-11-30, forward-test prompt calls, INT8 pools, the NVFP4 layers' limb GEMMs
+// moving with them: 48 columns 38.2 ms narrow against 42.2 grouped, 64 columns 43.6 against 42.7, 96 columns 53.8 against
+// 46.1).
+constexpr int kA16GroupedColumns = 64;
 constexpr std::int64_t ring_words(std::int32_t width) { return std::int64_t{ik::kRingPositions} * width; }
 constexpr std::int64_t kWindowWords = std::int64_t{ik::kKvHeads} * ik::kWindowRingPages * ik::kKeyUnit * ik::kHeadDim;
 
@@ -79,6 +84,16 @@ void add_segment(ik::ProjectionArgs& args, const Weight& w, std::int32_t input, 
         throw std::invalid_argument("inkling2 forward: the fused projections take BF16, bf16_p12 or Q8 matrices");
     }
     args.segments[args.count++] = s;
+}
+
+// Whether the down projections of gates first .. first + count - 1 are BF16 matrices a halved input takes (projections_mma's: at most 256
+// rows, K a multiple of 128: 2H).
+bool bf16_down(const LayerOperands& op, int first, int count) {
+    for (int k = first; k < first + count; ++k) {
+        const Weight& w = op.gates.at(static_cast<std::size_t>(k)).down;
+        if (w.qtype != QType::BF16 || w.layout != QuantLayout::Contiguous || w.n > 256) { return false; }
+    }
+    return true;
 }
 
 // The fused projections: a prompt call's on projections_mma, a decode-route call's (decode, verification, forced
@@ -144,11 +159,17 @@ void walk_buffers(const TextConfig& c, std::int32_t max_lanes, std::int32_t capa
     add(b.value_taps, T * kTaps * 2), add(b.attention, T * kQ * 2), add(b.o, row16), add(b.xm, row16);
     const bool a16 = activation == moe::ExpertActivation::A16;
     const bool a8x = activation == moe::ExpertActivation::A8;
-    add(b.rows, T * std::max({moe::row_bytes(moe::ExpertFormat::Nvfp4FourOverSix, kH),
-                              moe::row_bytes(moe::ExpertFormat::Mxfp8, kH), a16 ? moe::kA16XRowBytes : 0,
-                              a8x ? moe::kA8XRowBytes : 0}));
+    // The experts' rows: the checkpoint's at any width, A16's limb rows and A8's rows in decode and verify calls alone (a prompt call's
+    // NVFP4 experts take the BF16 x under A16 and A8 (A8's two-term rows are made from it), and A16's MXFP8 experts in every call).
+    const std::size_t checkpoint_row = static_cast<std::size_t>(std::max(
+        moe::row_bytes(moe::ExpertFormat::Nvfp4FourOverSix, kH), moe::row_bytes(moe::ExpertFormat::Mxfp8, kH)));
+    const std::size_t narrow_row = a16 ? moe::kA16XRowBytes : a8x ? moe::kA8XRowBytes : 0;
+    add(b.rows, std::max(a16 ? 0 : T * checkpoint_row, std::size_t{kMaxForwardColumns} * narrow_row));
     add(b.amax, T * 4), add(b.emax, T * 4), add(b.experts, T * moe::kTopK * kH * 2);
-    add(b.mixed, 3 * T * kH * 4), add(b.message, 3 * T * kH * 4), add(b.fg, 3 * T * 2 * kH * 4);
+    // The message mixes: a narrow call's rows, a wide call's scales (gate_exit recomputes the mixes).
+    const std::size_t narrow = std::min<std::size_t>(T, ik::kNarrowColumns);
+    add(b.mixed, 3 * T * kH * 4), add(b.message, 3 * narrow * kH * 4), add(b.message_scales, 3 * T * 4 * 4);
+    add(b.fg, 3 * T * 2 * kH * 4);
     add(b.gate_input, 3 * T * 2 * kH * 2), add(b.z, 3 * T * rank * 2);
     if (a8) { add(b.x8, T * a8_column_words() * 4); }
     add(b.final_hidden, row16), add(b.logits, std::size_t{kMaxForwardColumns} * V * 4);
@@ -244,6 +265,7 @@ Forward::Forward(const Parameters& parameters, std::int32_t max_lanes, std::int3
     for (auto& [pointer, offset] : slots) { *pointer = base + offset; }
     b_.moe          = moe::carve_workspace(moe_base, static_cast<std::int32_t>(c_.experts),
                                            static_cast<std::int32_t>(c_.intermediate), capacity, activation);
+    moe::moe_fill_swiglu_tables(b_.moe, nullptr);
     b_.attention_ws = ik::carve_attention_workspace(attention_base, capacity);
     b_.guess        = moe::carve_workspace(guess_base, static_cast<std::int32_t>(c_.experts),
                                            static_cast<std::int32_t>(c_.intermediate), kGuessColumns);
@@ -290,6 +312,9 @@ std::vector<std::int32_t> Forward::layout_call(const CallPlan& call) {
     if (T <= 0 || T > capacity_ || B <= 0 || B > max_lanes_ || call.lane.size() != call.tokens.size() ||
         call.position.size() != call.tokens.size()) {
         throw std::invalid_argument("inkling2 forward: a call of 1..capacity columns over the forward's lanes");
+    }
+    if (!call.prompt && activation_ != moe::ExpertActivation::Checkpoint && T > kMaxForwardColumns) { // its experts' rows
+        throw std::invalid_argument("inkling2 forward: a decode or verify call takes at most 128 columns under A16 and A8");
     }
     std::vector<CallLane> lanes;
     std::vector<std::int32_t> starts(static_cast<std::size_t>(B), -1);
@@ -466,13 +491,48 @@ void Forward::set_hidden_capture(std::uint16_t* rows, std::int32_t column) {
     hidden_counts_.assign(c_.num_hidden_layers, 0);
 }
 
+void Forward::set_gate_capture(std::span<const std::uint32_t> layers, std::vector<GateColumn> columns) {
+    if (layers.empty() || columns.empty() ||
+        std::any_of(layers.begin(), layers.end(), [&](std::uint32_t l) { return l >= c_.num_hidden_layers; })) {
+        throw std::invalid_argument("inkling2 forward: a gate capture's layers and columns");
+    }
+    for (const GateColumn& g : columns) {
+        if (g.column < 0 || g.host == nullptr) { throw std::invalid_argument("inkling2 forward: a gate capture's column"); }
+    }
+    gate_layers_.assign(layers.begin(), layers.end());
+    gate_columns_  = std::move(columns);
+    gate_captured_ = 0;
+}
+
 void Forward::capture_hidden(std::uint32_t visit, const std::uint16_t* rows, cudaStream_t stream) {
     const std::uint32_t layer = c_.visit_layer(visit);
     if (c_.in_core(layer) && c_.visit_pass(visit) + 1 != c_.loop.passes) { return; } // the core's last pass only
-    CUDA_CHECK(cudaMemcpyAsync(hidden_rows_ + static_cast<std::size_t>(layer) * kH,
-                               rows + static_cast<std::size_t>(hidden_column_) * kH, static_cast<std::size_t>(kH) * 2,
-                               cudaMemcpyDeviceToDevice, stream));
-    ++hidden_counts_[layer];
+    if (hidden_rows_ != nullptr) {
+        CUDA_CHECK(cudaMemcpyAsync(hidden_rows_ + static_cast<std::size_t>(layer) * kH,
+                                   rows + static_cast<std::size_t>(hidden_column_) * kH, static_cast<std::size_t>(kH) * 2,
+                                   cudaMemcpyDeviceToDevice, stream));
+        ++hidden_counts_[layer];
+    }
+    if (!gate_columns_.empty()) {
+        const auto at = std::find(gate_layers_.begin(), gate_layers_.end(), layer);
+        if (at != gate_layers_.end()) {
+            const auto slot = static_cast<std::size_t>(at - gate_layers_.begin());
+            for (const GateColumn& g : gate_columns_) {
+                CUDA_CHECK(cudaMemcpyAsync(g.host + slot * kH, rows + static_cast<std::size_t>(g.column) * kH,
+                                           static_cast<std::size_t>(kH) * 2, cudaMemcpyDeviceToHost, stream));
+                ++gate_captured_;
+            }
+        }
+    }
+}
+
+ik::ResidualCut Forward::ablate_cut(std::uint32_t visit, AblateParameters::Lane lane) const noexcept {
+    ik::ResidualCut cut = p_.ablate_cut(visit, lane);
+    if (gate_mask_ != nullptr) {
+        if (!cut_call_) { return {}; }
+        cut.lane_on = gate_mask_;
+    }
+    return cut;
 }
 
 void Forward::embed(cudaStream_t stream) {
@@ -558,6 +618,17 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
     const VisitState& vs      = layout_.visits.at(v);
     const bool messages       = op.messages && pass > 0;
     const std::int32_t T      = columns_;
+    // A wide call's message mixes are recomputed by gate_exit from their scales and sources.
+    const bool wide_messages  = messages && T > ik::kNarrowColumns;
+    // A wide sliding visit's gates: their shared x half is written once (projections' halved inputs; BF16 down weights, no --lora term on them).
+    const bool gate_halves    = wide_messages && prompt_ && !op.full && !lora_ && bf16_down(op, 0, 3);
+    const auto pass_messages  = [&](ik::GateExitArgs& g) {
+        g.message        = wide_messages ? nullptr : b_.message;
+        g.message_scales = wide_messages ? b_.message_scales : nullptr;
+        if (wide_messages) {
+            for (int s = 0; s < 2; ++s) { g.message_sources[s] = in.message_sources[s]; }
+        }
+    };
     const std::size_t TH      = static_cast<std::size_t>(T) * kH;
     const ik::ColumnMap map = column_map();
     const std::uint16_t* h  = in.input;
@@ -602,8 +673,14 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         e.message_sources[0] = in.message_sources[0];
         e.message_sources[1] = in.message_sources[1];
         e.mixed              = b_.mixed;
-        e.message            = b_.message;
-        e.gate_input         = b_.gate_input;
+        e.message            = wide_messages ? nullptr : b_.message;
+        e.message_scales     = wide_messages ? b_.message_scales : nullptr;
+        if (gate_halves) {
+            e.gate_x = b_.gate_input;
+            e.gate_m = b_.gate_input + TH;
+        } else {
+            e.gate_input = b_.gate_input;
+        }
     } else {
         for (int i = 0; i < 3; ++i) { e.norms[i] = op.norms[i]; }
         e.x[0] = b_.x[0];
@@ -616,9 +693,8 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         e.x8_stride = k2_words;
         for (int i = 0; i < 3; ++i) { e.x8[i] = e.x[i] != nullptr ? k2_x8(i) : nullptr; }
     }
-    // --ablate: the tail's post-MLP conv output is the previous visit's layer's mlp lane.
-    if (const ik::ResidualCut cut = v > 0 ? p_.ablate_cut(c_.visit_layer(v - 1), AblateParameters::Lane::Mlp)
-                                          : ik::ResidualCut{};
+    // --ablate: the tail's post-MLP conv output is the previous visit's mlp lane.
+    if (const ik::ResidualCut cut = v > 0 ? ablate_cut(v - 1, AblateParameters::Lane::Mlp) : ik::ResidualCut{};
         cut.active()) {
         ik::EntryCutArgs cut_args;
         static_cast<ik::EntryArgs&>(cut_args) = e;
@@ -628,7 +704,7 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         ik::visit_entry(e, stream);
     }
     mark("visit_entry");
-    if (hidden_rows_ != nullptr && v > 0) { capture_hidden(v - 1, in.tail_out, stream); }
+    if (capturing() && v > 0) { capture_hidden(v - 1, in.tail_out, stream); }
     if (b_.features != nullptr) { tap(v, h, stream); } // h: the partial block sum entering the visit
     if (messages) {
         // K1b: the three kinds' gate projections (one launch for the downs, one for forget and gain), then the gating
@@ -640,7 +716,12 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         fg.k                      = static_cast<std::int32_t>(rank);
         fg.fp32_out               = true;
         for (int k = 0; k < 3; ++k) {
-            down.x[k] = b_.gate_input + k * TH * 2;
+            if (gate_halves) {
+                down.x[k]      = b_.gate_input;
+                down.x_tail[k] = b_.gate_input + (1 + k) * TH;
+            } else {
+                down.x[k] = b_.gate_input + k * TH * 2;
+            }
             fg.x[k]   = b_.z + k * T * rank;
             add_segment(down, op.gates[k].down, k, b_.z + k * T * rank);
             add_segment(fg, op.gates[k].forget_gain, k, b_.fg + k * TH * 2);
@@ -655,7 +736,7 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         g.kinds    = 3;
         g.mixed    = b_.mixed;
         g.shared_x = !op.full;
-        g.message  = b_.message;
+        pass_messages(g);
         g.fg       = b_.fg;
         for (int k = 0; k < 3; ++k) { g.norms[k] = op.norms[k], g.x[k] = b_.x[k]; }
         if (a8_) {
@@ -752,6 +833,8 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
     }
     at.ws  = b_.attention_ws;
     at.out = b_.attention;
+    at.pv16        = prompt_ && prompt_pv16_;
+    at.int8_scores = prompt_ && prompt_int8_scores_;
     if (a8_ && !prompt_) { // the decode route's attention writes W_o's 8-bit inputs (over K2's, read by now)
         at.out8        = b_.x8;
         at.out8_stride = ik::projection_a8_column_words(kQ);
@@ -787,25 +870,22 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
     project_fused(prompt_, wo, stream);
     mark("w_o");
     if (lora_) { lora_->attention_output(layer, T, b_.attention, b_.o, prompt_, lora_wo, stream); }
-    // The experts' x: the checkpoint's rows, or under A16 an NVFP4 layer's limb rows and an MXFP8 layer's BF16 x alone,
-    // or under A8 an NVFP4 layer's A8 rows (written by the entry from the BF16 x; MXFP8 layers keep their rows).
+    // The experts' x: the checkpoint's rows, or under A16 an MXFP8 layer's BF16 x alone, or on an NVFP4 layer under A16 and
+    // A8 the BF16 x in prompt calls and in decode and verify calls its limb rows (A16) or A8 rows, written by the entry from
+    // the BF16 x.
     const bool a16   = activation_ == moe::ExpertActivation::A16;
     const bool nvfp4 = op.format == moe::ExpertFormat::Nvfp4FourOverSix;
     const bool a8x   = activation_ == moe::ExpertActivation::A8 && nvfp4;
-    const ik::ExpertRows rows = a8x  ? ik::ExpertRows{op.format, b_.rows, nullptr, nullptr, true}
-                              : !a16 ? ik::ExpertRows{op.format, b_.rows, b_.amax}
-                              : nvfp4 ? ik::ExpertRows{op.format, b_.rows, nullptr, b_.emax}
-                                      : ik::ExpertRows{op.format, nullptr, nullptr, nullptr};
-    moe::Activations experts_x{b_.rows, b_.amax, T};
-    if (a16) {
-        experts_x.activation = moe::ExpertActivation::A16;
-        experts_x.rows       = nvfp4 ? b_.rows : nullptr;
-        experts_x.emax       = nvfp4 ? b_.emax : nullptr;
+    const bool x16   = (a16 && !nvfp4) || ((a16 || a8x) && prompt_); // the BF16 x alone
+    const ik::ExpertRows rows = x16   ? ik::ExpertRows{op.format, nullptr, nullptr, nullptr}
+                              : a8x   ? ik::ExpertRows{op.format, b_.rows, nullptr, nullptr, true}
+                              : a16   ? ik::ExpertRows{op.format, b_.rows, nullptr, b_.emax}
+                                      : ik::ExpertRows{op.format, b_.rows, b_.amax};
+    moe::Activations experts_x{x16 ? nullptr : b_.rows, a8x ? nullptr : b_.amax, T};
+    if (a16 || a8x) {
+        experts_x.activation = activation_;
+        experts_x.emax       = a16 && !x16 ? b_.emax : nullptr;
         experts_x.x16        = xm;
-    }
-    if (a8x) {
-        experts_x.activation = moe::ExpertActivation::A8;
-        experts_x.amax       = nullptr;
     }
     ik::MlpEntryArgs m;
     m.columns  = T;
@@ -823,15 +903,16 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         m.message_sources[0] = in.message_sources[0];
         m.message_sources[1] = in.message_sources[1];
         m.mixed              = b_.mixed;
-        m.message            = b_.message;
+        m.message            = wide_messages ? nullptr : b_.message;
+        m.message_scales     = wide_messages ? b_.message_scales : nullptr;
         m.gate_input         = b_.gate_input;
     } else {
         m.norm = op.mlp_norm;
         m.x    = xm;
         m.rows = rows;
     }
-    // --ablate: the post-attention conv's output is this layer's attn lane.
-    if (const ik::ResidualCut cut = p_.ablate_cut(layer, AblateParameters::Lane::Attn); cut.active()) {
+    // --ablate: the post-attention conv's output is this visit's attn lane.
+    if (const ik::ResidualCut cut = ablate_cut(v, AblateParameters::Lane::Attn); cut.active()) {
         ik::MlpEntryCutArgs cut_args;
         static_cast<ik::MlpEntryArgs&>(cut_args) = m;
         cut_args.cut                             = cut;
@@ -859,7 +940,7 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         g.columns  = T;
         g.kinds    = 1;
         g.mixed    = b_.mixed;
-        g.message  = b_.message;
+        pass_messages(g);
         g.fg       = b_.fg;
         g.norms[0] = op.mlp_norm;
         g.x[0]     = xm;
@@ -897,10 +978,12 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
         ik::projections_mma(router, stream);
         moe::moe_select(b_.moe.logits, T, op.router_bias, op.bank.experts, c_.route_scale, b_.moe, stream);
         mark("router");
-        // A16: the narrow kernels at the prompt's width too (exact sums; no A16 grouped GEMM). A8: the grouped 8-bit
-        // GEMM, the narrow route's bits.
-        a16 ? moe::moe_experts(experts_x, moe::routed_routing(b_.moe), op.bank, b_.moe, b_.experts, stream)
-            : moe::moe_experts_prompt(experts_x, moe::routed_routing(b_.moe), op.bank, b_.moe, b_.experts, stream);
+        // MXFP8 layers under A16 below kA16GroupedColumns columns: the narrow kernels, faster there (the same bits).
+        if (a16 && !nvfp4 && T < kA16GroupedColumns) {
+            moe::moe_experts(experts_x, moe::routed_routing(b_.moe), op.bank, b_.moe, b_.experts, stream);
+        } else {
+            moe::moe_experts_prompt(experts_x, moe::routed_routing(b_.moe), op.bank, b_.moe, b_.experts, stream);
+        }
     } else if (T == 1 && moe::moe_single_supported(op.bank.format, experts_x.activation)) {
         // One column: the router and the experts in one launch (the same bits).
         moe::moe_single(xm, experts_x, op.router, op.router_bias, c_.route_scale, op.bank, b_.moe, b_.experts, stream);
@@ -926,13 +1009,13 @@ void Forward::finish(const StateView& s, const FinalInputs& in, cudaStream_t str
     f.query    = p_.output_query;
     f.norm     = p_.final_norm;
     f.out      = b_.final_hidden;
-    if (const ik::ResidualCut cut = p_.ablate_cut(c_.visit_layer(last), AblateParameters::Lane::Mlp); cut.active()) {
+    if (const ik::ResidualCut cut = ablate_cut(last, AblateParameters::Lane::Mlp); cut.active()) {
         ik::final_mix(f, cut, stream);
     } else {
         ik::final_mix(f, stream);
     }
     mark("final_mix");
-    if (hidden_rows_ != nullptr) { capture_hidden(last, in.tail_out, stream); }
+    if (capturing()) { capture_hidden(last, in.tail_out, stream); }
     if (b_.features != nullptr) { tap(c_.visits(), b_.final_hidden, stream); }
     // The head over the requested columns only (a prefill chunk needs none, or its last).
     head(head_first, head_columns < 0 ? columns_ - head_first : head_columns, stream);

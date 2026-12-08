@@ -29,6 +29,14 @@ struct Rule {
 constexpr std::array kRules = {
     // Adapters and weights.
     Rule{"--lora", kDense | kInkling},      // the Qwen MoE models refuse it (validate_engine_options, bind_lora)
+    // The Looped Qwen adapters (Qwen3.8-27B, and Qwen4-35B-A3B's at a fixed depth without LoopCD-Hidden:
+    // supports_option): the other models refuse them (validate_engine_options, Inkling 2's normalize,
+    // qwen4::read_loop_adapter).
+    Rule{"--loop-adapter", kDense | kFlash},
+    Rule{"--loop-passes", kDense | kFlash},
+    Rule{"--loop-prompt-split", kFlash},
+    Rule{"--loop-default-passes", kDense},
+    Rule{"--loop-cd-omega", kDense},
     Rule{"--q8-weights", kInkling},         // normalize_engine_options refuses it elsewhere
     Rule{"--ablate", kQwen | kInkling},
     Rule{"--a8-activations", kQwen | kInkling}, // Gemma runs its artifact-declared projection policies.
@@ -122,8 +130,15 @@ bool fp4_local(const ScannedModel& model) {
     return contains_text(text, "fp4-local") || contains_text(text, "fp4_local") || contains_text(text, "fp4local");
 }
 
+// Qwen4-35B-A3B's NVFP4 artifacts (RadixArk's experts), not the FP8 artifact's block-FP8 experts: the routed experts
+// hold most of the model's parameters, so the quantization label names their format.
+bool qwen4_35b_nvfp4(const ScannedModel& model) {
+    return model.family == "qwen4-35b-a3b" && contains_text(lower(model.quantization.value_or("")), "nvfp4");
+}
+
 // --a16-activations has something to change: Inkling's routed experts, the NVFP4 and FP8 layers of NVIDIA's NVFP4 27B,
-// and Flash-Next's W4A4 experts (other artifacts already run 16-bit: the option's help).
+// Flash-Next's W4A4 experts and Qwen4-35B-A3B's NVFP4 prompt experts (other artifacts already run 16-bit: the option's
+// help).
 bool takes_a16(const ScannedModel& model) {
     const std::string formats = recipe_of(model) + " " + lower(model.quantization.value_or(""));
     switch (model_kind(model)) {
@@ -132,6 +147,10 @@ bool takes_a16(const ScannedModel& model) {
     case ModelKind::Qwen35Dense:
         return contains_text(formats, "nvfp4");
     case ModelKind::FlashNext: {
+        // Qwen4-35B-A3B's NVFP4 artifacts run their prompt experts on three A4 terms by default (expert-a4-residual-3), which
+        // the option replaces with 16-bit activations; the FP8 artifact's block-FP8 experts already take 16-bit
+        // activations (its expert-fp8-pair prompt route stays), so the option changes nothing there.
+        if (model.family == "qwen4-35b-a3b") { return qwen4_35b_nvfp4(model); }
         const std::string named = recipe_of(model) + " " + lower(model.name);
         return contains_text(formats, "nvfp4") && !fp4_local(model) && !contains_text(named, "orcarouter") &&
                !contains_text(named, "uncensored");
@@ -148,7 +167,7 @@ ModelKind model_kind(const ScannedModel& model) {
     if (model.model_type == "qwen3_5_moe_text") {
         return model.offloaded_experts ? ModelKind::Qwen35MoeOffloaded : ModelKind::Qwen35Moe;
     }
-    if (model.model_type == "qwen4_exp_text") { return ModelKind::FlashNext; }
+    if (model.model_type == "qwen4_exp_text" || model.model_type == "qwen4_moe_text") { return ModelKind::FlashNext; }
     if (model.model_type == "inkling2_loop_text") { return ModelKind::Inkling2; }
     if (model.model_type == "gemma4_text") { return ModelKind::Gemma4; }
     return ModelKind::Unknown;
@@ -157,8 +176,22 @@ ModelKind model_kind(const ScannedModel& model) {
 bool supports_option(const ScannedModel& model, std::string_view flag) {
     const ModelKind kind = model_kind(model);
     if (kind == ModelKind::Unknown) { return true; }
-    if (flag == "--expert-a4-activations") { return kind == ModelKind::FlashNext && fp4_local(model); }
+    // The artifacts whose routed experts offer 4-bit activations as an option: NVIDIA FP4-Local and Qwen4-35B-A3B's
+    // NVFP4 artifacts (RadixArk's NVFP4 experts and their static input scales; opt-in, lossier than the 16-bit default;
+    // not the FP8 artifact's block-FP8 experts).
+    if (flag == "--expert-a4-activations") {
+        return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
+    }
     if (flag == "--a16-activations") { return takes_a16(model); }
+    // The refusal gate runs on Inkling 2 and Qwen4-35B-A3B; the other models refuse --dynamic-ablation on
+    // (model_instance.cpp, qwen4_instance.cpp), and off is every model's default.
+    if (flag == "--dynamic-ablation") { return kind == ModelKind::Inkling2 || model.model_type == "qwen4_moe_text"; }
+    // The Qwen4 family runs Qwen4-35B-A3B's loop adapter (any expert placement); Flash-Next's adapters, whose
+    // low-rank updates are not implemented, are refused (qwen4::read_loop_adapter).
+    if (kind == ModelKind::FlashNext &&
+        (flag == "--loop-adapter" || flag == "--loop-passes" || flag == "--loop-prompt-split")) {
+        return model.model_type == "qwen4_moe_text";
+    }
     if (flag == "--lm-head-draft") {
         // On Inkling its proposal/token_rank parameter, and a drafter it shortlists for (DSpark or a DFlash2 companion:
         // the Engine refuses the flag without one). Gemma keeps its explicit one-draft MTP profile.
@@ -186,9 +219,18 @@ std::vector<std::string> spec_values(const ScannedModel& model) {
     return values;
 }
 
-bool supports_context_auto(const ScannedModel& model) {
-    const ModelKind kind = model_kind(model);
-    return kind == ModelKind::Unknown || (!model.offloaded_experts && kind != ModelKind::FlashNext);
+bool keeps_experts_offloaded(const Args& args) {
+    // As the Engine decides residency (qwen4_instance.cpp resident_expert_banks): any of these asks for the
+    // offloaded mode; --expert-ram-mib auto and --expert-tail-skip 0 ask for nothing.
+    const std::optional<std::string> ram  = flag_value(args, "--expert-ram-mib");
+    const std::optional<std::string> skip = flag_value(args, "--expert-tail-skip");
+    return has_flag(args, "--expert-csf") || flag_value(args, "--expert-stripe").has_value() ||
+           (ram && *ram != "auto") || (skip && *skip != "0");
+}
+
+bool supports_context_auto(const ScannedModel& model, const Args& args) {
+    // Resident experts (Qwen4-35B-A3B's NVFP4 artifacts) leave the KV pool all the VRAM it may take.
+    return model_kind(model) == ModelKind::Unknown || (!model.offloaded_experts && !keeps_experts_offloaded(args));
 }
 
 std::vector<std::string> strip_unsupported_options(Args& args, const ScannedModel& model, const TakesValue& takes_value) {
@@ -214,7 +256,7 @@ std::vector<std::string> strip_unsupported_options(Args& args, const ScannedMode
         const std::vector<std::string> values = spec_values(model);
         if (std::find(values.begin(), values.end(), *spec) == values.end()) { drop("--spec"); }
     }
-    if (flag_value(args, "--max-context").value_or("") == "auto" && !supports_context_auto(model)) {
+    if (flag_value(args, "--max-context").value_or("") == "auto" && !supports_context_auto(model, args)) {
         drop("--max-context");
     }
     return removed;
@@ -231,7 +273,10 @@ nlohmann::json option_support_json(const ScannedModel& model) {
             note(flag);
         }
     }
-    for (const std::string_view flag : {"--expert-a4-activations", "--a16-activations", "--lm-head-draft"}) { note(flag); }
+    for (const std::string_view flag :
+         {"--expert-a4-activations", "--a16-activations", "--lm-head-draft", "--dynamic-ablation"}) {
+        note(flag);
+    }
     const bool gemma = model_kind(model) == ModelKind::Gemma4;
     return {{"unsupported", unsupported}, {"spec_values", spec_values(model)},
             {"context_auto", supports_context_auto(model)}, {"prefill_auto", gemma},

@@ -108,7 +108,7 @@ int main() {
         EngineOptions options;
         failures += check(normalize_engine_options(options).context_cache.ssd_capacity_bytes == 0U,
                           "the SSD tier is on by default");
-        for (const auto architecture : {infernix::models::Architecture::Qwen3_5, infernix::models::Architecture::Qwen4Exp}) {
+        for (const auto architecture : {infernix::models::Architecture::Qwen3_5, infernix::models::Architecture::Qwen4}) {
             EngineOptions on;
             on.context_cache.ssd_capacity_bytes = 16ULL << 30U;
             on.context_cache.ssd_directory      = std::filesystem::temp_directory_path();
@@ -173,7 +173,7 @@ int main() {
         EngineOptions options;
         options.max_concurrency = 2;
         const infernix::ContextCacheOptions qwen4 =
-            normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp).context_cache;
+            normalize_engine_options(options, infernix::models::Architecture::Qwen4).context_cache;
         failures += check(!qwen4.host_capacity_bytes &&
                               qwen4.hybrid.device_snapshot_slots == 0U && qwen4.hybrid.max_new_taps == 8U,
                           "Qwen3.8-Flash-Next prefix cache defaults are wrong");
@@ -195,7 +195,7 @@ int main() {
         // An explicit size is kept by every model.
         EngineOptions sized                     = options;
         sized.context_cache.host_capacity_bytes = 7500ULL << 20;
-        failures += check(normalize_engine_options(sized, infernix::models::Architecture::Qwen4Exp)
+        failures += check(normalize_engine_options(sized, infernix::models::Architecture::Qwen4)
                                       .context_cache.host_capacity_bytes == (7500ULL << 20) &&
                               normalize_engine_options(sized).context_cache.host_capacity_bytes == (7500ULL << 20),
                           "an explicit Host tier size must be kept");
@@ -283,12 +283,13 @@ int main() {
                                   frontend.grammar_cache_bytes + frontend.media_cache_bytes + frontend.media_live_bytes,
                               "with vision the plan also counts the media caches");
         }
-        // The prefill chunk defaults per model: 16,384 for Qwen3.8-Flash-Next, whose ladder keeps
-        // the 4,096-token chunk's spacing (max(4096, 2 * 4096) and max(1024, 4096)), and 1,024
-        // for Qwen3.5 (ladder max(4096, 2 * 1024), gap max(1024, 1024)).
+        // The prefill chunk defaults per model: a Qwen4 artifact's is decided at its start by its experts'
+        // residency (16,384 offloaded, 4,096 resident; construct_qwen4), so normalization leaves it 0, and its
+        // ladder keeps the 4,096-token chunk's spacing (max(4096, 2 * 4096) and max(1024, 4096)); 1,024 for Qwen3.5
+        // (ladder max(4096, 2 * 1024), gap max(1024, 1024)).
         const EngineOptions qwen4_options =
-            normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp);
-        failures += check(qwen4_options.prefill_chunk == 16384U && qwen4.hybrid.tap_ladder_tokens == 8192U &&
+            normalize_engine_options(options, infernix::models::Architecture::Qwen4);
+        failures += check(qwen4_options.prefill_chunk == 0U && qwen4.hybrid.tap_ladder_tokens == 8192U &&
                               qwen4.hybrid.tap_min_gap_tokens == 4096U,
                           "Qwen3.8-Flash-Next prefill chunk or ladder defaults are wrong");
         failures += check(normalize_engine_options(options).prefill_chunk == 1024U &&
@@ -319,13 +320,13 @@ int main() {
         {
             EngineOptions flash_next                                = options;
             flash_next.context_cache.hybrid.next_turn_prefill_quiet = std::chrono::milliseconds{150};
-            failures += check(normalize_engine_options(flash_next, infernix::models::Architecture::Qwen4Exp)
+            failures += check(normalize_engine_options(flash_next, infernix::models::Architecture::Qwen4)
                                       .context_cache.hybrid.next_turn_prefill_quiet == std::chrono::milliseconds{150},
                               "Qwen3.8-Flash-Next's explicit next-turn quiet period was not kept");
             flash_next.fast_paths = false;
             bool refused          = false;
             try {
-                (void)normalize_engine_options(flash_next, infernix::models::Architecture::Qwen4Exp);
+                (void)normalize_engine_options(flash_next, infernix::models::Architecture::Qwen4);
             } catch (const std::invalid_argument&) { refused = true; }
             failures += check(refused, "Qwen3.8-Flash-Next's reproducible route accepted the next-turn prefill");
         }
@@ -361,7 +362,7 @@ int main() {
         EngineOptions options;
         options.speculative.backend           = infernix::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens_auto = true;
-        failures += check(normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp)
+        failures += check(normalize_engine_options(options, infernix::models::Architecture::Qwen4)
                                       .speculative.draft_tokens == 7U &&
                               normalize_engine_options(options).speculative.draft_tokens == 5U,
                           "--draft-tokens auto did not resolve to the model's most drafts");
@@ -387,7 +388,7 @@ int main() {
         dflash.speculative.backend            = infernix::SpeculativeBackend::DFlash2;
         dflash.speculative.draft_tokens       = 0;
         failures += check(normalize_engine_options(dflash).speculative.draft_tokens == 0U &&
-                              normalize_engine_options(dflash, infernix::models::Architecture::Qwen4Exp)
+                              normalize_engine_options(dflash, infernix::models::Architecture::Qwen4)
                                       .speculative.draft_tokens == 7U,
                           "--draft-tokens auto with DFlash2 did not leave Qwen3.5's block to the planner "
                           "or take Qwen3.8-Flash-Next's 7");
@@ -408,12 +409,12 @@ int main() {
             (void)normalize_engine_options(options);
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "--expert-tail-skip was accepted on Qwen3.5");
-        failures += check(normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp).expert_tail_skip == 7U,
+        failures += check(normalize_engine_options(options, infernix::models::Architecture::Qwen4).expert_tail_skip == 7U,
                           "--expert-tail-skip did not reach Qwen3.8-Flash-Next");
         options.fast_paths = false;
         rejected           = false;
         try {
-            (void)normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp);
+            (void)normalize_engine_options(options, infernix::models::Architecture::Qwen4);
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "--expert-tail-skip was accepted on the exact route");
     }
@@ -456,7 +457,7 @@ int main() {
         }
         bool rejected = false;
         try {
-            (void)normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp);
+            (void)normalize_engine_options(options, infernix::models::Architecture::Qwen4);
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "Qwen3.8-Flash-Next normalization accepted an unservable cache");
     }
@@ -465,7 +466,7 @@ int main() {
         options.context_cache.enabled = false;
         bool accepted = true;
         try {
-            (void)normalize_engine_options(options, infernix::models::Architecture::Qwen4Exp);
+            (void)normalize_engine_options(options, infernix::models::Architecture::Qwen4);
         } catch (const std::invalid_argument&) { accepted = false; }
         failures += check(accepted, "Qwen3.8-Flash-Next refused a disabled context cache");
     }
@@ -478,7 +479,7 @@ int main() {
         options.speculative.backend      = infernix::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = 3;
         options.speculative.draft_min_p  = variant == 3 ? 1.5F : 0.25F;
-        auto architecture                = infernix::models::Architecture::Qwen4Exp;
+        auto architecture                = infernix::models::Architecture::Qwen4;
         if (variant == 1 || variant == 5) { architecture = infernix::models::Architecture::Qwen3_5; }
         if (variant == 2) { options.speculative.backend = infernix::SpeculativeBackend::DFlash; }
         if (variant == 4) { options.speculative.draft_min_p = 0.0F; }
@@ -529,6 +530,11 @@ int main() {
         failures += check(plain != cut, "--ablate left the saved prefix cache's fingerprint unchanged");
         failures += check(cut != recut, "a changed direction file left the saved prefix cache's fingerprint unchanged");
         failures += check(cut.find("d.f32.bin") != std::string::npos, "the fingerprint does not name the direction file");
+        // --dynamic-ablation keeps cut state under the cut's keys where an always-on cut keeps it under the plain keys:
+        // a cache saved always-on is not one under the gate, nor the reverse.
+        options.dynamic_ablation  = true;
+        const std::string dynamic = infernix::runtime::hybrid_cache_fingerprint(options, "sig", device);
+        failures += check(dynamic != recut, "--dynamic-ablation left the saved prefix cache's fingerprint unchanged");
         std::filesystem::remove_all(dir);
     }
     // --no-cuda-graph: Qwen3.8-Flash-Next's Program reads no use_cuda_graph, so its generation start refuses the flag
@@ -545,7 +551,7 @@ int main() {
             }
             return false;
         };
-        failures += check(refused(options, infernix::models::Architecture::Qwen4Exp, true),
+        failures += check(refused(options, infernix::models::Architecture::Qwen4, true),
                           "--no-cuda-graph was accepted on a Qwen3.8-Flash-Next generation start, which ignores it");
         failures += check(!refused(options, infernix::models::Architecture::Qwen3_5, false) &&
                               !refused(options, infernix::models::Architecture::Qwen3_5Moe, true),
@@ -555,8 +561,8 @@ int main() {
         lossless.fast_paths    = false;
         EngineOptions scoring  = options;
         scoring.purpose        = infernix::EnginePurpose::CausalScoring;
-        failures += check(!refused(lossless, infernix::models::Architecture::Qwen4Exp, true) &&
-                              !refused(scoring, infernix::models::Architecture::Qwen4Exp, true),
+        failures += check(!refused(lossless, infernix::models::Architecture::Qwen4, true) &&
+                              !refused(scoring, infernix::models::Architecture::Qwen4, true),
                           "--no-cuda-graph was refused on Qwen3.8-Flash-Next's lossless route or a scoring start");
     }
     // --ablate: every architecture takes it (Qwen3.5, Qwen3.5-MoE, Qwen3.8-Flash-Next).
@@ -565,11 +571,11 @@ int main() {
         options.artifact_path       = "model.infernix";
         options.ablate_sidecar_path = "sidecar.json";
         for (const auto architecture : {infernix::models::Architecture::Qwen3_5, infernix::models::Architecture::Qwen3_5Moe,
-                                        infernix::models::Architecture::Qwen4Exp}) {
+                                        infernix::models::Architecture::Qwen4}) {
             bool rejected = false;
             try {
                 infernix::runtime::validate_engine_options(options, architecture,
-                                                           architecture == infernix::models::Architecture::Qwen4Exp);
+                                                           architecture == infernix::models::Architecture::Qwen4);
             } catch (const std::invalid_argument& error) {
                 rejected = std::string(error.what()).find("--ablate") != std::string::npos;
             }
@@ -579,11 +585,34 @@ int main() {
         options.lossless = true;
         bool rejected    = false;
         try {
-            infernix::runtime::validate_engine_options(options, infernix::models::Architecture::Qwen4Exp, true);
+            infernix::runtime::validate_engine_options(options, infernix::models::Architecture::Qwen4, true);
         } catch (const std::invalid_argument& error) {
             rejected = std::string(error.what()).find("--lossless") != std::string::npos;
         }
         failures += check(rejected, "--ablate with --lossless was not refused at validation");
+        // --dynamic-ablation: Inkling 2's and Qwen4-35B-A3B's Programs gate their lanes (the Qwen4 start refuses
+        // Qwen3.8-Flash-Next by its architecture); the Qwen3.5 families refuse it, and every family without --ablate.
+        options.lossless         = false;
+        options.dynamic_ablation = true;
+        const auto dynamic_refused = [&](const EngineOptions& o, infernix::models::Architecture architecture) {
+            try {
+                infernix::runtime::validate_engine_options(o, architecture,
+                                                           architecture == infernix::models::Architecture::Qwen4);
+            } catch (const std::invalid_argument& error) {
+                return std::string(error.what()).find("--dynamic-ablation") != std::string::npos;
+            }
+            return false;
+        };
+        for (const auto architecture : {infernix::models::Architecture::Qwen3_5, infernix::models::Architecture::Qwen3_5Moe}) {
+            failures += check(dynamic_refused(options, architecture),
+                              "--dynamic-ablation was not refused by name on a model that does not gate");
+        }
+        failures += check(!dynamic_refused(options, infernix::models::Architecture::Qwen4),
+                          "--dynamic-ablation with --ablate was refused on the Qwen4 family");
+        EngineOptions bare = options;
+        bare.ablate_sidecar_path.clear();
+        failures += check(dynamic_refused(bare, infernix::models::Architecture::Qwen4),
+                          "--dynamic-ablation without --ablate was not refused by name");
     }
     // --draft-tokens auto on a Qwen3.5 artifact with offloaded experts: MTP keeps its drafter (its gated
     // drafts beat plain decode there), DFlash2 decodes without one (no policy beat plain decode); a fixed
@@ -627,8 +656,8 @@ int main() {
         };
         EngineOptions flash_next_dflash2           = options;
         flash_next_dflash2.speculative.draft_model = "drafter.infernix";
-        const EngineOptions with_drafter           = resolved(flash_next_dflash2, Architecture::Qwen4Exp, false, {.mtp = true});
-        const EngineOptions without_drafter        = resolved(options, Architecture::Qwen4Exp, false, {.mtp = true});
+        const EngineOptions with_drafter           = resolved(flash_next_dflash2, Architecture::Qwen4, false, {.mtp = true});
+        const EngineOptions without_drafter        = resolved(options, Architecture::Qwen4, false, {.mtp = true});
         failures += check(with_drafter.speculative.backend == SpeculativeBackend::DFlash2 &&
                               !with_drafter.speculative.backend_auto &&
                               without_drafter.speculative.backend == SpeculativeBackend::Mtp &&
@@ -636,19 +665,19 @@ int main() {
                               without_drafter.speculative.proposal_head == infernix::ProposalHead::Optimized,
                           "--spec auto on Qwen3.8-Flash-Next did not take DFlash2 with --draft-model, else MTP");
         // A companion found alone beside the artifact is taken; several, none and the lossless route fall back.
-        const EngineOptions beside = resolved(options, Architecture::Qwen4Exp, false, {.mtp = true}, {"dir/drafter.infernix"});
+        const EngineOptions beside = resolved(options, Architecture::Qwen4, false, {.mtp = true}, {"dir/drafter.infernix"});
         failures += check(beside.speculative.backend == SpeculativeBackend::DFlash2 &&
                               beside.speculative.draft_model == std::filesystem::path("dir/drafter.infernix"),
                           "--spec auto did not take the DFlash2 companion beside the artifact");
-        const EngineOptions two = resolved(options, Architecture::Qwen4Exp, false, {.mtp = true}, {"a.infernix", "b.infernix"});
+        const EngineOptions two = resolved(options, Architecture::Qwen4, false, {.mtp = true}, {"a.infernix", "b.infernix"});
         failures += check(two.speculative.backend == SpeculativeBackend::Mtp && two.speculative.draft_model.empty(),
                           "--spec auto chose between two DFlash2 companions instead of falling back to MTP");
-        const EngineOptions no_mtp = resolved(options, Architecture::Qwen4Exp, false, {});
+        const EngineOptions no_mtp = resolved(options, Architecture::Qwen4, false, {});
         failures += check(no_mtp.speculative.backend == SpeculativeBackend::None && !no_mtp.speculative.draft_tokens_auto,
                           "--spec auto without a companion or an MTP drafter did not decode plain");
         EngineOptions lossless = flash_next_dflash2;
         lossless.lossless      = true;
-        const EngineOptions exact = resolved(lossless, Architecture::Qwen4Exp, false, {.mtp = true});
+        const EngineOptions exact = resolved(lossless, Architecture::Qwen4, false, {.mtp = true});
         failures += check(exact.speculative.backend == SpeculativeBackend::None && exact.speculative.draft_model.empty() &&
                               resolved(lossless, Architecture::Qwen3_5, false, mtp_dflash2).speculative.backend ==
                                   SpeculativeBackend::None,

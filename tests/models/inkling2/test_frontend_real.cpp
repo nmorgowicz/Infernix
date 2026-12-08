@@ -313,6 +313,20 @@ int main() {
               "a required tool choice without tools is refused");
         check(!throws([&] { (void)frontend.make_output_session(plain, {}); }), "the default request is accepted");
         {
+            // The close size a server settles budgets with (PromptSummary::thinking_close_tokens) is the room the output
+            // session's capacity check asks past a budget: the block header, the control (<|end_message|>) and a token.
+            const std::uint32_t close = frontend.thinking_close_tokens();
+            const ink::OutputSession budgeted =
+                frontend.make_output_session(plain, {}, {}, infernix::ThinkingControlOptions{.budget = 1000});
+            check(close == 4U, "the canonical control closes in four positions");
+            check(throws([&] { budgeted.validate_generation_capacity(1000U + close - 1U); }) &&
+                      !throws([&] { budgeted.validate_generation_capacity(1000U + close); }) &&
+                      !throws([&] { budgeted.validate_generation_capacity(1000U); }),
+                  "the capacity check's boundary is not the budget plus thinking_close_tokens");
+            const ink::Frontend messaged(resources, {.thinking_budget_message = "Time to answer."});
+            check(messaged.thinking_close_tokens() > close, "--thinking-budget-message did not lengthen the close");
+        }
+        {
             // A strict tool is accepted (its calls' arguments are constrained to its schema), in the rendered form serve
             // passes (render_tool_definition) and bare, as are strict false and no strict field.
             const auto with_tool = [&](const std::string& tool) {
@@ -390,6 +404,21 @@ int main() {
             }
             check(placed && count == 16, "each image's placeholder expands to its cells' tokens after <|content_image|>");
             check(images.size() == 2 && images[0].first_token < images[1].first_token, "images keep their order");
+            // The key of the images through each (what --dynamic-ablation's decision keys add): its image and every one
+            // before it.
+            {
+                const std::vector<std::uint64_t>& keys = prepared.data().image_prefix_keys;
+                PromptInput other = pictures;
+                other.messages.back().parts.back().media = media_of(0); // another second image
+                const std::vector<std::uint64_t> second = seeing.prepare(other).data().image_prefix_keys;
+                other = pictures;
+                other.messages.back().parts.front().media = media_of(1); // another first image
+                const std::vector<std::uint64_t> first = seeing.prepare(other).data().image_prefix_keys;
+                check(keys.size() == 2 && second.size() == 2 && first.size() == 2 && keys[0] != keys[1] &&
+                          second[0] == keys[0] && second[1] != keys[1] && first[0] != keys[0] && first[1] != keys[1],
+                      "an image key covers its image and the ones before it");
+                check(seeing.prepare(question).data().image_prefix_keys.empty(), "a text prompt has no image keys");
+            }
             const infernix::PromptSummary summary = prepared.summary();
             check(summary.has_media && summary.media.size() == 2 && summary.media[0].width == 83 &&
                       summary.media[0].height == 57,

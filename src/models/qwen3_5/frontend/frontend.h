@@ -38,9 +38,19 @@ struct FrontendOptions {
     bool ngram_sources_enabled             = false;
     bool ngram_archive_enabled             = false;
     // End-of-thinking message injected when a request hits its thinking budget. Empty
-    // preserves the built-in canonical control suffix; a message lacking the canonical
-    // </think> close serialization gets it appended at startup.
+    // preserves the built-in canonical control suffix; at startup the message is closed as
+    // the chat template closes thinking (ReasoningFormat::close), a close it already ends
+    // with, in any spelling, giving way to the template's.
     std::string thinking_budget_message;
+    // The model runs LoopCD-Hidden (a loop adapter with --loop-cd-omega): a chat prompt that does not open in reasoning
+    // is marked to run without it (PreparedPromptData::loop_cd_off).
+    bool loop_cd = false;
+    // A loop adapter's depths (0 without one): the deepest a prompt may name and the default.
+    std::uint32_t loop_max_passes     = 0;
+    std::uint32_t loop_default_passes = 0;
+    // A loop adapter that runs every request at the server's depth (Qwen4): a request may name only loop_max_passes
+    // (0: the adapter's own, so none), and no prompt carries a depth.
+    bool loop_fixed_depth = false;
 };
 
 struct FrontendResources;
@@ -94,6 +104,9 @@ public:
     [[nodiscard]] std::string detokenize(std::span<const TokenId> token_ids) const;
     // The same ids decoded without the UTF-8 validation a cut window can fail.
     [[nodiscard]] std::string detokenize_bytes(std::span<const TokenId> token_ids) const;
+    // The output positions a thinking budget needs past itself with this frontend's control (PromptSummary::
+    // thinking_close_tokens; the same count validate_generation_capacity checks).
+    [[nodiscard]] std::uint32_t thinking_close_tokens() const;
     [[nodiscard]] ChatTokens tokenize_chat(PromptInput input) const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
     [[nodiscard]] OutputSession

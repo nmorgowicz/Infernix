@@ -29,11 +29,12 @@ void check_launch(const char* what) {
     }
 }
 
-// One CTA: the call's wide work tiles, (job, first column) for each 64-column slice of every wide
-// job in job order, and for each pass of pass_jobs jobs the index of its first tile.
+// One CTA: the call's wide work tiles, (job, first column) for each `tile_columns`-column slice of every wide job (with
+// `every_job`, the BF16 prompt route's: every job) in job order, and for each pass of pass_jobs jobs the index of its
+// first tile.
 __global__ void __launch_bounds__(kPlanThreads)
     plan_kernel(MoeDispatch dispatch, const ExpertScales* __restrict__ scales, int max_jobs, int pass_jobs, int passes,
-                std::int32_t* __restrict__ tiles, std::int32_t* __restrict__ pass_tiles) {
+                int tile_columns, bool every_job, std::int32_t* __restrict__ tiles, std::int32_t* __restrict__ pass_tiles) {
     __shared__ int scan[kPlanThreads];
     __shared__ int base;
     const int tid  = static_cast<int>(threadIdx.x);
@@ -46,7 +47,9 @@ __global__ void __launch_bounds__(kPlanThreads)
         if (job < jobs) {
             const int expert  = dispatch.jobs[job];
             const int columns = dispatch.offsets[expert + 1] - dispatch.offsets[expert];
-            if (wide_route(route_count(dispatch, expert), scales[expert])) { n = (columns + kTileColumns - 1) / kTileColumns; }
+            if (every_job || wide_route(route_count(dispatch, expert), scales[expert])) {
+                n = (columns + tile_columns - 1) / tile_columns;
+            }
         }
         scan[tid] = n;
         __syncthreads();
@@ -59,7 +62,7 @@ __global__ void __launch_bounds__(kPlanThreads)
         const int first = base + scan[tid] - n;
         for (int i = 0; i < n; ++i) {
             tiles[2 * (first + i)]     = job;
-            tiles[2 * (first + i) + 1] = i * kTileColumns;
+            tiles[2 * (first + i) + 1] = i * tile_columns;
         }
         if (job % pass_jobs == 0 && job / pass_jobs < passes) { pass_tiles[job / pass_jobs] = first; }
         __syncthreads();
@@ -70,11 +73,14 @@ __global__ void __launch_bounds__(kPlanThreads)
 }
 
 // A4(x) of every wide entry with its expert's gate/up input scale, in the plane layout of
-// wide_expert.h: row p (the entry's dispatch index) holds 1,280 code bytes then 160 scale bytes.
+// wide_expert.h at geometry G: row p (the entry's dispatch index) holds H / 2 code bytes then H / 16 scale bytes
+// (Flash-Next: 1,280 and 160).
+template <class G>
 __global__ void __launch_bounds__(kQuantizeThreads)
     quantize_kernel(const std::uint16_t* __restrict__ x, int top_k, MoeDispatch dispatch,
                     const ExpertScales* __restrict__ scales, const std::int32_t* __restrict__ tiles,
                     const std::int32_t* __restrict__ pass_tiles, int passes, std::uint8_t* __restrict__ plane) {
+    using P         = A4Planes<G>;
     const int total = pass_tiles[passes];
     for (int tile = static_cast<int>(blockIdx.x); tile < total; tile += static_cast<int>(gridDim.x)) {
         const int job = tiles[2 * tile], column = tiles[2 * tile + 1];
@@ -82,11 +88,11 @@ __global__ void __launch_bounds__(kQuantizeThreads)
         const int first  = dispatch.offsets[expert] + column;
         const int count  = min(kTileColumns, dispatch.offsets[expert + 1] - first);
         const float scale = scales[expert].input_gate;
-        for (int task = static_cast<int>(threadIdx.x); task < count * kGateUpBlocks; task += kQuantizeThreads) {
-            const int i = task / kGateUpBlocks, b = task % kGateUpBlocks;
+        for (int task = static_cast<int>(threadIdx.x); task < count * G::kGateUpBlocks; task += kQuantizeThreads) {
+            const int i = task / G::kGateUpBlocks, b = task % G::kGateUpBlocks;
             const int p = first + i;
             const int t = entry_column(dispatch.entries[p], top_k, dispatch.shared_first);
-            const auto* source = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(t) * kHidden + 16 * b);
+            const auto* source = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(t) * G::kHidden + 16 * b);
             const uint4 v0 = source[0], v1 = source[1];
             std::uint16_t v[16];
             const unsigned words[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
@@ -102,32 +108,36 @@ __global__ void __launch_bounds__(kQuantizeThreads)
                 low |= (static_cast<unsigned>(q.code[j]) | (static_cast<unsigned>(q.code[4 + j]) << 4)) << (8 * j);
                 high |= (static_cast<unsigned>(q.code[8 + j]) | (static_cast<unsigned>(q.code[12 + j]) << 4)) << (8 * j);
             }
-            std::uint8_t* row  = plane + static_cast<std::size_t>(p) * kXRowBytes;
+            std::uint8_t* row  = plane + static_cast<std::size_t>(p) * P::kXRowBytes;
             const int position = plane_block(b);
             *reinterpret_cast<uint2*>(row + 8 * position) = make_uint2(low, high);
-            row[kXCodeBytes + position]                   = q.scale_word;
+            row[P::kXCodeBytes + position]                = q.scale_word;
         }
     }
 }
 
+// The W4A4 planes' maps at geometry G (W4A4Planes).
+template <class G>
 Descriptors make_descriptors(const std::uint8_t* x_plane, const std::uint8_t* h_plane, int entries) {
+    using P         = A4Planes<G>;
+    using W         = W4A4Planes<G>;
     const auto rows = static_cast<std::uint64_t>(entries);
     auto* x = const_cast<std::uint8_t*>(x_plane);
     auto* h = const_cast<std::uint8_t*>(h_plane);
     Descriptors d{};
-    d.x_codes  = detail::nvfp4_make_tma_2d(x, CU_TENSOR_MAP_DATA_TYPE_UINT8, kXCodeBytes, rows, kXRowBytes,
+    d.x_codes  = detail::nvfp4_make_tma_2d(x, CU_TENSOR_MAP_DATA_TYPE_UINT8, P::kXCodeBytes, rows, W::kXRowBytes,
                                            Schedule::kCodeRowBytes, Schedule::kBlockTokens, CU_TENSOR_MAP_SWIZZLE_64B,
                                            "encode wide x codes TMA");
-    d.x_scales = detail::nvfp4_make_tma_2d(x + kXCodeBytes, CU_TENSOR_MAP_DATA_TYPE_UINT8, kXScaleBytes, rows,
-                                           kXRowBytes, 16, Schedule::kBlockTokens, CU_TENSOR_MAP_SWIZZLE_NONE,
+    d.x_scales = detail::nvfp4_make_tma_2d(x + P::kXCodeBytes, CU_TENSOR_MAP_DATA_TYPE_UINT8, P::kXScaleBytes, rows,
+                                           W::kXRowBytes, 16, Schedule::kBlockTokens, CU_TENSOR_MAP_SWIZZLE_NONE,
                                            "encode wide x scales TMA");
-    d.h_codes  = detail::nvfp4_make_tma_2d(h, CU_TENSOR_MAP_DATA_TYPE_UINT8, kHCodeBytes, rows, kHRowStride,
+    d.h_codes  = detail::nvfp4_make_tma_2d(h, CU_TENSOR_MAP_DATA_TYPE_UINT8, P::kHCodeBytes, rows, W::kHRowStride,
                                            Schedule::kCodeRowBytes, Schedule::kBlockTokens, CU_TENSOR_MAP_SWIZZLE_64B,
                                            "encode wide h codes TMA");
-    // 40 scale bytes per row: the last K tile's 16-byte box also reads the 8 bytes after them
-    // (inside the row), which no MMA step uses.
-    d.h_scales = detail::nvfp4_make_tma_2d(h + kHCodeBytes, CU_TENSOR_MAP_DATA_TYPE_UINT8, kHScaleMapBytes, rows,
-                                           kHRowStride, 16, Schedule::kBlockTokens, CU_TENSOR_MAP_SWIZZLE_NONE,
+    // I / 16 scale bytes per row (Flash-Next 40, Qwen4-35B-A3B 32): a K tile's 16-byte box past them (Flash-Next's last)
+    // also reads up to 8 bytes after them (inside the row), which no MMA step uses.
+    d.h_scales = detail::nvfp4_make_tma_2d(h + P::kHCodeBytes, CU_TENSOR_MAP_DATA_TYPE_UINT8, P::kHScaleMapBytes, rows,
+                                           W::kHRowStride, 16, Schedule::kBlockTokens, CU_TENSOR_MAP_SWIZZLE_NONE,
                                            "encode wide h scales TMA");
     return d;
 }
@@ -153,9 +163,14 @@ std::int32_t max_tiles(std::int32_t max_jobs, std::int32_t entries) {
     return max_jobs + (entries + kTileColumns - 1) / kTileColumns;
 }
 
+std::int32_t b16_max_tiles(std::int32_t max_jobs, std::int32_t entries) {
+    return max_jobs + (entries + kB16NarrowTileColumns - 1) / kB16NarrowTileColumns;
+}
+
 ResidualTerms residual_terms(WideA16 route) {
     if (route == WideA16::kA4Residual) { return {2, 2}; }
     if (route == WideA16::kA4Residual3) { return {3, 3}; }
+    if (route == WideA16::kA4Residual3H2) { return {3, 2}; }
     return {};
 }
 
@@ -172,6 +187,8 @@ struct Offsets {
     bool has_ring;
     bool has_nmma; // the A4 residual routes' x limbs, x_emax and job_ctas for the tensor-core narrow jobs
     bool has_a4_counts; // a W4A4 call's job_ctas for the narrow kernels' per-job waits (kMaxColumns)
+    bool has_fp8_a8;    // the 8-bit wide route's MXFP8 x (x_terms_plane) at a block-FP8 bank's geometry
+    bool has_a4_columns; // a W4A4 call's x_slot_entries (Qwen4-35B-A3B's per-column A4(x) encode)
     std::size_t end;
 };
 
@@ -180,8 +197,9 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
     if (max_jobs <= 0 || entries <= 0 || columns <= 0) {
         throw std::invalid_argument("offloaded_sparse_moe experts workspace: empty call");
     }
-    // The bank kind (ggml or NVFP4) is checked by moe_experts; both size the same A16 planes.
-    if (!shape_supported(shape, activation, wide_a16, false)) {
+    // The bank kind (GGUF, block FP8 or NVFP4) is checked by moe_experts; each sizes the same A16 planes, so a route
+    // that some bank kind takes at the geometry passes.
+    if (!shape_supported(shape, activation, wide_a16, false, false) && !shape_supported(shape, activation, wide_a16, false, true)) {
         throw std::invalid_argument("offloaded_sparse_moe experts workspace: unsupported expert geometry");
     }
     const auto x_row = static_cast<std::size_t>(a16_x_row_bytes(shape));
@@ -198,18 +216,24 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
     o.job_records = take(j * sizeof(void*));
     o.cpu_flags   = take(j * sizeof(std::int32_t));
     o.cpu_call    = take(kCpuCallBytes);
-    o.tiles       = take(static_cast<std::size_t>(max_tiles(max_jobs, entries)) * 2 * sizeof(std::int32_t));
+    const bool b16 = wide_a16 == WideA16::kBf16;
+    o.tiles = take(static_cast<std::size_t>(b16 ? b16_max_tiles(max_jobs, entries) : max_tiles(max_jobs, entries)) * 2 *
+                   sizeof(std::int32_t));
     o.pass_tiles  = take((j + 2) * sizeof(std::int32_t));
     const ResidualTerms terms = activation == ExpertActivation::kA16 ? residual_terms(wide_a16) : ResidualTerms{};
     if (wide_a16 == WideA16::kLossless) {
         o.lossless = take(lossless_experts_bytes(shape, max_jobs, entries));
+    } else if (b16) {
+        // The BF16 prompt route reads x as given; its only plane is every entry's BF16 h. Smaller than kExact's
+        // layout (x limbs, limb-sized h rows, exponents) at every call, so a capacity sized for kExact covers it.
+        o.h_rows = take(e * static_cast<std::size_t>(shape.intermediate) * sizeof(std::uint16_t));
     } else if (terms.x != 0) {
         // The narrow route still needs its h rows (BF16 h of every entry) and exponents, and a ring
         // call (ring_call) its x exponents.
         o.h_rows = take(e * h_row);
         // The narrow jobs take the tensor-core narrow kernels, which read the call's x limbs and their gate/up CTA
         // counts (a16_x_row_bytes per token: 7,680 at Flash-Next's geometry).
-        o.has_nmma = shape == kFlashNextShape && a16_nmma_columns(columns) && !ring_call(shape, activation, wide_a16, columns);
+        o.has_nmma = nmma_shape(shape) && a16_nmma_columns(columns) && !ring_call(shape, activation, wide_a16, columns);
         if (ring_call(shape, activation, wide_a16, columns) || o.has_nmma) { o.x_emax = take(t * sizeof(std::int32_t)); }
         if (o.has_nmma) {
             o.x_limbs  = take(t * x_row);
@@ -227,11 +251,21 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
         o.x_emax  = take(t * sizeof(std::int32_t));
         o.h_emax  = take(e * sizeof(std::int32_t));
         o.job_ctas = take(j * sizeof(std::uint32_t));
+        // The MXFP8 wide routes at a block-FP8 bank's geometry also encode every token's x as MXFP8 terms (the
+        // workspace does not know the bank kind: an NVFP4 W4A16 bank there leaves the plane unused under kA8).
+        o.has_fp8_a8 = fp8_a8_route(wide_a16) && fp8_shape(shape);
+        if (o.has_fp8_a8) { o.x_terms_plane = take(t * static_cast<std::size_t>(fp8_a8_x_row_bytes(shape.hidden))); }
     } else {
-        o.h_blocks = take(e * kHBlocks * sizeof(canon::A4Block));
-        o.x_plane  = take(e * kXRowBytes);
+        // W4A4 at a4_shape (shape_supported): an h block row and an A4(x) row per entry at the bank's geometry.
+        o.h_blocks = take(e * static_cast<std::size_t>(shape.h_blocks()) * sizeof(canon::A4Block));
+        o.x_plane  = take(e * static_cast<std::size_t>(with_nmma_geometry(shape, [&]<class G>() {
+                                  return W4A4Planes<G>::kXRowBytes;
+                              })));
+        // The entry of each dispatched value, for the per-column A4(x) encode of a wide call (a4_layer_input: Qwen4-35B-A3B).
+        o.has_a4_columns = shape == kQwen4_35BShape;
+        if (o.has_a4_columns) { o.x_slot_entries = take(e * sizeof(std::int32_t)); }
         // The tensor-core narrow kernels' per-job gate/up CTA counts at decode and verify widths (candidates ZK-04).
-        o.has_a4_counts = shape == kFlashNextShape && columns <= kMaxColumns;
+        o.has_a4_counts = columns <= kMaxColumns;
         if (o.has_a4_counts) { o.job_ctas = take(j * sizeof(std::uint32_t)); }
     }
     if (ring_call(shape, activation, wide_a16, columns)) {
@@ -276,8 +310,8 @@ template <class G>
 __global__ void __launch_bounds__(kEncodeWarps * 32)
     encode_h_kernel(MoeDispatch dispatch, const std::int32_t* __restrict__ tiles, const std::int32_t* __restrict__ pass_tiles,
                     int pass, std::uint8_t* __restrict__ h_rows, std::int32_t* __restrict__ h_emax) {
-    constexpr int kBlocks = G::kIntermediate / 16; // 40 or 64: lane l holds blocks l and l + 32
-    static_assert(kBlocks > 32 && kBlocks <= 64);
+    constexpr int kBlocks = G::kIntermediate / 16; // 32, 40 or 64: lane l holds block l, and l + 32 if there is one
+    static_assert(kBlocks >= 32 && kBlocks <= 64);
     const int lane = static_cast<int>(threadIdx.x) % 32;
     const int warp = static_cast<int>(blockIdx.x) * kEncodeWarps + static_cast<int>(threadIdx.x) / 32;
     const int warps = static_cast<int>(gridDim.x) * kEncodeWarps;
@@ -491,6 +525,50 @@ __global__ void __launch_bounds__(G::kHidden / 16)
     if (dispatch.shared_first != 0x7FFFFFFF) { store(slot_entries[dispatch.shared_first + t]); }
 }
 
+// A4(x) of every dispatched entry of a W4A4 call whose routed experts share one gate input scale (a4_layer_input): one
+// CTA per column, one 16-element block per thread, each block quantized once and stored in each of the column's
+// routed entries' rows (the shared job's with its own scale: the last job's), in quantize_kernel's plane layout. The
+// rows and their bytes are quantize_kernel's (the same block, the same scale), where that kernel quantized each block
+// once per wide entry (eight times a column at top 8). Narrow entries' rows are written too: the FP4 narrow kernels
+// read the same layout, so the call needs no narrow encode.
+template <class G>
+__global__ void __launch_bounds__(G::kGateUpBlocks)
+    a4_columns_kernel(const std::uint16_t* __restrict__ x, int top_k, MoeDispatch dispatch,
+                      const ExpertScales* __restrict__ scales, const std::int32_t* __restrict__ slot_entries,
+                      std::uint8_t* __restrict__ plane) {
+    using P        = A4Planes<G>;
+    const int t    = static_cast<int>(blockIdx.x), b = static_cast<int>(threadIdx.x);
+    const auto* source = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(t) * G::kHidden + 16 * b);
+    std::uint16_t v[16];
+    unpack16(source[0], source[1], v);
+    const int position = plane_block(b);
+    const auto store   = [&](const canon::A4Codes& q, int p) {
+        unsigned low = 0, high = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            low |= (static_cast<unsigned>(q.code[j]) | (static_cast<unsigned>(q.code[4 + j]) << 4)) << (8 * j);
+            high |= (static_cast<unsigned>(q.code[8 + j]) | (static_cast<unsigned>(q.code[12 + j]) << 4)) << (8 * j);
+        }
+        std::uint8_t* row                             = plane + static_cast<std::size_t>(p) * P::kXRowBytes;
+        *reinterpret_cast<uint2*>(row + 8 * position) = make_uint2(low, high);
+        row[P::kXCodeBytes + position]                = q.scale_word;
+    };
+    const float routed    = scales[0].input_gate; // every routed expert's (a4_layer_input)
+    const canon::A4Codes q = canon::quantize_a4_codes(v, routed);
+    // A masked column's slots were not dispatched (-1): no row of theirs is read.
+    for (int slot = 0; slot < top_k; ++slot) {
+        const int p = slot_entries[t * top_k + slot];
+        if (p >= 0) { store(q, p); }
+    }
+    if (dispatch.shared_first != 0x7FFFFFFF) {
+        const int p = slot_entries[dispatch.shared_first + t];
+        if (p >= 0) {
+            const float own = scales[dispatch.jobs[*dispatch.job_count - 1]].input_gate; // the shared job is the last
+            store(own == routed ? q : canon::quantize_a4_codes(v, own), p);
+        }
+    }
+}
+
 // The pass's wide entries' h (BF16 rows) as terms with their row scales: one warp per entry.
 template <class G, int Terms>
 __global__ void __launch_bounds__(kEncodeWarps * 32)
@@ -498,8 +576,8 @@ __global__ void __launch_bounds__(kEncodeWarps * 32)
                        const std::int32_t* __restrict__ pass_tiles, int pass, const std::uint8_t* __restrict__ h_rows,
                        std::uint8_t* __restrict__ plane, float* __restrict__ row_scale) {
     using P               = A4Planes<G>;
-    constexpr int kBlocks = G::kIntermediate / 16; // 40 or 64: lane l holds blocks l and l + 32
-    static_assert(kBlocks > 32 && kBlocks <= 64);
+    constexpr int kBlocks = G::kIntermediate / 16; // 32, 40 or 64: lane l holds block l, and l + 32 if there is one
+    static_assert(kBlocks >= 32 && kBlocks <= 64);
     const int lane  = static_cast<int>(threadIdx.x) % 32;
     const int warp  = static_cast<int>(blockIdx.x) * kEncodeWarps + static_cast<int>(threadIdx.x) / 32;
     const int warps = static_cast<int>(gridDim.x) * kEncodeWarps;
@@ -607,6 +685,8 @@ ExpertsWorkspace carve_experts_workspace(void* base, const ExpertShape& shape, s
     w.pass_tiles  = reinterpret_cast<std::int32_t*>(p + o.pass_tiles);
     if (wide_a16 == WideA16::kLossless) {
         w.lossless = reinterpret_cast<std::uint8_t*>(p + o.lossless);
+    } else if (wide_a16 == WideA16::kBf16) {
+        w.h_rows = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
     } else if (activation == ExpertActivation::kA16 && residual_terms(wide_a16).x != 0) {
         w.h_rows      = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
         w.x_emax      = o.has_ring || o.has_nmma ? reinterpret_cast<std::int32_t*>(p + o.x_emax) : nullptr;
@@ -624,9 +704,11 @@ ExpertsWorkspace carve_experts_workspace(void* base, const ExpertShape& shape, s
         w.x_emax  = reinterpret_cast<std::int32_t*>(p + o.x_emax);
         w.h_emax  = reinterpret_cast<std::int32_t*>(p + o.h_emax);
         w.job_ctas = reinterpret_cast<std::uint32_t*>(p + o.job_ctas);
+        if (o.has_fp8_a8) { w.x_terms_plane = reinterpret_cast<std::uint8_t*>(p + o.x_terms_plane); }
     } else {
         w.h_blocks = reinterpret_cast<canon::A4Block*>(p + o.h_blocks);
         w.x_plane  = reinterpret_cast<std::uint8_t*>(p + o.x_plane);
+        if (o.has_a4_columns) { w.x_slot_entries = reinterpret_cast<std::int32_t*>(p + o.x_slot_entries); }
         if (o.has_a4_counts) { w.job_ctas = reinterpret_cast<std::uint32_t*>(p + o.job_ctas); }
     }
     if (o.has_ring) {
@@ -651,8 +733,15 @@ int persistent_ctas() {
 
 Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source, std::int32_t top_k,
              std::int32_t max_jobs, std::int32_t pass_jobs, const ExpertsWorkspace& workspace, Tensor& outputs,
-             cudaStream_t stream, bool x_limbs_encoded) {
+             cudaStream_t stream, bool x_limbs_encoded, bool all_jobs) {
     if (pass_jobs <= 0 || max_jobs <= 0) { throw std::invalid_argument("offloaded_sparse_moe wide: empty passes"); }
+    // Every job wide only where every entry's A4(x) is encoded (the a4_layer_input branch below) and the narrow
+    // kernels' bits are the wide route's: W4A4 at Qwen4-35B-A3B's geometry, its experts sharing one input scale.
+    if (all_jobs && (source.activation != ExpertActivation::kA4 || !source.a4_layer_input || !source.a4_shared_input ||
+                     source.shape != kQwen4_35BShape || dispatch.shared_first != 0x7FFFFFFF)) {
+        throw std::logic_error("offloaded_sparse_moe wide: every job takes the wide route only in a Qwen4-35B-A3B W4A4 "
+                               "call with one A4(x) a column and no shared job");
+    }
     const int entries = outputs.ne[1];
     Call call;
     call.dispatch    = dispatch;
@@ -667,9 +756,26 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
     // The routed experts' mean (the rule's measurements were routed-only): a shared job's entries and job left out.
     const int shared_job  = dispatch.shared_first != 0x7FFFFFFF ? 1 : 0;
     call.mean_job_columns = (shared_job != 0 ? dispatch.shared_first : entries) / std::max(1, max_jobs - shared_job);
-    plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, source.scales, max_jobs, pass_jobs, call.passes,
-                                                workspace.tiles, workspace.pass_tiles);
+    if (source.wide_a16 == WideA16::kBf16) {
+        // The BF16 prompt route: every job's tiles (whatever its column count), x read as given, BF16 h per entry.
+        if (source.activation != ExpertActivation::kA16 || !b16_shape(source.shape)) {
+            throw std::invalid_argument("offloaded_sparse_moe wide: the BF16 prompt route takes NVFP4 W4A16 banks at "
+                                        "its geometries");
+        }
+        call.b16          = true;
+        call.x_bf16       = static_cast<const std::uint16_t*>(x.data);
+        call.h_rows       = workspace.h_rows;
+        call.top_k        = top_k;
+        call.tile_columns = b16_tile_columns(static_cast<int>(x.ne[1]));
+        plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, source.scales, max_jobs, pass_jobs, call.passes,
+                                                    call.tile_columns, true, workspace.tiles, workspace.pass_tiles);
+        check_launch("plan");
+        return call;
+    }
+    plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, source.scales, max_jobs, pass_jobs, call.passes, kTileColumns,
+                                                all_jobs, workspace.tiles, workspace.pass_tiles);
     check_launch("plan");
+    call.all_jobs = all_jobs;
     if (source.activation == ExpertActivation::kA16 && source.wide_a16 == WideA16::kA8) {
         // W4A16 on 8-bit activations: every token's codes are already in the x region (moe_experts encodes them
         // once per call for the narrow kernels too, a8_x_rows); h is encoded per pass.
@@ -731,11 +837,30 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
         check_launch("encode x");
         return call;
     }
-    quantize_kernel<<<persistent_ctas() * 2, kQuantizeThreads, 0, stream>>>(
-        static_cast<const std::uint16_t*>(x.data), top_k, dispatch, source.scales, workspace.tiles,
-        workspace.pass_tiles, call.passes, workspace.x_plane);
-    check_launch("quantize");
-    const Descriptors descriptors = make_descriptors(workspace.x_plane, call.h_plane, entries);
+    // W4A4 at a4_shape (shape_supported).
+    Descriptors descriptors{};
+    with_nmma_geometry(source.shape, [&]<class G>() {
+        if (source.a4_layer_input && G::kHidden == Qwen4_35BExperts::kHidden &&
+            G::kIntermediate == Qwen4_35BExperts::kIntermediate) {
+            // One A4(x) a column for every entry of the call, narrow ones included (Call::x_all_entries).
+            CUDA_CHECK(cudaMemsetAsync(workspace.x_slot_entries, 0xFF,
+                                       sizeof(std::int32_t) * static_cast<std::size_t>(entries), stream));
+            x_slot_entries_kernel<<<persistent_ctas(), kQuantizeThreads, 0, stream>>>(dispatch, entries,
+                                                                                   workspace.x_slot_entries);
+            check_launch("x slot entries");
+            a4_columns_kernel<G><<<x.ne[1], G::kGateUpBlocks, 0, stream>>>(
+                static_cast<const std::uint16_t*>(x.data), top_k, dispatch, source.scales, workspace.x_slot_entries,
+                workspace.x_plane);
+            check_launch("A4 x columns");
+            call.x_all_entries = true;
+        } else {
+            quantize_kernel<G><<<persistent_ctas() * 2, kQuantizeThreads, 0, stream>>>(
+                static_cast<const std::uint16_t*>(x.data), top_k, dispatch, source.scales, workspace.tiles,
+                workspace.pass_tiles, call.passes, workspace.x_plane);
+        }
+        check_launch("quantize");
+        descriptors = make_descriptors<G>(workspace.x_plane, call.h_plane, entries);
+    });
 #ifdef _WIN32
     call.descriptors = descriptor_staging().stage(descriptors, stream);
 #else
@@ -751,6 +876,10 @@ bool wide_t64(const Call& call) { return call.mean_job_columns >= kWarpTile64Min
 
 void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
     if (pass < 0 || pass >= call.passes) { throw std::out_of_range("offloaded_sparse_moe wide: pass out of range"); }
+    if (call.b16) {
+        run_pass_b16(call, pass, stream);
+        return;
+    }
     if (call.a8) {
         with_expert_geometry(call.shape, [&]<class G>() {
             // A call with shared-expert jobs maps entries through entry_column; a routed-only call keeps the token row.
@@ -819,14 +948,25 @@ void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
         });
         return;
     }
-    if (wide_t64(call)) {
-        launch<Matrix::GateUp, WarpTile64<Schedule>>(call, pass, GateUpEpilogue<>{call.scales, call.h_plane}, stream);
-        launch<Matrix::Down, WarpTile64<Schedule>>(call, pass, DownEpilogue{call.scales, call.dispatch.entries, call.outputs},
-                                                   stream);
-        return;
-    }
-    launch<Matrix::GateUp>(call, pass, GateUpEpilogue<>{call.scales, call.h_plane}, stream);
-    launch<Matrix::Down>(call, pass, DownEpilogue{call.scales, call.dispatch.entries, call.outputs}, stream);
+    // W4A4 at a4_shape: Flash-Next's instances are the qualified and timed ones; Qwen4-35B-A3B's the same schedules
+    // over its 8 gate/up and 16 down 128-row blocks, 16 and 4 K tiles.
+    with_nmma_geometry(call.shape, [&]<class G>() {
+        const GateUpEpilogue<G> gate_up{call.scales, call.h_plane};
+        const DownEpilogue<G> down{call.scales, call.dispatch.entries, call.outputs};
+        if (wide_t64(call)) {
+            launch<Matrix::GateUp, WarpTile64<Schedule>, G>(call, pass, gate_up, stream);
+            launch<Matrix::Down, WarpTile64<Schedule>, G>(call, pass, down, stream);
+            return;
+        }
+        // Qwen4-35B-A3B's narrower calls skip the idle 16-column MMA tiles (ScheduleA4Skip); Flash-Next's keep Schedule.
+        if constexpr (G::kHidden == Qwen4_35BExperts::kHidden && G::kIntermediate == Qwen4_35BExperts::kIntermediate) {
+            launch<Matrix::GateUp, ScheduleA4Skip, G>(call, pass, gate_up, stream);
+            launch<Matrix::Down, ScheduleA4Skip, G>(call, pass, down, stream);
+            return;
+        }
+        launch<Matrix::GateUp, Schedule, G>(call, pass, gate_up, stream);
+        launch<Matrix::Down, Schedule, G>(call, pass, down, stream);
+    });
 }
 
 } // namespace infernix::ops::offloaded_moe::wide

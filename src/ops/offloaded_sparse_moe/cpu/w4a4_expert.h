@@ -36,9 +36,10 @@ inline constexpr int kDefaultPrefetchBytes = 2048;
 static_assert(kRecordBytes == 675 * 4096);
 
 // The expert geometries this Op computes in the `nvfp4_expert_rg16_v1` layout: Qwen3.8-Flash-Next's
-// H 2560 / I 640 (every bank and arithmetic; the constants above), and Qwen3.5-122B-A10B's
-// H 3072 / I 1024 (W4A16 banks only: the exact narrow, wide and CPU routes, the A4 residual wide routes
-// and the reference route).
+// H 2560 / I 640 (every bank and arithmetic; the constants above), Qwen3.5-122B-A10B's H 3072 / I 1024 and
+// Qwen4-35B-A3B's H 2048 / I 512 (W4A16 banks: the exact narrow, wide and CPU routes, the A4 residual and 8-bit
+// wide routes and the reference route; Qwen4-35B-A3B's narrow jobs also take the tensor-core narrow kernels, and its
+// W4A4 banks the GPU's W4A4 narrow, one-column and wide routes, not the CPU's).
 // The record is the gate/up matrix (2I rows, interleaved gate/up, of H) then the down matrix
 // (H rows of I), each as row-group-major 144-byte units.
 template <int Hidden, int Intermediate,
@@ -63,8 +64,10 @@ struct ExpertGeometry {
 };
 using FlashNextExperts   = ExpertGeometry<kHidden, kIntermediate>;
 using Qwen3_5_122BExperts = ExpertGeometry<3072, 1024>;
+using Qwen4_35BExperts    = ExpertGeometry<2048, 512>;
 static_assert(FlashNextExperts::kRecordBytes == kRecordBytes);
 static_assert(Qwen3_5_122BExperts::kRecordBytes == 5308416);
+static_assert(Qwen4_35BExperts::kRecordBytes == 1769472 && Qwen4_35BExperts::kRecordBytes % 4096 == 0);
 
 // A bank's expert geometry at run time (MoeExpertSource::shape, the CPU engine's options).
 struct ExpertShape {
@@ -120,12 +123,28 @@ template <class Geometry>
 inline constexpr ExpertShape kShapeOf{Geometry::kHidden, Geometry::kIntermediate};
 inline constexpr ExpertShape kFlashNextShape    = kShapeOf<FlashNextExperts>;
 inline constexpr ExpertShape kQwen3_5_122BShape = kShapeOf<Qwen3_5_122BExperts>;
+inline constexpr ExpertShape kQwen4_35BShape    = kShapeOf<Qwen4_35BExperts>;
 // The largest registered hidden size (host buffers sized for any bank).
 inline constexpr int kMaxHidden = Qwen3_5_122BExperts::kHidden;
 
 [[nodiscard]] constexpr bool registered_shape(const ExpertShape& shape) {
-    return shape == kFlashNextShape || shape == kQwen3_5_122BShape;
+    return shape == kFlashNextShape || shape == kQwen3_5_122BShape || shape == kQwen4_35BShape;
 }
+
+// Whether W4A16 narrow jobs of `shape` take the tensor-core narrow kernels (narrow_a16_mma.cuh, narrow_rows_a16.cuh)
+// rather than Qwen3.5-122B-A10B's narrow ring. The same geometries have the GPU's W4A4 routes (the tensor-core narrow
+// and one-column kernels and the wide grouped GEMM; a4_shape).
+[[nodiscard]] constexpr bool nmma_shape(const ExpertShape& shape) {
+    return shape == kFlashNextShape || shape == kQwen4_35BShape;
+}
+[[nodiscard]] constexpr bool a4_shape(const ExpertShape& shape) { return nmma_shape(shape); }
+// Whether block-FP8 banks (fp8_expert_b128_v1) have their routes at `shape` (the GPU's narrow kernels, int8 tiles and
+// lossless route, and the CPU route): Flash-Next's and Qwen4-35B-A3B's geometries, those with_nmma_geometry dispatches.
+[[nodiscard]] constexpr bool fp8_shape(const ExpertShape& shape) { return nmma_shape(shape); }
+
+// Whether the 16-bit experts' BF16 prompt route (WideA16::kBf16, cuda/wide_expert_b16.cu) is built for `shape`:
+// Qwen4-35B-A3B's geometry.
+[[nodiscard]] constexpr bool b16_shape(const ExpertShape& shape) { return shape == kQwen4_35BShape; }
 
 // Calls f.template operator()<Geometry>() with the geometry of `shape`, which the caller has checked
 // is registered (registered_shape). The geometry's gate is SwiGLU, the only gate a registered
@@ -133,6 +152,15 @@ inline constexpr int kMaxHidden = Qwen3_5_122BExperts::kHidden;
 template <class F>
 decltype(auto) with_expert_geometry(const ExpertShape& shape, F&& f) {
     if (shape == kQwen3_5_122BShape) { return f.template operator()<Qwen3_5_122BExperts>(); }
+    if (shape == kQwen4_35BShape) { return f.template operator()<Qwen4_35BExperts>(); }
+    return f.template operator()<FlashNextExperts>();
+}
+
+// with_expert_geometry for the tensor-core narrow kernels' and the W4A4 routes' geometries (nmma_shape, a4_shape), and
+// block-FP8 banks' (fp8_shape).
+template <class F>
+decltype(auto) with_nmma_geometry(const ExpertShape& shape, F&& f) {
+    if (shape == kQwen4_35BShape) { return f.template operator()<Qwen4_35BExperts>(); }
     return f.template operator()<FlashNextExperts>();
 }
 
@@ -175,7 +203,9 @@ enum class ExpertActivation : std::uint8_t { kA4, kA16 };
 // row to two NVFP4 terms (the row's NVFP4 and the NVFP4 of its remainder, one FP32 row scale) and runs
 // them on the FP4 Tensor Cores, so its outputs depend on that rounding and on the tensor core's FP32
 // order, not only on the weights; kA4Residual3, the same with three terms (the third encodes what two
-// left: more precise, slower); kGgmlBf16 (GGUF banks, the ggml-bf16-prefill fast path), in calls of at least
+// left: more precise, slower); kA4Residual3H2, three terms per x row with two per h row (between the two in precision
+// and speed: the down GEMM's third term and its encode go; Qwen4-35B-A3B's expert-a4-residual-3h2 opt-in);
+// kGgmlBf16 (GGUF banks, the ggml-bf16-prefill fast path), in calls of at least
 // wide::kGgmlStageDecodeMinColumns columns BF16 tiles that decode each expert's codes per K stage, with x and h
 // as stored and FP32 sums (ops/ggml/ggml_bf16_tile.cuh compute_decode); narrower calls keep the exact tiles.
 // Every other bank ignores the value it does not name. kLossless (every bank, A4 banks too, GPU only)
@@ -188,7 +218,27 @@ enum class ExpertActivation : std::uint8_t { kA4, kA16 };
 // on int8 tensor-core tiles (ops/ggml/ggml_a8_tile.cuh for GGUF banks, cuda/wide_expert_a8.cuh for NVFP4 banks)
 // whose FP32 sums take a fixed per-output order, so a wide job's bits depend on neither placement nor its column
 // count but are not the narrow kernels'; the workspace is kExact's.
-enum class WideA16 : std::uint8_t { kExact, kA4Residual, kA4Residual3, kGgmlBf16, kLossless, kA8 };
+// kBf16 (NVFP4 W4A16 banks at a geometry the route is built for, wide::b16_shape: Qwen4-35B-A3B's 2048 / 512; GPU only,
+// no CPU or fetch channel) is the prompt class's 16-bit arithmetic (qwen4_35b_a3b-design.md §9.4): every job of the
+// call, whatever its column count, runs a grouped GEMM on BF16 tensor cores (cuda/wide_expert_b16.cu): x and h as
+// stored (BF16), each weight exactly c * S in BF16, one FP32 chain per output over K's 16-element blocks in order, then
+// y = bf16(acc * 2^10 * alpha). A column's bits depend on neither the call's width, its other columns nor placement,
+// but are not the narrow kernels' (decode and verification keep kExact); its workspace is smaller than kExact's.
+// kA8 and kFp8Pair on a block-FP8 bank at Qwen4-35B-A3B's geometry (wide::fp8_shape; cuda/fp8_expert_a8.cuh): a call
+// of more than kMaxColumns columns runs its jobs of more than kMaxColumns columns on block-scaled FP8 tensor-core tiles
+// with each x and h value as MXFP8 terms (one under kA8, --a8-activations; two under kFp8Pair, the expert-fp8-pair
+// fast path), its narrower jobs and CPU-served misses exact; the workspace is kExact's plus the x term plane.
+enum class WideA16 : std::uint8_t {
+    kExact,
+    kA4Residual,
+    kA4Residual3,
+    kGgmlBf16,
+    kLossless,
+    kA8,
+    kBf16,
+    kFp8Pair,
+    kA4Residual3H2
+};
 
 // The narrow route of 16-bit-activation experts (calls of at most kMaxColumns columns per expert:
 // decode and verification) and of the CPU engine: kExact, the exact limb arithmetic of §16.2.1;

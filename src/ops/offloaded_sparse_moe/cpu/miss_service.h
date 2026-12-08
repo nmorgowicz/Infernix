@@ -67,7 +67,7 @@ public:
         // such a request is answered with EINVAL in the status word.
         bool nvfp4_a8 = false;
         // Every layer's expert geometry; it must equal the calls' MoeExpertSource::shape (another
-        // registered one than Flash-Next's for NVFP4 A16 banks only).
+        // registered one than Flash-Next's for NVFP4 A16 banks, and fp8_shape for block-FP8 banks).
         ExpertShape shape = kFlashNextShape;
         // Tiered requests (design §19.3.7): a job without a record pointer is read through `records`
         // (demanded before the other jobs run, computed after them); without a provider, or when a
@@ -111,7 +111,9 @@ public:
 
 private:
     // The idle waits (idle_wait): the latency a request pays when it arrives at a waiting service without a
-    // wake() first, so both stay far below a decode step.
+    // wake() first, so both stay far below a decode step. Windows, FP4-Local (2026-12-03): a loaded server left idle
+    // takes 0.5-0.8 % of a core as a whole process, and decode is level with the waits before 2de5accbb / 1da0bdd54
+    // (those 0.998x at pp512 / pp4096 + tg256, within the runs' 1.2 % / 3.4 % spread).
     static constexpr std::uint32_t kIdleWaitUs     = 50;
     static constexpr std::uint32_t kIdleDeepWaitUs = 1000;
 

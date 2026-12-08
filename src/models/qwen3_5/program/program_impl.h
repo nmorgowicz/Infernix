@@ -215,6 +215,10 @@ struct SequenceState {
     std::uint32_t text_kv_valid           = 0;
     std::uint32_t mtp_kv_valid            = 0;
     std::uint32_t dflash_context_frontier = 0;
+    // The request runs without LoopCD-Hidden (PreparedPromptData::loop_cd_off); its lane's weight is 0.
+    bool loop_cd_off = false;
+    // The loop depth the request runs (PreparedPromptData::loop_passes); 0 without a loop adapter.
+    std::uint32_t loop_depth = 0;
     // The first position of the contiguous run the DFlash2 drafter's context ring holds up to
     // dflash_context_frontier (YE-01: prefill skips positions no later read of the ring reaches). The
     // ring is whole for a read at F when this is at most F minus its window.
@@ -644,6 +648,8 @@ public:
     Tensor sampling_config;
     Tensor grammar_masks_device;
     std::optional<PinnedHostBuffer> grammar_masks_host;
+    // The fixed mask each grammar_masks_device slot (row, position) holds, or null (runtime::TokenMaskProvider::fill).
+    std::vector<const std::uint32_t*> grammar_held;
     std::optional<DFlashDraftHandoff> dflash_draft_handoff;
     std::array<std::uint64_t, kMaximumConcurrency> grammar_dead_positions{};
     ops::SamplingMask bind_grammar_mask(runtime::TokenMaskProvider*, std::size_t row);
@@ -797,6 +803,18 @@ public:
     void plan_binding_units(ContextTransaction&, const RequestBasePlan&, ResumeState*,
                             ExecutionUnitKind, std::uint32_t);
     void install_binding(ContextTransaction&);
+    // LoopCD-Hidden: writes the bound sequence's weight into its lane's entry of io.loop_lane_omega (a no-op without).
+    void write_loop_lane(const SequenceState& state);
+    // The loop depth of a forward over `lanes` into io.loop_depth: every row's must agree (the Engine groups a round's
+    // rows by Program::round_group). Without a loop adapter it does nothing.
+    void select_loop_depth(std::span<const std::uint32_t> lanes);
+    // A round's forward replays its CUDA Graphs only at the depth they were captured at (the default); a round at
+    // another depth runs eagerly.
+    [[nodiscard]] bool round_graphs() const noexcept { return use_cuda_graph && io.loop_depth == graph_loop_depth; }
+    std::uint32_t graph_loop_depth = 0;
+    // The key the Engine groups a round's rows by: the sequence's loop depth.
+    [[nodiscard]] std::uint32_t round_group(SequenceHandle handle) const;
+    std::array<float, kMaximumConcurrency> loop_lane_omega_host_{};
     [[nodiscard]] ResumeState complete_pause(ContextTransaction&);
     void install_resume_sampling(SequenceState&, RequestControl&);
     void initialize_prefill(std::uint32_t lane, std::uint32_t base);
@@ -1092,10 +1110,6 @@ public:
     // Realizes the planned taps a completed prefill chunk reached.
     void hybrid_after_prefill_chunk(SequenceState& sequence, std::uint32_t cursor,
                                     std::uint32_t prompt_tokens);
-    // After a prompt's first output token commits, while the lane's state is still at the prompt's end: a
-    // reply the template will not echo (its first id is PreparedPromptData::prompt_end_tap_token) leaves a
-    // tap there, with no prefill split, for the next turn that departs from its endpoint at the prompt's end.
-    void hybrid_after_begin(SequenceState& sequence);
     // The tokens a prefill step wider than prefill_chunk may take from `cursor` (at most
     // `tokens`): it ends no later than the chunk boundary where a chunk-wide prefill would
     // realize the lane's next flexible tap, so idle-wide-prefill snapshots where it does.

@@ -395,6 +395,27 @@ int main() {
         failures += check(rejected, "--cpu-rates accepted a value other than saved or measure");
     }
     {
+        // --tolerant-tool-calls on|off; unset, it follows the loaded model: on for Qwen4-35B-A3B, off for every other.
+        const auto resolved = [&](std::vector<std::string> arguments, const char* architecture) {
+            infernix::serve::ServeOptions options = parse(arguments);
+            infernix::serve::resolve_model_defaults(options, architecture);
+            return options.tolerant_tool_calls;
+        };
+        failures += check(resolved({"infernix-serve", "model.ninfer"}, "Qwen4MoeForCausalLM") == true &&
+                              resolved({"infernix-serve", "model.ninfer"}, "Qwen4ExpForCausalLM") == false &&
+                              resolved({"infernix-serve", "model.ninfer"}, "Qwen3_5ForCausalLM") == false &&
+                              resolved({"infernix-serve", "model.ninfer", "--tolerant-tool-calls", "off"},
+                                       "Qwen4MoeForCausalLM") == false &&
+                              resolved({"infernix-serve", "model.ninfer", "--tolerant-tool-calls", "on"},
+                                       "Qwen3_5ForCausalLM") == true,
+                          "--tolerant-tool-calls follows the model unless given");
+        bool rejected = false;
+        try {
+            (void)parse({"infernix-serve", "model.ninfer", "--tolerant-tool-calls", "yes"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "--tolerant-tool-calls accepted a value other than on or off");
+    }
+    {
         // Only Qwen3.8-Flash-Next reads the stored CPU rates: given to any other model, --cpu-rates is refused by
         // name instead of doing nothing; its default is no reason to refuse.
         const auto refused_for = [&](const char* architecture, std::vector<std::string> arguments) {
@@ -407,6 +428,8 @@ int main() {
         };
         failures += check(!refused_for("Qwen4ExpForCausalLM", {"infernix-serve", "model.ninfer", "--cpu-rates", "measure"}),
                           "Flash-Next refused --cpu-rates");
+        failures += check(!refused_for("Qwen4MoeForCausalLM", {"infernix-serve", "model.ninfer", "--cpu-rates", "measure"}),
+                          "the Qwen4 start's other architecture (Qwen4-35B-A3B) refused --cpu-rates");
         for (const char* architecture : {"Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM", "Inkling2LoopForCausalLM"}) {
             failures += check(refused_for(architecture, {"infernix-serve", "model.ninfer", "--cpu-rates", "saved"}),
                               (std::string(architecture) + " accepted --cpu-rates, which it never reads").c_str());
@@ -720,6 +743,60 @@ int main() {
                       "--ablate and --context-cost-presets did not each keep their own path");
     failures += check(parse({"infernix-serve", "model.ninfer"}).ablate_sidecar_path.empty(),
                       "--ablate is not off by default");
+    // --dynamic-ablation: off by default; on and off parse (the Engine refuses on without --ablate), anything else is
+    // refused.
+    failures += check(!parse({"infernix-serve", "model.ninfer"}).dynamic_ablation &&
+                          parse({"infernix-serve", "model.ninfer", "--ablate", "refusal/sidecar.json",
+                                 "--dynamic-ablation", "on"})
+                              .dynamic_ablation &&
+                          !parse({"infernix-serve", "model.ninfer", "--dynamic-ablation", "on", "--dynamic-ablation",
+                                  "off"})
+                               .dynamic_ablation,
+                      "--dynamic-ablation must default to off and parse on and off");
+    {
+        bool rejected = false;
+        try {
+            (void)parse({"infernix-serve", "model.ninfer", "--dynamic-ablation", "auto"});
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        failures += check(rejected, "--dynamic-ablation must refuse a value other than on or off");
+    }
+    // The loop adapter's options (docs/looped-qwen.md): off by default (the Engine takes 0 as its defaults); passes 1
+    // to 8, a finite LoopCD weight of 0 or more; anything else is refused at parse.
+    {
+        const ServeOptions none = parse({"infernix-serve", "model.ninfer"});
+        failures += check(none.loop_adapter_path.empty() && none.loop_passes == 0 && none.loop_default_passes == 0 &&
+                              none.loop_cd_omega == 0.0F && !none.loop_prompt_split,
+                          "the loop adapter's options must default to off");
+        const ServeOptions looped =
+            parse({"infernix-serve", "model.ninfer", "--loop-adapter", "adapters/looped", "--loop-passes", "4",
+                   "--loop-default-passes", "2", "--loop-cd-omega", "0.15"});
+        failures += check(looped.loop_adapter_path == std::filesystem::path("adapters/looped") &&
+                              looped.loop_passes == 4 && looped.loop_default_passes == 2 &&
+                              looped.loop_cd_omega == 0.15F,
+                          "the loop adapter's options did not parse");
+        failures += check(parse({"infernix-serve", "model.ninfer", "--loop-adapter", "adapters/looped",
+                                 "--loop-prompt-split"})
+                              .loop_prompt_split,
+                          "--loop-prompt-split did not parse");
+        const auto refused = [&](const std::string& option, const std::string& value) {
+            try {
+                (void)parse({"infernix-serve", "model.ninfer", option, value});
+            } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        for (const char* passes : {"0", "9", "12", "x", ""}) {
+            const std::string message = std::string("loop passes '") + passes + "' were accepted";
+            failures += check(refused("--loop-passes", passes) && refused("--loop-default-passes", passes),
+                              message.c_str());
+        }
+        for (const char* omega : {"-0.1", "nan", "inf", "0.1x", ""}) {
+            const std::string message = std::string("--loop-cd-omega '") + omega + "' was accepted";
+            failures += check(refused("--loop-cd-omega", omega), message.c_str());
+        }
+        failures += check(refused("--loop-adapter", ""), "an empty --loop-adapter was accepted");
+    }
 
     const ServeOptions thinking_budget =
         parse({"infernix-serve", "model.ninfer", "--default-thinking-budget", "37"});
@@ -795,11 +872,15 @@ int main() {
         failures += check(parse_error({"infernix-serve", "model.ninfer", "--draft-tokens", "3"}).find("--spec") !=
                               std::string::npos,
                           "a fixed --draft-tokens without --spec was accepted");
+        // --spec auto implies --draft-tokens auto, its only length: a fixed one fails before or after it.
+        const ServeOptions implied = parse({"infernix-serve", "model.ninfer", "--spec", "auto"});
+        failures += check(implied.speculative.backend_auto && implied.speculative.draft_tokens_auto,
+                          "--spec auto alone did not imply --draft-tokens auto");
         failures += check(parse_error({"infernix-serve", "model.ninfer", "--spec", "auto", "--draft-tokens", "3"})
-                                  .find("--draft-tokens auto") != std::string::npos &&
-                              parse_error({"infernix-serve", "model.ninfer", "--spec", "auto"})
-                                  .find("--draft-tokens auto") != std::string::npos,
-                          "--spec auto was accepted without --draft-tokens auto");
+                                  .find("--draft-tokens") != std::string::npos &&
+                              parse_error({"infernix-serve", "model.ninfer", "--draft-tokens", "3", "--spec", "auto"})
+                                  .find("--draft-tokens") != std::string::npos,
+                          "--spec auto was accepted with a fixed --draft-tokens");
         failures += check(parse_error({"infernix-serve", "model.ninfer", "--spec", "auto", "--draft-tokens", "auto",
                                        "--spec-min-p", "0.5"})
                                   .find("--spec-min-p") != std::string::npos,
@@ -1514,27 +1595,30 @@ int main() {
         failures += check(!no_room.thinking_answer_room && !thinking_answer_room_budget(no_room, 8192),
                           "--no-thinking-answer-room did not let thinking use all of max_tokens");
         // The settled budget: the answer room for a request with none, a cap on
-        // --default-thinking-budget, and in place of a request's own budget at or above its limit.
-        failures += check(settle_thinking_budget(defaults, std::nullopt, 8192) == 6144U &&
-                              !settle_thinking_budget(defaults, std::nullopt, 1023),
+        // --default-thinking-budget, and in place of a request's own budget at or above its limit
+        // or too close below it for the thinking to close. kClose: Inkling 2's canonical close (the block header,
+        // <|end_message|> and one model token; PromptSummary::thinking_close_tokens).
+        constexpr std::uint32_t kClose = 4;
+        failures += check(settle_thinking_budget(defaults, std::nullopt, 8192, kClose) == 6144U &&
+                              !settle_thinking_budget(defaults, std::nullopt, 1023, kClose),
                           "a request without any budget did not get the answer room");
         const auto large_default =
             parse({"infernix-serve", "model.ninfer", "--default-thinking-budget", "16384"});
-        failures += check(settle_thinking_budget(large_default, std::nullopt, 8192) == 6144U,
+        failures += check(settle_thinking_budget(large_default, std::nullopt, 8192, kClose) == 6144U,
                           "--default-thinking-budget 16384 left no answer at the default max_tokens");
-        failures += check(settle_thinking_budget(large_default, std::nullopt, 32768) == 16384U,
+        failures += check(settle_thinking_budget(large_default, std::nullopt, 32768, kClose) == 16384U,
                           "--default-thinking-budget was lowered where it leaves the answer its room");
-        failures += check(settle_thinking_budget(large_default, std::nullopt, 1023) == 16384U,
+        failures += check(settle_thinking_budget(large_default, std::nullopt, 1023, kClose) == 16384U,
                           "--default-thinking-budget changed below the answer room's threshold");
         // --max-thinking-budget: the ceiling over a client's own budget, the default and none at all.
         const auto ceiling = parse({"infernix-serve", "model.ninfer", "--max-thinking-budget", "4096"});
         failures += check(ceiling.max_thinking_budget == 4096U &&
                               !parse({"infernix-serve", "model.ninfer"}).max_thinking_budget &&
-                              settle_thinking_budget(ceiling, 31999U, 65536) == 4096U &&
-                              settle_thinking_budget(ceiling, 1000U, 65536) == 1000U &&
-                              settle_thinking_budget(ceiling, std::nullopt, 65536) == 4096U &&
-                              settle_thinking_budget(ceiling, std::nullopt, 1023) == 4096U &&
-                              settle_thinking_budget(ceiling, std::nullopt, 4096) == 3072U,
+                              settle_thinking_budget(ceiling, 31999U, 65536, kClose) == 4096U &&
+                              settle_thinking_budget(ceiling, 1000U, 65536, kClose) == 1000U &&
+                              settle_thinking_budget(ceiling, std::nullopt, 65536, kClose) == 4096U &&
+                              settle_thinking_budget(ceiling, std::nullopt, 1023, kClose) == 4096U &&
+                              settle_thinking_budget(ceiling, std::nullopt, 4096, kClose) == 3072U,
                           "--max-thinking-budget did not cap every budget at 4,096 (or leave a lower one)");
         {
             bool rejected = false;
@@ -1545,21 +1629,28 @@ int main() {
             }
             failures += check(rejected, "--max-thinking-budget 0 was accepted");
         }
-        failures += check(settle_thinking_budget(large_default, std::nullopt, long_prompt) == 9109U,
+        failures += check(settle_thinking_budget(large_default, std::nullopt, long_prompt, kClose) == 9109U,
                           "--default-thinking-budget ignored the room the context leaves");
-        failures += check(settle_thinking_budget(defaults, 8192U, 8192) == 6144U &&
-                              settle_thinking_budget(large_default, 20000U, 8192) == 6144U,
+        failures += check(settle_thinking_budget(defaults, 8192U, 8192, kClose) == 6144U &&
+                              settle_thinking_budget(large_default, 20000U, 8192, kClose) == 6144U,
                           "a request budget at or above its output limit left no answer");
-        failures += check(settle_thinking_budget(large_default, 7000U, 8192) == 7000U &&
-                              settle_thinking_budget(defaults, 8191U, 8192) == 8191U,
-                          "a request budget below its output limit did not stand as sent");
-        failures += check(settle_thinking_budget(defaults, 20000U, 1023) == 20000U,
+        failures += check(settle_thinking_budget(large_default, 7000U, 8192, kClose) == 7000U &&
+                              settle_thinking_budget(defaults, 8192U - kClose, 8192, kClose) == 8192U - kClose,
+                          "a request budget below its output limit that leaves room to close did not stand as sent");
+        // A budget closer below the limit than its close: the Anthropic API takes any budget below max_tokens, and Qwen
+        // Code's compaction sends max_tokens 20,000 with budget_tokens 19,999. Thinking could not close there (the
+        // Engine refused it with HTTP 400), so the answer room takes its place, as for a budget at the limit.
+        failures += check(settle_thinking_budget(defaults, 8192U - kClose + 1U, 8192, kClose) == 6144U &&
+                              settle_thinking_budget(defaults, 8191U, 8192, kClose) == 6144U &&
+                              settle_thinking_budget(defaults, 19999U, 20000, kClose) == 15000U,
+                          "a request budget that leaves no room to close its thinking did not take the answer room");
+        failures += check(settle_thinking_budget(defaults, 20000U, 1023, kClose) == 20000U,
                           "a request budget changed below the answer room's threshold");
         const auto no_room_default = parse(
             {"infernix-serve", "model.ninfer", "--default-thinking-budget", "16384", "--no-thinking-answer-room"});
-        failures += check(settle_thinking_budget(no_room_default, std::nullopt, 8192) == 16384U &&
-                              settle_thinking_budget(no_room_default, 20000U, 8192) == 20000U &&
-                              !settle_thinking_budget(no_room, std::nullopt, 8192),
+        failures += check(settle_thinking_budget(no_room_default, std::nullopt, 8192, kClose) == 16384U &&
+                              settle_thinking_budget(no_room_default, 20000U, 8192, kClose) == 20000U &&
+                              !settle_thinking_budget(no_room, std::nullopt, 8192, kClose),
                           "--no-thinking-answer-room changed a budget");
         // The cm2 roleplay profiles (--default-thinking-budget 8192, --default-max-tokens 16384) compose with the
         // server ceiling: a 4,096 ceiling cuts the profile's 8,192 default and a client's own 8,192 alike, and without
@@ -1572,6 +1663,18 @@ int main() {
                               settle_thinking_budget(cm2_no_ceiling, std::nullopt, 16384) == 8192U &&
                               settle_thinking_budget(cm2, 8192U, 16384) == 4096U,
                           "the cm2 profile's 8,192 default did not compose with --max-thinking-budget");
+        // Without an answer room (turned off, or an output limit below its threshold), and where a ceiling or the
+        // default lands within the close of the limit, the budget comes down to the last one that closes, never up; a
+        // limit shorter than any close keeps the budget at the limit, which ends thinking first.
+        const auto low_ceiling = parse({"infernix-serve", "model.ninfer", "--max-thinking-budget", "1020"});
+        failures += check(settle_thinking_budget(no_room, 8191U, 8192, kClose) == 8192U - kClose &&
+                              settle_thinking_budget(no_room_default, std::nullopt, 16386, kClose) == 16386U - kClose &&
+                              settle_thinking_budget(defaults, 1020U, 1022, kClose) == 1022U - kClose &&
+                              settle_thinking_budget(low_ceiling, std::nullopt, 1022, kClose) == 1022U - kClose &&
+                              settle_thinking_budget(low_ceiling, std::nullopt, 1023, kClose) == 1019U &&
+                              settle_thinking_budget(low_ceiling, std::nullopt, 1024, kClose) == 768U &&
+                              settle_thinking_budget(no_room, 2U, 3, kClose) == 3U,
+                          "a budget that cannot close was not lowered to the last one that can");
         // Once the prompt is prepared (settle_thinking): a Qwen prompt that does not start in reasoning runs without a
         // budget and one that does settles it, as before; an Inkling 2 prompt opens reasoning in the output, so every
         // request settles one, thinking off included (it runs at effort none with a thinking request's controls).
@@ -1613,6 +1716,15 @@ int main() {
         own.thinking_budget   = 1500;
         settled = settle(own, defaults, inkling);
         failures += check(settled.controls.budget == 1500U, "an Inkling 2 request's own budget did not stand");
+        // The close size comes from the prepared prompt: budget_tokens one below max_tokens takes the answer room.
+        GenerationRequest compaction = turn;
+        compaction.max_tokens        = 20000;
+        compaction.thinking_budget   = 19999;
+        infernix::PromptSummary inkling_close = inkling;
+        inkling_close.thinking_close_tokens   = kClose;
+        settled = settle(compaction, defaults, inkling_close);
+        failures += check(settled.controls.budget == 15000U,
+                          "a budget one below max_tokens did not take the answer room with the prompt's close size");
         settled = settle(off, defaults, inkling);
         failures += check(settled.enabled && settled.controls.budget == 6144U &&
                               settled.effort == infernix::ReasoningEffort::None,

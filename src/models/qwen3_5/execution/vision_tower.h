@@ -1,6 +1,6 @@
 #pragma once
 
-// The Vision tower's mathematics, shared by Qwen3.5 and Qwen4Exp
+// The Vision tower's mathematics, shared by Qwen3.5 and Qwen4
 // (docs/maintainer/qwen3_8-flash-next-design.md §19.3.2, "Ownership and the shared tower"). The
 // stages hold the op sequence of one item and nothing about where its buffers live: Qwen3.5's
 // VisionContext binds them to its workspace plan, VisionTowerPass to a layer-major multi-item
@@ -91,6 +91,25 @@ struct VisionPassLayout {
     std::size_t bytes        = 0;
 };
 
+// What a pass's scratch depends on in each linear: its stored format, shape and policy. A Program whose device
+// memory is planned before its weights load (a resident Qwen4's encode window) takes them from its load plan.
+struct VisionLinearGeometry {
+    QType qtype              = QType::BF16;
+    std::int32_t n           = 0;
+    std::int32_t k           = 0;
+    ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
+};
+struct VisionPassGeometry {
+    VisionLinearGeometry patch_embedding, merger_fc1, merger_fc2;
+    struct Layer {
+        VisionLinearGeometry qkv, output, fc1, fc2;
+    };
+    std::vector<Layer> layers;
+};
+[[nodiscard]] VisionPassGeometry vision_pass_geometry(const VisionParameters& parameters);
+
+[[nodiscard]] VisionPassLayout plan_vision_pass(const VisionConfig& config, const VisionPassGeometry& geometry,
+                                                std::span<const std::size_t> item_patches);
 [[nodiscard]] VisionPassLayout plan_vision_pass(const VisionConfig& config, const VisionParameters& parameters,
                                                 std::span<const std::size_t> item_patches);
 

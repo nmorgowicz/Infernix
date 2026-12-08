@@ -418,9 +418,30 @@ public:
     // while it runs. Its pending and later demands then fail at once instead of waiting, and the
     // caller treats the tier as failed.
     [[nodiscard]] std::string failure() const;
+    // For kErrorFetchStalled's message (empty without a fetch channel): the channel's words (FetchChannel::describe),
+    // and while the current request has stayed open past kFetchStallReport with records not landed, the agent's view
+    // of it (refreshed every kFetchStallReport): the first unlanded record's ticket, the waiting queue, the ring and
+    // its holders, the round and the reads in flight. The SSD tier's fetch stall (2026-12-04, its cause not
+    // established; runs in docs/maintainer/qwen3_8-flash-next-design.md §19.3.58) is to say which part failed.
+    [[nodiscard]] std::string fetch_stall_report() const;
+    // For the message of a request the round-change backstop failed with ECANCELED (empty without a fetch channel):
+    // the channel's words and the agent's view of that request at the round change, as in fetch_stall_report (the
+    // copy queue left out; the ring, ticket count and reads in flight are already the new round's). begin_round first
+    // drains every ticket already created, and the agent polls only in its round check's critical section, so the
+    // backstop sees a finished record that never landed, not a slow or queued read or a new round's request. The last
+    // cancelled request's view stays until another request is cancelled.
+    [[nodiscard]] std::string fetch_cancel_report() const;
     // Test seam: the agent thread stops as on an error of its read queue, with `why` as failure() (non-empty), the
     // reads it has issued left in flight.
     void stop_agent_for_test(std::string why);
+    // Test seam: the agent drops the next fetch record it would land from a ring slot (a landing lost in its
+    // bookkeeping), so the request stays open with every ticket finished, for the round-change backstop to fail.
+    void lose_next_landing_for_test() noexcept { lose_landing_.store(true, std::memory_order_release); }
+    // Test seam: the agent stops after its next round check (taken with a round open, its poll included) until
+    // resume_agent_for_test, as a descheduled agent thread would; agent_parked_for_test says it has stopped.
+    void park_agent_for_test() noexcept { park_.store(1, std::memory_order_release); }
+    [[nodiscard]] bool agent_parked_for_test() const noexcept { return park_.load(std::memory_order_acquire) == 2; }
+    void resume_agent_for_test() noexcept { park_.store(0, std::memory_order_release); }
 
 private:
     struct Ticket {
@@ -654,6 +675,10 @@ private:
     bool stop_ = false;
     std::string agent_failure_; // non-empty once the agent thread has stopped on an error
     std::string agent_abort_;   // stop_agent_for_test: the agent throws it at its next turn
+    std::atomic<bool> lose_landing_{false}; // lose_next_landing_for_test
+    std::atomic<std::uint32_t> park_{0};    // park_agent_for_test: 1 asked, 2 stopped
+    std::string fetch_stall_report_; // fetch_stall_report
+    std::string fetch_cancel_report_; // fetch_cancel_report
     std::vector<std::uint32_t> new_demands_; // ticket indices
     std::vector<RingSlot> ring_;             // free ring slots of this round, taken from the back
     std::deque<std::uint32_t> holding_;      // tickets holding a ring slot, oldest first

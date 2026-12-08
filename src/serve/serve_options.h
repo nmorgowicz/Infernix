@@ -53,9 +53,17 @@ struct ServeOptions {
     std::string artifact_path;
     // --lora PATH: a LoRA adapter applied at runtime (EngineOptions::lora_path).
     std::filesystem::path lora_path;
+    // --loop-adapter PATH, --loop-passes N (EngineOptions::loop_adapter_path, loop_passes).
+    std::filesystem::path loop_adapter_path;
+    std::uint32_t loop_passes = 0;
+    float loop_cd_omega       = 0; // --loop-cd-omega X (EngineOptions::loop_cd_omega)
+    std::uint32_t loop_default_passes = 0;     // --loop-default-passes N (EngineOptions::loop_default_passes)
+    bool loop_prompt_split            = false; // --loop-prompt-split (EngineOptions::loop_prompt_split)
     std::filesystem::path chat_template_path;
     // --ablate FILE: the ablation sidecar (docs/ablate.md). Empty: byte-identical standard.
     std::filesystem::path ablate_sidecar_path;
+    // --dynamic-ablation on: the sidecar's gate decides per request (EngineOptions::dynamic_ablation).
+    bool dynamic_ablation = false;
     std::filesystem::path ngram_volume_path;
     NgramResidency ngram_residency = NgramResidency::Auto;
     // --expert-state FILE|off: absent uses the artifact path + .expert-state, "off" disables.
@@ -173,8 +181,9 @@ struct ServeOptions {
     bool allow_prefix_reuse                = true;
     std::optional<bool> enable_thinking;
     std::optional<bool> preserve_thinking;
-    // Recover complete Qwen calls with malformed wrapper/suffix output (opt-in; strict by default).
-    bool tolerant_tool_calls = false;
+    // --tolerant-tool-calls on|off: recover complete Qwen calls with malformed wrapper/suffix output and normalize their
+    // values. Unset: the model's default (resolve_model_defaults): on for Qwen4-35B-A3B for now, off (strict) otherwise.
+    std::optional<bool> tolerant_tool_calls;
     // --tool-parameter-names: Open (default) lets a constrained non-strict call name any parameter;
     // Declared limits a tool that declares parameters to those, and a value then keeps a quoted
     // `<parameter=NAME>` line the call cannot take (infernix::PromptOptions::declared_parameter_names).
@@ -199,8 +208,9 @@ struct ServeOptions {
     // the prompt leaves when that is less), thinking closes early enough to leave a quarter of that
     // limit (at least kThinkingAnswerRoomMinReserve, at most half) for the answer, whether the
     // request has no budget, the server's default_thinking_budget, or a budget of its own at or above
-    // the limit: the limit counts the thinking, so a long thought would otherwise end the request
-    // with no answer. A request's own budget below the limit stands. See settle_thinking_budget.
+    // the limit, or too close below it for the thinking to close (Qwen Code sends max_tokens - 1): the
+    // limit counts the thinking, so a long thought would otherwise end the request with no answer.
+    // Any other budget of the request's own stands. See settle_thinking_budget.
     // --no-thinking-answer-room turns it off.
     bool thinking_answer_room = true;
     // End-of-thinking message fed to the model when it hits the thinking budget; empty
@@ -256,6 +266,9 @@ ServeOptions parse_serve_options(int argc, char** argv);
 // nothing to apply them to, and those the Engine's options cannot tell from their defaults (--expert-state FILE,
 // --ram-resize, --kv-capacity): throws std::invalid_argument naming the first one given. A start calls it once the
 // Engine has loaded (the family is known then) and --plan from its plan, so neither runs without what it asked for.
+// The defaults that follow the loaded model (`architecture`, LoadSummary::architecture) for the options left unset:
+// --tolerant-tool-calls.
+void resolve_model_defaults(ServeOptions& options, std::string_view architecture);
 void refuse_unsupported_options(const ServeOptions& options, std::string_view architecture);
 // "off", "stop" or "conclude".
 const char* reasoning_loop_name(infernix::ReasoningLoopAction action) noexcept;

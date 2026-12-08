@@ -248,6 +248,10 @@ enum class FastPath : std::uint8_t {
     // about a quarter of the two-term activation error for roughly a quarter of its prefill gain. It
     // takes precedence where both are selected.
     ExpertA4Residual3,
+    // Qwen4-35B-A3B's prompt experts between the two: expert-a4-residual-3's three NVFP4 terms per x row
+    // with two per h row (the down GEMM's third term and its encode go). An opt-in candidate, registered
+    // nowhere; where selected it takes the place of either.
+    ExpertA4Residual3H2,
     // Qwen3.8-Flash-Next W4A16 experts: experts of at most eight columns in a call (decode and
     // verification, short prompts) take each x and h row as expert-a4-residual's two NVFP4 terms with
     // an FP32 row scale, their products summed exactly (int64) on the GPU narrow kernels and in the CPU
@@ -277,6 +281,12 @@ enum class FastPath : std::uint8_t {
     // the rows (adaptive-speculation's mechanism for the MTP drafter). Without it two rows decode
     // plain, as three or more do.
     DFlash2Pairs,
+    // Qwen4-35B-A3B with its routed experts resident and the bundled DFlash2 drafter: rounds of two to four decoding
+    // rows speculate, one proposal for every row and one verify call of at most 8 columns (the narrow routes' widest
+    // call), each round's draft count per row chosen from the rows' calibrated draft probabilities against the
+    // measured cost of such rounds (none, a plain round, where drafting does not pay). It takes over two-row rounds
+    // from dflash2-pairs. The shared width couples the rows. Without it rounds of three or more rows decode plain.
+    DFlash2Rows,
     // The prefix cache resumes from any tap or endpoint and splits prefill at taps and sibling
     // boundaries. Without it prefill splits and the cache publishes and resumes only on the
     // prefill chunk grid, and decode-computed endpoints are not published.
@@ -367,9 +377,29 @@ enum class FastPath : std::uint8_t {
     // prefills with. Where no expert kernel goes by width a group keeps every prompt's bits and runs on every route.
     // Without it such prompts prefill one call each.
     PrefillGroups,
+    // Inkling 2 prompt calls (BF16 and INT8 KV): P x V accumulates each 64-key unit in FP16 before it joins the row's FP32
+    // sum, where the default route accumulates in FP32 throughout. Columns stay independent of their call.
+    PromptPv16,
+    // Inkling 2 prompt calls over INT8 KV (full-attention visits): the scores' products on int8 tensor cores over the pool's own key
+    // codes, each row's query quantized to int8 per 64 values, where the default route decodes the keys to BF16.
+    PromptInt8Scores,
+    // Qwen4-35B-A3B with Q8 dense weights: the wide dense projections of prefill calls (ops::LinearRoutes::Q8DualInt8)
+    // run on int8 tensor cores with each activation as a 16-bit fixed point per 32 values (two int8 limbs under a
+    // power-of-two scale: exact for every value within 2^8 of its group's largest) and each 32-value group's exact
+    // integer sum times its weight scale added to an FP32 chain, instead of BF16 MMA over weights rounded to BF16.
+    // Every prefill call of an admitted problem takes it whatever its width (a token's bits do not depend on the
+    // call); decode and verification keep the exact route.
+    Q8DualInt8,
+    // Qwen4-35B-A3B FP8 (block-FP8 routed experts): in prompt calls an expert's job of more than eight columns runs on
+    // FP8 tensor cores (block-scaled E4M3 x E4M3 MMA, FP32 sums per 128-value weight scale tile) with each activation
+    // (x, and h between the projections) as two MXFP8 terms per 32 values (E4M3 codes under a power-of-two scale, the
+    // second encoding what the first left), instead of the exact integer limb tiles. Narrow jobs and CPU-served misses
+    // stay exact, so a column's bits depend on its expert's column count in the call, which grouped prompts share;
+    // decode and verification keep the exact route.
+    ExpertFp8Pair,
 };
 
-inline constexpr std::array<FastPath, 40> kFastPaths{
+inline constexpr std::array<FastPath, 46> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -381,17 +411,20 @@ inline constexpr std::array<FastPath, 40> kFastPaths{
     FastPath::BatchedA8ResidualDecode, FastPath::BatchedA8SubsetDecode,
     FastPath::SingleColumnDecode,
     FastPath::ExpertA4Residual,    FastPath::ExpertA4Residual3,
-    FastPath::ExpertA4ResidualDecode,
+    FastPath::ExpertA4Residual3H2, FastPath::ExpertA4ResidualDecode,
+    FastPath::ExpertFp8Pair,
     FastPath::BatchSplitAttention, FastPath::AdaptiveSpeculation,
     FastPath::AdaptiveMtp,         FastPath::AdaptiveDFlash,
-    FastPath::DFlash2Pairs,        FastPath::FreeCacheResume,
+    FastPath::DFlash2Pairs,        FastPath::DFlash2Rows,
+    FastPath::FreeCacheResume,
     FastPath::Preemption,          FastPath::IdleWidePrefill,
     FastPath::GgmlBf16Prefill,     FastPath::F16AccumulatePrefill,
     FastPath::Bf16PromptSplit,     FastPath::RouterMma,
     FastPath::ScreenedLmHead,      FastPath::Fp16GdnState,
     FastPath::BlockVerification,   FastPath::UniverTrees,
     FastPath::GdnTreeClosedForm,   FastPath::GumbelSampling,
-    FastPath::PrefillGroups};
+    FastPath::PrefillGroups,       FastPath::PromptPv16,
+    FastPath::PromptInt8Scores,    FastPath::Q8DualInt8};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -406,12 +439,14 @@ inline constexpr std::array<FastPath, 40> kFastPaths{
     case FastPath::SingleColumnDecode: return "single-column-decode";
     case FastPath::ExpertA4Residual: return "expert-a4-residual";
     case FastPath::ExpertA4Residual3: return "expert-a4-residual-3";
+    case FastPath::ExpertA4Residual3H2: return "expert-a4-residual-3h2";
     case FastPath::ExpertA4ResidualDecode: return "expert-a4-residual-decode";
     case FastPath::BatchSplitAttention: return "batch-split-attention";
     case FastPath::AdaptiveSpeculation: return "adaptive-speculation";
     case FastPath::AdaptiveMtp: return "adaptive-mtp";
     case FastPath::AdaptiveDFlash: return "adaptive-dflash";
     case FastPath::DFlash2Pairs: return "dflash2-pairs";
+    case FastPath::DFlash2Rows: return "dflash2-rows";
     case FastPath::FreeCacheResume: return "free-cache-resume";
     case FastPath::Preemption: return "preemption";
     case FastPath::Q8SlicedK: return "q8-sliced-k";
@@ -435,6 +470,10 @@ inline constexpr std::array<FastPath, 40> kFastPaths{
     case FastPath::GdnTreeClosedForm: return "gdn-tree-closed-form";
     case FastPath::GumbelSampling: return "gumbel-sampling";
     case FastPath::PrefillGroups: return "prefill-groups";
+    case FastPath::PromptPv16: return "prompt-pv16";
+    case FastPath::PromptInt8Scores: return "prompt-int8-scores";
+    case FastPath::Q8DualInt8: return "q8-dual-int8";
+    case FastPath::ExpertFp8Pair: return "expert-fp8-pair";
     }
     return "unknown";
 }
@@ -816,6 +855,22 @@ struct EngineOptions {
     // W x + s B (A x) exactly (include/infernix/ops/lora.h); the artifact is unchanged. Qwen3.5 dense models and
     // Inkling 2.
     std::filesystem::path lora_path;
+    // A recurrent-depth loop adapter applied at runtime (--loop-adapter, docs/looped-qwen.md): the directory of a
+    // Looped Qwen adapter's ckpt_*.safetensors and ckpt_*.json, or that .safetensors. The core layers run loop_passes
+    // times (0: the adapter's own num_passes; 1: the base model). Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B.
+    std::filesystem::path loop_adapter_path;
+    std::uint32_t loop_passes = 0;
+    // Prompt split (--loop-prompt-split): prompt calls run the core once and give the later passes that pass's state;
+    // decode and verification run every pass. Prompts then cost about the base model's; the output changes (an opt-in).
+    // Qwen4 loop adapters without low-rank updates (Qwen4-35B-A3B).
+    bool loop_prompt_split = false;
+    // LoopCD-Hidden (--loop-cd-omega): with a loop adapter of two or more passes, the last pass's output moves away from
+    // the previous pass's by this weight (RMS-matched) for requests that think; 0 is off. The release uses 0.15.
+    float loop_cd_omega = 0;
+    // Per-request depth: loop_passes is the deepest a request may run (the visits are allocated for it); a request that
+    // names no depth (its loop_passes field) runs loop_default_passes (0: loop_passes). Reasoning effort never picks
+    // the depth: only loop_passes does.
+    std::uint32_t loop_default_passes = 0;
     std::filesystem::path chat_template_path;
     // Qwen3.8-Flash-Next's per-layer n-gram embedding volume. Empty uses `<artifact>.ngram`.
     std::filesystem::path ngram_volume_path;
@@ -823,6 +878,10 @@ struct EngineOptions {
     // per-layer alpha tables. Empty (no --ablate): nothing loads, nothing hooks, behavior
     // byte-identical to the standard engine.
     std::filesystem::path ablate_sidecar_path;
+    // --dynamic-ablation on (Inkling 2, with a gated sidecar; docs/ablate.md): each request runs on the stock model
+    // unless the sidecar's gate, read at the end of each of its prompt's user messages, sends it to the cut
+    // (GenerationResult::ablation_gate), which the conversation then keeps. Off: --ablate cuts every request.
+    bool dynamic_ablation = false;
     NgramResidency ngram_residency = NgramResidency::Auto;
     // Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B): the saved expert-cache state, read at
     // startup to fill the VRAM expert cache before the first request (warm start), written at stop and
@@ -842,9 +901,9 @@ struct EngineOptions {
     // offloaded experts ignore it.
     std::filesystem::path route_trace_path;
     std::size_t grammar_cache_bytes    = 256ULL * 1024 * 1024;
-    // Message the model receives when it hits its thinking budget, before the canonical
-    // </think> close the frontend appends when the message lacks it. Empty preserves the
-    // model's built-in end-of-thinking control suffix.
+    // Message the model receives when it hits its thinking budget, closed as the chat template
+    // closes thinking (a close the message already ends with gives way to the template's).
+    // Empty preserves the model's built-in end-of-thinking control suffix.
     std::string thinking_budget_message;
     EnginePurpose purpose              = EnginePurpose::Generation;
     int device                         = 0;
@@ -985,11 +1044,11 @@ struct EngineOptions {
     // applies to (default all) and its strength in (0, 1] (default full), both with a nonzero seed only.
     std::uint32_t lossless_noise_units = 0x1FFU; // every group (ops::kAllLosslessNoiseUnits)
     float lossless_noise_scale         = 1.0F;
-    // Qwen3.8-Flash-Next artifacts whose routed experts offer 4-bit activations as an option (only
-    // nvidia/Qwen3.8-Flash-Next-FP4-Local, whose experts NVIDIA calibrated for them): run the routed
-    // experts W4A4 with their stored activation scales (--expert-a4-activations) instead of the
-    // default 16-bit activations. Other artifacts refuse it, as does the lossless route without the
-    // design reference.
+    // Qwen4-family artifacts whose routed experts offer 4-bit activations as an option
+    // (nvidia/Qwen3.8-Flash-Next-FP4-Local, and Qwen4-35B-A3B on resident experts, both with calibrated static input
+    // scales): run the routed experts W4A4 with their stored activation scales (--expert-a4-activations) instead of
+    // the default 16-bit activations. Other artifacts refuse it, as does the lossless route without the
+    // design reference (and, with it, Qwen4-35B-A3B).
     bool expert_a4_activations         = false;
     // 16-bit activations where the checkpoint specifies fewer bits (--a16-activations): Qwen3.8-Flash-Next routed
     // experts that are W4A4 by their checkpoint (NVIDIA's NVFP4 recipes A and B, Dense8, NVFP4-QAD) run the
@@ -1571,6 +1630,9 @@ struct PromptOptions {
     PromptContinuationMode continuation = PromptContinuationMode::NewAssistantTurn;
     std::optional<bool> enable_thinking;
     std::optional<ReasoningEffort> reasoning_effort;
+    // A model with a loop adapter: the passes over its core this request runs (1 .. EngineOptions::loop_passes); unset
+    // runs the Engine's default depth (EngineOptions::loop_default_passes).
+    std::optional<std::uint32_t> loop_passes;
     std::optional<bool> preserve_thinking;
     // JSON object of template parameters. Unset typed fields leave template defaults intact.
     std::string chat_template_kwargs_json;
@@ -1774,6 +1836,11 @@ struct PromptSummary {
     // controls (ThinkingControlOptions) apply to every request. False for the Qwen families, whose prompts start in
     // reasoning exactly when they think.
     bool opens_reasoning        = false;
+    // Output positions a thinking budget needs past itself: what closes a thinking block the budget ends (the
+    // frontend's control, --thinking-budget-message or its canonical one, and Inkling 2's block header) and one model
+    // token after it. A budget that leaves the output limit fewer cannot be honoured: OutputSession's
+    // validate_generation_capacity refuses it, so a server settles budgets with it (settle_thinking_budget).
+    std::uint32_t thinking_close_tokens = 0;
     std::uint32_t prompt_tokens = 0;
     bool has_media              = false;
     // One entry per media item, in prompt order.
@@ -2002,6 +2069,10 @@ struct GenerationTimings {
     // therefore has N-1 token intervals.
     double prompt_wall_seconds     = 0.0;
     double generation_wall_seconds = 0.0;
+    // The longest wall time between two successive output commits (a speculative round commits several tokens at
+    // once): the longest pause the consumer saw after its first token, a preemption's included. Observed with
+    // phase timings, as generation_wall_seconds is; unset for fewer than two commits.
+    std::optional<double> max_output_gap_seconds;
     double total_seconds           = 0.0;
     // Vision offload: duration and traffic of the encode window that streamed the vision tower
     // from system RAM through borrowed device memory.
@@ -2142,11 +2213,13 @@ struct ConstraintObservation {
     ConstraintOutputBranch branch   = ConstraintOutputBranch::Undecided;
     bool complete                   = false;
     bool terminated                 = false;
+    // The request's grammars (a Qwen tool request's: its values grammar and its JSON answer's, Hit with neither):
+    // Built when one was built, else Waited when one waited for another request's compile.
     ConstraintCacheAccess cache     = ConstraintCacheAccess::Hit;
     bool timings_collected          = false;
     double prepare_seconds          = 0.0;
-    // A new grammar's token-mask compile when it ran beside the prefill (not part of prepare), and
-    // how long the request's first mask waited for it.
+    // A new grammar's token-mask compile when it ran beside the prefill (not part of prepare; with a
+    // values grammar, the longer of the two), and how long the request's first mask waited for them.
     double compile_seconds          = 0.0;
     double wait_seconds             = 0.0;
     double mask_seconds             = 0.0;
@@ -2303,6 +2376,27 @@ struct Gemma4HostExpertTotals {
     std::array<Gemma4HostLayerStats, 128> layers{};
 };
 
+// --dynamic-ablation on (docs/ablate.md): a request's refusal-gate decision. The gate scores each of the prompt's user
+// turns at its end on the stock model (an agent's tool turns follow the user turn they serve); `score` is the highest,
+// and the request ran with the sidecar's cut when it reached the threshold of the request's form, one turn that does
+// keeping the conversation cut. It prefilled `cut_prefill_tokens` prompt positions again with the cut (the prompt past
+// the cut state the prefix cache held, each position once: a resume's rebuild within that pass is not counted again),
+// after `stock_prefill_tokens` positions of a stock pass past its reused prefix, up to the turn that cut it (none when
+// the conversation's earlier turn cut it at admission, so its one pass is the cut's). The request's
+// computed_prefill_tokens counts the prompt once, as the cut pass completed it; the server's prefill counters count both
+// passes. A probe that read a non-finite hidden state adds nothing (and warns); a request whose every turn did reports a
+// NaN score and runs stock.
+struct AblationGateDecision {
+    double score                       = 0.0; // the highest score of the prompt's user turns (NaN: none finite)
+    double threshold                   = 0.0;
+    bool cut                           = false;
+    std::uint32_t cut_prefill_tokens   = 0;
+    std::uint32_t stock_prefill_tokens = 0; // 0 for a stock request
+    // The first user turn whose score reached the threshold (by its index among the prompt's user messages, 0 the
+    // first): none for a stock request, and for a cut one whose earlier turns the decision table no longer holds.
+    std::optional<std::uint32_t> turn;
+};
+
 struct GenerationResult {
     // Unique within this Engine instance; diagnostic correlation only.
     std::uint64_t engine_request_id = 0;
@@ -2343,6 +2437,9 @@ struct GenerationResult {
     // One entry per generated token of a constrained request, in output order.
     std::vector<ConstrainedDraw> constrained_draws;
     std::optional<ConstraintObservation> constraint;
+    // --dynamic-ablation on: the request's gate decision; absent without the option, for a prompt the gate does not
+    // read (raw tokens) and for a request that ended before its probe.
+    std::optional<AblationGateDecision> ablation_gate;
 };
 
 struct ArenaMemorySummary {
@@ -2389,6 +2486,10 @@ struct ScoreOptions {
     // distribution is scored position 0): ScoreResult::hidden_states (tools/ablate's capture). Not on the lossless
     // route.
     bool prompt_hidden_states = false;
+    // With prompt_hidden_states on a templated prompt: the hidden states at the end of the prompt's last user message
+    // (its closing <|im_end|>, where --dynamic-ablation's gate reads) instead of its last token. Qwen4-35B-A3B only
+    // (tools/ablate's gate recordings); a prompt without a user message is refused.
+    bool hidden_states_at_last_user_end = false;
     // Only the most probable token of every scored position (equal logits: the lowest id), found on the device, in
     // ScoreResult::top_ids (one a position, logprobs and top_logprobs empty): a token-frequency measurement over
     // millions of positions (tools/freq_corpus). Excludes top_k, candidates and logits_positions.
@@ -2419,6 +2520,12 @@ struct ScoreOptions {
     // instead of the native canonical one-round boundary. Forces an eager prefill and is never set
     // on a production path.
     bool gemma4_hf_two_round_geglu = false;
+    // The prompt part (tokens before first_target) is a chat template's rendering (/v1/score's apply_chat_template):
+    // under --dynamic-ablation on its gate reads the end of each of its user messages and decides whether the window is
+    // scored with the sidecar's cut (ScoreResult::ablation_gate). A raw prompt is scored on the stock model.
+    // `prompt_thinking`: the rendering's thinking switch (the gate's threshold for that form).
+    bool prompt_templated = false;
+    bool prompt_thinking  = false;
 };
 
 inline constexpr std::uint32_t kMaximumScoreLogitPositions = 256;
@@ -2442,6 +2549,9 @@ struct ScoreResult {
     // Empty otherwise.
     std::vector<float> hidden_states;
     std::uint32_t hidden_state_layers = 0; // hidden_states' rows (0 when empty)
+    // --dynamic-ablation on, a templated prompt (ScoreOptions::prompt_templated): its gate decision; with cut true
+    // every value above is the cut model's.
+    std::optional<AblationGateDecision> ablation_gate;
 };
 
 // Offloaded routed experts (Qwen3.5-122B-A10B): the VRAM expert cache's frames now and at startup,
@@ -2732,7 +2842,8 @@ struct RuntimeHostWorkStats {
 };
 
 // Monotonic execution counters, boundary-consistent current gauges, and explicitly named last
-// decision observations. Consumers derive interval counters by subtracting two snapshots.
+// decision observations. Consumers derive interval counters by subtracting two snapshots. A finished
+// request's counters are in the snapshot before its result is returned.
 struct RuntimeStats {
     RuntimeHostWorkStats host_work;
     RuntimeExecutionLatency execution;
@@ -2747,9 +2858,14 @@ struct RuntimeStats {
     std::uint64_t speculative_fallback_steps  = 0;
     // Initial prompt tokens evaluated by prefill. Reused prefix-cache tokens and replay
     // recomputation are excluded; replayed_tokens separately counts that additional model work.
+    // --dynamic-ablation: a request the gate cut counts both passes (its stock pass, and its cut
+    // pass's every position, those of the stock pass's reused prefix included).
     std::uint64_t computed_prefill_tokens = 0;
     // Tokens committed by decode rounds; the first token emitted by prefill is excluded.
     std::uint64_t committed_decode_tokens = 0;
+    // --dynamic-ablation on: finished requests whose gate was read, and those of them it sent to the cut.
+    std::uint64_t ablation_gate_probes = 0;
+    std::uint64_t ablation_gate_cuts   = 0;
     // Decode batch executions and the sum of their batch sizes.
     std::uint64_t decode_rounds             = 0;
     std::uint64_t decode_row_rounds         = 0;
@@ -3022,9 +3138,14 @@ struct LoadSummary {
     // EngineOptions::lora_path: the adapter applied, as "<directory>: <modules, rank, scale, factor type, base>";
     // empty without one.
     std::string lora_adapter;
+    // EngineOptions::loop_adapter_path: the loop adapter applied, as "<directory>: <passes, layers, ranks>"; empty
+    // without one.
+    std::string loop_adapter;
     // EngineOptions::ablate_sidecar_path: the sidecar applied, as "<sidecar.json>: <format, direction, lanes cut,
     // provenance>" (the startup log's line); empty without one.
     std::string ablate_sidecar;
+    // EngineOptions::dynamic_ablation: the sidecar's cut applies only to the requests its gate sends to it.
+    bool dynamic_ablation = false;
     std::string cuda_sync_mode;
     std::vector<std::string> weight_formats;
     std::string prefill_signature;

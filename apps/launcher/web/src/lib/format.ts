@@ -152,6 +152,7 @@ export function formatEta(seconds: Maybe): string {
 }
 
 export const FAMILY_LABELS: Record<ModelFamily, string> = {
+  "qwen4-35b-a3b": "Qwen4-35B-A3B",
   "qwen3.8-flash-next": "Qwen3.8-Flash-Next",
   "qwen3.5-122b-a10b": "Qwen3.5-122B-A10B",
   "qwen3.6-35b-a3b": "Qwen3.6-35B-A3B",
@@ -163,6 +164,7 @@ export const FAMILY_LABELS: Record<ModelFamily, string> = {
 };
 
 export const FAMILY_ORDER: ModelFamily[] = [
+  "qwen4-35b-a3b",
   "qwen3.8-flash-next",
   "qwen3.8-27b",
   "qwen3.5-122b-a10b",
@@ -178,6 +180,8 @@ export const NGRAM_FORMAT_LABELS: Record<NgramFormat, string> = {
   iq4_nl: "IQ4_NL",
   bf16: "BF16",
   nvfp4: "NVFP4",
+  q8_0: "Q8_0",
+  bf16_p12: "BF16 P12 (lossless)",
   unknown: "unknown",
 };
 

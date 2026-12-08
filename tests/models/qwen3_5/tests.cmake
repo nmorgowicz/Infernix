@@ -164,7 +164,7 @@ set_tests_properties(infernix_qwen3_5_memory_exhausted_real_test
 # drafters each holds; INFERNIX_TEST_LORA adds the dense entry's --lora check.
 infernix_add_test(infernix_qwen3_5_ablate_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_ablate_real.cpp"
-  LIBRARIES infernix_engine
+  LIBRARIES infernix_engine infernix::json
   ARGS dense mtp dflash2)
 add_test(NAME infernix_qwen3_5_ablate_moe_real_test COMMAND infernix_qwen3_5_ablate_real_test moe mtp dflash)
 add_test(NAME infernix_qwen3_5_ablate_offloaded_real_test COMMAND infernix_qwen3_5_ablate_real_test offloaded mtp dflash2)
@@ -324,13 +324,20 @@ infernix_add_test(infernix_qwen3_5_video_golden_real_test
   NEEDS_SOURCE_DIR)
 set_tests_properties(infernix_qwen3_5_video_golden_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
-# A reply sent back as history against its generated ids (candidates ZH-03): empty reasoning keeps 198 198,
-# through the real Frontend on the same INFERNIX_TEST_TOKENIZER_DIR; CPU only.
+# Past replies in the history encoded as the reference tokenizer encodes them, in one pass (GitHub #95), through
+# the real Frontend on the same INFERNIX_TEST_TOKENIZER_DIR; CPU only.
 infernix_add_test(infernix_qwen3_5_echoed_empty_reasoning_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_echoed_empty_reasoning.cpp"
   LIBRARIES infernix_engine infernix_core
   NEEDS_SOURCE_DIR)
 set_tests_properties(infernix_qwen3_5_echoed_empty_reasoning_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# Recorded generations (request body + generated ids) through the Qwen output session, CPU only: the stream events
+# and final parse of each, for comparing two builds' readers of the output protocol on a local corpus
+# (output_replay.cpp's header). A maintainer tool, not a registered test.
+add_executable(infernix_output_replay "${CMAKE_CURRENT_LIST_DIR}/output_replay.cpp")
+infernix_test_includes(infernix_output_replay)
+target_link_libraries(infernix_output_replay PRIVATE infernix_serve infernix_engine infernix::json)
 
 infernix_add_test(infernix_tool_call_parser_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../../test_tool_call_parser.cpp"
@@ -382,6 +389,12 @@ set_tests_properties(
 infernix_add_test(infernix_qwen3_5_tool_constraints_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tool_constraints.cpp"
   LIBRARIES infernix_model_runtime infernix_grammar infernix::json)
+
+# The constrained tool route's companion and its token table against CallFraming's reading of every token, CPU only:
+# a synthetic vocabulary always, and INFERNIX_TEST_TOKENIZER_DIR's tokenizer when it is set.
+infernix_add_test(infernix_qwen3_5_tool_call_rules_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tool_call_rules.cpp"
+  LIBRARIES infernix_model_runtime infernix_grammar infernix_text infernix::json)
 
 add_test(NAME infernix_qwen3_5_tool_schema_oracle_test
   COMMAND ${CMAKE_COMMAND} -E env

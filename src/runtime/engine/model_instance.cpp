@@ -79,8 +79,29 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
             throw std::invalid_argument("--allow-shared-memory is supported only for Gemma4");
         }
     }
+    // Qwen3.8-27B (dense Qwen3.5 family) and the Qwen4 family (Qwen3.8-Flash-Next, Qwen4-35B-A3B), whose loader
+    // checks the rest (models/qwen4/loop.h).
+    if (!options.loop_adapter_path.empty() &&
+        !(architecture == models::Architecture::Qwen4 ||
+          (architecture == models::Architecture::Qwen3_5 && !offloaded_experts))) {
+        throw std::invalid_argument("loop adapter " + options.loop_adapter_path.string() +
+                                    " is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and "
+                                    "Qwen4-35B-A3B only");
+    }
+    if (options.loop_passes != 0 && options.loop_adapter_path.empty()) {
+        throw std::invalid_argument("--loop-passes needs a loop adapter (--loop-adapter)");
+    }
+    if (options.loop_default_passes != 0 && options.loop_adapter_path.empty()) {
+        throw std::invalid_argument("--loop-default-passes needs a loop adapter (--loop-adapter)");
+    }
+    if (options.loop_cd_omega != 0.0F && options.loop_adapter_path.empty()) {
+        throw std::invalid_argument("--loop-cd-omega needs a loop adapter (--loop-adapter)");
+    }
+    if (options.loop_prompt_split && options.loop_adapter_path.empty()) {
+        throw std::invalid_argument("--loop-prompt-split needs a loop adapter (--loop-adapter)");
+    }
     if (!options.lora_path.empty()) {
-        if (architecture != models::Architecture::Qwen3_5) {
+        if (architecture == models::Architecture::Qwen4) {
             throw std::invalid_argument("LoRA adapter " + options.lora_path.string() +
                                         " is refused: Qwen3.8-Flash-Next is a mixture-of-experts model, and Infernix "
                                         "applies LoRA adapters to the dense Qwen3.5-family models (the 27B) and "
@@ -95,7 +116,7 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     }
     // Qwen3.8-Flash-Next's Program reads no use_cuda_graph: its rounds replay CUDA graphs on every route but the lossless
     // one, which runs them eagerly already; a scoring Program runs no rounds. Refused rather than silently ignored.
-    if (architecture == models::Architecture::Qwen4Exp && !options.use_cuda_graph &&
+    if (architecture == models::Architecture::Qwen4 && !options.use_cuda_graph &&
         options.purpose == EnginePurpose::Generation && !options.lossless) {
         throw std::invalid_argument("--no-cuda-graph: Qwen3.8-Flash-Next runs its decode rounds as CUDA graphs (its "
                                     "--lossless route runs them eagerly)");
@@ -105,11 +126,22 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     if (!options.ablate_sidecar_path.empty() && options.lossless) {
         throw std::invalid_argument("--ablate does not combine with --lossless (docs/ablate.md)");
     }
+    // --dynamic-ablation: Inkling 2's and Qwen4-35B-A3B's Programs gate their lanes (Inkling 2's start does not run
+    // this validation; construct_qwen4 refuses Qwen3.8-Flash-Next, which shares the family).
+    if (options.dynamic_ablation && architecture != models::Architecture::Inkling2Loop &&
+        architecture != models::Architecture::Qwen4) {
+        throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2 and Qwen4-35B-A3B only (docs/ablate.md)");
+    }
+    if (options.dynamic_ablation && options.ablate_sidecar_path.empty()) {
+        throw std::invalid_argument("--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");
+    }
     // An automatic context takes all the VRAM the KV pool may have: offloaded experts size their cache from what
-    // the fixed allocations leave, so it would starve the expert cache.
+    // the fixed allocations leave, so it would starve the expert cache. A Qwen4 start decides by residency
+    // (construct_qwen4: resident experts take it, offloaded ones refuse it).
     if (options.max_context_auto) {
         if (architecture != models::Architecture::Gemma4 &&
-            (architecture != models::Architecture::Qwen3_5 || offloaded_experts)) {
+            ((architecture != models::Architecture::Qwen3_5 && architecture != models::Architecture::Qwen4) ||
+             offloaded_experts)) {
             throw std::invalid_argument(
                 "--max-context auto sizes one request to the whole KV cache, which offloaded experts share the VRAM "
                 "with (their expert cache would shrink to nothing): give --max-context N (infernix-serve --plan "
@@ -302,12 +334,22 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
         const std::filesystem::path config = weights.parent_path() / "adapter_config.json";
         out += ";lora=" + stamp(weights) + "|" + stamp(config);
     }
+    // A loop adapter changes the layers' visits and every update: its weights and configuration files (the load found
+    // them), its pass count and LoopCD weight name it. A request's own depth marks its blocks (prompt_block_keys).
+    if (!options.loop_adapter_path.empty()) {
+        const models::qwen3_5::LoopAdapterFiles files = models::qwen3_5::loop_adapter_files(options.loop_adapter_path);
+        out += ";loop=" + stamp(files.weights) + "|" + stamp(files.config) + "|" + std::to_string(options.loop_passes) +
+               "|cd=" + std::to_string(options.loop_cd_omega) + (options.loop_prompt_split ? "|split" : "");
+    }
     // An ablation sidecar changes the residual writes of every layer it cuts: the sidecar and its direction file name
     // it the same way.
     if (!options.ablate_sidecar_path.empty()) {
         out += ";ablate=" + stamp(options.ablate_sidecar_path) + "|" +
                stamp(artifact::AblateSidecar::direction_path(options.ablate_sidecar_path));
     }
+    // --dynamic-ablation: stock requests' state under the plain keys and cut requests' under the cut's, where an
+    // always-on cut keeps cut state under the plain keys (the gate's own row and threshold change no cached bits).
+    if (options.dynamic_ablation) { out += ";dynamic_ablation"; }
     // Tail skip leaves experts out of decode and verification rounds, so the KV and state those rounds wrote
     // (endpoints, continued turns) differ from what a run without it computes, and the reverse.
     if (options.expert_tail_skip != 0) { out += ";tail_skip=" + std::to_string(options.expert_tail_skip); }
@@ -411,9 +453,12 @@ OffloadedFrames estimate_offloaded_frames(const models::qwen3_5::Model& model, c
     demand.max_frames  = expert_offload::ExpertResidency::max_frames(layout);
     demand.fixed       = not_uploaded + (reservation - sequence.graph_allowance_bytes()) + out.beside;
     const expert_offload::VramSizing sizing = expert_offload::size_expert_frames(snapshot, demand);
-    const std::uint32_t slack = expert_offload::pool_slack_frames(
-        expert_offload::frame_pools(out.strides), expert_offload::ExpertResidency::kChunkBytes, demand.frame_bytes);
-    out.frames      = sizing.frames > slack ? sizing.frames - slack : 0U;
+    const std::vector<std::uint32_t> pools = expert_offload::frame_pool_layers(out.strides);
+    const std::uint32_t slack =
+        expert_offload::pool_slack_frames(pools.size(), expert_offload::ExpertResidency::kChunkBytes, demand.frame_bytes);
+    // As its pools back them (several pools back a multiple of the layers).
+    out.frames      = expert_offload::backed_pool_frames(sizing.frames > slack ? sizing.frames - slack : 0U, pools,
+                                                         static_cast<std::uint32_t>(moe.num_experts));
     out.frame_bytes = demand.frame_bytes;
     out.headroom    = sizing.headroom;
     return out;
@@ -441,12 +486,14 @@ void plan_qwen3_5_program(EnginePlan& plan, const EngineOptions& options, const 
         }
     }
     if (offload != nullptr) {
-        // Not yet on the device: the weights and what a start allocates beside them before its frames. On the 122B
-        // that is an --ablate sidecar's direction (12 KiB shared, 576 KiB per layer: under one frame); it takes no
-        // --lora, and its DFlash2 head (hidden size 3072) has no draft screen.
+        // Not yet on the device: the weights and what a start allocates beside them before its frames, in the device
+        // pages they take (planned_start_device_bytes). On the 122B that is an --ablate sidecar's direction (12 KiB
+        // shared, 576 KiB per layer: under one frame); it takes no --lora, and its DFlash2 head (hidden size 3072) has
+        // no draft screen.
         const OffloadedFrames estimate =
             estimate_offloaded_frames(*instance.model, sequence, reservation,
-                                      vram.weights_bytes + planned_beside_weights_bytes(vram),
+                                      planned_start_device_bytes(vram.weights_bytes, vram.draft_screen_bytes.value_or(0),
+                                                                 0, vram.adapter_bytes.value_or(0)),
                                       open_vram_budget_source(device.device, options.vram_past_budget)->query(),
                                       *offload, device);
         vram.expert_frames      = estimate.frames;
@@ -551,7 +598,7 @@ void resolve_auto_speculative_backend(EngineOptions& options, models::Architectu
         speculative.backend = SpeculativeBackend::None;
         speculative.draft_model.clear();
         why = "the lossless route runs no speculation";
-    } else if (architecture == models::Architecture::Qwen4Exp) {
+    } else if (architecture == models::Architecture::Qwen4) {
         // Inco AI's DFlash2 drafter (a companion artifact) decoded 8-26 % faster than the MTP layer on every
         // conversion measured (README "Qwen3.8-Flash-Next: DFlash2 against MTP", 2026-10-20): the --draft-model
         // drafter, else one companion found alone beside the artifact, else MTP where the artifact bundles it.
@@ -563,6 +610,15 @@ void resolve_auto_speculative_backend(EngineOptions& options, models::Architectu
             speculative.draft_model = dflash2_companions.front();
             why = "the DFlash2 drafter beside the artifact, " + speculative.draft_model.filename().string() +
                   ", Qwen3.8-Flash-Next's fastest measured";
+        } else if (drafters.dflash2) {
+            // A bundled DFlash2 drafter (Qwen4-35B-A3B's): with Qwen's new MTP heads (2026-12-08), both at
+            // --draft-tokens auto, it decoded as fast as the MTP drafter or faster on all three artifacts at 1, 2, 4
+            // and 8 lanes, greedy and sampled (within 2 % at one lane greedy, within 1 % at eight resident lanes, up
+            // to 25 % faster at four), and 1.5-2.3x as fast on chat prompts at one lane (qwen4_35b_a3b-design.md §12.1).
+            speculative.backend = SpeculativeBackend::DFlash2;
+            why = drafters.mtp ? "the bundled DFlash2 drafter, as fast as the bundled MTP drafter or faster at 1, 2, 4 "
+                                 "and 8 lanes"
+                               : "the artifact bundles a DFlash2 drafter";
         } else {
             speculative.backend = drafters.mtp ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
             if (dflash2_companions.empty()) {
@@ -599,7 +655,7 @@ void resolve_auto_speculative_backend(EngineOptions& options, models::Architectu
         speculative.ngram_draft_tokens_auto = false;
         chosen                              = "plain decode";
         if (options.lossless) { break; }
-        if (architecture == models::Architecture::Qwen4Exp) {
+        if (architecture == models::Architecture::Qwen4) {
             why = "the artifact bundles no MTP drafter, and " + why;
         } else {
             why = (drafters.mtp || drafters.dflash || drafters.dflash2) ? "none of the artifact's drafters beats it here"
@@ -675,12 +731,12 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
                                     "archive capacity");
     }
     const std::uint32_t concurrency = options.max_concurrency;
-    const bool qwen4_exp            = architecture == models::Architecture::Qwen4Exp;
+    const bool qwen4            = architecture == models::Architecture::Qwen4;
     // Gemma4's prefix cache is Host-born like Qwen3.8-Flash-Next's: one tier, no Device snapshot
     // slots, and --host-context-mib 0 as its off switch (a cold lane).
-    const bool gemma4               = architecture == models::Architecture::Gemma4;
+    const bool gemma4           = architecture == models::Architecture::Gemma4;
     // Offloaded routed experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B) share the offload defaults.
-    const bool offloaded            = qwen4_exp || offloaded_experts;
+    const bool offloaded            = qwen4 || offloaded_experts;
     // --draft-tokens auto where no draft length beats plain decode (the configuration's measurement,
     // models::qwen3_5::auto_drafts_nothing): the engine decodes without a drafter, which it then
     // never binds, before any setting follows the speculative backend.
@@ -692,7 +748,7 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     };
     const bool forced_adaptive = forced(FastPath::AdaptiveSpeculation) &&
                                  (forced(FastPath::AdaptiveDFlash) || forced(FastPath::AdaptiveMtp));
-    if (!qwen4_exp && !gemma4 && options.speculative.draft_tokens_auto && options.speculative.backend != SpeculativeBackend::None &&
+    if (!qwen4 && !gemma4 && options.speculative.draft_tokens_auto && options.speculative.backend != SpeculativeBackend::None &&
         models::qwen3_5::auto_drafts_nothing(offloaded_experts, options.speculative.backend) && !forced_adaptive) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "--draft-tokens auto: plain decode is faster than any of this drafter's lengths here "
@@ -704,7 +760,7 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
         options.speculative.proposal_head     = ProposalHead::Full;
     }
     // The automatic copy window is measured on the Qwen3.5 family's drafters only.
-    if (options.speculative.ngram_draft_tokens_auto && qwen4_exp) {
+    if (options.speculative.ngram_draft_tokens_auto && qwen4) {
         throw std::invalid_argument("--ngram-draft-tokens auto applies to Qwen3.8-27B / Qwen3.6-35B-A3B; "
                                     "give Qwen3.8-Flash-Next a window (docs/qwen3_8-flash-next.md)");
     }
@@ -716,19 +772,22 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     // frames of ~8,560). The Qwen3.5 family keeps 1,024: its prefill bits follow the chunk grid,
     // and idle-wide-prefill already widens its idle steps (16,384 measured 3.5 % slower at
     // pp16384 and pp32768 on the 27B). A Qwen3.5 artifact with offloaded experts starts from
-    // Flash-Next's 16,384: small chunks are link-bound there (122B design §10).
-    if (options.prefill_chunk == 0) { options.prefill_chunk = offloaded ? 16384U : 1024U; }
+    // Flash-Next's 16,384: small chunks are link-bound there (122B design §10). A Qwen4 artifact's
+    // default follows whether its experts stay resident, which only its start knows (construct_qwen4:
+    // 16,384 offloaded, 4,096 resident), so it stays 0 here.
+    if (options.prefill_chunk == 0 && !qwen4) { options.prefill_chunk = offloaded_experts ? 16384U : 1024U; }
     if (options.expert_tail_skip != 0 && !offloaded) {
         throw std::invalid_argument("--expert-tail-skip applies to artifacts with offloaded experts only");
     }
     // The lossless route's offloaded experts read each call's job counts on the host, so its rounds run
     // eagerly (as Qwen3.8-Flash-Next's lossless rounds do).
-    if (options.lossless && offloaded_experts && !qwen4_exp) { options.use_cuda_graph = false; }
+    if (options.lossless && offloaded_experts && !qwen4) { options.use_cuda_graph = false; }
     // --vision-offload auto with offloaded experts: the tower stays in pinned RAM and the expert cache
     // lends each encode window's device memory (122B design D8), as on Qwen3.8-Flash-Next.
     if (offloaded_experts && options.vision_offload == VisionOffload::Auto) { options.vision_offload = VisionOffload::On; }
-    if (options.expert_a4_activations && !qwen4_exp) {
-        throw std::invalid_argument("--expert-a4-activations applies to nvidia/Qwen3.8-Flash-Next-FP4-Local only");
+    if (options.expert_a4_activations && !qwen4) {
+        throw std::invalid_argument(
+            "--expert-a4-activations applies to nvidia/Qwen3.8-Flash-Next-FP4-Local and Qwen4-35B-A3B only");
     }
     if (options.expert_a16_activations) {
         if (options.expert_a4_activations || options.a8_activations) {
@@ -762,15 +821,15 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
                                options.speculative.backend == SpeculativeBackend::DFlash2 ||
                                options.speculative.backend == SpeculativeBackend::DSpine;
     // A DSpine drafter runs beside a Qwen3.5-family model (docs/maintainer/dspine.md).
-    if (options.speculative.backend == SpeculativeBackend::DSpine && qwen4_exp) {
+    if (options.speculative.backend == SpeculativeBackend::DSpine && qwen4) {
         throw std::invalid_argument("--spec dspine applies to Qwen3.5-family artifacts only");
     }
     if (options.speculative.draft_tokens_auto) {
         if (options.speculative.backend != SpeculativeBackend::Mtp && !block_drafter) {
             throw std::invalid_argument("--draft-tokens auto requires --spec mtp, dflash, dflash2 or auto");
         }
-        if (options.speculative.draft_tokens == 0 && (qwen4_exp || gemma4 || !block_drafter)) {
-            options.speculative.draft_tokens = qwen4_exp ? 7U : gemma4 ? 6U : 5U;
+        if (options.speculative.draft_tokens == 0 && (qwen4 || gemma4 || !block_drafter)) {
+            options.speculative.draft_tokens = qwen4 ? 7U : gemma4 ? 6U : 5U;
         }
         // Gemma uses the fork's fixed auto length, not Qwen's learned adaptive policy.
         if (gemma4) { options.speculative.draft_tokens_auto = false; }
@@ -791,11 +850,11 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
             throw std::invalid_argument("speculative draft_min_p (--spec-min-p) must be in [0,1]");
         }
         const bool mtp = options.speculative.backend == SpeculativeBackend::Mtp;
-        if (qwen4_exp ? !mtp && options.speculative.backend != SpeculativeBackend::DFlash2 : !mtp) {
+        if (qwen4 ? !mtp && options.speculative.backend != SpeculativeBackend::DFlash2 : !mtp) {
             throw std::invalid_argument("--spec-min-p applies to --spec mtp (and dflash2 on Qwen3.8-Flash-Next) only");
         }
         // Qwen3.8-Flash-Next MTP with --draft-tokens auto cuts its drafts by their cumulative acceptance instead.
-        if (qwen4_exp && mtp && options.speculative.draft_tokens_auto) {
+        if (qwen4 && mtp && options.speculative.draft_tokens_auto) {
             throw std::invalid_argument("--spec-min-p applies to a fixed --draft-tokens N with Qwen3.8-Flash-Next "
                                         "MTP; --draft-tokens auto cuts by the drafts' cumulative acceptance");
         }
@@ -804,7 +863,7 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
         // One pinned Host slab pool serves blocks and snapshots alike; its size is the only
         // capacity a deployment has to choose (docs/maintainer/hybrid-prefix-cache-spec.md §5.4).
         // Unset (--host-context-mib auto, the default): sized once the model's RAM is planned
-        // (construct_model, construct_qwen4_exp; ContextCacheOptions::host_capacity_bytes); an automatic
+        // (construct_model, construct_qwen4; ContextCacheOptions::host_capacity_bytes); an automatic
         // size is always a Host tier (at least 1 GiB).
         const bool host_tier = !cache.host_capacity_bytes || *cache.host_capacity_bytes != 0;
         HybridPrefixCacheOptions& hybrid = cache.hybrid;
@@ -833,7 +892,7 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
                 throw std::invalid_argument("Gemma4's idle next-turn prefill is not exact: --reproducible and --lossless refuse it");
             }
         }
-        if (qwen4_exp) {
+        if (qwen4) {
             // Qwen3.8-Flash-Next's snapshots are born in the Host tier (design §19.3.1): it needs
             // the tier and has no Device snapshot slots.
             if (!host_tier) {
@@ -858,17 +917,17 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
             }
         }
         hybrid.tool_call_hold =
-            hybrid.tool_call_hold.value_or(qwen4_exp || gemma4 ? std::chrono::milliseconds{0} : kDefaultToolCallHold);
+            hybrid.tool_call_hold.value_or(qwen4 || gemma4 ? std::chrono::milliseconds{0} : kDefaultToolCallHold);
         // Idle-time prefill of finished turns (hybrid-prefix-cache-spec §7.9). Qwen3.8-Flash-Next: off by default
         // (its default route already resumes 94 % of agentic turns at the reply's end), and refused on the
         // reproducible route, where a turn resumed from the pass's grid snapshot inside a cold run's call differed
-        // from an uncached run (2026-10-27, infernix_qwen4_exp_prefix_cache_real_test --next-turn).
-        if (qwen4_exp && !options.fast_paths && hybrid.next_turn_prefill_quiet.value_or(std::chrono::milliseconds{0}).count() != 0) {
+        // from an uncached run (2026-10-27, infernix_qwen4_prefix_cache_real_test --next-turn).
+        if (qwen4 && !options.fast_paths && hybrid.next_turn_prefill_quiet.value_or(std::chrono::milliseconds{0}).count() != 0) {
             throw std::invalid_argument(
                 "Qwen3.8-Flash-Next's idle next-turn prefill is not exact: --reproducible and --lossless refuse it");
         }
         hybrid.next_turn_prefill_quiet = hybrid.next_turn_prefill_quiet.value_or(
-            qwen4_exp || gemma4 ? std::chrono::milliseconds{0} : kDefaultNextTurnPrefillQuiet);
+            qwen4 || gemma4 ? std::chrono::milliseconds{0} : kDefaultNextTurnPrefillQuiet);
         if (hybrid.next_turn_prefill_quiet->count() < 0 ||
             *hybrid.next_turn_prefill_quiet > std::chrono::milliseconds{3'600'000}) {
             throw std::invalid_argument("idle prefill quiet period must be in [0,3600000] ms");
@@ -879,7 +938,7 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
         // storage, so one more is kept for shared prefixes. Decision lanes hold no conversation
         // (a decision publishes no endpoint), so they add no slot; a Gemma instance keeps its own
         // snapshot accounting instead.
-        if (!qwen4_exp && !gemma4) {
+        if (!qwen4 && !gemma4) {
             // With offloaded experts and a Host tier one slot (candidates §22 VM-03, 2026-10-27): each further slot
             // is 146.5 MiB of the 122B's frames, and the VRAM defaults measured its one-request decode +1.0-1.7 %
             // with one; its conversations' endpoints restore from the Host tier instead. Resident artifacts take one
@@ -897,15 +956,17 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
         // Ladder taps are realized on prefill chunk boundaries, so the ladder never refines below
         // the chunk: coarser ladders only waste snapshots on taps that share one boundary.
         // Qwen3.8-Flash-Next splits its prefill calls at taps instead (free-cache-resume), so its
-        // ladder keeps the 4,096-token chunk's spacing whatever wider chunk it prefills with.
+        // ladder keeps the 4,096-token chunk's spacing whatever wider chunk it prefills with (its default chunk,
+        // still 0 here, is 4,096 or wider).
         const std::uint32_t chunk = std::max<std::uint32_t>(
-            qwen4_exp ? std::min<std::uint32_t>(options.prefill_chunk, 4096U) : options.prefill_chunk,
+            qwen4 ? std::min<std::uint32_t>(options.prefill_chunk == 0 ? 4096U : options.prefill_chunk, 4096U)
+                      : options.prefill_chunk,
             64U);
         hybrid.tap_ladder_tokens =
             hybrid.tap_ladder_tokens.value_or(std::max<std::uint32_t>(4096U, 2U * chunk));
         hybrid.tap_min_gap_tokens =
             hybrid.tap_min_gap_tokens.value_or(std::max<std::uint32_t>(1024U, chunk));
-        if ((!qwen4_exp && !gemma4 && *hybrid.device_snapshot_slots == 0) || *hybrid.device_snapshot_slots > 64) {
+        if ((!qwen4 && !gemma4 && *hybrid.device_snapshot_slots == 0) || *hybrid.device_snapshot_slots > 64) {
             throw std::invalid_argument("hybrid device snapshot slots must be in [1,64]");
         }
         if (hybrid.tool_call_hold->count() < 0) {
@@ -975,7 +1036,10 @@ models::qwen3_5::Frontend instance_frontend(const models::qwen3_5::Model& model,
          .media_preprocess_threads = options.media_preprocess_threads,
          .vision_max_merged_tokens = options.vision_max_merged_tokens,
          .ngram_sources_enabled    = options.speculative.ngram_draft_tokens != 0,
-         .ngram_archive_enabled    = options.speculative.ngram_archive_bytes != 0});
+         .ngram_archive_enabled    = options.speculative.ngram_archive_bytes != 0,
+         .loop_cd                  = model.config().text.loop && model.config().text.loop->contrasts(),
+         .loop_max_passes          = model.config().text.loop ? model.config().text.loop->passes : 0U,
+         .loop_default_passes      = model.config().text.loop ? model.config().text.loop->default_passes : 0U});
 }
 
 } // namespace
@@ -1243,8 +1307,11 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         dense_bytes               = plan_only ? planned_weights
                                               : plan.materialization().device_capacity_bytes + plan.draft_device_bytes();
         const VramSnapshot before = spill_source->query();
-        const std::uint64_t headroom =
-            runtime::expert_offload::display_headroom(before.display, false, options.vram_headroom_bytes);
+        // The headroom the expert frames leave (ExpertOffload::frame_demand): an elastic pool's on a VMM-capable
+        // device with the VRAM monitor on, as estimate_offloaded_frames takes it.
+        const std::uint64_t headroom = runtime::expert_offload::display_headroom(
+            before.display, offload_options->engine.vram_monitor && VmmArena::supported(device.device),
+            options.vram_headroom_bytes);
         if (dense_bytes + headroom > before.device_free) {
             std::string refusal = "the model's dense weights (" + std::to_string(dense_bytes >> 20) +
                                   " MiB) do not fit in the free device memory (" +
@@ -1315,9 +1382,21 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     if (spill) { spill->begin(); }
     auto instance = std::make_unique<ModelInstance>(std::move(model), options);
     // The adapter's VRAM as allocated (or, for Engine::plan, as it would be): the lossless route's layout is larger.
-    if (const auto* lora = instance->model->lora()) {
+    if (const auto* loop = instance->model->loop()) {
+        // The loop adapter's updates are its LoRA binding: one line for both.
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "loop adapter %s: %s; %s; %llu MiB of VRAM", loop->source.string().c_str(),
+                           loop->describe().c_str(), instance->model->lora()->describe().c_str(),
+                           static_cast<unsigned long long>((instance->parameters.adapter_bytes() + (1U << 20) - 1) >> 20));
+        // A --lora adapter beside it: its modules ride in the loop's binding (the VRAM above counts them).
+        if (loop->user_lora) {
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "LoRA adapter %s: %s; on every visit of its layers, beside the loop's updates",
+                               loop->user_lora->source.string().c_str(), loop->user_lora->describe().c_str());
+        }
+    } else if (const auto* lora = instance->model->lora()) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "LoRA adapter %s: %s; %llu MiB of VRAM",
-                           lora->adapter->weights_path().parent_path().string().c_str(), lora->describe().c_str(),
+                           lora->source.string().c_str(), lora->describe().c_str(),
                            static_cast<unsigned long long>((instance->parameters.lora_bytes() + (1U << 20) - 1) >> 20));
     }
     // --ablate: the cut applied, and a warning when the sidecar was fitted on another artifact.
@@ -1442,10 +1521,11 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         const std::size_t sizing_now = kv_sizing_bytes(
             vram_now, !expert_ram && kv_policy.mode == KvCapacityMode::Automatic, sizing_headroom, retry_headroom);
         std::size_t free_bytes =
-            plan_only ? planned_free_after_weights(sizing_now, planned_weights,
-                                                   planned_beside_weights + instance->parameters.draft_screen_bytes() +
-                                                       instance->parameters.dspine_head_write_bytes() +
-                                                       instance->parameters.adapter_bytes())
+            plan_only ? planned_free_after_weights(
+                            sizing_now, planned_start_device_bytes(planned_weights + planned_beside_weights,
+                                                                   instance->parameters.draft_screen_bytes(),
+                                                                   instance->parameters.dspine_head_write_bytes(),
+                                                                   instance->parameters.adapter_bytes()))
                       : sizing_now;
         // Other processes' VRAM by NVML, which counts every process (the OS budget does not): its device-wide use
         // less this process's; 0 without NVML. On the RTX 5090 it read ~200 MiB on a quiet card (the desktop
@@ -1800,8 +1880,13 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     LoadSummary summary;
     summary.architecture = models::architecture_name(instance->model->config().text.architecture);
     summary.model_name   = instance->model->info().name;
-    if (const auto* lora = instance->model->lora()) {
-        summary.lora_adapter = lora->adapter->weights_path().parent_path().string() + ": " + lora->describe();
+    if (const auto* loop = instance->model->loop()) {
+        summary.loop_adapter = loop->source.string() + ": " + loop->describe();
+        if (loop->user_lora) {
+            summary.lora_adapter = loop->user_lora->source.string() + ": " + loop->user_lora->describe();
+        }
+    } else if (const auto* lora = instance->model->lora()) {
+        summary.lora_adapter = lora->source.string() + ": " + lora->describe();
     }
     if (const auto* ablate = instance->model->ablate()) {
         summary.ablate_sidecar = ablate->path.string() + ": " + ablate->describe();

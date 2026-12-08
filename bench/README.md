@@ -179,8 +179,8 @@ prints the same as one `machine:` line. Each test also carries `execution`: the 
 Engine execution units by kind (`prefill`, `replay`, `control`, `decode`: count, `mean_ms`, and
 `max_ms`, the maxima restarted after the warm-ups) and `decode_by_batch`, the decode rounds of each
 batch size that ran. Schema v26 adds `expert_state` to `config` (`calibrated`: no `--expert-state`, so
-an offloaded model's expert cache starts from its built-in calibrated order, where it has one (Qwen3.8-Flash-Next;
-the Qwen3.5-122B-A10B's is not generated yet, so it starts empty), and no file is read or
+an offloaded model's expert cache starts from its built-in calibrated order, where it has one (Qwen3.8-Flash-Next,
+the Qwen4-35B-A3B FP8 artifact; the Qwen3.5-122B-A10B's is not generated yet, so it starts empty), and no file is read or
 written; `off`: `--expert-state off`, an empty cache, as cold measurements need; otherwise the state
 file read at startup and written at exit), `ram_free_mib` (`--ram-free-mib`, the RAM the offloaded
 models' RAM plan leaves free) and `a8_activations` (`--a8-activations`, the approximate 8-bit
@@ -191,7 +191,10 @@ and to `memory` `draft_screen_bytes` and `adapter_bytes` (the DFlash2 head scree
 beside the weights' arena) and `cuda_graph_measured_bytes` (what CUDA Graph preparation took). Schema v28 adds `ablate`
 to `config` (`--ablate`, empty without a sidecar) and `ablate_sidecar` to `load` (the sidecar the Engine applied, as
 its startup log names it); `memory.adapter_bytes` then counts the sidecar's direction. Schema v29 adds
-`kv_window_cache` to `config` (`--kv-window-dtype`, Inkling 2's sliding windows; `auto` without it).
+`kv_window_cache` to `config` (`--kv-window-dtype`, Inkling 2's sliding windows; `auto` without it). Schema v30
+adds `dynamic_ablation` and `prefill_groups` to `config` (`--dynamic-ablation`, `--prefill-groups`) and
+`prefill_shared_units` to each test (the measured repetitions' prefill units that ran in another lane's prompt
+call: 0 with `--prefill-groups off` or when no group formed).
 
 `--ngram-draft-tokens 1..63 --ngram-min-match 4..64` enables the single-request
 [ngram copy proposer](../docs/ngram.md) alongside the selected neural backend.
@@ -518,7 +521,8 @@ cmake --build build -j --target infernix_ggml_linear_bench infernix_offloaded_mo
 
 `infernix_offloaded_moe_wide_bench` covers the routed experts' 8-bit wide route (`WideA16::kA8`) on both bank
 kinds: `--activation a8` gives NVFP4 W4A16 banks `NarrowA16::kA8` with `WideA16::kA8` (against `--activation a16`,
-the exact W4A16 wide route, or `a16x2`, expert-a4-residual), and `--bank ggml --formats GU,DOWN --ggml-wide
+the exact W4A16 wide route, `a16x2`, expert-a4-residual, or `a16b`, the BF16 prompt route `WideA16::kBf16` that
+takes every job of the call, at `--geometry 35b` only), and `--bank ggml --formats GU,DOWN --ggml-wide
 exact|bf16|a8` GGUF records at Flash-Next's geometry (`bf16` takes the BF16 stage-decode tiles from 4,096 columns,
 `kGgmlStageDecodeMinColumns`, the exact tiles below it). `--staging-slots 0` (frames only) runs one pass over every
 job with no staging, the shape of a decode call's resident pass; with `--cold` and decode widths it times the narrow
@@ -535,6 +539,7 @@ experts workspace to that byte before each width's calls.
 ```bash
 ./build/bench/infernix_offloaded_moe_wide_bench --activation a16 --tokens 512,2048,4096 --placement frames
 ./build/bench/infernix_offloaded_moe_wide_bench --activation a8 --tokens 512,2048,4096 --placement frames
+./build/bench/infernix_offloaded_moe_wide_bench --activation a16b --geometry 35b --tokens 9,256,4096,16384 --placement frames --staging-slots 0
 ./build/bench/infernix_offloaded_moe_wide_bench --activation a8 --geometry 122b --tokens 512,2048,4096 --placement frames
 ./build/bench/infernix_offloaded_moe_wide_bench --bank ggml --formats iq3_s,iq4_nl --ggml-wide exact --tokens 512,2048,4096 --placement frames
 ./build/bench/infernix_offloaded_moe_wide_bench --bank ggml --formats iq3_s,iq4_nl --ggml-wide a8 --tokens 512,2048,4096 --placement frames
@@ -960,7 +965,9 @@ cmake --build build --parallel --target infernix_sliding_window_attention_bench
 
 `infernix_packed_softmax_attention_bench` measures both public dense Attention overloads: a uniform
 plain-segment entry and a packed entry driven by cumulative segment lengths. Equal-length inputs
-can compare both public entries; nonuniform inputs select only `packed`.
+can compare both public entries; nonuniform inputs select only `packed`. Each row (and CSV line)
+ends with `out_fnv1a`, the FNV-1a hash of the output after the timed calls: equal hashes in two
+builds' rows are bit-identical outputs.
 
 ```bash
 cmake --build build --parallel --target infernix_packed_softmax_attention_bench
@@ -1506,7 +1513,7 @@ Without `--template` it renders `tools/chat_templates/qwen3_6.jinja` and `qwen3_
 
 Table, JSON, and CSV reports identify the architecture, model instance, artifact, Engine configuration,
 load summary, memory capacity, KV payload, workspace peak, phase throughput, and speculative
-statistics. JSON schema version 20 records the public value objects directly:
+statistics. JSON schema version 30 records the public value objects directly:
 
 - `config`: constraint type, source/file, literal choices and mixed-request selection, alongside execution settings;
 - `load`: architecture, public name, actual formats, prefill signature, load/upload time,

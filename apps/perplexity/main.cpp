@@ -6,6 +6,7 @@
 
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
+#include "product/loop_options.h"
 #include "product/rope_yarn_options.h"
 #include "infernix/engine.h"
 #include "product/logging/logging.h"
@@ -71,6 +72,10 @@ struct Options {
     std::uint32_t full_vocab_resamples = 1000;
     std::filesystem::path expert_stripe; // offloaded experts' record tails on a second drive
     std::filesystem::path lora;          // --lora: EngineOptions::lora_path
+    std::filesystem::path loop_adapter;  // --loop-adapter: EngineOptions::loop_adapter_path
+    std::uint32_t loop_passes = 0;       // --loop-passes: EngineOptions::loop_passes
+    float loop_cd_omega       = 0;       // --loop-cd-omega: EngineOptions::loop_cd_omega
+    std::uint32_t loop_default_passes = 0; // --loop-default-passes: EngineOptions::loop_default_passes
     std::filesystem::path ablate;        // --ablate: EngineOptions::ablate_sidecar_path
     float rope_yarn_factor              = 1.0F;
     std::uint32_t context               = 4096;
@@ -133,6 +138,10 @@ std::string usage_text() {
            "        rounds each once, as Transformers returns them, for comparisons)\n"
            "       [--use-original-int8-prefill-kernel (int8 only; default fast kernel)]\n"
            "       [--use-original-nvfp4-prefill-kernel (nvfp4 only; default fast kernel)]\n"
+           "       [--loop-adapter PATH] [--loop-passes N] [--loop-cd-omega X] [--loop-default-passes D]\n"
+           "        (Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next: a loop adapter applied at runtime, with\n"
+           "        LoopCD-Hidden of weight X on its last pass; D scores at a shallower depth than the N passes\n"
+           "        allocated, Qwen3.8-27B only; docs/looped-qwen.md)\n"
            "       [--lora PATH] (Qwen3.5 dense, Inkling 2: a LoRA adapter applied at runtime, a Hugging Face PEFT\n"
            "        adapter directory or its adapter_model.safetensors with adapter_config.json beside it)\n"
            "       [--ablate FILE] (an ablation sidecar applied at runtime, every model: its\n"
@@ -144,11 +153,12 @@ std::string usage_text() {
            "       [--reference] (the design reference: --lossless with the configuration's declared\n"
            "        steps applied exactly, the activation quantization its artifact permits and\n"
            "        the --kv-dtype's codec; implies --lossless)\n"
-           "       [--expert-a4-activations] (nvidia/Qwen3.8-Flash-Next-FP4-Local only: routed\n"
-           "        experts with 4-bit activations, using the activation scales NVIDIA\n"
-           "        calibrated for them; default 16-bit)\n"
+           "       [--expert-a4-activations] (nvidia/Qwen3.8-Flash-Next-FP4-Local and Qwen4-35B-A3B\n"
+           "        only: routed experts with 4-bit activations, using the checkpoint's calibrated\n"
+           "        static activation scales; lossier; default 16-bit)\n"
            "       [--a16-activations] (16-bit activations where the checkpoint specifies fewer\n"
-           "        bits: Flash-Next's W4A4 NVFP4 experts, NVIDIA's NVFP4 27B's NVFP4 and FP8 layers)\n"
+           "        bits: Flash-Next's W4A4 NVFP4 experts, NVIDIA's NVFP4 27B's NVFP4 and FP8 layers;\n"
+           "        Qwen4-35B-A3B's NVFP4 prompt experts, three A4 terms by default)\n"
            "       [--a8-activations] (8-bit activations where infernix-serve's option takes them;\n"
            "        not on the reproducible or lossless route)\n"
            "       [--q8-weights] (8-bit weights where infernix-serve's option takes them: Inkling 2;\n"
@@ -256,6 +266,15 @@ Options parse_options(int argc, char** argv) {
             out.ngram_volume = std::filesystem::path(value("--ngram-volume"));
         } else if (option == "--lora") {
             out.lora = std::filesystem::path(value("--lora"));
+        } else if (option == "--loop-adapter") {
+            out.loop_adapter = std::filesystem::path(value("--loop-adapter"));
+        } else if (option == "--loop-passes") {
+            out.loop_passes = infernix::product::parse_loop_depth("--loop-passes", value("--loop-passes"));
+        } else if (option == "--loop-cd-omega") {
+            out.loop_cd_omega = infernix::product::parse_loop_cd_omega(value("--loop-cd-omega"));
+        } else if (option == "--loop-default-passes") {
+            out.loop_default_passes =
+                infernix::product::parse_loop_depth("--loop-default-passes", value("--loop-default-passes"));
         } else if (option == "--ablate") {
             out.ablate = std::filesystem::path(value("--ablate"));
         } else if (option == "--reproducible") {
@@ -937,6 +956,10 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     infernix::EngineOptions engine_options;
     engine_options.artifact_path    = options.artifact;
     engine_options.lora_path        = options.lora;
+    engine_options.loop_adapter_path = options.loop_adapter;
+    engine_options.loop_passes      = options.loop_passes;
+    engine_options.loop_cd_omega    = options.loop_cd_omega;
+    engine_options.loop_default_passes = options.loop_default_passes;
     engine_options.ablate_sidecar_path = options.ablate;
     engine_options.purpose          = infernix::EnginePurpose::CausalScoring;
     engine_options.device           = options.device;
@@ -1313,6 +1336,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"expert_a16_activations", options.expert_a16_activations},
           {"a8_activations", options.a8_activations},
           {"lora_adapter", load.lora_adapter.empty() ? nlohmann::json(nullptr) : nlohmann::json(load.lora_adapter)},
+          {"loop_adapter", load.loop_adapter.empty() ? nlohmann::json(nullptr) : nlohmann::json(load.loop_adapter)},
           {"ablate_sidecar",
            load.ablate_sidecar.empty() ? nlohmann::json(nullptr) : nlohmann::json(load.ablate_sidecar)},
           {"q8_weights", options.q8_weights},

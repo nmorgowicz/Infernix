@@ -3,11 +3,13 @@
 #include "product/log_colour/log_colour.h"
 #include "product/logging/pretty_format.h"
 #include "product/speculative_options.h"
+#include "serve/translate.h"
 
 #include <spdlog/logger.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -238,9 +240,10 @@ OperationalRecord render_request_rejected(const RequestRejectionLogContext& cont
 
 OperationalRecord render_request_done(const RequestLogContext& context,
                                       const GenerationOutcome& outcome) {
-    const double computed_prefill_tokens = static_cast<double>(outcome.computed_prefill_tokens);
-    const double decode_tokens =
-        outcome.completion_tokens > 0 ? static_cast<double>(outcome.completion_tokens - 1) : 0.0;
+    // The prefill rate's work: the prompt past the cache, both passes of a request the ablation gate cut.
+    const double computed_prefill_tokens = static_cast<double>(outcome.prefilled_tokens);
+    // Each generation's first output token comes from prefill (output_token_intervals).
+    const double decode_tokens = static_cast<double>(output_token_intervals(outcome));
     std::ostringstream out;
     out << "req#" << context.id << " done | " << protocol_name(context.protocol) << " | ";
     if (outcome.tool_calls.empty()) {
@@ -270,6 +273,13 @@ OperationalRecord render_request_done(const RequestLogContext& context,
             << " in cached blocks, no state to resume";
     }
     out << ')';
+    // --dynamic-ablation on: a request the gate sent to the cut says so (a stock one says nothing).
+    if (outcome.ablation_gate && outcome.ablation_gate->cut) {
+        char gate[64];
+        std::snprintf(gate, sizeof(gate), " | ablated (gate %.3g >= %.3g)", outcome.ablation_gate->score,
+                      outcome.ablation_gate->threshold);
+        out << gate;
+    }
     // A large re-prefill's cause (prefix_miss.h): the client changed the history, or the cache lost it.
     if (outcome.prefix_miss) {
         const PrefixMiss& miss = *outcome.prefix_miss;
@@ -605,6 +615,12 @@ void OperationalLog::request_start(const RequestLogContext& context) const {
                       "tools/chat_templates/qwen3_8.jinja (also in the release zip's chat_templates folder)",
                       context.id, lowered, lowered == 1 ? "message was" : "messages were",
                       lowered == 1 ? "it" : "them");
+    }
+    // Once as well: a client that sends top_k 40 sends it with every request.
+    if (context.narrowed_top_k && !narrowed_top_k_noted_.exchange(true)) {
+        logger_->warn("top_k | req#{}: top_k {} is above the sampler's {} candidates; it samples with top_k {} "
+                      "(said once; later requests above it run the same way)",
+                      context.id, *context.narrowed_top_k, kMaximumTopK, kMaximumTopK);
     }
 }
 

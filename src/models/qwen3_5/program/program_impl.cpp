@@ -291,6 +291,16 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
 
     io = qwen3_5::RoundState(backing, plan.persistent.round);
+    if (const auto& loop = parameters.model.config().text.loop; loop && loop->looping()) {
+        graph_loop_depth = loop->default_passes;
+    }
+    if (io.loop_lane_omega.data != nullptr) {
+        // Until a request binds a lane, the lane runs the model's weight (a causal score runs on lane 0 with it).
+        const std::vector<float> omega(static_cast<std::size_t>(io.loop_lane_omega.ne[0]),
+                                       parameters.model.config().text.loop->cd_omega);
+        CUDA_CHECK(cudaMemcpy(io.loop_lane_omega.data, omega.data(), omega.size() * sizeof(float),
+                              cudaMemcpyHostToDevice));
+    }
     if (io.constraint) { io.constraint->capture = &logits_capture_; }
     if (io.mtp.has_value() != (speculative_backend == SpeculativeBackend::Mtp)) {
         throw std::logic_error("round-state MTP extension does not match the sequence plan");
@@ -337,6 +347,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (plan.persistent.grammar_masks) {
         grammar_masks_device = plan.persistent.grammar_masks->bind(backing);
         grammar_masks_host.emplace(grammar_masks_device.bytes());
+        grammar_held.assign(static_cast<std::size_t>(draft_window + 1) * max_concurrency, nullptr);
     }
     if (is_masked_draft_backend(speculative_backend)) {
         dflash_draft_handoff.emplace(device, draft_window * max_concurrency);
@@ -523,6 +534,7 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
         context_cache.enabled) {
         throw std::logic_error("causal scoring Program has generation-only startup features");
     }
+    if (parameters.model.config().text.loop) { io.loop_depth = prompt.loop_passes; }
     const std::size_t token_count_size = prompt.token_ids.size();
     if (token_count_size < 2 || token_count_size > capacity) {
         throw std::invalid_argument("causal score token count must be in [2,capacity]");
@@ -582,10 +594,18 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
     std::vector<std::uint8_t> hidden_rows;
     std::optional<execution::HiddenStateSink> hidden_sink;
     if (options.prompt_hidden_states) {
-        hidden_rows.assign(parameters.model.config().text.num_hidden_layers, 0);
+        const auto& text = parameters.model.config().text;
+        hidden_rows.assign(text.stored_layers(), 0);
         hidden_sink.emplace(execution::HiddenStateSink{.out      = *score_layer_hidden,
                                                        .position = static_cast<std::int64_t>(first_target) - 1,
                                                        .rows     = &hidden_rows});
+        // A loop adapter's visits: a stored layer's row is its last visit's output (the last pass's for a core layer).
+        if (text.stored_layers() != text.num_hidden_layers) {
+            hidden_sink->row_of.assign(text.num_hidden_layers, -1);
+            for (std::uint32_t l = 0; l < text.stored_layers(); ++l) {
+                hidden_sink->row_of.at(text.visit_of(l)) = static_cast<std::int32_t>(l);
+            }
+        }
     }
 
     try {
@@ -788,7 +808,7 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
                                        device.stream));
             device.synchronize();
             output.hidden_states.resize(values);
-            output.hidden_state_layers = parameters.model.config().text.num_hidden_layers;
+            output.hidden_state_layers = parameters.model.config().text.stored_layers();
             for (std::size_t i = 0; i < values; ++i) {
                 const std::uint32_t bits = std::uint32_t{raw[i]} << 16U;
                 std::memcpy(&output.hidden_states[i], &bits, sizeof(bits));

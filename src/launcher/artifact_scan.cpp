@@ -102,6 +102,7 @@ std::uint32_t row_bytes_for(std::string_view format, std::uint32_t width) {
 
 std::string architecture_for(std::string_view model_type) {
     if (model_type == "qwen4_exp_text") { return "Qwen4ExpForCausalLM"; }
+    if (model_type == "qwen4_moe_text") { return "Qwen4MoeForCausalLM"; }
     if (model_type == "qwen3_5_moe_text") { return "Qwen3_5MoeForCausalLM"; }
     if (model_type == "qwen3_5_text") { return "Qwen3_5ForCausalLM"; }
     if (model_type == "inkling2_loop_text") { return "Inkling2LoopForCausalLM"; }
@@ -116,6 +117,19 @@ void classify_family(ScannedModel& model) {
         model.family              = "qwen3.8-flash-next";
         model.family_label        = "Qwen3.8-Flash-Next";
         model.offloaded_experts   = true;
+        model.needs_ngram_volume  = true;
+        model.accepts_draft_model = true;
+        return;
+    }
+    if (model.model_type == "qwen4_moe_text") {
+        // Qwen4-35B-A3B (Qwen4MoeForCausalLM, the Qwen4 implementation). Its routed experts hold most of its
+        // parameters, so the quantization label names their format. NVFP4 banks (18 GB) fit the card beside the dense
+        // weights: the Engine keeps them resident (construct_qwen4: resident_expert_banks) and every KV page stays
+        // on the GPU. The official FP8 checkpoint's block-FP8 banks (32 GB) do not: the Engine offloads them to RAM
+        // behind the VRAM expert cache, as Flash-Next's.
+        model.family              = "qwen4-35b-a3b";
+        model.family_label        = "Qwen4-35B-A3B";
+        model.offloaded_experts   = lower(model.quantization.value_or("")).starts_with("fp8");
         model.needs_ngram_volume  = true;
         model.accepts_draft_model = true;
         return;
@@ -864,6 +878,7 @@ Json to_json(const LibraryScan& scan) {
             {"rows", c.rows},
             {"attn_layers", c.attn_layers},
             {"mlp_layers", c.mlp_layers},
+            {"gated", c.gated},
             {"artifact_id", optional_text(c.artifact_id)},
             {"fitted_artifact", optional_text(c.fitted_artifact)},
             {"source", optional_text(c.source)},
@@ -1026,6 +1041,8 @@ std::optional<ScannedSidecar> parse_sidecar(const std::filesystem::path& path, c
     result.mlp_layers += shared_cut;
     if (result.attn_layers == 0 && result.mlp_layers == 0) { return std::nullopt; } // a base direction: no cut
     result.artifact_id = text(sidecar, "artifact_id");
+    const auto gate    = sidecar.find("gate");
+    result.gated       = gate != sidecar.end() && gate->is_object();
     const auto generation  = sidecar.find("generation");
     if (generation != sidecar.end()) {
         result.source = text(*generation, "source");

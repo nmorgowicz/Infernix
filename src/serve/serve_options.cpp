@@ -2,6 +2,7 @@
 #include "product/config/config_file.h"
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
+#include "product/loop_options.h"
 #include "product/speculative_options.h"
 
 #include <algorithm>
@@ -38,6 +39,11 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--expert-state"},
     ServeOptionArity{"--chat-template"},
     ServeOptionArity{"--lora"},
+    ServeOptionArity{"--loop-adapter"},
+    ServeOptionArity{"--loop-passes"},
+    ServeOptionArity{"--loop-cd-omega"},
+    ServeOptionArity{"--loop-default-passes"},
+    ServeOptionArity{"--loop-prompt-split", false},
     ServeOptionArity{"--claude-code-prompt"},
     ServeOptionArity{"--rope-yarn-factor"},
     ServeOptionArity{"--max-context"},
@@ -68,6 +74,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--embedding-host", false},
     ServeOptionArity{"--context-cost-presets"},
     ServeOptionArity{"--ablate"},
+    ServeOptionArity{"--dynamic-ablation"},
     ServeOptionArity{"--log-stats-interval-ms"},
     ServeOptionArity{"--log-colours"},
     ServeOptionArity{"--log-stats-panel"},
@@ -143,7 +150,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--lm-head-draft", false},
     ServeOptionArity{"--no-thinking", false},
     ServeOptionArity{"--preserve-thinking", false},
-    ServeOptionArity{"--tolerant-tool-calls", false},
+    ServeOptionArity{"--tolerant-tool-calls", true},
     ServeOptionArity{"--tool-parameter-names"},
     ServeOptionArity{"--restore-reasoning", false},
     ServeOptionArity{"--any-model-name", false},
@@ -338,9 +345,10 @@ std::string serve_usage_text(const char* argv0) {
            "                             last units in one call where the model admits it, so\n"
            "                             the set finishes sooner and the last one's first token\n"
            "                             comes earlier, the first ones' later; off: one per call\n"
-           "  --prefill-chunk N|auto     positive multiple of 128; auto is Gemma4-only\n"
-           "                             (default: Gemma4 128, Inkling 2 4096, offloaded Qwen\n"
-           "                             16384, other Qwen 1024)\n"
+           "  --prefill-chunk N|auto     prefill chunk size in tokens, multiple of 128\n"
+           "                             (auto is Gemma4-only; default: Gemma4 128, 16384\n"
+           "                             with offloaded experts, 4096 on Inkling 2 and on\n"
+           "                             Qwen4-35B-A3B with resident experts, 1024 otherwise)\n"
            "  --use-original-int8-prefill-kernel\n"
            "                             prefill INT8 KV with the original prompt kernel at\n"
            "                             the requested chunk (default: the fast kernel, chunk\n"
@@ -374,17 +382,23 @@ std::string serve_usage_text(const char* argv0) {
            "                             (qualification and timing runs; repeatable)\n"
            "  --no-fast-path NAME        leave this selected fast path out of the default\n"
            "                             route (leave-one-out timing runs; repeatable)\n"
-           "  --expert-a4-activations    nvidia/Qwen3.8-Flash-Next-FP4-Local only: run its\n"
-           "                             routed experts with 4-bit (NVFP4) activations, using\n"
-           "                             the activation scales NVIDIA calibrated for them.\n"
-           "                             Changes the output. No other artifact supports it\n"
-           "                             (default: 16-bit activations, as NVIDIA serves it)\n"
+           "  --expert-a4-activations    nvidia/Qwen3.8-Flash-Next-FP4-Local and Qwen4-35B-A3B\n"
+           "                             (resident experts) only: run the routed experts with\n"
+           "                             4-bit (NVFP4) activations, using the checkpoint's\n"
+           "                             calibrated static activation scales (FP4-Local: every\n"
+           "                             call; Qwen4-35B-A3B: prompts only, with Dense8's\n"
+           "                             dense prompt projections on 8-bit activations as\n"
+           "                             --a8-activations; decode and verification stay\n"
+           "                             16-bit). Lossier; changes the\n"
+           "                             output. No other artifact supports it (default:\n"
+           "                             16-bit activations)\n"
            "  --a16-activations          16-bit activations where the checkpoint specifies\n"
            "                             fewer bits: Qwen3.8-Flash-Next routed experts that are\n"
            "                             NVIDIA's W4A4 NVFP4 (Dense8, recipe A, NVFP4-QAD and its\n"
-           "                             shared experts), and the NVFP4 (4-bit) and FP8 (8-bit)\n"
-           "                             layers of NVIDIA's NVFP4 Qwen3.8-27B. Changes the\n"
-           "                             output; the default follows NVIDIA and is recommended\n"
+           "                             shared experts) and the NVFP4 (4-bit) and FP8 (8-bit)\n"
+           "                             layers of NVIDIA's NVFP4 Qwen3.8-27B; Qwen4-35B-A3B's\n"
+           "                             NVFP4 prompt experts (three A4 terms by default).\n"
+           "                             Changes the output; the default is recommended\n"
            "                             (default: off; other artifacts already run 16-bit)\n"
            "  --a8-activations           8-bit activations where they measured faster: decode\n"
            "                             and verification calls of GGUF dense projections and\n"
@@ -433,7 +447,8 @@ std::string serve_usage_text(const char* argv0) {
            "                             from a limit of 1024, thinking closes early enough\n"
            "                             to leave a quarter for the answer, with no budget,\n"
            "                             under --default-thinking-budget, or with a request\n"
-           "                             budget at or above the limit; the limit is\n"
+           "                             budget at or above the limit or too close below\n"
+           "                             it to close the thinking; the limit is\n"
            "                             max_tokens or the context the prompt leaves,\n"
            "                             whichever is less)\n"
            "  --thinking-budget-message S  message fed to the model when it hits its thinking\n"
@@ -462,6 +477,24 @@ std::string serve_usage_text(const char* argv0) {
            "                             other name is 404 model_not_found)\n"
            "  --chat-template FILE       replace the artifact frontend chat template at\n"
            "                             startup; must match a template the target accepts\n"
+           "  --loop-adapter PATH        apply a recurrent-depth loop adapter at runtime (a\n"
+           "                             Looped Qwen adapter's directory or its\n"
+           "                             ckpt_*.safetensors with ckpt_*.json beside it): the\n"
+           "                             core layers run --loop-passes times. Qwen3.8-27B,\n"
+           "                             Qwen4-35B-A3B and Qwen3.8-Flash-Next\n"
+           "                             (docs/looped-qwen.md)\n"
+           "  --loop-passes N            passes over the loop adapter's core (1-8; default the\n"
+           "                             adapter's own; 1 is the base model)\n"
+           "  --loop-cd-omega X          LoopCD-Hidden on the loop's last pass, weight X\n"
+           "                             (default 0, off; the release uses 0.15): requests\n"
+           "                             that think only\n"
+           "  --loop-default-passes N    passes a request runs when it names none in its\n"
+           "                             loop_passes field (1 to --loop-passes; default\n"
+           "                             --loop-passes, which is the deepest a request may run)\n"
+           "  --loop-prompt-split        prompt chunks run the loop's core once and give the\n"
+           "                             later passes that state; decode and verification run\n"
+           "                             every pass. Faster prompts; changes the output.\n"
+           "                             Qwen4-35B-A3B only\n"
            "  --lora PATH                apply a LoRA adapter at runtime: a Hugging Face PEFT\n"
            "                             adapter directory (or its adapter_model.safetensors,\n"
            "                             adapter_config.json beside it). Every attention and\n"
@@ -503,6 +536,12 @@ std::string serve_usage_text(const char* argv0) {
            "                             its attention and/or MLP residual writes. Absent:\n"
            "                             byte-identical to the standard engine. Not combinable\n"
            "                             with --lossless; startup-fixed (graphs bake the hooks)\n"
+           "  --dynamic-ablation on|off  on (Inkling 2, Qwen4-35B-A3B; --ablate, gated): each\n"
+           "                             request runs on the stock model unless the gate, read\n"
+           "                             at the end of one of its user messages, sends it to\n"
+           "                             the cut (it then prefills again with the cut, and the\n"
+           "                             conversation stays cut); off (default): --ablate cuts\n"
+           "                             every request (docs/ablate.md)\n"
            "  --rope-yarn-factor F       runtime YaRN context extension factor, finite [1,4]\n"
            "                             (default 1); startup-fixed, extends the allowed\n"
            "                             ceiling only, not --max-context\n"
@@ -696,8 +735,8 @@ std::string serve_usage_text(const char* argv0) {
            "\n"
            "SPECULATIVE DECODING (auto by default)\n"
            "  --spec auto|off|mtp|dflash|dflash2|dspark|dspine\n"
-           "                             speculative decoding backend. auto (the default,\n"
-           "                             with --draft-tokens auto): the drafter measured\n"
+           "                             speculative decoding backend. auto (the default;\n"
+           "                             implies --draft-tokens auto): the drafter measured\n"
            "                             fastest for the artifact: Inkling 2 dspark (faster in\n"
            "                             agentic use), dflash2 with --draft-model (faster on\n"
            "                             short contexts) or, without dspark, its companion\n"
@@ -794,11 +833,12 @@ std::string serve_usage_text(const char* argv0) {
            "  --no-thinking              disable the thinking mode (enabled by default)\n"
            "  --preserve-thinking        retain closed-turn assistant reasoning\n"
            "                             in later prompts\n"
-           "  --tolerant-tool-calls      recover complete Qwen calls with malformed wrapper or\n"
-           "                             suffix output, keep a final call cut by the output\n"
-           "                             budget and an undeclared name, and return complete\n"
-           "                             calls stranded in unclosed thinking (strict\n"
-           "                             all-or-nothing by default)\n"
+           "  --tolerant-tool-calls M    on | off: on recovers complete Qwen calls with\n"
+           "                             malformed wrapper or suffix output, keeps a final call\n"
+           "                             cut by the output budget and an undeclared name, and\n"
+           "                             returns complete calls stranded in unclosed thinking;\n"
+           "                             off is strict all-or-nothing. Default off; on for\n"
+           "                             Qwen4-35B-A3B\n"
            "  --tool-parameter-names M   open (default) | declared: on the constrained tool\n"
            "                             route a non-strict tool that declares parameters\n"
            "                             names only those, and a value keeps a quoted\n"
@@ -879,10 +919,16 @@ std::string serve_usage_text(const char* argv0) {
            "  --greedy forces temperature 0 (exact argmax).\n";
 }
 
+void resolve_model_defaults(ServeOptions& options, std::string_view architecture) {
+    // Qwen4-35B-A3B reads its tool calls tolerantly for now (owner, 2026-12-04). Every other model is strict unless asked.
+    if (!options.tolerant_tool_calls) { options.tolerant_tool_calls = architecture == "Qwen4MoeForCausalLM"; }
+}
+
 void refuse_unsupported_options(const ServeOptions& options, std::string_view architecture) {
-    // Only Qwen3.8-Flash-Next's start reads the stored CPU rates (EngineOptions::cpu_rates_saved); the offloaded
-    // Qwen3.5 MoE settles its CPU team's rates on every start, and the resident models have no CPU team.
-    if (options.cpu_rates_explicit && architecture != "Qwen4ExpForCausalLM") {
+    // Only the Qwen4 start (Qwen3.8-Flash-Next, Qwen4-35B-A3B) reads the stored CPU rates
+    // (EngineOptions::cpu_rates_saved); the offloaded Qwen3.5 MoE settles its CPU team's rates on every start, and the
+    // resident models have no CPU team.
+    if (options.cpu_rates_explicit && architecture != "Qwen4ExpForCausalLM" && architecture != "Qwen4MoeForCausalLM") {
         throw std::invalid_argument("--cpu-rates applies to Qwen3.8-Flash-Next's CPU expert team; " +
                                     std::string(architecture) + " does not read stored CPU rates");
     }
@@ -898,7 +944,7 @@ void refuse_unsupported_options(const ServeOptions& options, std::string_view ar
            "stop and conclude: Inkling 2 has no reasoning-loop guard (use off)");
     refuse(options.preserve_thinking.has_value(), "--preserve-thinking",
            "is a Qwen chat template option; Inkling 2's template renders the history's reasoning as given");
-    refuse(options.tolerant_tool_calls, "--tolerant-tool-calls",
+    refuse(options.tolerant_tool_calls == true, "--tolerant-tool-calls on",
            "recovers malformed Qwen tool calls; Inkling 2's tool-call parser has no tolerant mode");
     refuse(options.tool_parameter_names == ToolParameterNames::Declared, "--tool-parameter-names declared",
            "limits the Qwen constrained tool route's parameter names; Inkling 2's constrained route has no such policy");
@@ -986,6 +1032,28 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         if (arg == "--decision-lanes") {
             options.decision_lanes = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--decision-lanes"), "decision-lanes"));
+            continue;
+        }
+        if (arg == "--loop-adapter") {
+            options.loop_adapter_path = std::filesystem::path(std::string(require_value("--loop-adapter")));
+            if (options.loop_adapter_path.empty()) { throw std::invalid_argument("--loop-adapter must not be empty"); }
+            continue;
+        }
+        if (arg == "--loop-passes") {
+            options.loop_passes = product::parse_loop_depth("--loop-passes", require_value("--loop-passes"));
+            continue;
+        }
+        if (arg == "--loop-default-passes") {
+            options.loop_default_passes =
+                product::parse_loop_depth("--loop-default-passes", require_value("--loop-default-passes"));
+            continue;
+        }
+        if (arg == "--loop-cd-omega") {
+            options.loop_cd_omega = product::parse_loop_cd_omega(require_value("--loop-cd-omega"));
+            continue;
+        }
+        if (arg == "--loop-prompt-split") {
+            options.loop_prompt_split = true;
             continue;
         }
         if (arg == "--prefill-groups") {
@@ -1116,6 +1184,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--ablate") {
             options.ablate_sidecar_path = require_value("--ablate");
             if (options.ablate_sidecar_path.empty()) { throw std::invalid_argument("--ablate must not be empty"); }
+        } else if (arg == "--dynamic-ablation") {
+            const std::string mode = require_value("--dynamic-ablation");
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--dynamic-ablation must be on or off"); }
+            options.dynamic_ablation = mode == "on";
         } else if (arg == "--log-stats-interval-ms") {
             options.log_stats_interval_ms = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--log-stats-interval-ms"), "log-stats-interval-ms"));
@@ -1488,7 +1560,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--preserve-thinking") {
             options.preserve_thinking = true;
         } else if (arg == "--tolerant-tool-calls") {
-            options.tolerant_tool_calls = true;
+            const std::string_view mode = require_value("--tolerant-tool-calls");
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--tolerant-tool-calls must be on or off"); }
+            options.tolerant_tool_calls = mode == "on";
         } else if (arg == "--tool-parameter-names") {
             const std::string_view value = require_value("--tool-parameter-names");
             if (value == "open") {

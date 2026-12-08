@@ -56,6 +56,7 @@ UD-Q4_K_XL, a 4-bit model comparable to NVFP4, at **72-80 tok/s decode** on the 
 20. [Documentation and authority changes](#20-documentation-and-authority-changes)
 21. [Risks and open questions](#21-risks-and-open-questions)
 22. [Sources](#22-sources)
+23. [External implementations survey](#23-external-implementations-survey-2026-12-04)
 - [Appendix A. Review findings and changes](#appendix-a-review-findings-and-changes)
 
 ---
@@ -673,7 +674,7 @@ experts W4A16 (§16.2.1), dense projections W8A16. Its BF16 classes follow recip
 | HC mixers, PLE key/value projections, `lm_head` | BF16 | `q8_g32_fp16`, as recipe B | Recipe B's dense-byte saving where the checkpoint is BF16 |
 | Router, shared-expert gate, GDN `a`/`b`, QSA indexer, token embedding, vision, norms | BF16 | BF16 (`A_log`, `dt_bias` widened exactly to FP32) | As recipes A and B |
 | MTP (dense and 512 routed experts, fused `gate_up_proj` [E, 2I, H] with the gate rows first, `down_proj` [E, H, I]) | BF16 | Recipe A's drafter: `q8_g32_fp16` dense, `q4_g64_fp16` (MSE) experts | Affects only acceptance |
-| N-gram table (128 shards) | **BF16** (the source keeps it unquantized) | FP8 per tensor in BF16 arithmetic: `s = bf16(amax / 448)`, `code = e4m3_rn_satfinite(bf16(v / s))` (`qwen4_exp.NgramTable`) | This is the rule NVIDIA's FP8 table follows: the abliteration leaves the table untouched, and on all 327,680 sampled values (and its scale word) the result equals NVIDIA's codes, so recipe C reuses recipes A and B's 52 GB volume (the converter checks 512 rows; `verify_artifact` checks every row) |
+| N-gram table (128 shards) | **BF16** (the source keeps it unquantized) | FP8 per tensor in BF16 arithmetic: `s = bf16(amax / 448)`, `code = e4m3_rn_satfinite(bf16(v / s))` (`qwen4.NgramTable`) | This is the rule NVIDIA's FP8 table follows: the abliteration leaves the table untouched, and on all 327,680 sampled values (and its scale word) the result equals NVIDIA's codes, so recipe C reuses recipes A and B's 52 GB volume (the converter checks 512 rows; `verify_artifact` checks every row) |
 
 The configs differ only in the attention layer name (`qwen_sparse_attention` for `full_attention`).
 Recipes A and B refuse a weight-only bank, and recipe C refuses a ModelOpt one.
@@ -683,7 +684,7 @@ Recipes A and B refuse a weight-only bank, and recipe C refuses a ModelOpt one.
 Teacher-forced on the frozen texts (2,557 positions, INT8 KV, `tools.flash_next.strata_compare`):
 perplexity 4.772 against Strata 0.1.40 UD-Q4_K_XL's 4.844 (ΔNLL −0.015 ± 0.010 nats; code +0.010,
 document +0.010, chat −0.052) and recipe B's 4.653 on the same build; the gap to recipe B is the
-abliterated weights. The qwen4_exp prefix-cache, preemption and decide real tests pass on it.
+abliterated weights. The qwen4 prefix-cache, preemption and decide real tests pass on it.
 
 **Column invariance of the FP8 routes.** The first sweep paired a T = 1 GEMV with 8 values per lane
 in 4 accumulator chains with a SIMT tile of 16 values in one chain. Their sums round differently, and
@@ -723,7 +724,7 @@ is served with: **16-bit activations everywhere** (NVIDIA's serving sets
 | GDN q/k/v (`in_proj_qkv`), z, `out_proj`; QSA q/gate (`q_proj`), k, v, indexer (`index_qk_proj`), `o_proj`; shared experts | **MXFP8**: E4M3FN codes, UE8M0 scale per 32 K | **Exact import** as `fp8_e4m3fn_g32_e8m0` in `g32_scale_rows16_v1` (tensor formats §3.8), W8A16 on the MXFP8 Linear route (`src/ops/linear/mxfp8`, width-invariant: below). The QSA query/gate/key/value and indexer form one parent (13,952 rows, as recipe A's BF16 one), the GDN q/k/v/z another (16,384) | The checkpoint's words, half the BF16 bytes per token; one QSA projection per layer instead of two |
 | GDN a/b (`in_proj_a/b`) | MXFP8 | Their **exact BF16 values** (every MXFP8 weight is a BF16 value) on the BF16 routes; a parameter of their own (the control projection), as in every recipe | Small (96 rows); no change of representation rounds |
 | HC mixer weights, router, shared-expert gate, PLE key/value projections, `lm_head`, embedding | BF16 | BF16 | As stored (recipe A's routes) |
-| HC norms (97) and PLE norms (3) | **FP32** — QAD trained them: 163,840 sampled words, only 60 BF16 values | **FP32** (`_Qwen4ExpBuilder.norm`); `hyper_connection_mix` (every route) and `ple_gate` read FP32 norm weights | Exact; rounding to BF16 would change trained weights |
+| HC norms (97) and PLE norms (3) | **FP32** — QAD trained them: 163,840 sampled words, only 60 BF16 values | **FP32** (`_Qwen4Builder.norm`); `hyper_connection_mix` (every route) and `ple_gate` read FP32 norm weights | Exact; rounding to BF16 would change trained weights |
 | Other norms, `A_log`, `dt_bias`, convolutions | BF16 | As recipe A | — |
 | N-gram table (128 shards) | **NVFP4**: E2M1 `[rows, 80]`, E4M3 `[rows, 10]` per shard, one FP32 `weight_scale_2` | **Exact import** into an NVFP4 volume (§12.5, 29.1 GB) with its FP32 multiplier in the header and the artifact's FP32 `ngram_scale` | Qwen's base table quantized to NVFP4 (§12.5); any of the four tables runs the model |
 | MTP routed experts (512) | Weight-only ModelOpt NVFP4 (`weight_scale` stored directly) | `q4_g64_fp16` (MSE) from their exact values (`nvfp4_values_source`, the multiplier applied, not a rounded divisor), as recipes A-C's drafter | Affects only acceptance |
@@ -878,7 +879,7 @@ whatever the other requests: request invariance is unchanged. Prefill chunks tak
 routed experts do (verification rounds wider than eight columns, `--ngram-draft-tokens` above 7 or n-gram trees, too).
 Where an expert is computed never changes a bit. The `--lossless` route runs the shared job on its exact expert pass. `infernix_offloaded_moe_shared_a4_test` compares
 every routed and shared output with the CPU engine's W4A4 bits at 1-300 columns, staged, forked and CPU-served.
-Qwen4Exp binds the bank when the artifact stores `moe/shared_expert` (`MoeConfig::shared_bank`, every layer or none)
+Qwen4 binds the bank when the artifact stores `moe/shared_expert` (`MoeConfig::shared_bank`, every layer or none)
 and runs no dense shared projections then.
 
 **Fast paths.** The configuration is read from the GDN projection's format and the experts' activations (MXFP8
@@ -895,14 +896,18 @@ layer's routed jobs had to take it (2026-11-17, found by the first measurements)
   `test_offloaded_moe_layer`'s shared-fetch case routes all 512 experts of a 64-column call beside the shared job
   through the fetch channel (64 and 3 staging slots) against the CPU engine and a zero-copy reference; without the
   extra job it fails with that message;
-- Qwen4Exp's staging held `top_k x max_width` (80) records and the fork route needs every job within the slots, so
+- Qwen4's staging held `top_k x max_width` (80) records and the fork route needs every job within the slots, so
   every eight-column verification call lost the fork (and its landings): MTP decode after a 4K prompt was 14-16 %
   behind FP4-Local in every mode until a shared bank's staging took one slot more (+16-19 %, level with FP4-Local).
-  The fork takes calls of at most eight columns, so it needs at most 81 slots and the 512-slot cap never binds. Its
+  The fork takes narrow calls only: at most eight columns, or sixteen for a block-FP8 bank on its exact route (its
+  narrow kernels' widest call since 2026-12-06, `ops::moe_narrow_call_columns`), so it needs at most 81 slots (161 for a
+  block-FP8 bank, 128 at Qwen4-35B-A3B's top_k of 8 without a shared bank) and the 512-slot cap never binds. Its
   outputs are the same either way, so `ops::moe_experts` counts the calls offered the fork (a fork stream, staging,
-  at most eight columns) per width that took it and that lost it (`ops::testing::moe_forked_calls` /
-  `moe_lost_forks`), and `infernix_qwen4_exp_fork_route_real_test` requires none lost and an eight-column call forked
-  with seven MTP or DFlash2 drafts on the default layout; it fails with `INFERNIX_TMP_STAGING_SLOTS=80` on NVFP4-QAD
+  a narrow call) per width that took it and that lost it (`ops::testing::moe_forked_calls` /
+  `moe_lost_forks`), and `infernix_qwen4_fork_route_real_test` requires none lost and an eight-column call forked
+  with seven MTP or DFlash2 drafts on the default layout (its `rows` case: every call of 1-16 columns at eight
+  `dflash2-rows` lanes, and a 16-column call forked; it caught a staging rule that asked the prompt route's narrow
+  call, 8 columns under expert-fp8-pair, 2026-12-06); it fails with `INFERNIX_TMP_STAGING_SLOTS=80` on NVFP4-QAD
   (the eight-column calls lose the fork, 2026-11-18). A start short of RAM reads part of the experts from the artifact
   and keeps 64 slots by design (its seven- and eight-column calls lose the fork); the test skips such a start;
 - the wide route's WarpTile64 rule reads the mean columns per job, which the shared job's T columns raised (the rule
@@ -985,19 +990,19 @@ boundaries ([engine architecture](engine-architecture.md)).
 
 | Component | Owner | Location (proposed) |
 |---|---|---|
-| Mathematics, config, binding, block order, MTP alignment, frontend reuse (Qwen3.5 tokenizer, template, vision) | Model | `src/models/qwen4_exp/` |
+| Mathematics, config, binding, block order, MTP alignment, frontend reuse (Qwen3.5 tokenizer, template, vision) | Model | `src/models/qwen4/` |
 | Host-pinned expert banks, embedding bank, n-gram file region | Immutable Model data, through a new artifact residency class (§6.3) | `src/artifact/materializer.*` |
 | Weight formats `nvfp4_mul` and `fp8_e4m3fn_block128_f32`, layout `nvfp4_expert_rg16_v1`, exact import of ModelOpt multipliers and input scales | Artifact format and layout registries; converter source | `src/artifact/formats.cpp`, `layouts.cpp`; `tools/convert/sources/` |
 | Pinned huge-page host arena; unbuffered batched file reads (`ReadOnlyFile`); `upload_pinned`, and the planned `upload_pinned_when` gate and `publish_pinned_word` (§12.3); mapped mailbox and ring primitives; spin-worker pool with barriers; planned `download_pinned` (prefix, only if M0 confirms D2H FIFO stalls) and the `Weight` L2 class `Stream`/`Reuse` (`src/core/weight.h`, Q8 Phase 2) | Core (model-independent physical and transfer primitives) | `src/core/arena.*` (pinned buffers), `read_only_file*`, `device.*`; as built the mailbox and spin-worker team live in the Op (`src/ops/offloaded_sparse_moe/cpu/miss_service.*`, `expert_team.*`) |
-| Frame pool, residency table, staging, loans and frame leases (§9.2), epochs; transfer agent (policy, DMA, residency writes); n-gram row cache, reads and gate state (`NgramVolume`, §12.3); prefix-cache binding (§19.3.1); vision window and lane RoPE state (§19.3.2); CPU-engine lifetime | **Program** (mutable state, placement, agents; all allocated at startup) | `src/models/qwen4_exp/program/` |
+| Frame pool, residency table, staging, loans and frame leases (§9.2), epochs; transfer agent (policy, DMA, residency writes); n-gram row cache, reads and gate state (`NgramVolume`, §12.3); prefix-cache binding (§19.3.1); vision window and lane RoPE state (§19.3.2); CPU-engine lifetime | **Program** (mutable state, placement, agents; all allocated at startup) | `src/models/qwen4/program/` |
 | Cache policy algorithms (LFRU, shadow replay) | Program, behind a policy interface conformance-tested against `tools/expert_cache_replay` | `src/runtime/expert_offload/expert_cache.{h,cpp}` (shared with Qwen3.5, docs/maintainer/qwen3_5-122b-offload-design.md §7) |
 | Router + top-k + residency classification + prediction; narrow-route expert kernels (GPU and CPU); wide-route grouped GEMM; combine; the MTP drafter's masked routing | **Op family** `offloaded_sparse_moe` (closed contract: output = MoE(x) independent of residency; residency, agents and mailboxes are execution resources). The drafter's routing mask is a semantic input, because it changes the result. | `include/infernix/ops/offloaded_sparse_moe.h`, `src/ops/offloaded_sparse_moe/{route,gpu,cpu,wide}/` |
 | HC mixer and HC inject | Op `hyper_connection` | `include/infernix/ops/hyper_connection.h` |
 | QSA prep, index-key pooling, block select, sparse attention over every KV profile | Ops `qsa_prep`, `qsa_select`; extended `softmax_attention` consumer with the existing VQ2/K4V2 window read rule | `include/infernix/ops/qsa.h` |
 | PLE gather, projections, gate and dilated conv (stateful) | Op `ple_ngram_injection` | `include/infernix/ops/ple.h` |
-| N-gram row ids | Model frontend `NgramHash::row_ids`, called by the Program on the host (§12.3); exact integer oracle in `infernix_qwen4_exp_ngram_hash_test` | `src/models/qwen4_exp/frontend/ngram_hash.*` |
+| N-gram row ids | Model frontend `NgramHash::row_ids`, called by the Program on the host (§12.3); exact integer oracle in `infernix_qwen4_ngram_hash_test` | `src/models/qwen4/frontend/ngram_hash.*` |
 | Canonical routed-expert arithmetic: A4 quantizer, E2M1/E4M3 integer decode, int64 block accumulation, `exp_c` (one header compiled for CPU and GPU) | Op common code | `src/ops/common/canonical_math.h` |
-| Draft-length policy with miss cost; joint policy at B ≥ 2 (concurrency S7) | Program | `program/program_impl.h` (`choose_draft_length`); planned `src/models/qwen4_exp/program/draft_policy.{h,cpp}` |
+| Draft-length policy with miss cost; joint policy at B ≥ 2 (concurrency S7) | Program | `program/program_impl.h` (`choose_draft_length`); planned `src/models/qwen4/program/draft_policy.{h,cpp}` |
 | Calibration | Runtime (profile schema), Core (probes), product (`infernix-calibrate`) | §14.7 |
 
 Residency is an **execution resource** for `offloaded_sparse_moe`, like a stream or a workspace.
@@ -1781,7 +1786,7 @@ to enqueue order:
 **Slack frames.** Evicted frames are unusable for D + 1 rounds, so the pool keeps slack frames
 outside the policy's capacity: at least the peak admissions per round × (D + 1). With too little
 slack, admitted experts queue and are CPU-served although the policy counts them as hits. In the
-host simulation (`tests/models/qwen4_exp/test_expert_cache.cpp`), 12 slack frames for ~27 peak
+host simulation (`tests/models/qwen4/test_expert_cache.cpp`), 12 slack frames for ~27 peak
 admissions per round left 12% of policy hits CPU-served; 48 slack frames served 98% from the GPU.
 At recipe B's ~15 promotions per token, D = 1 and storm peaks of ~60, that is ~120 frames (1.4% of
 the pool). M5 sets the value from the measured admission distribution.
@@ -2201,7 +2206,7 @@ layer 1, is the only reader.
   (+2.2 %; runs 494.5-513.7 against 503.8-526.2), ids identical. Decode looked −0.8 % on those
   1.6 s windows; a 512-token ABBA settled it: 80.1 / 80.2 against 80.3 / 79.9 tok/s (−0.06 %,
   inside the spread), ids identical. Tests: `infernix_read_only_file_test` (ring wrap, offsets,
-  errors) and `infernix_qwen4_exp_ngram_volume_test` (closed-form row oracle: dedup, ring wrap,
+  errors) and `infernix_qwen4_ngram_volume_test` (closed-form row oracle: dedup, ring wrap,
   cache hits, slot collisions, bounds, wrong-size volume).
 - **S2, gated verification.** A Core gate, `upload_pinned_when`, copies the rows in the verify graph
   before `ple_embed` once a pinned ready word equals the round's device word (strictly increasing,
@@ -2427,7 +2432,28 @@ carries the tag, as do Q8_0 and BF16 P12 volumes (both came after it):
   releases the layer's ring half); a group of several chunks holds chunks of 256 or more columns only, so the kept
   columns' router takes the group's form. The route log holds -1 for the skipped columns, which the residency and the
   prompt seed skip. A gated call plans no copy-ahead for a trimmed last layer.
-  `infernix_qwen4_exp_forward_real_test --trim-last-layer` checks it, printing each call's kept columns: plain calls of
+  The walk's earlier groups then run a QSA last layer K/V-only (2026-12-03, candidates ZC-01's Flash-Next half;
+  `ProgramImpl::walk_kv_only`, `Forward::layer_kv_only`): its PLE, attention-half mix, projection and the keys',
+  values', pooled keys' and tails' writes, as `layer_mixer` writes them, and no index query, selection, attention,
+  output gate, output projection or MLP-half mix, since no MoE runs there and no one reads those chunks' final
+  residuals. The last group runs the layer whole: its attention outputs feed the kept columns' shared expert and, on
+  the routes that go by width, their experts' routes. The stored bytes are `layer_mixer`'s, so every route and KV
+  format keeps its bits. It acts only where a walk has two or more groups (prompts past `kWalkMoeColumns`, 32,768
+  columns) and the last layer trims (no MTP cells, no scoring). `--trim-last-layer` also runs walks of two
+  one-chunk groups (1,024 + 1,000, 4,096 + 300 and 3,072 + 4,096 columns) with the earlier group's last layer
+  K/V-only against whole: the logits and every state byte (KV pages, QSA tails, GDN state, PLE history, the vq2 /
+  k4v2 window) equal on NVFP4-QAD Dense8 on the default fast paths (INT8 KV) and the exact routes with router-mma off
+  and on, on its default fast paths with every other KV format (BF16, packed BF16, FP8, NVFP4, k8v4, vq2, k4v2), and
+  on FP4-Local and IQ3_S with INT8 and vq2 KV. The FP8 import's banks need more pinned memory than that test can take
+  on Windows, so the CLI checked it instead. Greedy runs of 32 tokens gave the same ids with the K/V-only groups and
+  without on 40K and 70K chat prompts for NVIDIA Dense8 (INT8 and vq2 KV, no drafter and DFlash2) and on a 40K
+  prompt for the FP8 import (INT8 and vq2 KV). A 128K prompt walks as two spans of 64K (`kWalkMaxTokens`), each with
+  one K/V-only group. Prefill on NVIDIA Dense8 (RTX 5090, INT8 KV, no drafter, `infernix_bench -p 65536,131072 -r 3`,
+  four off/on pairs after a discarded run, 2026-12-03): +0.71 % at 64K (10,870.5 → 10,940.7 tok/s; pairs +0.33 to
+  +0.83 %, spread 0.40 %; the discarded off run read 10,932.6, level with the on arms) and +0.81 % at 128K
+  (10,408.9 → 10,492.0; pairs +0.59 to +0.98 %, spread 0.31 %). Walks of one group (prompts of 32,768 columns or
+  fewer) and MTP prefills, which do not trim, are unchanged.
+  `infernix_qwen4_forward_real_test --trim-last-layer` checks it, printing each call's kept columns: plain calls of
   9 to 16,384 columns and pair calls, trimmed against untrimmed, and walks of two chunks (1,024 + 1,000, 4,096 + 300
   and 3,072 + 4,096 columns), trimmed and untrimmed, against the chunk-major calls, on the exact routes with
   `router-mma` off and on. All equal (2026-11-18) on NVFP4-QAD Dense8, NVIDIA Dense8, IQ3_S, FP4-Local, recipe A and
@@ -2661,7 +2687,7 @@ A different GPU is outside the product scope (§1.4).
 |---|---|
 | Probe primitives: copy timing, DRAM streams, mailbox round trip, NVMe I/O | Core (model-independent) |
 | Calibration profile schema, fingerprint, drift check | Runtime (common execution contract) |
-| Consuming the profile when planning frames, workers, I/O, prefetch and cost models | The Qwen4Exp Program at startup |
+| Consuming the profile when planning frames, workers, I/O, prefetch and cost models | The Qwen4 Program at startup |
 | `infernix-calibrate` (CLI, corpus, Stage 3 orchestration through the public Engine, report) | Product (`apps/`) |
 | Trace replay for Stage 4 | `tools/expert_cache_replay` |
 
@@ -3170,7 +3196,7 @@ and kept only if it did not hurt.
 of C++ (`src/core/layout.cpp`), 1,023 of a document (`README.md`) and 1,023 of a chat transcript
 in the model's chat template. Perplexity is taken over the actual next tokens. Differences are
 paired per position, as the mean ΔNLL ± its standard error. Tools:
-`infernix_qwen4_exp_forward_real_test --dump-logits` and `tools/flash_next/strata_compare.py`.
+`infernix_qwen4_forward_real_test --dump-logits` and `tools/flash_next/strata_compare.py`.
 Strata runs the user's own `strata-unsloth-ud-q4_k_xl.json` (UD-Q4_K_XL, INT8 KV) plus
 `--short-read 4096` and `STRATA_LOGPOS`, as in its `docs/UNSLOTH_Q4.md`. Per-op error is checked
 separately on Infernix's own taps with `tools/flash_next/block_check.py` (FP64 oracle) and
@@ -3329,8 +3355,8 @@ host tests pass there. Nothing has run on the RTX 5090 or touched the real check
 | GPU narrow route, first version: quantize, gate/up + SwiGLU + A4(h), and down kernels using `dp4a` and the canonical header | `src/ops/offloaded_sparse_moe/cuda/narrow_expert.*` (removed 2026-11-18: the production narrow kernels of `moe_layer.cu`, qualified against the CPU engine by `infernix_offloaded_moe_layer_test`, superseded it); test `infernix_offloaded_moe_cuda_test` | Compiled for `sm_120a` inside the project's CMake build (nvcc 13.4); the canonical header has no contractible float expressions | Run the test: it must reproduce `kGolden1`/`kGolden4`, equal the CPU engine bit for bit (device and mapped-host records), and match the canonical scalar functions exhaustively over BF16 and around every encoder boundary. Then the optimized K7a/K7b of §8.5 (tickets, PDL, TMA ring, persistent items, IMMA for n ≥ 3), qualified against this version |
 | Formats `nvfp4_mul`, `fp8_e4m3fn_block128_f32`; layouts `nvfp4_expert_rg16_v1`, `block128_scale_v1`; codecs; ModelOpt source readers | `tools/artifact/`, `tools/convert/sources/modelopt.py`; tests in `tests/artifact/`, `tests/convert/` | Word-exact round trips; C++ and Python agree on rg16 row sums | The recipes A and B themselves (M2). C++ registration is done: `QType::NVFP4_MUL` and `FP8_E4M3FN_BLOCK128_F32`, layouts `ExpertRg16` and `Block128Scale`, `expert_bank_planes` and `block128_planes`. The reader test and `infernix_artifact_flash_next_interop_test` (Python writer to C++ reader) pass. [Tensor formats](tensor-formats.md) §3.5-3.6 and [storage layouts](storage-layouts.md) §6-7 define them |
 | CPU worker team (§10.3): static ownership, Phase A/B barrier, caller as worker 0, spin-then-park; allocation-free miss path | `src/ops/offloaded_sparse_moe/cpu/expert_team.*`; test `infernix_offloaded_moe_team_test`; latency section in `host_probe` | Output equals `expert_forward` bit for bit for 1-40 workers and mixed jobs; 60 rounds with parking; ThreadSanitizer clean in `--quick` mode (1, 3 and 4 workers, 12 rounds) | Pinning to physical cores and CCD split; the mailbox handshake with the GPU (`miss_req`, `done_seq`, §8.2); latency of 1-2 cold misses on the target (`host_probe` team section) |
-| Host expert cache: LFRU, residency words, frame epochs, deferred-load controller | `src/runtime/expert_offload/`; test `infernix_qwen4_exp_expert_cache_test` | Victims identical to `tools/expert_cache_replay` on a 1,200-group fixture; device/agent simulation with no frame reused early | The transfer agent around it: copy stream, `cuStreamWriteValue32`, route log, loans (M5) |
-| PLE n-gram row ids (§12): exact multipliers, per-head primes, EOS-closed windows | `tools/flash_next/ngram.py`; `src/models/qwen4_exp/frontend/ngram_hash.*`; tests `test_flash_next_ngram.py`, `infernix_qwen4_exp_ngram_hash_test` | Python loop specification equals an independent tensor formulation, and its primes equal `sympy.nextprime`. C++ equals the Python fixture on 800 positions across two layers | Real config values from `inspect_checkpoint` (`ngram_size`, `heads_per_ngram`, base, divisor, seed, EOS); the device kernel (§12.3) qualified against this |
+| Host expert cache: LFRU, residency words, frame epochs, deferred-load controller | `src/runtime/expert_offload/`; test `infernix_qwen4_expert_cache_test` | Victims identical to `tools/expert_cache_replay` on a 1,200-group fixture; device/agent simulation with no frame reused early | The transfer agent around it: copy stream, `cuStreamWriteValue32`, route log, loans (M5) |
+| PLE n-gram row ids (§12): exact multipliers, per-head primes, EOS-closed windows | `tools/flash_next/ngram.py`; `src/models/qwen4/frontend/ngram_hash.*`; tests `test_flash_next_ngram.py`, `infernix_qwen4_ngram_hash_test` | Python loop specification equals an independent tensor formulation, and its primes equal `sympy.nextprime`. C++ equals the Python fixture on 800 positions across two layers | Real config values from `inspect_checkpoint` (`ngram_size`, `heads_per_ngram`, base, divisor, seed, EOS); the device kernel (§12.3) qualified against this |
 | M0 source facts | `tools/flash_next/inspect_checkpoint.py` | Synthetic checkpoints | Run on the real checkpoint and record the facts in §6.1 |
 | A4 rule against ModelOpt | `tools/flash_next/a4_reference.py` | ModelOpt's rule ported from its source: one guard differs (§16.2) | Compare with ModelOpt's kernel on the GPU; guard frequency on real activations |
 | M0 machine facts | `tools/flash_next_probe/` (`run_m0.sh`) | Host and NVMe probes run; GPU probe compiled for `sm_120a` | Run everything; revise §4, §8.3, §8.6 and §12 from the results |
@@ -3357,7 +3383,7 @@ host tests pass there. Nothing has run on the RTX 5090 or touched the real check
 ### 19.2 Status on the RTX 5090 (2026-10-04)
 
 Work on the target machine (Windows, CUDA 13.4, RTX 5090, 96 GB DDR5), branch
-`claude/wonderful-ritchie-65xtnh`. Qwen4Exp is its own architecture (`src/models/qwen4_exp`), as
+`claude/wonderful-ritchie-65xtnh`. Qwen4 is its own architecture (`src/models/qwen4`), as
 the user asked, not part of the Qwen3.5 family.
 
 | Milestone | State |
@@ -4303,8 +4329,8 @@ and VM1-VM8, kernels Phase 0-3 and M0-M4, n-gram S0-S4 and W1-W7, concurrency S1
 ragged layout P6), not the milestones of §19; outside their own section they are qualified with the
 track name.
 
-**Can Qwen4Exp use Infernix's existing prefix cache?** Yes, with no new system but not as-is: a
-Qwen4Exp binding plus four generic index and cost extensions, estimated to bring a 32K chat turn's
+**Can Qwen4 use Infernix's existing prefix cache?** Yes, with no new system but not as-is: a
+Qwen4 binding plus four generic index and cost extensions, estimated to bring a 32K chat turn's
 first token from 50-75 s to ~2.4-2.8 s with decode unchanged (§19.3.1, Answer).
 
 ### 19.3.0 Order of work and integration
@@ -4321,7 +4347,7 @@ steps to the kernels, n-gram, concurrency and prefix tracks and proposed three i
 | Track | Goal | Steps | Effort | Expected gain | Main risk | Depends on |
 |---|---|---|---|---|---|---|
 | **Prefix cache** (§19.3.1) | Resume a turn from cached KV blocks and state snapshots instead of re-prefilling the conversation | P0 prep (`mtp_cells`, CPU-served calls ≤ 8 columns, QSA tails fix); P1 generic index and cost extensions; P2 state image; P3 binding and orchestration; P4 per-layer pipelining, copy-engine order; P5 tap-aware call planner; P6 Engine, serve, docs; persistence (`--prefix-cache-file`, X12) after P6; P7 prefill CPU assist (gated by prefix M6); P8 C > 1 extras (after the concurrency track); P9 shared Host-tier helper | P0-P6 ≈ 12 d (including persistence), with P7 ≈ 15 d; P8 and P9 1.5 d each; ~3-4K lines + ~1.3K test lines | 32K chat turn 2.4-2.8 s vs 50-75 s; 50-token tool result after a 32K echo 0.85-0.95 s (0.3-0.45 s with P7); decode unchanged | MTP drafter-state edge cases, invisible at C = 1 greedy (bitwise drafter oracle D1); copy-engine FIFO stalls; pinned Host RAM | `program_impl.h` split (`54deaa2bc`, done); concurrency S3-S5 before P7, the whole concurrency track before P8; vision's prompt RoPE state for image suffixes |
-| **Vision** (§19.3.2) | Images and video for Qwen4Exp, tower weights (898 MB BF16) in pinned host RAM, streamed per encode window | V0 tensor-core BF16 routes for 8 tower shapes; V1 QSA M-RoPE op; V2 RoPE plumbing (`[T,3]` in every call); V3 load serial (ABA fix); V4 frame lending; V5 shared tower refactor, loading, flags; V6 Program window; V7 FP64 references and real tests; V8 measurements and docs | ≈ 12.5-13.5 d | No reconversion. Tower GEMMs for a 256-token image 6-9 ms vs 65 ms on today's scalar fallback; offload adds ~22-30 ms per small image, ~2 ms at ≥ 1K image tokens; resident weights would cost 325 frames ≈ 1.3 % of all decode | M-RoPE plumbing touches every attention call (text logits must stay bitwise equal) and is invisible below 2,051 tokens; three-stream ordering with lent frames; Qwen3.5 and Quasar requalification | Prefix P0 tails fix in `qsa.cu`; n-gram S1 de-duplication; concurrency S4 in the frame pool |
+| **Vision** (§19.3.2) | Images and video for Qwen4, tower weights (898 MB BF16) in pinned host RAM, streamed per encode window | V0 tensor-core BF16 routes for 8 tower shapes; V1 QSA M-RoPE op; V2 RoPE plumbing (`[T,3]` in every call); V3 load serial (ABA fix); V4 frame lending; V5 shared tower refactor, loading, flags; V6 Program window; V7 FP64 references and real tests; V8 measurements and docs | ≈ 12.5-13.5 d | No reconversion. Tower GEMMs for a 256-token image 6-9 ms vs 65 ms on today's scalar fallback; offload adds ~22-30 ms per small image, ~2 ms at ≥ 1K image tokens; resident weights would cost 325 frames ≈ 1.3 % of all decode | M-RoPE plumbing touches every attention call (text logits must stay bitwise equal) and is invisible below 2,051 tokens; three-stream ordering with lent frames; Qwen3.5 and Quasar requalification | Prefix P0 tails fix in `qsa.cu`; n-gram S1 de-duplication; concurrency S4 in the frame pool |
 | **Q8 kernels** (§19.3.3) | Dense Q8 decode near DRAM bandwidth at T ≤ 8 (small shapes run at 0.6-0.7 TB/s, **measured**) and off the MMA-tile cliff at T = 9-64 | Phase 0 bit-exact non-Q8 fixes (one small dispatch kernel with the route log, router reorder, RMSNorm d = 10240; E2M1 decode in registers in the expert kernels, the GDN control GEMV on more SMs, QSA attention accumulators in registers); 1a-i register-streamed K1 for all 10 shapes, bit-exact at T ≤ 8; 1a-ii T = 9-64; 1b fused mixer, inject and SwiGLU (rounding change); 2 PDL, L2 warming in `cpu_wait`, `Weight` L2 class, the shared expert on its own graph branch; 3 tensor-core K2 only on trigger | 11.5-15 d, + 2-3 d for Phase 3 | Per main forward: Phase 0 −0.28 to −0.4 ms plain, −0.33 to −0.6 ms MTP, plus −0.18 to −0.42 ms at T = 1 and −0.7 to −1.6 ms per MTP round from the 2026-10-04 items; 1a −0.41 to −0.51 ms at T = 1 (of 3.09), −0.75 to −0.91 at W = 4 (of 3.62), ≈ −11 to −17 ms at T = 9-16; 1b −0.55 to −0.7 ms; 2 −0.15 to −0.45 ms. End to end typically 50-80 % of kernel deltas | The T > 8 case rests on one measured point ([2560,2560], 31.1 µs at 12-16 columns); K1 bit-exactness; 1b moves the tg512 text, hit-rate and acceptance baselines | Nothing for Phase 0 and 1a; `moe_layer.cu` with concurrency S3 and S6 |
 | **n-gram overlap** (§19.3.4) | Hide PLE row reads and the after-draft host turnaround | S0 attribution, flush probe (three sites) and a temporary draft-probability log; S1 deduplicated, ring-buffered volume reads; S1b multi-issuer probe; S2 gated verification (rows read after the graph launch); S3 device-assembled verification (conditional); S4d cross-chunk prefill reads after S1; S4a-c parked follow-ons | ~7-7.5 d + 5-6 h GPU | With S2 + S3: warm tg512 MTP +0.5-1.9 %, first-time text MTP +1.2-3.4 %; S2 alone ~0-0.15 % warm and +0.7-1.7 % first-time (S3 is built only past its threshold); plain 0-0.3 % (S0b only); cold prefill −87 to −148 ms per 4K chunk | Gains near run-to-run noise (±0.4-0.75 tok/s); long gate waits under WDDM; host stalls move inside the graph | Core `device` primitives (additive); `verify()` and `mtp_draft` shared with concurrency S1, S6, S7 |
 | **Concurrency** (§19.3.5) | C > 1 with speculation no slower than plain C > 1, and faster cold C = 1 | S1 per-round speculation gate (draft only when B = 1); S2 diagnostics; S3 CPU job capacity 8 → 32 with one swept cap (12-24 accepted if faster), parallel plan and wait; S4 fill-phase landing; S4b warm start (saved LFRU state, bulk fill at load); S5 fork at every width; S8 decode share between prefill chunks; S6 masked fillers + S7 joint draft lengths, only if they beat the gate; ragged layout (concurrency P6) deferred | S1-S5 5-6 d + ~5 h GPU; S4b 1-1.5 d, S8 0.5-1 d + ~1.5 h GPU; S6-S7 2.5-3 d more | Model: C = 2 fill ~43 → 75/64 (S1) → 80/69 (S1-S4) → 97/85 (S1-S7); C = 2 warm ~95 → 136/122 → 163/158; C = 1 MTP fill 69/63 → 89/78 (S3, S4); S4b: the first ~200-500 tokens after a restart near the warm rate when the saved state matches the workload (est.); S8: a decoding lane beside a long cold prompt gets ~1.2-3 s of decode per chunk instead of one round per chunk (est.) | Model uncertainty; CPU and PCIe paths share DRAM, so S3 gains nothing at C = 1 at 55 GB/s; S7 gives up C > 1 = C = 1 greedy equality at near-ties (MMA tiles above 8 columns) | Owns `cpu_plan`, `cpu_wait`, `stage_kernel`; frame pool with vision lending; kernels 1a-ii if S7 lands |
@@ -4383,7 +4409,7 @@ tg512 text, after which every track re-baselines its identical-id workloads. Exp
 
 **Documentation.** In its branch, a track edits only its own §19.3.x, its own subsection of the
 user guide (`docs/qwen3_8-flash-next.md`) and documents or parts no other track edits (the Hybrid
-spec's Qwen4Exp binding section, its own curves in `linear-tuning.md`, its own entries in
+spec's Qwen4 binding section, its own curves in `linear-tuning.md`, its own entries in
 `tests/README.md`; Op contract comments change with their code under the shared-code rules above).
 Every other section of this file (§3-§18, §19.2's results and "Next" list, §20, §21), this
 §19.3.0, `docs/cli.md`, `docs/serving.md` and README change on the base branch at merge time, by
@@ -4443,7 +4469,7 @@ These defaults were set on 2026-10-04, before any measurement; the user may over
 | Q8 | Phase 2: PDL for K1, the fused Ops and the router; a `Weight` L2 class (`Stream`/`Reuse`) added to Core, drafter evict-last measured | PDL for every Flash-Next decode kernel; no Core field |
 | Q8 | Thread-block clusters allowed for HC down if Phase 3 triggers | No clusters |
 | n-gram | Gate trap 120 s, verified once with a 3-5 s producer delay while the GPU is otherwise idle; 2 s if WDDM preemption fails | 2 s like `cpu_wait`: a 2-120 s NVMe stall then loses the context |
-| n-gram | Internal process-wide fault seam (`qwen4_exp::testing::set_ngram_faults`) for the engine test | Env var read at Program construction (one load per case), or primitive tests only |
+| n-gram | Internal process-wide fault seam (`qwen4::testing::set_ngram_faults`) for the engine test | Env var read at Program construction (one load per case), or primitive tests only |
 | n-gram | S3 built only if W1's after-draft GPU idle is still ≥ 0.15 ms per round after the S0b flush probe and S2 | Another threshold, or build it (~2 days) regardless |
 | n-gram | S4a-c (mailbox, plain gate, multi-issuer reads) parked until their triggers fire; S4d built after S1 as the cross-chunk prefill read (§19.3.6) | Build some now; S4d as the within-chunk gate |
 | n-gram | S1b runs while holding `gpu.lock` and `fn\locks\quiet.lock` | A separately agreed window |
@@ -4454,7 +4480,7 @@ These defaults were set on 2026-10-04, before any measurement; the user may over
 | Concurrency | Fill-phase landing (S4): every staged miss is cached while frames are free | Keep LFRU promotions within the budget |
 | Concurrency | S5 compacted grids, subject to the C = 1 no-regression gates | Fork at every width without the lists |
 | Concurrency | S4b warm start on by default from the user's own saved state; a shipped fallback profile only if the replay gate passes (§19.3.5) | Start empty, as today |
-| Concurrency | S8 decode share for Qwen4Exp at C ≥ 2, its value chosen by S8's measurement (0.5 proposed; measured slower overall and removed 2026-11-12, 4,096-token walk steps beside decode kept instead); Qwen3.5 keeps 1:1 | Today's 1:1 alternation for both |
+| Concurrency | S8 decode share for Qwen4 at C ≥ 2, its value chosen by S8's measurement (0.5 proposed; measured slower overall and removed 2026-11-12, 4,096-token walk steps beside decode kept instead); Qwen3.5 keeps 1:1 | Today's 1:1 alternation for both |
 
 ### 19.3.1 Prefix cache
 
@@ -4469,18 +4495,18 @@ chunk 4096 unless stated.
 
 #### Answer
 
-**Qwen4Exp reuses Infernix's Hybrid prefix cache**: no new system, but a Qwen4Exp physical binding
+**Qwen4 reuses Infernix's Hybrid prefix cache**: no new system, but a Qwen4 physical binding
 (as Qwen3.5 has) and four small generic extensions to the index and cost model.
 
 | Layer | Verdict | Evidence |
 |---|---|---|
-| Engine surface (`HybridResourceManager`; `EngineCore` admission, progress, terminal flow; protocol usage; logs) | **Reused unchanged**; Qwen4Exp already runs on it with stub hooks | `engine.cpp:161-163`; `qwen4_exp/program/program.h:295-302` |
-| Frontend keys and hints (`block_hashes`, `block_extras`, `tap_hints`, generation opener) | **Reused unchanged** (`qwen3_5::make_frontend`) | `qwen4_exp_instance.cpp:44-55` |
+| Engine surface (`HybridResourceManager`; `EngineCore` admission, progress, terminal flow; protocol usage; logs) | **Reused unchanged**; Qwen4 already runs on it with stub hooks | `engine.cpp:161-163`; `qwen4/program/program.h:295-302` |
+| Frontend keys and hints (`block_hashes`, `block_extras`, `tap_hints`, generation opener) | **Reused unchanged** (`qwen3_5::make_frontend`) | `qwen4_instance.cpp:44-55` |
 | Index, block hash, tap planner, cost model, Host-restore planner (`src/runtime/prefix_cache/*`) | **Reused with four extensions** | `publish_snapshot` needs a staging slot and a Device tail (`prefix_index.cpp:889-896`); Host-only nodes adopt the inserting page (`prefix_index.cpp:485-496`); cost is `chunks × chunk_seconds` (`cost.h`) |
-| Physical binding (page references, slabs, write-through, restore batches, persistence) | **New sibling of `HybridPrefixCache`**, same mechanisms | That binds Qwen3.5's `LogicalKVPageStore`/`StateImageStore` (`hybrid_cache.h:91-96`); Qwen4Exp has a `DeviceKVPagePool` with move-only leases (`paged_kv_cache.h:155-178`) and per-lane slots (`program.cpp:188-213`) |
+| Physical binding (page references, slabs, write-through, restore batches, persistence) | **New sibling of `HybridPrefixCache`**, same mechanisms | That binds Qwen3.5's `LogicalKVPageStore`/`StateImageStore` (`hybrid_cache.h:91-96`); Qwen4 has a `DeviceKVPagePool` with move-only leases (`paged_kv_cache.h:155-178`) and per-lane slots (`program.cpp:188-213`) |
 | Orchestration (quote, stage, activate, taps, publication, endpoint, release) | **New**, a line-by-line mimic of `qwen3_5/program/prefix/hybrid_program.cpp` | — |
 
-Four Qwen4Exp facts change the binding, not the design:
+Four Qwen4 facts change the binding, not the design:
 
 1. **VRAM is expert frames** (~362 per GB, §15.1): cached blocks use idle KV-pool pages, snapshots
    go to pinned Host RAM, and the only new VRAM is one copy-on-write page per lane (0.34 frames).
@@ -4554,7 +4580,7 @@ lane-private.
 | 3 | **`insert_block(…, bool attach)`**: `false` pins an existing child without adopting `device_id`; the caller keeps its page. With `true` a Host-only child adopts it, and so does a child whose Device copy is unpinned, which `replaced_device_id` hands back for release (hybrid-prefix-cache-spec §7.5: a recomputed block never holds two pages). Qwen3.5 passes `true` |
 | 4 | **Saturating call cost** (`cost.h`): ρ = `call_route_fraction` (default 0), `call_seconds(t) = chunk_seconds × (ρ > 0 ? 1 − (1 − ρ)^t : 1)`; `prefill_seconds` charges `⌊s/c⌋ × call_seconds(c) + call_seconds(s mod c)` plus token and attention terms. ρ = 0 is today's formula |
 
-#### Binding `Qwen4ExpPrefixCache` (`src/models/qwen4_exp/program/prefix/`)
+#### Binding `Qwen4PrefixCache` (`src/models/qwen4/program/prefix/`)
 
 Files `prefix_cache.{h,cpp}`, `prefix_program.cpp`, `state_image.{h,cpp}`, `call_plan.{h,cpp}`,
 `persist.cpp`. The binding owns `block id → DeviceKVPageLease`, `node → mtp_next` (4 B), the slab
@@ -4706,7 +4732,7 @@ the service already takes 64 columns). **Uploads:** `run` uploads all of `io_lay
 `io_prefix(width)` plus the MTP ids and cells (`8 × (width + 1)` B), with `upload_pinned` up to 64
 columns so they never queue behind copy-engine traffic.
 
-**Cost model** (`CacheCostModel` in `ProgramOptions`; Qwen4Exp gets `ContextMachineCostModel{}`
+**Cost model** (`CacheCostModel` in `ProgramOptions`; Qwen4 gets `ContextMachineCostModel{}`
 today, `engine.cpp:181`) ranks choices and values snapshots, never decides feasibility:
 
 | Field | Value |
@@ -4718,7 +4744,7 @@ today, `engine.cpp:181`) ranks choices and values snapshots, never decides feasi
 | `attention_pair_seconds` | 1.06e-9 (was 0) |
 | `h2d_bytes_per_second` | 26e9 |
 | `transfer_batch_seconds` | 20e-6 |
-| `prefix_span_seconds` (Qwen4Exp `CallCost::span_seconds`) | 1.67 |
+| `prefix_span_seconds` (Qwen4 `CallCost::span_seconds`) | 1.67 |
 
 Refitted 2026-10-05 on the Gold port (RTX 5090, INT8 KV, `infernix_bench` pp, `fn/rigs/port/gate3.bat`).
 After the layer walk and expert streaming (§19.3.8 F2-F6), a prompt costs about 1.67 s per walk
@@ -4791,20 +4817,20 @@ GPU's staging reads; worker scheduling on P- and E-cores.
 
 #### Flags, Engine wiring and Vision
 
-| Flag | Qwen4Exp semantics |
+| Flag | Qwen4 semantics |
 |---|---|
 | `--no-prefix-reuse` | Disables the cache: `allow_prefix_reuse = false` → `publish_continuation = false` (today hard-coded false, `program.cpp:389`) |
 | `--host-context-mib N` | **Default 8192** (4096 until 2026-10-17), clamped as above; 0 = Device-only (requires `--device-snapshot-slots ≥ 1`) |
 | `--device-snapshot-slots N` | **Default 0** (Qwen3.5: C + 1) |
 | `--cache-taps-per-request`, `--cache-tap-ladder`, `--cache-tap-min-gap` | Unchanged: 8 / max(4096, 2·chunk) / max(1024, chunk) |
-| `--prefix-cache-file PATH` | Unchanged; Qwen4Exp blocks persist `mtp_next`, snapshots their meta (after P6) |
+| `--prefix-cache-file PATH` | Unchanged; Qwen4 blocks persist `mtp_next`, snapshots their meta (after P6) |
 | `--kv-capacity N\|auto` | `auto` = `max_context × C`; both get the C spare pages (documented) |
-| `--use-original-prefix-caching` | Rejected for Qwen4Exp with a clear message (the flag and the original cache were removed on 2026-10-09) |
+| `--use-original-prefix-caching` | Rejected for Qwen4 with a clear message (the flag and the original cache were removed on 2026-10-09) |
 
 **Engine.** `normalize_engine_options` fills `device_snapshot_slots = C + 1` and the 8 GiB Host
 default and rejects 0 (`model_instance.cpp:180, 188, 199`); these move to per-model resolution in
-`construct_model` (Qwen3.5 unchanged) and `construct_qwen4_exp`, returned to `Engine::options()`.
-`persists_prefix_cache` and `report_prefix_cache_save` handle the Qwen4Exp core
+`construct_model` (Qwen3.5 unchanged) and `construct_qwen4`, returned to `Engine::options()`.
+`persists_prefix_cache` and `report_prefix_cache_save` handle the Qwen4 core
 (`engine.cpp:228-266`); `shutdown_cleanup` saves before clearing; `infernix` (one request, Engine
 default Legacy) keeps the cache off. **Vision.** Block extras compare exactly; no tap lands strictly
 inside a span (`TapExclusion`) and resumes inside spans are rejected at quote; activation drops
@@ -4827,11 +4853,11 @@ the GPU lock and run as hidden console jobs. Effort (estimated): P0-P6 ≈ 12 en
 | **P3** binding and orchestration, unpipelined (3.5 d) | `prefix/prefix_cache.{h,cpp}`, `prefix_program.cpp`; `program.cpp` (`plan_request`, `quote`, `reserve`, `progress`, `advance_prefill`, `commit*`, `append_forced`, `finish`, `abort`, `release`, `fail_all_cleanup`, `usage`, `memory`); `ProgramOptions` (enable, host bytes, slots, taps, cost). Spare pages; chunked pinning and the Host guard; quote; reserve/activate (whole-batch wait); publication (MR4, MR5); Host-born flexible taps; finish/abort. Stats: `admissions`, `free_device_snapshot_slots`, `host_tail_restores`, `mtp_continuation_mismatches`, `mtp_branch_mismatches`, `endpoint_skipped_mtp`, `endpoint_mismatch_fallbacks`, `taps_skipped`. Test hooks: `force_call_boundaries`, `defer_mtp_cell_at`, `delay_streams(restore_ms, transfer_ms)` (a `cudaLaunchHostFunc` sleep heading each batch), `drafter_state(lane)` | X1, X2, X4, X10, X11, X13, X15-X18, D1 |
 | **P4** pipelining, copy-engine discipline (2.5 d) | M0 first; `ForwardBatch::layer_waits`, ticketed events; restore after the first call's inputs; copy-outs in `layer_waits[1]`; io prefix uploads; `download_pinned` or write-through pacing; failure cleanup | X7, X9, X14; `compute-sanitizer memcheck` on X9 and X14; M3 shows per-layer overlap |
 | **P5** call planner, exact taps (1.5 d) | `prefix/call_plan.{h,cpp}`, `advance_prefill`, `test_call_plan.cpp`: Δ admission, opener kept with `lineage_echo`, structural and explicit taps, Vision `TapExclusion`, quanta from the plan | U2, X3, X5, X6; cold-prompt calls unchanged for F = 0 |
-| **P6** Engine, serve, docs (1.5 d) | `model_instance.cpp`, `qwen4_exp_instance.cpp`, `engine.cpp`, `serve_options.cpp`: per-model resolution, Host default and guard, `--help`, `MaterializationDiagnostics`. Docs: a "Qwen4Exp binding" section in the Hybrid spec (the authority), §19.2 status, user-guide trade-offs | Serve protocol usage check; `git diff --check` |
+| **P6** Engine, serve, docs (1.5 d) | `model_instance.cpp`, `qwen4_instance.cpp`, `engine.cpp`, `serve_options.cpp`: per-model resolution, Host default and guard, `--help`, `MaterializationDiagnostics`. Docs: a "Qwen4 binding" section in the Hybrid spec (the authority), §19.2 status, user-guide trade-offs | Serve protocol usage check; `git diff --check` |
 | Persistence (after P6, decided default; its effort is inside P6's 1.5 d and the P0-P6 ≈ 12 d total; merges after P6) | `prefix/persist.cpp` (`mtp_next`, snapshot meta), Engine save/report wiring | X12 |
 | **P7** prefill CPU assist (2.5-3 d, gated; after concurrency S3-S5, §19.3.0) | `moe_layer.cu`, `miss_request.h`, `miss_service.{h,cpp}`, per-layer EMAs, Op tests; the wide-call gather and cap J build on S3's block-parallel `cpu_plan_kernel` and its CPU job capacity (8 → 32), not on today's plan | M6: TTFT ≥ 10 % better for 64-1,024-token suffixes, no regression ≥ 2,048, tg512 unchanged |
 | **P8** C > 1 extras (1.5 d) | In-flight coalescing (`hybrid_await_sibling` mirror), blocked-head prefetch | Concurrent shared-prefix scenario at C = 2 |
-| **P9** shared helper (1.5 d, later) | Slab pool, write queue, restore batch/events, persistence I/O into `runtime/prefix_cache/host_tier.{h,cpp}` for both bindings | Qwen3.5 real tests (27B) + Qwen4Exp tests |
+| **P9** shared helper (1.5 d, later) | Slab pool, write queue, restore batch/events, persistence I/O into `runtime/prefix_cache/host_tier.{h,cpp}` for both bindings | Qwen3.5 real tests (27B) + Qwen4 tests |
 
 **P0 as built** (branch `claude/fn-prefix-cache`; design decisions, results are recorded with the
 measurements):
@@ -4863,7 +4889,7 @@ measurements):
   key; single-call invariance; attention per KV profile. Its selection fixture uses an exact value
   grid, so the selected set, including the lower-id tie rule, is decided exactly instead of being
   guarded against near ties. The CPU on/off exit check is Forward-level
-  (`infernix_qwen4_exp_forward_real_test TOKENS --cpu-columns`: 1, 2, 5 and 8-column calls after a
+  (`infernix_qwen4_forward_real_test TOKENS --cpu-columns`: 1, 2, 5 and 8-column calls after a
   prefix, logits bitwise with the Program's CPU service and without), since the Program has no
   CPU on/off switch and a test-only one would sit in the shared `program_impl.h`.
 
@@ -4885,7 +4911,7 @@ tail, the PLE history in the group of the layer it precedes, then the MTP group 
 MTP tail); 115,673,088 bytes for the real geometry with MTP. `LaneStateImage` copies a lane to a
 segmented Host image (by group or whole), to and from a packed Device buffer, and restores by
 group. `kv_page_geometry` / `kv_layer_planes` are now the Program's single definition of the page
-group's plane order. Test X8 (`infernix_qwen4_exp_prefix_state_test`, synthetic pools of the real
+group's plane order. Test X8 (`infernix_qwen4_prefix_state_test`, synthetic pools of the real
 geometry, no model): Host, packed and write-through round trips byte-exact without touching other
 lanes, header validation, and per-KV-layer page moves byte-exact (931,840-byte INT8 records).
 Packed Device slots are not allocated by the Program (Device snapshot slots stay 0, below).
@@ -4915,7 +4941,7 @@ binding) and `prefix/prefix_program.cpp` (the Program side).
   decodes at once, and decode, verification and drafting rounds are graphs that wait for no event,
   so its binding makes the compute stream wait for the whole restore (`order_after_restore`).
   Until 2026-11-08 it did not, and a round that overtook the copies read the lane's pages and
-  state before they landed: `infernix_qwen4_exp_preemption_real_test`'s exact scenario differed
+  state before they landed: `infernix_qwen4_preemption_real_test`'s exact scenario differed
   from the solo run in about one run in six, and in every run with its restores held 20 ms
   (`testing::set_restore_delay`, which the test now sets).
 - **Admission.** The quote chooses with the index (lane-resident candidates' restore bytes lowered
@@ -4932,7 +4958,7 @@ binding) and `prefix/prefix_program.cpp` (the Program side).
   generated output) chain their lookup hash from the previous block's
   (`block_lookup_hash(previous, tokens, extra)`) and carry the prompt's trailing Vision key, as
   Qwen3.5's `hybrid_publish_blocks` does; the lane's hash list grows with them. (Found by the real-artifact
-  test `infernix_qwen4_exp_prefix_cache_real_test`: the first version published only the prompt's blocks, so a finish never had the
+  test `infernix_qwen4_prefix_cache_real_test`: the first version published only the prompt's blocks, so a finish never had the
   path an endpoint needs and turn 2 resumed from the last tap.) Taps are realized at prefill
   call boundaries only (flexible): exact taps, and the opener, wait for P5's call planner.
 - **Finish / consistent abort.** The MR3 flush (one kv-only MTP cell from the saved residual), the
@@ -4977,7 +5003,7 @@ binding) and `prefix/prefix_program.cpp` (the Program side).
   check uses the re-planned window.
 - **Not built:** consecutive ≤ 8-column calls sharing one Engine step. Taps keep ≥ 64 tokens apart
   (except Explicit), so two consecutive small calls do not arise in practice.
-- **Tests:** U2 `infernix_qwen4_exp_call_plan_test` (grids, coverage, Δ admission and demotion against
+- **Tests:** U2 `infernix_qwen4_call_plan_test` (grids, coverage, Δ admission and demotion against
   an independent enumeration over 4,000 random plans, refused inputs, span membership). The real
   test adds X5 (chat turn 2 without the reasoning block resumes at ≥ turn 1's opener), X6 (two
   sessions sharing only the system block resume at the same structural frontier) and X3 in its
@@ -4991,7 +5017,7 @@ binding) and `prefix/prefix_program.cpp` (the Program side).
 
 **P6 as built** (same branch, 2026-10-05). Per-model resolution lives in
 `normalize_engine_options(options, Architecture)`; the Engine reads the artifact's architecture
-first (an unreadable artifact falls back to the Qwen3.5 rules and fails in construction). Qwen4Exp:
+first (an unreadable artifact falls back to the Qwen3.5 rules and fails in construction). Qwen4:
 Host tier default 4 GiB (since 2026-10-17 the common 8 GiB `kDefaultHybridHostCacheBytes`), 0 refused; no Device snapshot
 slots (refused if given); Legacy enabled refused (`infernix` and `infernix_bench` already disable the
 cache; the two real tests that used the default now disable it); `--prefix-cache-file` refused
@@ -4999,7 +5025,7 @@ until persistence. The RAM ledger gained a `prefix cache` term: the Host tier is
 experts (with the default, ~73.3 GiB must be available for `infernix-serve`). `hybrid_stats` and the
 materialization diagnostics (`cached_prefix_tokens`, `restored_host_bytes`) are filled. Docs: Hybrid
 spec §17 (the binding's contract), `docs/qwen3_8-flash-next.md` "Prefix cache", `docs/serving.md`
-flag rows, `infernix-serve --help`. Qwen4Exp-only counters (`endpoint_mismatch_fallbacks`, MTP
+flag rows, `infernix-serve --help`. Qwen4-only counters (`endpoint_mismatch_fallbacks`, MTP
 continuation and branch mismatches) are not in `RuntimeStats` yet.
 
 **Persistence as built** (same branch, 2026-10-05): `prefix/persist.cpp` mirrors Qwen3.5's file
@@ -5008,13 +5034,13 @@ snapshot's meta is read back from its image's header slab (a header that fails t
 fingerprint or disagrees with the saved frontier fails the load, which then restores nothing). The
 Program saves in `shutdown_cleanup` after releasing every lane (Device work synchronized, transfers
 drained, the product's `PrefixCacheSaveControl` honoured); the instance attaches the file after the
-Program starts, with `hybrid_cache_fingerprint(options, "qwen4_exp")`; the Engine reports the save
+Program starts, with `hybrid_cache_fingerprint(options, "qwen4")`; the Engine reports the save
 for either core. X12 in the real test: Engine 1 serves two chat turns and stops; Engine 2 restores
 the file and resumes turn 2 at its opener with Engine 1's ids.
 
 #### Tests
 
-`infernix_qwen4_exp_prefix_cache_real_test` (`tests/models/qwen4_exp/test_prefix_cache_real.cpp`)
+`infernix_qwen4_prefix_cache_real_test` (`tests/models/qwen4/test_prefix_cache_real.cpp`)
 takes `INFERNIX_QWEN4_ARTIFACT` and a scenario selector, like the Qwen3.5 hybrid real test; Engines
 are built sequentially (64.5 GiB pinned each); prompts are raw tokens unless the template is
 needed. **D1, the drafter oracle** ("+D1"; E5 hides drafter errors at C = 1 greedy): after a
@@ -5150,7 +5176,7 @@ Design, reviewed twice (18 findings, all confirmed in code and folded in), nothi
 build, no GPU run, no weights loaded, one CPU-only query of the nsys trace
 `local/workdirs/fn/prof/prefill1.sqlite`. Labels: **measured** (with its source), **code**
 (`file:line`; paths beginning `qwen3_5/` are relative to `src/models/`, other model paths to
-`src/models/qwen4_exp/`; bare Qwen3.5 file names in the baseline rows are under
+`src/models/qwen4/`; bare Qwen3.5 file names in the baseline rows are under
 `src/models/qwen3_5/frontend/`, `program/` or `execution/`), **estimated**. Local IDs: steps V0-V8,
 tests VT1-VT9, measurements VM1-VM8 (not the §19 milestones). This delivers the Vision part of
 §1.1 and refines the
@@ -5164,7 +5190,7 @@ two expert-cache correctness fixes. Offload is on by default.
 
 #### Reused from Qwen3.5
 
-Qwen4Exp already aliases the Qwen3.5 frontend (`using Frontend = qwen3_5::Frontend`,
+Qwen4 already aliases the Qwen3.5 frontend (`using Frontend = qwen3_5::Frontend`,
 `program/program.h:50-54`). After renaming, transformers' Qwen4Exp vision classes
 (`modeling_qwen4_exp.py:1688-2015`) equal Qwen3.5's: rotary, MLP, patch embedding, merger,
 attention (scale 72^-0.5, `cu_seqlens` segments), block, forward, `get_rope_index`, processors.
@@ -5177,7 +5203,7 @@ Only `out_hidden_size` differs, and Infernix reads it from `merger_fc2.weight.n`
 | Text RoPE | `mrope_interleaved`, `mrope_section [11,11,10]`, rotary 64 of head 256, θ = 1e7; pair i uses axis i % 3 for all 32 pairs |
 | Preprocessors | image `{shortest_edge 65536, longest_edge 16777216}`, video `{4096, 25165824}`, byte-identical to Qwen3.8-27B's; largest image 16,384 merged tokens |
 | Weights | 333 BF16 tensors (excluded from quantization), **897,862,112 B**: prelude (patch [1152,1536] + bias, position table [2304,1152]) 8,849,664; per layer (qkv [3456,1152], proj [1152,1152], fc1 [4304,1152], fc2 [1152,4304], biases, 2 LN) 30,479,008; merger (LN, fc1 [4608,4608], fc2 [2560,4608], biases) 66,079,232 |
-| Artifacts | Both deployed reports (`qwen3_8_flash_next_nvfp4{,_dense8m}.ninfer.conversion.json`) contain `vision`: 333 objects `('bf16','cast_direct','contiguous_le_v1')` and both preprocessor resources, built by `tools/convert/qwen4_exp.py` through the Qwen3.5 builder. The Flash-Next recipes assign no vision format (§6.1; never below upstream precision). Qwen3.5's official recipes quantize vision through `_optional` (patch Q6, merger Q8, QKV/fc1 Q4, proj/fc2 Q5), which is why only Q-formats have specialised vision shapes. |
+| Artifacts | Both deployed reports (`qwen3_8_flash_next_nvfp4{,_dense8m}.ninfer.conversion.json`) contain `vision`: 333 objects `('bf16','cast_direct','contiguous_le_v1')` and both preprocessor resources, built by `tools/convert/qwen4.py` through the Qwen3.5 builder. The Flash-Next recipes assign no vision format (§6.1; never below upstream precision). Qwen3.5's official recipes quantize vision through `_optional` (patch Q6, merger Q8, QKV/fc1 Q4, proj/fc2 Q5), which is why only Q-formats have specialised vision shapes. |
 
 | Infernix Qwen3.5 piece | As built (the baseline) |
 |---|---|
@@ -5200,11 +5226,11 @@ Only `out_hidden_size` differs, and Infernix reads it from `merger_fc2.weight.n`
   uses the target's RoPE at c and the input embedding of token c+1, visual where c+1 is an image
   token. Only acceptance depends on this.
 
-#### Blockers in Qwen4Exp today (code)
+#### Blockers in Qwen4 today (code)
 
 | Blocker | Where |
 |---|---|
-| Engine refuses `--vision` (frontend `vision_enabled = false`); config refuses vision; Program refuses media | `runtime/engine/qwen4_exp_instance.cpp:22, 46-55`; `config.cpp:234`; `program.cpp:375` |
+| Engine refuses `--vision` (frontend `vision_enabled = false`); config refuses vision; Program refuses media | `runtime/engine/qwen4_instance.cpp:22, 46-55`; `config.cpp:234`; `program.cpp:375` |
 | No vision resources, weights or parameters bound | `load.cpp:209-224`, `weights.h`, `config.h`, `execution/parameters.h` |
 | One `positions` array is KV index and RoPE position in io, sequence, decode, verify, MTP and catch-up staging; main RoPE is 1-D, though `ops::rope` already has Text M-RoPE `[T,3]` (D256/R64; 24/2 heads take the generic route) | `program.cpp:243-251, 940-972, 1112-1146, 1337-1505`; `forward.cpp:374` |
 | The QSA indexer rotates by KV index; QSA equals causal attention below 2,051 visible tokens (B 2048, R 4), so wiring errors are invisible there | `src/ops/qsa/qsa.cu:62-67, 87, 112-133`; `include/infernix/ops/qsa.h:20, 29-30` |
@@ -5232,13 +5258,13 @@ host's publication test does not use it.
 
 | Piece | Design |
 |---|---|
-| Shared, Program-free tower `src/models/qwen3_5/execution/vision_tower.{h,cpp}` (new) | `VisionWorkspacePlan` moves into it from `qwen3_5/program/planning/startup.h:108-116`, so Qwen4Exp does not include `qwen3_5/program/internal.h`. `VisionTowerItem{patches BF16 [1536, P]; const VisionItemControl* (grid, position ids, interpolation, segments); Tensor output BF16 [out, V], caller-owned}`. `plan_vision_pass(config, params, item_patches) → VisionPassLayout{bytes}`. `VisionTowerPass(device, config, weights, items, DeviceSpan arena, layout, VisionWeightStream* /* null when resident */)` is resumable and layer-major: `advance(end_stage)` over `stages(depth) = depth + 2` (0: patch and position embedding of every item; 1-27: that layer for every item; 28: the mergers into their outputs), `next_stage()`. No internal handoff. |
+| Shared, Program-free tower `src/models/qwen3_5/execution/vision_tower.{h,cpp}` (new) | `VisionWorkspacePlan` moves into it from `qwen3_5/program/planning/startup.h:108-116`, so Qwen4 does not include `qwen3_5/program/internal.h`. `VisionTowerItem{patches BF16 [1536, P]; const VisionItemControl* (grid, position ids, interpolation, segments); Tensor output BF16 [out, V], caller-owned}`. `plan_vision_pass(config, params, item_patches) → VisionPassLayout{bytes}`. `VisionTowerPass(device, config, weights, items, DeviceSpan arena, layout, VisionWeightStream* /* null when resident */)` is resumable and layer-major: `advance(end_stage)` over `stages(depth) = depth + 2` (0: patch and position embedding of every item; 1-27: that layer for every item; 28: the mergers into their outputs), `next_stage()`. No internal handoff. |
 | Batch invariance by construction | Every GEMM, norm, RoPE and attention call runs per item with its own T = P_i. Attention uses the equal-length form, one call per item, whose tile depends only on the segment length (`src/ops/softmax_attention/dense/packed/launch.cu:54-75`); the `cu_seqlens` form always uses 64 × 64 tiles (`kernel.cuh:16-17`) and is not used. An item's embedding is bitwise the same alone or with other items, whatever Linear routes do with T, and each layer's weights still stream once for all items. |
 | Pass layout | `x` for every item plus per-layer scope tensors shared and sized for the largest item: the MLP scope (10,912·P_max) dominates attention (9,216) and patch (~3,112); the merger's normalized buffer is P_max-sized, its hidden aliases `x`. `pass_bytes ≈ 2,304·ΣP + 10,912·P_max` (one item: 13,216·P). |
 | Qwen3.5 contract | `VisionContext::encode` keeps its plan, `bind_output` and handoff check and becomes a one-item pass over its layout: same op sequence, bit-identical output. Using the pass in Qwen3.5's offload window (no per-item re-stream) is optional and out of scope. |
 | `VisionWeightStream` | The constructor takes `std::span<const cudaEvent_t> wait_before_first_upload`, records a compute fence and waits on it and those events **before the first upload**. Order: prelude → L0 … L26 → merger, so the merger no longer delays layer 0. New `finish(cudaStream_t compute)` records the final event and makes compute wait; the destructor syncs the transfer stream if `finish` was not called (failure paths). Qwen3.5: same bytes, fresh VA, unchanged behavior. |
 | Also exposed | `make_vision_overlay_layout(plan, prelude, per_layer, merger objects)` (`qwen3_5/load/vision_overlay.cpp:18-69`); `qwen3_5::parse_vision_config(json, model_type)` (`qwen3_5/config.cpp:183-213`) |
-| Qwen4Exp owns | Config and binding; the window (`program/vision_window.{h,cpp}`, new); frame lending (`program/expert_cache/*`, `program/expert_residency.*`); RoPE staging (`program/rope_positions.{h,cpp}`, new); the scatter and MTP visual embeddings (`execution/forward.*`) |
+| Qwen4 owns | Config and binding; the window (`program/vision_window.{h,cpp}`, new); frame lending (`program/expert_cache/*`, `program/expert_residency.*`); RoPE staging (`program/rope_positions.{h,cpp}`, new); the scatter and MTP visual embeddings (`execution/forward.*`) |
 
 #### V0: tensor-core BF16 routes for the tower
 
@@ -5310,7 +5336,7 @@ IoLayout: ids | positions | rope [3·columns_] | block_rope [3·lanes] | slots |
 
 | Piece | Design |
 |---|---|
-| `qsa_index_query(q, norm_weight, rope_positions, geometry, stream)` | I32 `[T,3]` axis-major, pair i on axis i % 3 (`ops::rope` TextMrope convention, `src/ops/kernel/rope.cuh:52-71`). A contract change with no 1-D mode and no compatibility path: Qwen4Exp is the only caller. |
+| `qsa_index_query(q, norm_weight, rope_positions, geometry, stream)` | I32 `[T,3]` axis-major, pair i on axis i % 3 (`ops::rope` TextMrope convention, `src/ops/kernel/rope.cuh:52-71`). A contract change with no 1-D mode and no compatibility path: Qwen4 is the only caller. |
 | `QsaBatch`, `pool_kernel` | New `rope_positions` `[T,3]` and `block_start_rope` I32 `[3, batch]`: the RoPE position of token `R·⌊start/R⌋` of each sequence (start = first column), read only when that token precedes the call. Block b rotates by token `first = R·b`: `rope_positions[a·T + t − (p − first)]` if `first ≥ start`, else `block_start_rope[a·batch + sequence]`; only one block per sequence can begin before the call. `qsa_commit_tails` and `qsa_attention` are unchanged. Contract: "pooled key b = RoPE(norm(…), RoPE position of token R·b)"; "QSA equals causal attention while p+1 ≤ B+R−1" stays. `rope_angle` computes `float(position) * inv(i)`, so equal axes give identical angles. |
 | Prompt RoPE (`program/rope_positions.{h,cpp}`) | `reserve()` consumes the `PreparedPrompt`, so `Lane` keeps `LaneRope{prompt: I32 [3, prompt_tokens] axis-major, empty for text-only; delta: rope_delta, 0 for text-only}`, moved in only for prompts with media (12 B/token). One pure, unit-tested helper `rope_of(lane_rope, prompt_tokens, index)` returns `prompt[a·n + index]` for a prompt token of a media prompt, else `index + delta` on all three axes. It serves prefill chunks, forced tokens (`append_forced` begins ≥ `prompt_tokens`), decode, verify, MTP prompt cells and drafts, catch-up and every block start. |
 | io placement | `rope` and `block_rope` precede `ngram`, so `io_prefix(columns)` uploads them in decode and verify; the rest is prefill-only (`run()` uploads everything). Axis a of a `cols`-column call sits at word offset `a·cols`, so `[cols,3]` is contiguous. A constructor check asserts that `block_rope` ends at or before `ngram`. `mtp_io_` gains `rope_cells` and `block_rope_cells` [K][3][lanes] before `drafts`, inside the existing `4·mtp_io_.drafts` upload; draft step j of lane b uses `rope_of(cell + j)`, block start `rope_of(R·⌊(cell+j)/R⌋)`. |
@@ -5346,7 +5372,7 @@ IoLayout: ids | positions | rope [3·columns_] | block_rope [3·lanes] | slots |
 | Config (`config.cpp:234`) | With `options.vision`, require the `vision` component, parse with `parse_vision_config(…, "qwen4_exp_vision")`, check out = `text.hidden_size` (on the bound `merger_fc2`), D72, θ_vision 10,000, `rope.pair_axes[i] == i % 3` |
 | Binding (`load.cpp`) | `bind_vision`: a ~45-line copy of `qwen3_5/load/vision.cpp` with the same parameter names; residency `HostPinned` when `overlay_vision()`, else `Device`. `bind_resources` adds both preprocessor resources (`qwen3_5::parse_resources` validates them). Pinned vision objects join the existing pinned materialization; `LoadPlan` records `make_vision_overlay_layout(...)`; `Model` keeps `VisionOverlayAssets{pool = nullptr, pinned_block, layout}`. **No `EvictableWeightPool`, no VMM.** |
 | Parameters (`execution/parameters.cpp`) | `qwen3_5::execution::VisionParameters`: fused QKV through `ops::prepare_linear_weight({q,k,v})`, joined bias |
-| Engine (`qwen4_exp_instance.cpp`) | Drop the rejection; `vision_enabled = options.enable_vision`; pass `vision_max_merged_tokens` to `make_frontend`; report `vision` in `weight_formats` |
+| Engine (`qwen4_instance.cpp`) | Drop the rejection; `vision_enabled = options.enable_vision`; pass `vision_max_merged_tokens` to `make_frontend`; report `vision` in `weight_formats` |
 | Frames | The handoff needs frames. The cache is always on (`ProgramOptions::expert_cache = true`, no setter), so frames are 0 only below the 384 MiB reserve; startup then fails with "vision needs at least N expert frames". |
 | Host RAM | Offload pins 856 MiB more, 64.47 → ~65.3 GiB, inside the loader's 8 GiB-free rule on this 95.8 GiB machine (estimated) |
 
@@ -5474,7 +5500,7 @@ other rates are estimates.
 - **V2.** `program/rope_positions.{h,cpp}` (`LaneRope`, `rope_of`, `block_start_rope`, `stage_rope`,
   `stage_mtp_chunk_rope`); io gains `rope` and `block_rope` before `ngram` (a constructor check),
   `mtp_rope` and `mtp_block_rope` after the MTP cells; `mtp_io_` gains the draft steps' RoPE words
-  before `drafts`. `kMtpChunkColumns` lives in `forward.h`. VT3 (`infernix_qwen4_exp_rope_positions_test`,
+  before `drafts`. `kMtpChunkColumns` lives in `forward.h`. VT3 (`infernix_qwen4_rope_positions_test`,
   host, against an independent port of the frontend's position rule) passes. **Text gate:** greedy
   ids of code / story / long, plain and MTP, are identical to the base build (6 of 6).
 - **V3.** `CacheController::complete_load(key, frame, serial)`; `Command::serial` on copies; the
@@ -5486,15 +5512,15 @@ other rates are estimates.
   frames are lent, so the next boundary after the return resizes. VT4's lending cases pass.
 - **V5.** Deviation from the design: Qwen3.5 keeps its workspace plan and handoff placement and calls
   the shared stages (`qwen3_5/execution/vision_tower.{h,cpp}`: `vision_embed`, `vision_layer`,
-  `vision_merge`); only Qwen4Exp runs the layer-major `VisionTowerPass` over its own layout. Both
+  `vision_merge`); only Qwen4 runs the layer-major `VisionTowerPass` over its own layout. Both
   models use one op sequence, and Qwen3.5's output is bit-identical by construction without
   re-planning its memory. `VisionWeightStream` moved to `vision_weight_stream.{h,cpp}` (Program-free)
   with the fence, the prelude → layers → merger order, `finish()` and the failure-path sync.
-  `make_vision_overlay_layout` and `parse_vision_config` are shared; Qwen4Exp binds the tower under
+  `make_vision_overlay_layout` and `parse_vision_config` are shared; Qwen4 binds the tower under
   Qwen3.5's parameter names and keeps `VisionOverlayAssets{pool = nullptr}`.
-  `--vision-offload auto|on|off` (`auto`: on for Qwen4Exp, off for Qwen3.5) with option tests.
+  `--vision-offload auto|on|off` (`auto`: on for Qwen4, off for Qwen3.5) with option tests.
 - **V6.** `program/vision_window.{h,cpp}` (pure planning: placement W/L, frames, steps,
-  `visual_slice`; host test `infernix_qwen4_exp_vision_window_test`) and `program/vision_program.cpp`
+  `visual_slice`; host test `infernix_qwen4_vision_window_test`) and `program/vision_program.cpp`
   (plan, reserve, stepped encode, release, staging). `ForwardBatch::vision` and `MtpCall::vision`
   scatter visual embeddings after the token embedding. First GPU smoke (Flash-Next, dense8m, INT8
   KV): the chart answer equals Quasar's ("NIFER VISION 731；3；左侧"), the natural image answers
@@ -5519,7 +5545,7 @@ that lends during the fill phase with landing reservations outstanding.
 | **V2** | RoPE plumbing: uniform `[T,3]`, `LaneRope`/`rope_of`, io and `mtp_io_` placement, block starts, MTP sub-chunks, Forward/MtpCall/AttentionCall/QsaBatch wiring, ForwardTap index queries | `program.cpp`, `program/rope_positions.{h,cpp}`, `execution/forward.{h,cpp}`, `test_rope_positions.cpp` | 1.5 d, gate | VT3; VM3 (ids and teacher-forced logits bitwise equal HEAD) |
 | **V3** | Load serial (ABA fix), independent of vision | `expert_cache.{h,cpp}`, `expert_residency.{h,cpp}`, `test_expert_cache.cpp` | 0.5 d, no | VT4 ABA cases; LFRU-equals-replay unchanged |
 | **V4** | Lending API, `quote`/`feasible` hooks, host tests | same, `program.cpp` | 1 d, no | VT4 lending cases |
-| **V5** | Shared tower refactor (Qwen3.5 encode on top), weight-stream fixes, overlay builder, config parse; Qwen4Exp config, binding, resources, parameters; engine and frontend flags; `--vision-offload` | `qwen3_5/execution/{vision_tower.*, vision.*, vision_overlay.*}`, `qwen3_5/load/vision_overlay.*`, `qwen3_5/config.*`, `qwen4_exp/{config.cpp, load.cpp, weights.h, execution/parameters.*}`, `qwen4_exp_instance.cpp`, `types.h`, `load_options.h`, `serve_options.cpp`, `apps/cli/options.cpp`, option tests | 1.5-2 d, Qwen3.5 regression | VT8 (Qwen3.5 embedding bit-identical); option tests |
+| **V5** | Shared tower refactor (Qwen3.5 encode on top), weight-stream fixes, overlay builder, config parse; Qwen4 config, binding, resources, parameters; engine and frontend flags; `--vision-offload` | `qwen3_5/execution/{vision_tower.*, vision.*, vision_overlay.*}`, `qwen3_5/load/vision_overlay.*`, `qwen3_5/config.*`, `qwen4/{config.cpp, load.cpp, weights.h, execution/parameters.*}`, `qwen4_instance.cpp`, `types.h`, `load_options.h`, `serve_options.cpp`, `apps/cli/options.cpp`, option tests | 1.5-2 d, Qwen3.5 regression | VT8 (Qwen3.5 embedding bit-identical); option tests |
 | **V6** | Program window: `LaneVision`, placements W/L, steps and `InProgress`, cancellation, guards, scatter, MTP visual embeddings, release paths, telemetry. Needs n-gram S1's de-duplication (§19.3.4) and adds no copy of it | `program/vision_window.{h,cpp}`, `program.cpp`, `execution/forward.{h,cpp}` | 2.5 d, yes | VT7, including C = 2, stress and lease accounting |
 | **V7** | FP64 tower and multimodal reference, real tests | `tools/flash_next/reference.py`, `test_vision_real.cpp`, `test_forward_real.cpp`, `tests/test_flash_next_tools.py` | 2 d + long CPU runs, yes | VT5, VT6 a-c, VT9 |
 | **V8** | Measurements and docs | docs listed above | 1 d, yes | VM1-VM8 recorded in §19.3.2, adverse results and rejected approaches included; defaults confirmed or revised; §9.1-§9.2 and §19.2 updated on the base branch at merge (§19.3.0) |
@@ -5530,7 +5556,7 @@ that lends during the fill phase with landing reservations outstanding.
 |---|---|---|
 | VT1 | Op BF16 routes (`tests/ops/linear/test_bf16_a16.cpp`) | The 8 shapes at V0's T set against the FP64 Linear oracle, full comparison to T = 4,100 and sampled beyond; 4304 tails at T not a tile multiple; weight preservation |
 | VT2 | QSA M-RoPE (cases added to the FP64 QSA oracle test that prefix P0 creates with its tails case, §19.3.0; QSA has no standalone oracle test at HEAD, §19.2 M3) | Naive FP64 oracle for `qsa_index_query` and `qsa_pool_keys`: distinct axes (an image grid inside a sequence); a block start before the call (start ≡ 1, 2, 3 mod 4); prefill width 1,024, decode W = 1, verify W ∈ {5, 8}, B ∈ {1, 2}; pooled planes read back from the paged plane; the prefix P0 tails fix (`tail_kernel`, `commit_tail_kernel`), which lands first, stays checked against the same oracle (§19.3.0) |
-| VT3 | RoPE staging (`tests/models/qwen4_exp/test_rope_positions.cpp`, new, host) | Over a synthetic image prompt from the real `assign_positions`: `rope_of` for prompt tokens, forced tokens past the prompt, decode, verify and draft cells; MTP sub-chunk blocks (prepend; `first` not a multiple of 4 or 512) and block starts; visual columns for chunks and MTP cells, including an image starting exactly at a chunk boundary and a last MTP cell whose token is the next chunk's first image token; io invariants (`rope`, `block_rope` before `ngram`; draft RoPE before `drafts`) |
+| VT3 | RoPE staging (`tests/models/qwen4/test_rope_positions.cpp`, new, host) | Over a synthetic image prompt from the real `assign_positions`: `rope_of` for prompt tokens, forced tokens past the prompt, decode, verify and draft cells; MTP sub-chunk blocks (prepend; `first` not a multiple of 4 or 512) and block starts; visual columns for chunks and MTP cells, including an image starting exactly at a chunk boundary and a last MTP cell whose token is the next chunk's first image token; io invariants (`rope`, `block_rope` before `ngram`; draft RoPE before `drafts`) |
 | VT4 | Expert cache (`test_expert_cache.cpp`, host) | LFRU-equals-replay unchanged; the first revision's "victims equal replay at changed capacity" check is dropped (`replay.py:565` runs one fixed capacity). `choose_run` picks the minimum-score run, skips loaned and avoids busy frames; `lend` evicts every held key in the run (entries `Absent`, no `frame_key_` into it) and shrinks capacity; `set_capacity` evicts the excess; `give_back` restores capacity and drains; **ABA**: load K→f (serial s1), lend f, give back, re-admit K→f (s2), then `complete_load(K, f, s1)` false and `(K, f, s2)` true; the no-lending variant K→K2→K; `loaned_count() == 0` after every release path |
 | VT5 | Tower oracle (`reference.py` gains CPU FP64 `vision_tower(store, patches, grid)` over `model.visual.*`, BF16 rounding at block boundaries as for text, checked once against transformers `Qwen4ExpVisionModel` in FP32); `test_vision_real.cpp` (skips without `INFERNIX_QWEN4_ARTIFACT`) | 256 × 256 (P = 256) and 448 × 320 (odd grid) by relative RMS; offload against resident **bit-identical**; an item alone against the same item in a 2-item pass **bit-identical**; placement W against L bit-identical |
 | VT6 | Multimodal model oracle (`test_forward_real.cpp`; `reference.py --patches npz --grid t,h,w` with an independent `get_rope_index` port, scatter before expand, 3-axis RoPE for main q/k, indexer query and pooled keys) | (a) ~150-token prompt with a 64-token image: per-layer residuals and last logits, plus the wiring check selection cannot hide: rotated index queries (new tap) and the pooled-key plane read from the KV pool against the reference's M-RoPE values. (b) Teacher-forced continuation of (a): W = 1 decode steps until ≥ 2 pooled blocks complete, the first starting inside the prompt, then one W = 5 verify-shaped call; logits there (`block_start_rope`, `index + delta`, verify widths). (c) **Mandatory** > 2,051 tokens: ~200 text, a 32 × 32 merged-grid image (1,024 tokens), ~900 text (~2,130 in all); last-position logits and residual RMS, so selection runs over M-RoPE pooled keys. CPU FP64 run 15-40 min (estimated), only while the engine holds no host RAM. |
@@ -5584,7 +5610,7 @@ that lends during the fill phase with landing reservations outstanding.
 | Zero-copy weight reads inside the GEMMs | Rejected: the tiles re-read weights, and the x8 link cannot sustain it |
 | Content-keyed embedding cache | Deferred: with TC routes the tower is ≤ 70 ms for ≤ 1K-token images against seconds of LM prefill, and repeats are covered by prefix reuse; stronger if V0 slips (~0.3 s per 1K-token image) |
 | VMM eviction (Qwen3.5 style) | Rejected: frames are clean caches, so lending needs no restore |
-| Fall back to `work_` or the 384 MiB reserve when frames = 0 (review) | Rejected: nothing regresses (Qwen4Exp has no vision today); frames are 0 only below the reserve; the handoff must survive prefill chunks, which reset `work_` (`forward.cpp:107`); the reserve is measured driver and graph headroom (367-377 MiB free during load, §19.2), not slack |
+| Fall back to `work_` or the 384 MiB reserve when frames = 0 (review) | Rejected: nothing regresses (Qwen4 has no vision today); frames are 0 only below the reserve; the handoff must survive prefill chunks, which reset `work_` (`forward.cpp:107`); the reserve is measured driver and graph headroom (367-377 MiB free during load, §19.2), not slack |
 | 1-D RoPE array for lanes without media (review) | Replaced by uniform `[T,3]`: a decode, verify or draft graph mixes lanes; equal axes are bit-identical in every RoPE implementation involved (`rope.cuh:64-71, 120-127`, `qsa.cu:62-67`) |
 | Column-invariant vision Linear routes in T (review) | Not adopted: the per-item pass gives batch invariance without constraining routes or testing every schedule |
 | Per-lane device plane of RoPE positions, I32 [3, max_context] (review) | Not adopted: a gather kernel in every forward call (graph nodes included) and a QSA contract reading lane planes; host `rope_of` covers every case for 12 B of io per column; prefix reuse needs no state either way |
@@ -5759,7 +5785,7 @@ route.
 | Router [513, 2560] | `projection_kernel` (both mappings) loads its first row's chunks into registers before staging x, stages x as one unrolled `cp.async` batch, and reads segment fields at compile-time indices only; arithmetic unchanged | — (the existing kernel, reordered) |
 | MTP `hidden_norm`, d = 10240 | `rmsnorm_generic_kernel<Epilogue, Preload>`: a preloading instance (Preload = 64, 256 threads) for 8192 < d ≤ 16384, ungated epilogues; same per-thread order and shared tree as the generic instance | `rmsnorm_cta_bf16x2_kernel<…, 512, 10, true, 10240>` fits the shape and alignment but sums bf16x2 pairs and reduces by `block_reduce_sum`, another order: it would change the drafter's bits (MTP acceptance), which Phase 0 must not. It remains the natural rounding-change option if one is ever wanted |
 | GDN control [96, 2560] | `bf16_skinny_gemv_kernel<Tokens, Warps, RowsPerWarp, Preload>`: the existing kernel gains warp/row/preload parameters; the small-N instance (2 warps × 1 row, Preload = 16 chunks per lane, N ≤ 256 and K ≤ 4,096) runs 48 CTAs for the control and issues every chunk load before the FMAs; the default instance (8 × 2, loop) is unchanged | The registered BF16 schedules (`Bf16A16SlicedKMma`, `Bf16A16Gemv`, `Bf16A16Simt`, as for [256, 5120]) accumulate in another k order or by MMA, so registering [96, 2560] would change the GDN gating bits; `gdn_gating_proj` (fused) is a rounding change and stays listed |
-| QSA decode attention | `attention_kernel<Storage, Group>` with Group ∈ {4, 8, 12, 16} (Qwen4Exp: 12); the head sums reduce-scatter in `warp_sum`'s xor order; the next token's key loads issue before the current token's sums; value loads issue in batches of 8 cells (the plan said 4; a scheduling choice) and fold in token order | — (the existing kernel, templated) |
+| QSA decode attention | `attention_kernel<Storage, Group>` with Group ∈ {4, 8, 12, 16} (Qwen4: 12); the head sums reduce-scatter in `warp_sum`'s xor order; the next token's key loads issue before the current token's sums; value loads issue in batches of 8 cells (the plan said 4; a scheduling choice) and fold in token order | — (the existing kernel, templated) |
 
 A temporary toggle patch (`fn/rigs/kernels/k0-base-toggle-temporary.patch`, never committed)
 restores each pre-K0 route under `INFERNIX_K0_BASE` for M0's same-binary A/B.
@@ -5934,7 +5960,7 @@ the same Ops. `hyper_connection_norm`, `_gates` and `_collapse` become private k
 |---|---|---|
 | PDL weights-first | K1, K1a, K1b, the fused Ops and the router launch with `pdl::launch_with(Dependency::Programmatic, …)`: weights, wait, `trigger_dependents()` after the streaming loop (`enter_streaming`) | −0.3 to −0.6 µs on each of ~200-290 small calls: −0.06 to −0.15 ms, measured per call site (op development §4.3: an entry-time trigger measured about 10 % slower on the RTX 5090 DFlash2 round) |
 | L2 warming while the CPU is the long pole (§8.3 rule 3) | `cpu_wait_kernel` runs after the fork join (`moe_layer.cu:747-755`) with the GPU otherwise idle: 18.56 µs × 48 = 891 µs per forward (median 6.94, p90 49.6). It gains an optional `L2Warm{const void* ptr[4]; std::size_t bytes[4];}`: the next layer's attn-mixer W_down and W_up (7.0 MB) and the first ≤ 16 MB of its input projection. Concurrency S3 lands first (§19.3.0) and makes the wait `min(8, kMaxCpuJobs)` CTAs that all poll and copy jobs. Phase 2 adds P CTAs to that grid, which issue `cp.async.bulk.prefetch.L2.global` for 1/P of the spans and exit (one SM's prefetch rate is unknown), so one `cpu_wait` grid serves copying and L2 warming. No extra launch, no semantic effect | −0.1 to −0.3 ms (unmeasured); only waits ≥ ~4 µs gain; 23 MB stays under half of the 96 MB L2 |
-| L2 class per weight | New Core `Weight` field `l2` ∈ {`Stream`, `Reuse`} set at Qwen4Exp binding: main-forward dense weights `Stream` (K1 adds an evict-first `createpolicy` hint), drafter dense weights `Reuse` (default policy). Narrows §8.3 rule 5. Drafter evict-last is a measured variant, kept only if M4 shows a gain | Protects the measured drafter L2 reuse |
+| L2 class per weight | New Core `Weight` field `l2` ∈ {`Stream`, `Reuse`} set at Qwen4 binding: main-forward dense weights `Stream` (K1 adds an evict-first `createpolicy` hint), drafter dense weights `Reuse` (default policy). Narrows §8.3 rule 5. Drafter evict-last is a measured variant, kept only if M4 shows a gain | Protects the measured drafter L2 reuse |
 | Shared expert on its own branch (2026-10-04, Strata `cfd3b72`) | The shared expert depends only on the MLP mixer output, but runs on the main stream after the resident expert pass (`forward.cpp:458-477`), so it overlaps staging and CPU misses but not the routing chain (router, route, dispatch, `cpu_plan`; a 10.5 µs mean route → count gap) or the resident experts. Fork it at the mixer output onto a Program-owned stream (not the miss-staging fork stream, where it would queue behind `stage_kernel`), join before `moe_experts_cpu_wait`; two events per layer, graph-captured | −0.1 to −0.25 ms at T = 1 in GPU-bound layers (estimate); less in miss-heavy MTP rounds and after 1b's two-kernel shared chain (~8-9 µs). Kept only if M4 shows it beyond noise |
 
 *Phase 2 as implemented so far* (2026-10-05):
@@ -6051,7 +6077,7 @@ and `sources.cmake` in `src/ops/linear/q8/`; `include/infernix/ops/linear.h`, `l
 `src/ops/linear_swiglu/q8/q8_linear_swiglu_plan.cpp` and its decode kernel file;
 `src/ops/offloaded_sparse_moe/cuda/moe_layer.cu`; `src/ops/projection_fp32/projection_fp32.cu`;
 `src/ops/kernel/rmsnorm.cuh` and `src/ops/launcher/rmsnorm.cu`; `src/core/weight.h` and the
-Qwen4Exp binding that sets `l2`; `src/models/qwen4_exp/execution/forward.cpp` and `forward.h`
+Qwen4 binding that sets `l2`; `src/models/qwen4/execution/forward.cpp` and `forward.h`
 (`workspace_bytes`, `mtp_workspace_bytes`); `tests/ops/test_offloaded_moe_layer.cu`,
 `tests/ops/test_rmsnorm.cpp` and `tests/ops/tests.cmake`. The 2026-10-04 items add
 `src/ops/common/canonical_math.h` (`e2m1_x2`), `src/ops/linear/bf16/bf16_general.cu` (the small-N
@@ -6089,7 +6115,7 @@ Each decision below is **Decided (default, 2026-10-04)**; the user may override 
 Design, adversarially reviewed, nothing implemented (worktree `NInfer-V3-flashnext`, HEAD
 `46a56fc8f`, 2026-10-04). It drops the earlier draft's dedicated n-gram thread, "warm" prefetch
 jobs and filler-row reuse, and no longer gates plain rounds by default (parked as S4b). Bare line
-numbers are Qwen4Exp `program.cpp` at `46a56fc8f`. Since `54deaa2bc` that code is in
+numbers are Qwen4 `program.cpp` at `46a56fc8f`. Since `54deaa2bc` that code is in
 `program/program_impl.h`, where every cited line sits two lines earlier (sync 1180 is
 `program_impl.h:1178`). **Simulated** means CPU only, real tokenizer, exact row-id specification,
 no weights or GPU (`ngram-overlap-sim.py`, `ngram-warm-repeat-sim.py` in `local/workdirs/fn/plans`).
@@ -6309,12 +6335,12 @@ a round later. A D2H bubble > 15 µs (events) would become an SM-write kernel li
 | # | Test (GPU ones under the lock) | Cases and oracle |
 |---|---|---|
 | 1 | Core reader, CPU: new `tests/test_read_only_file.cpp` (`tests/cmake/CoreTests.cmake`) | Closed-form block pattern; 1, 63, 64, 65, 1,000 offsets in random order with repeats; rings of 1, 4, 64; each index consumed once with its bytes; a past-EOF offset throws after draining |
-| 2 | `NgramVolume`, CPU: new `tests/models/qwen4_exp/test_ngram_volume.cpp` | Synthetic volume (60-byte header, row r byte k = f(r, k)), oracle f. Random rows; duplicates and two rows of one block make one read (counters); > 64 blocks wrap the ring; hit after miss; two ids on one cache slot; id ≥ rows throws `out_of_range`; size mismatch throws at open |
+| 2 | `NgramVolume`, CPU: new `tests/models/qwen4/test_ngram_volume.cpp` | Synthetic volume (60-byte header, row r byte k = f(r, k)), oracle f. Random rows; duplicates and two rows of one block make one read (counters); > 64 blocks wrap the ring; hit after miss; two ids on one cache slot; id ≥ rows throws `out_of_range`; size mismatch throws at open |
 | 3 | Gate primitive, GPU (`tests/test_device.cpp`) | 2,560, 12,800, 327,680 B; a host producer writes poison, waits 2 ms, writes data, publishes; copy equals data, wait count > 0 and wait ≥ the delay; eager, and a graph replayed with three sequences and new data, the old word left in place (stale-word rejection). The trap was not tested (it destroyed the context); since 2026-10-31 a word never published, past a 50 ms test bound, must store the fault, skip the copy and leave the next gate working. Once, with the GPU otherwise idle (a TDR resets the display GPU): a 3-5 s producer delay, to confirm WDDM preemption for the 120 s trap |
 | 4 | Assemble op, GPU (`tests/ops/test_speculative_round.cpp`) | B = 1-8, W = 2-16, extents 0..K, mixed `from_device`, S ≥ the largest device extent; oracle a host loop of `verify()`'s rule (1122-1135); exact |
-| 5 | Engine, real artifact, GPU: new `tests/models/qwen4_exp/test_engine_ngram_gate_real.cpp`, skip 77 without `INFERNIX_QWEN4_ARTIFACT`; volume from `INFERNIX_QWEN4_NGRAM` (default `<artifact>.ngram`), as in `infernix_qwen4_exp_forward_real_test`; one Engine, MTP, C = 2 | Internal seam `qwen4_exp::testing::set_ngram_faults({delay_us, poison, fail_round})`, process-wide, read per gated round, never set by product code. (a) Delay 5 ms + poison (constant FP8 fill, `sfence`, wait, real rows): ids equal faults-off, gate waits > 0 every gated round. (b) A second request admitted mid-decode puts a prefill gather between gated rounds: ids equal faults-off. (c) `system_error` at gated round N: the request fails with it, no hang (test timeout), no sticky CUDA error; runs last since the worker ends |
+| 5 | Engine, real artifact, GPU: new `tests/models/qwen4/test_engine_ngram_gate_real.cpp`, skip 77 without `INFERNIX_QWEN4_ARTIFACT`; volume from `INFERNIX_QWEN4_NGRAM` (default `<artifact>.ngram`), as in `infernix_qwen4_forward_real_test`; one Engine, MTP, C = 2 | Internal seam `qwen4::testing::set_ngram_faults({delay_us, poison, fail_round})`, process-wide, read per gated round, never set by product code. (a) Delay 5 ms + poison (constant FP8 fill, `sfence`, wait, real rows): ids equal faults-off, gate waits > 0 every gated round. (b) A second request admitted mid-decode puts a prefill gather between gated rounds: ids equal faults-off. (c) `system_error` at gated round N: the request fails with it, no hang (test timeout), no sticky CUDA error; runs last since the worker ends |
 | 6 | Product checks, CLI | `--print-token-ids` equal to the baseline build: code and story at C = 1, plain and `--spec mtp`; the MTP pair at C = 2; MTP ids still equal plain at C = 1 |
-| 7 | Existing | `infernix_qwen4_exp_forward_real_test` calls `read_rows` with the same signature; `infernix_qwen4_exp_ngram_hash_test` unchanged |
+| 7 | Existing | `infernix_qwen4_forward_real_test` calls `read_rows` with the same signature; `infernix_qwen4_ngram_hash_test` unchanged |
 
 Tests 1 and 2 land with S1, tests 3 and 5 with S2, and test 4 with S3; tests 6 and 7 run at every
 step.
@@ -7017,17 +7043,17 @@ call's launch shape changes; with item 1, n-gram W ≥ 7 rounds start forking.
   the record of the proposal.
 
 - **Today.** `Scheduler::choose_execution` (`scheduler.h:248-255`) alternates one prefill unit with
-  one decode round, and Qwen4Exp ignores `PrefillStepWidth` and the `ExecutionTiming*` argument
+  one decode round, and Qwen4 ignores `PrefillStepWidth` and the `ExecutionTiming*` argument
   (`program.cpp:41-44`). One call costs ~1.28 s + 1.17 ms per token (§19.3.1 `cost(t)`): ~2.5 s
   at the default chunk 1024 and ~6.1 s at 4096. So a lane decoding beside a long cold prompt gets
   one round per 2.5-6 s.
 - **Change.** After each non-last prefill unit, the Scheduler runs decode units until a budget of
-  share × that unit's wall time is spent. For Qwen4Exp the wall time is
+  share × that unit's wall time is spent. For Qwen4 the wall time is
   `PrefillProgress.timing.submit_host_ns`, which is wall time because `advance_prefill`
   synchronizes after non-last chunks; otherwise an engine clock.
   - No decode follows the last chunk.
   - The prompt keeps its chunk grid, so its arithmetic and E3 are unchanged.
-  - Per-model default: Qwen4Exp non-zero (0.5 proposed, Strata's default); Qwen3.5 0, today's 1:1,
+  - Per-model default: Qwen4 non-zero (0.5 proposed, Strata's default); Qwen3.5 0, today's 1:1,
     because its prefill units are asynchronous.
   - A serve flag sets the share.
   - Shrinking the chunk instead is no substitute: every call re-pays ~1.28 s of staging.
@@ -7121,14 +7147,14 @@ choose_joint(rows b: a_{b,1..Kmax}, limit_b; g_B, c_B; probe flags) -> (W, K_b)
 fields, `MoeCpuChannel::max_job_columns`, `MoeColumnMask`, documentation);
 `src/ops/offloaded_sparse_moe/cuda/moe_layer.cu`; `src/ops/offloaded_sparse_moe/cpu/miss_request.h`
 (`kMaxCpuJobs`, `static_assert`) and `miss_service.{h,cpp}`;
-`src/models/qwen4_exp/execution/forward.{h,cpp}` (`ForwardExperts`, `ForwardVerify::extents`,
+`src/models/qwen4/execution/forward.{h,cpp}` (`ForwardExperts`, `ForwardVerify::extents`,
 `ForwardTap` documentation); `program/program_impl.h` and `program.{h,cpp}`;
 `program/expert_residency.{h,cpp}`; `program/expert_cache/expert_cache.{h,cpp}`; new
 `program/draft_policy.{h,cpp}` in `program_sources.cmake`; the tests named above, new
 `test_draft_policy.cpp` in `tests.cmake`; new `bench/ops/offloaded_moe_bench.cu` in
 `bench/ops/benchmarks.cmake`. S4b: the save/load in `program/expert_cache/` (a new
 `expert_cache/warm_state.{h,cpp}`) and its call sites in `program/program_impl.h`; S8:
-`src/runtime/engine/scheduler.h`, the per-model default in the Qwen4Exp and Qwen3.5 instances and a
+`src/runtime/engine/scheduler.h`, the per-model default in the Qwen4 and Qwen3.5 instances and a
 serve option in `src/serve/serve_options.cpp`.
 
 **Deferred and rejected.** P6, a ragged layout of only Σ(1 + n_b) columns (per-row offsets in every
@@ -7224,7 +7250,7 @@ aggregate metric: the gated/ungated output rule and the two throughput metrics).
 | S5's compacted grids accepted subject to the C = 1 no-regression gates (bit-exact launch-shape change) | S5 item 1 only |
 | CPU cap, divisor and workers stay internal defaults; the gate stays internal (an environment override in a local measurement build) until S7 decides | `--cpu-expert-jobs` and the like; a documented gate option |
 | S4b warm start on by default from the user's own saved state; no shipped profile unless the replay gate passes (2026-10-04) | Start empty, as today; or a shipped profile without the gate |
-| S8 decode share for Qwen4Exp at C ≥ 2, value from campaign step 8 (0.5 proposed); Qwen3.5 keeps 1:1; a length-aware yield only as an option (2026-10-04) | Keep 1:1 alternation; plain `--prefill-round-robin` as the Qwen4Exp default |
+| S8 decode share for Qwen4 at C ≥ 2, value from campaign step 8 (0.5 proposed); Qwen3.5 keeps 1:1; a length-aware yield only as an option (2026-10-04) | Keep 1:1 alternation; plain `--prefill-round-robin` as the Qwen4 default |
 
 **Open, asked at the decision point after S5:** is concurrency-dependent greedy output at
 near-ties acceptable if S7 wins (+20-30 % at C = 2, model)?
@@ -7433,6 +7459,40 @@ baselines: tg512 88.7-90.0 plain and 133.5-138.7 MTP; serve warm 147.2 / 97.5; c
        pass and a filter pass over the scores, ~1.5 µs per prompt token at 110K) now dominates.
        Fusing the bin histogram into the score kernel would save one pass, but per-column
        histograms (16 × 2,048 bins) do not fit beside the staged tiles; not done.
+   - **Q4: prompt rows screened on the tensor cores (2026-12-07, the NInfer prefill gap's QX1).**
+     A 128K profile put `qsa_score_wide_kernel` at ~36 TFLOPS of FP32 (1.18 of 1.39 ms a call)
+     against NInfer's BF16 MMA indexer at ~156 TFLOPS. NInfer selects from the MMA scores
+     themselves; the screen keeps the exact ids. It replaces `qsa_score_wide_kernel` for rows of
+     at least 32 columns.
+     - `qsa_screen_kernel` scores two 16-column tiles (128 query rows) a CTA with BF16 m16n8k16
+       MMAs accumulating in FP32, keys read once for both tiles in double-buffered 64-block tiles,
+       giving A. The bound |A - S| ≤ e = 2^-12 · scale · Q(t) · max|k| + 2^-96 (S the exact score,
+       Q(t) = Σ_h |q_h|) has 11x slack over the derived 2^-15.5 (derivation in `qsa_select.cu`);
+       `qsa_key_norm_kernel` gives each row's largest key norm.
+     - `select_screened`: the radix pass runs on A over the candidates [bin_lo - 2e, bin_hi + 2e).
+       T is the top-th A (the least candidate key at or above the radix prefix). Blocks with
+       A > T + 2e are selected as they stand; the band [T - 2e, T + 2e] is rescored with the exact
+       arithmetic and radix-selected on its exact keys. A band past the 4,096-key candidate buffer
+       rescores the whole column. Ids and counts are the exact selection's bit for bit.
+     - Checks: `infernix_qsa_select_test` (ids and counts against the reference, every wide score
+       within its bound, a clustered case that takes the fallback, wide graph replay); on the real
+       model (Qwen4-35B-A3B Dense8), a diagnostic route that also ran the exact route found
+       0 mismatches over 1.81M screened columns (8K / 32K / 120K prompts and a repetitive 32K
+       filler; measured error at most 1.3e-7 of the bound's scale). Causal-scoring logprobs were
+       bit-identical at 120K, 40K and on the filler.
+     - Speed (`infernix_qsa_attention_bench --select-only`, W 4,096, cold L2, RTX 5090), a call at
+       8K / 32K / 64K / 128K: 214 / 982 / 2,140 / 4,339 → 214 / 489 / 864 / 1,516 µs (one tile a
+       CTA: 1,921 at 128K). Qwen4-35B-A3B ~120K-token prompts: +7.3 % prefill (ABBA, 3 of 3,
+       +6.97..+7.37 %).
+     - Grid: the screen's CTAs a tile pair minimize waves × key tiles a CTA (whole waves of the
+       340 CTA slots). Splitting for about 8 waves with at least 8 key tiles a CTA had left each
+       group's grid at ~1.5 waves. Same bits; the selection at 8K / 32K / 64K / 128K went
+       213 / 481 / 849 / 1,511 → 200 / 410 / 738 / 1,318 µs (W 4,096; W 64 and 512 3-40 %
+       faster), but end to end only +0.13 % on ~120K prompts (2 of 3, +0.00..+0.18 %). A 64 MiB
+       scores budget with a 512-column state (larger groups keeping the sliced selection) was
+       2-7 % faster again in the selection alone at 64K-128K (6 % at 8K, 2 % slower at 32K) but
+       -0.05 % end to end (1 of 3), so the 32 MiB budget stays (the larger one costs 32 MiB of
+       workspace a lane).
 3. **Warm start** (§19.3.5 S4b).
    - Save the LFRU state; at load, seed it and bulk-fill the frames (26.1 GB, ~0.95 s).
      `LfruPolicy::seed` has no caller today.
@@ -7662,10 +7722,14 @@ measured results are under "Status" at the end of this section.
   max(256 MiB, 128 MiB + g × min(graph bound, 32)) for the elastic pool (no cap in warning-only
   mode), g = 4 MiB per graph executable until RM0d calibrates it; R_used tracks Infernix's growth after
   sizing, so a runtime grow never spends the reserve.
-- **Fail fast.** `construct_qwen4_exp` evaluates the function with the dense arena and
-  `ProgramImpl::device_plan(options).fixed_bytes` (the single place that computes the constructor's
-  sizes) before `plan_load` reads 64 GiB; a negative result fails with the ledger and the largest
-  contributors, fewer than 2,048 frames warns. Today's silent `frames = 0` goes away.
+- **Fail fast.** `construct_qwen4` evaluates the function with the start's allocations before
+  `plan_load` reads 64 GiB: the dense arena and the Program's sizes from
+  `ProgramImpl::device_plan(options)` (the single place that computes the constructor's sizes; the
+  constructor carves them all from one block, `ProgramDevicePlan::block`), counted as the driver takes
+  them (`planned_offload_start_device_bytes`: whole 2 MiB pages for each allocation of 2 MiB or
+  more, one shared 2 MiB chunk for the smaller ones, 2 MiB for the kernel images); a negative result
+  fails with the ledger and the largest contributors, fewer than 2,048 frames warns. Today's silent
+  `frames = 0` goes away.
 - **Spill guard.** Every startup device allocation step (dense arena, each `device_plan`
   allocation, each frame chunk) must lower device free by at least its size − 32 MiB (and raise
   LOCAL usage, if RM0a shows it counts CUDA). A spill fails startup with the ledger and the
@@ -7673,10 +7737,10 @@ measured results are under "Status" at the end of this section.
   Every startup pinned host allocation (embedding, tier slots, n-gram cache, prefix Host tier,
   vision tower) happens before the final frame sizing (WDDM late pinning, Strata #620).
 - **Flags.** `--vram-headroom-mib N|auto` (existing name; `auto` is new and the default) for
-  Qwen4Exp: 512 MiB with a display and the elastic pool, 1,024 MiB with a display in warning-only
+  Qwen4: 512 MiB with a display and the elastic pool, 1,024 MiB with a display in warning-only
   mode, 256 MiB headless. Qwen3.5 keeps its meaning (`auto` = 1 GiB); the field moves from
   `KvCapacityPolicy` to `EngineOptions::vram_headroom` and "requires `--kv-capacity auto`" moves
-  into Qwen3.5's validation. Qwen4Exp's `--kv-capacity auto` is defined as `max_context × C`.
+  into Qwen3.5's validation. Qwen4's `--kv-capacity auto` is defined as `max_context × C`.
 - **VMM frame pool** `src/core/vmm_arena.{h,cu}` (§3.4): one virtual range of the card's size,
   64 MiB chunks mapped and unmapped at the top, helpers shared with `evictable_weight_pool.cu`.
   A shrink by k frames runs in two phases: at boundary b the policy evicts the k lowest-score
@@ -8007,7 +8071,7 @@ measured results are under "Status" at the end of this section.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--vram-headroom-mib N\|auto` | auto | Device VRAM left free for the display and other programs (Qwen4Exp); Qwen3.5 unchanged |
+| `--vram-headroom-mib N\|auto` | auto | Device VRAM left free for the display and other programs (Qwen4); Qwen3.5 unchanged |
 | `--ram-headroom-mib N` | 2048 | Physical RAM left available after every pinned allocation, all models; replaces the fixed 8 GiB |
 | `--expert-ram-mib N\|auto` | auto | RAM for routed experts; N caps it (N ≥ 65,825 gives full mode if the ledger allows; more than the ledger allows is an error) |
 | `--expert-pin-mib N\|auto` | auto | Page-locked part of the experts' RAM; the rest becomes unpinned records (auto: the pin room) |
@@ -8133,7 +8197,7 @@ change at merge time.
 
 - **Route trace** (`program/route_trace.{h,cpp}`, internal `ProgramOptions::route_trace`, set through
   the serve option `--route-trace FILE` (`EngineOptions::route_trace_path`) or the process-wide
-  `testing::set_route_trace` seam that `construct_qwen4_exp` reads). The format (version 2) is
+  `testing::set_route_trace` seam that `construct_qwen4` reads). The format (version 2) is
   documented in `route_trace.h`: a 64-byte header (version, layers, experts, top-k, startup frames,
   max columns, lanes, max width, MTP and n-gram draft tokens, prefill chunk), then one record per
   round (kind, rows, width, tokens advanced, the promotion budget the cache applied, row 0's first
@@ -8146,7 +8210,7 @@ change at merge time.
   device free before its capture and after its instantiation and first launch), which is RM0d's
   measurement; the family and shape follow from the graph's slot, so no call site changes. Both
   are bit-neutral: host reads after the round's synchronize, and `cudaMemGetInfo` outside capture.
-- **Capture** (`infernix_qwen4_exp_route_trace_real_test`): the public Engine over a prompt list,
+- **Capture** (`infernix_qwen4_route_trace_real_test`): the public Engine over a prompt list,
   trace off then on with identical ids required; `--mtp`, `--ngram`, `--concurrency` (prompts
   submitted together in FIFO order) and `--single-pass` (graph measurements); the trace is
   re-read and checked per lane against each request's prompt and generated tokens.
@@ -8238,13 +8302,13 @@ change at merge time.
   records keep that many rows (2, else 1) of W columns a layer, the PLE and QSA records and the acceptance
   workspace that many columns and rows, and the logits max(lanes, those columns); `verify_view` and the logit
   views refuse a wider round.
-- **Startup order.** `construct_qwen4_exp`: RAM ledger, then the VRAM pre-check (dense bytes from
+- **Startup order.** `construct_qwen4`: RAM ledger, then the VRAM pre-check (dense bytes from
   the load plan plus the device plan) before `materialize_model`; a negative frame budget fails
   with the contributors, fewer than 2,048 frames warn. A spill guard wraps the dense upload (fatal),
   the Program's fixed allocations (fatal) and the frames (given back once with the shortfall plus
   64 MiB, then fatal). One `VRAM ledger` line follows the Program; `MemorySummary` now carries the
   after-weights and after-startup free memory, the headroom (`vram_headroom_bytes`, renamed from
-  `kv_capacity_headroom_bytes`) and the slack for Qwen4Exp.
+  `kv_capacity_headroom_bytes`) and the slack for Qwen4.
 - **Flag.** `--vram-headroom-mib N|auto` sets `EngineOptions::vram_headroom_bytes` (empty = auto)
   in `infernix`, `infernix-serve` and `infernix_bench`; `KvCapacityPolicy` no longer carries a headroom.
   Qwen3.5 reads the same option for `--kv-capacity auto` and refuses it with an explicit capacity
@@ -8307,7 +8371,7 @@ R0 implemented on `claude/fn-memory` (base `1dae6914c`) and run: the probes, bot
 graph captures pass (above). The replay (RM0f) runs after the timing work, which it would disturb.
 
 R4 implemented on `claude/fn-memory` (`a3713f5f6`): `--ram-headroom-mib` in `infernix`,
-`infernix-serve` and `infernix_bench`; RT1 in `infernix_qwen4_exp_memory_plan_test` passes.
+`infernix-serve` and `infernix_bench`; RT1 in `infernix_qwen4_memory_plan_test` passes.
 
 R1 implemented on `claude/fn-memory` (`d79ad7172`): startup VRAM sizing, pre-check, spill guard,
 ledger and `--vram-headroom-mib N|auto`; RT7 and the engine smoke pass.
@@ -8326,7 +8390,7 @@ R7 and R8 implemented on `claude/fn-memory-tier` (from the integration branch, 2
   stays `Free` while the agent writes it (the engine thread knows a landing only through its
   serial at the boundary; `Landing` marks a demotion target during its D2H); a free resident slot
   is used before any victim; the demotion list is refilled from free slots first. RT2
-  (`infernix_qwen4_exp_host_tier_test`) checks the LFU against the naive sum (< 1e-9 relative), every
+  (`infernix_qwen4_host_tier_test`) checks the LFU against the naive sum (< 1e-9 relative), every
   transition and a 2,000-round randomized run against a naive victim scan with the audit after
   every round. **Deviation:** no Python reference fixtures; the C++ naive oracles decide the same
   victims.
@@ -8338,7 +8402,7 @@ R7 and R8 implemented on `claude/fn-memory-tier` (from the integration branch, 2
   records, and the Model owns an `ExpertStore`: each record's one or two 4 KiB-aligned segments
   (the constructor rejects any other). The product never sets the option until R10, and the
   Program has no tier yet, so it is reachable only from tests. RT4
-  (`infernix_qwen4_exp_expert_store_real_test`): every record of the first, last and straddling
+  (`infernix_qwen4_expert_store_real_test`): every record of the first, last and straddling
   layers read through R7 from the store's segments equals the pinned load's bytes.
 - **R5** (part): `MoeExpertSource::host_table` (device array of host record pointers; null keeps
   today's `host_records + e x stride`), read by `record_of`, the stage kernel's zero-copy and
@@ -8448,9 +8512,9 @@ real-model tests start about 65-70 in all), a `HostSlotPool` keeps the chunks be
   the machine's: readings of one machine differ by a few percent from start to start (17,915-18,958
   experts/s settled on Dense8), so a reused rate splits as a fresh one would.
 
-`infernix_qwen4_exp_host_expert_tier_test` checks the fills against the byte oracle: kept and read
+`infernix_qwen4_host_expert_tier_test` checks the fills against the byte oracle: kept and read
 counts, another list layout, another artifact's chunks, the first round, chunk sizes and releases.
-`infernix_qwen4_exp_engine_host_real_test` checks that the reproducible route's tokens equal those
+`infernix_qwen4_engine_host_real_test` checks that the reproducible route's tokens equal those
 of an Engine without a host.
 
 **A start's own pool** (2026-11-17, `HostExpertTier::fill_pool`, candidates QK-06). Without a host the slots were
@@ -8497,7 +8561,7 @@ this section records the design decisions of F0 and F1. Results are recorded by 
 
 #### F0: attribution of a multi-chunk prefill
 
-- **Instrumentation.** Qwen4Exp's prefill had no NVTX ranges, so a timeline could not say what the
+- **Instrumentation.** Qwen4's prefill had no NVTX ranges, so a timeline could not say what the
   host did while the GPU idled. `advance_prefill` now opens permanent ranges in the infernix domain
   (`core/nvtx.h`, as Qwen3.5 does): `prefill.chunk` (payload: width), `prefill.ple_rows`
   (`stage_sequence`: n-gram hashing and row reads), `device.wait` (the sync after a non-last
@@ -8687,7 +8751,7 @@ router, so the link idles during each layer's ~19 ms of dense and attention work
   build. The layer test's streamed placements are bitwise exact.
 - **F1 nondeterminism (open, blocks merging F2):** with the wide route on, the same prompt's ids with
   the stream on differ from the stream-off run and between repeated runs. The prefix-cache test
-  (`infernix_qwen4_exp_prefix_cache_real_test`) fails its tap-resume and Host-restore exactness checks
+  (`infernix_qwen4_prefix_cache_real_test`) fails its tap-resume and Host-restore exactness checks
   with the wide route on and passes with it off, already on dev (5df90b1ce onward); cold prompts in
   fresh processes are reproducible, and the wide route's arithmetic equals the narrow route's on
   this artifact. So the wide route's results depend on timing or placement inside a running
@@ -8807,7 +8871,7 @@ the drive's knee) remains open.
     budget: what the expert cache can lend now beside the walk area and the ring, or on the reproducible route a
     figure fixed when the chunk is fitted; the span's wide arena is lent for its groups, §19.3.7).
     The router, routed experts and combine act column by column, and the dense shared expert, whose projections pick
-    their routes by width, gave each chunk's bits over the group in every walk `infernix_qwen4_exp_forward_real_test
+    their routes by width, gave each chunk's bits over the group in every walk `infernix_qwen4_forward_real_test
     --trim-last-layer` runs (two chunks of 1,024 + 1,000, 4,096 + 300 and 3,072 + 4,096 columns on six
     configurations, 2026-11-18), so on the exact routes the outputs are the chunk-major ones (on fast paths that route
     a job by its entry count, a group's jobs take the group's: IQ3_S's and FP4-Local's default paths gave other logits
@@ -8833,7 +8897,7 @@ the drive's knee) remains open.
   - A single call keeps the chunk-major path.
   - **The prompt's narrow last call (2026-10-26; the default since its A/B of 2026-10-28: pp16413 IQ3_S +4.1 %,
     Dense8 +0.06 %, every pair better; a one-token remainder stays its own call, because as a walk chunk it gave
-    run-dependent bits on the reproducible route: `infernix_qwen4_exp_resume_width_real_test` r 1008 L 1025, open).** A remainder of under 256 tokens after a span of at
+    run-dependent bits on the reproducible route: `infernix_qwen4_resume_width_real_test` r 1008 L 1025, open).** A remainder of under 256 tokens after a span of at
     least two calls (a 16,413-token prompt: four calls of 4,096 and one of 29) joins the span as its own
     chunk and its own MoE group, so its router keeps the chunk-major call's form (router-mma acts on
     calls of 256 or more columns) and its experts are read from the span's ring. Without it, it runs after the
@@ -8842,7 +8906,7 @@ the drive's knee) remains open.
     3.0 s prefill. Same bits (the call grid, router form and expert arithmetic are unchanged). It was the
     default until 2026-10-27 without a TTFT measurement and broke coalescing: a sibling diverging inside the
     joined call (a /v1/decide fan-out's question after the shared state) finds the divergence inside a running
-    span, where no tap can be realized, and prefills the shared part again (`infernix_qwen4_exp_decide_real_test`
+    span, where no tap can be realized, and prefills the shared part again (`infernix_qwen4_decide_real_test`
     coalesce: the follower reused 0 of 1,024 tokens). Walking one streamed call with such a remainder too (4,096 + 29
     tokens, trading that call's gated stream, CPU split and copy-ahead, §19.3.12, for the
     remainder's second pass of copies) measured no faster (2026-10-27, ABBA 5 blocks, pp4125: IQ3_S
@@ -8904,7 +8968,7 @@ the drive's knee) remains open.
     that captured the state.
   - The prompt kernel is width-independent too, so the class keeps the property.
   - **Measured failure that set this rule.** A first version used a 256-column threshold inside the
-    class. `infernix_qwen4_exp_prefix_cache_real_test` X12 (a restored Host-tier resume against the
+    class. `infernix_qwen4_prefix_cache_real_test` X12 (a restored Host-tier resume against the
     capturing Engine's turn) then failed deterministically: the first token difference came at 30,
     in 2 of 2 runs with the route on and 0 of 2 with it off.
   - `test_qsa.cpp` now also checks that a 100-column call reproduces the same columns of a wider
@@ -8933,7 +8997,7 @@ the drive's knee) remains open.
 #### F6: vectorized `split_rows`
 
 `split_kernel` copied one BF16 element per thread: ~0.8 ms per prefill split, ~285 GB/s. Where
-every boundary, the row count and every pointer are 8-element aligned (all of Qwen4Exp's splits),
+every boundary, the row count and every pointer are 8-element aligned (all of Qwen4's splits),
 a thread now copies 16 bytes. The copy is exact; `test_rows.cpp` checks both routes.
 
 #### F4-F6 speed (2026-10-05, RTX 5090, Windows, INT8 KV, `fn/rigs/layer/speed.bat`)
@@ -9171,7 +9235,7 @@ a 7,792 MiB arena). It is now the forward's own plan:
 - A walk's MoE groups are formed before its lease is taken, by a budget: what the cache can lend now beside the walk
   area and the ring, or on the reproducible route a figure fixed when the chunk is fitted, so a request's groups
   depend only on its calls. A span of chunks the static arena holds groups by that arena.
-- `infernix_qwen4_exp_wide_plan_real_test` checks every scope against its plan: every KV storage, MTP, DFlash2,
+- `infernix_qwen4_wide_plan_real_test` checks every scope against its plan: every KV storage, MTP, DFlash2,
   scoring, two lanes, the A4 and A8 routes, `--reproducible`, a pair call, a 32,768-column group and chunks cut below
   the prefill chunk. On the final build (FP4-Local 21 scenarios, IQ3_S 17, Dense8 6, both NVFP4-QAD conversions 12;
   the planner in shadow also on recipe A, recipe C and FP8) no scope peaked above its plan. Each scenario's heaviest
@@ -9484,7 +9548,8 @@ elastic pool does the same job with no kernel change:
   in tests). The Debug diagnostic `PCIe link to the GPU: ...` reports it and the choices below.
 - It rescales the link-bound costs from the reference rate at which they were fitted (27.5 GB/s): the
   prefix cost's restore rate and the walk-span cost.
-- The decode miss split keeps misses / d of a call's misses on the link, d = max(1, floor(1.65 + C t))
+- The decode miss split keeps misses / d of a call's misses on the link (NVFP4 W4A4 banks' generation rounds take the
+  multiplicity planner instead since 2026-12-04, §19.3.58), d = max(1, floor(1.65 + C t))
   for C experts per second on the CPU team (one-column jobs) and t seconds per record on the link.
   1 + C t balances the two parts; the switches sit between the measured fastest divisors (below):
   d steps from 2 to 3 at C t = 1.35, midway between 3 workers (1.0, d = 2) and 6 workers (1.5-1.7,
@@ -9733,7 +9798,7 @@ Dense8, int8, total time per request, 10 repetitions per arm, i9-13900K with x8 
 ### 19.3.13 Preemption (2026-10-06)
 
 Gold's Engine pauses the youngest resident when an older one cannot obtain the KV pages of its next
-unit, and resumes paused requests oldest first. Qwen4Exp used to reserve a request's whole extent
+unit, and resumes paused requests oldest first. Qwen4 used to reserve a request's whole extent
 (prompt plus every output token) at binding, so no unit ever ran short and nothing was paused: a
 request whose extent did not fit waited at the queue head while the residents' extents were mostly
 unwritten.
@@ -9804,7 +9869,7 @@ lane held, so greedy output equals an unpaused run. A replay recomputes the repl
 prefill arithmetic, which may round differently from the decode rounds that produced them, so the
 tokens after a replay may differ from an unpaused run (as on Qwen3.5).
 
-**Test.** `infernix_qwen4_exp_preemption_real_test` (two lanes, a 48-page pool, prompts of 1,024
+**Test.** `infernix_qwen4_preemption_real_test` (two lanes, a 48-page pool, prompts of 1,024
 tokens and 1,200 outputs each, plain and MTP): the exact path's outputs equal the solo runs; the
 replay path keeps every token committed before the pause, completes at full length and reports
 the tokens that still equal the solo run.
@@ -9923,6 +9988,34 @@ Results:
   GPU clocks locked near 2.4 GHz (an interrupted ncu session). Same-rig A/B comparisons hold, but
   absolute rates are about 13 % low.
 
+**Tensor-core and occupancy forms (2026-12-03, candidates FC-01).** Op bench throughout: cold L2,
+graph, attention and merge, medians of 50, RTX 5090, two off/on pairs each way.
+- **Tensor-core form, rejected.** Calls of up to 8 columns ran on the prompt kernel's split mode: one
+  64-token split a CTA, the same 33-split partition and merge (so width-invariant), FP64-oracle
+  qualified on all eight storages. It was slower on every storage at one or two columns (+48 to
+  +130 %; INT8 at 8K, W = 1: 16.1 → 30.7 µs), +0 to +33 % at four and +4 to +38 % at eight, except
+  BF16 at eight columns and 8K (−10 %, but +15 % at 128K). The decode kernel's time steps with
+  waves: 66, 132, 264 and 528 CTAs at W = 1, 2, 4 and 8 on 170 SMs, one 512-thread, 128-register CTA
+  an SM (16.4, 16.4, 24.6 and ~42 µs). The split mode fits two CTAs an SM and stays flat to W = 4,
+  but each of its warps converts and multiplies a whole 16-token tile for only 12 query rows, work
+  the prompt kernel spreads over many columns, so each wave takes 2-3× as long.
+- **Two CTAs an SM.** `__launch_bounds__(512, 2)` caps the registers at 64. The one-stage instances
+  for 12 heads a KV head then spill (165-171 local loads and stores) on INT8, FP8, k8v4, BF16,
+  packed BF16, vq2 and k4v2, and ran 2-3× slower; NVFP4's does not spill. Within one wave (W = 1-2)
+  it ran 6-12 % slower at 8K and level at 128K. Past one wave, the NVFP4 decode launch now takes it,
+  with today's instance otherwise. The arithmetic is the same, so the bits are too: `test_qsa`'s
+  oracle cases and its row-alone check put batched calls of 264-528 CTAs (the new instance) against
+  single rows (today's). Measured on a quiet machine, NVFP4 attention changed −7.0 / −4.2 / −7.4 /
+  −9.4 % at 8K and W = 3 / 4 / 5 / 8 (W = 4 inside spread), with the unchanged INT8 control level
+  at 8K. At 128K NVFP4 read −7.2 / −13.3 / −6.7 / −12.0 %, but the INT8 control, whose code did not
+  change, also read −3.7 to −7.6 % at W = 1, 3 and 4 in both runs: about one ~2 µs step of the
+  bench's timer. So the 128K figures overstate by up to that much. Below the 2,048-token budget
+  (dense attention, fewer tokens a split) it was timed too, since the routing acts at every context:
+  NVFP4 at W = 3-8 changed −10 to −13 % at 1K, −8 to −13 % at 2K and −6 to −14 % at 4K, with the
+  INT8 control level at W ≥ 3. W = 1-2 run the same instance in both builds, yet single cells read
+  up to +8 %: one ~1 µs timer step, this bench's floor. The effect on decode end to end was not
+  measured (estimate: ~2 µs × 15 layers a round at W ≥ 3, ~0.3 %).
+
 ### 19.3.15 Every Infernix KV profile on Flash-Next (2026-10-06)
 
 Until now QSA served only `bf16` and `int8`. Its kernels now take the other five profiles:
@@ -9963,7 +10056,7 @@ with planes `[K rows | V rows | K scales | V scales]` in the paged planes' own b
 `infernix_qsa_attention_bench` (new) times the Op and the selection alone, for any storage, context
 and width.
 
-**Quality** (teacher-forced, `infernix_qwen4_exp_forward_real_test --dump-logits`, chunk 256,
+**Quality** (teacher-forced, `infernix_qwen4_forward_real_test --dump-logits`, chunk 256,
 dense8m; 3,580 positions over code/doc/chat in the dense regime and the last 1,024 positions of a
 16K text in the sparse regime). Measured against bf16 KV:
 
@@ -10076,7 +10169,7 @@ from the committed window.
   per profile.
 - **A fault the tests found.** `kv_cache_append_batch` (the drafter's K/V-only calls) refused the
   vector-quantized storages. It now appends them with each sequence's window slots.
-- **Unit tests:** QSA, Qwen4Exp, KV-cache append and softmax-attention tests pass (29/29).
+- **Unit tests:** QSA, Qwen4, KV-cache append and softmax-attention tests pass (29/29).
 
 **Optimisation round 1** (after landing, 2026-10-06):
 - **Changes.**
@@ -10124,7 +10217,7 @@ from the committed window.
 - **Correction: the decode split rule broke width invariance and is reverted for narrow calls.**
   - Under the wave rule, a column's split count depended on its call's width. A sequence decoding
     beside others (W = 2: 42 splits) rounded differently from the same sequence alone (W = 1: 48).
-  - The Qwen4Exp preemption and prefix-cache real tests caught it. "A equals its solo run" failed,
+  - The Qwen4 preemption and prefix-cache real tests caught it. "A equals its solo run" failed,
     with 2 of 1,200 tokens equal after the first difference. These tests had not run before
     `a34f09b9a` landed on Gold.
   - **Now:** calls of at most 8 columns split by one 64-token tile per split, 33 for every width,
@@ -10330,7 +10423,7 @@ keeps one rule.
 
 The reference model has one shared rotary embedding. A YaRN `rope_scaling` changes every rotation
 it makes: attention Q/K, the QSA indexer's queries, the pooled index keys and the MTP layer. Infernix
-used to refuse `rope_yarn_factor` for Qwen4Exp. Now the startup option drives all of those
+used to refuse `rope_yarn_factor` for Qwen4. Now the startup option drives all of those
 rotations.
 
 **Contract.**
@@ -10358,7 +10451,7 @@ rotations.
   factor-1 case at position 0.
   - A factor-1 case at position 262,137 failed at first. The FP32 default route is not qualified
     that far, so the case moved to position 0.
-- `infernix_qwen4_exp_forward_real_test` takes `--rope-yarn-factor` for teacher-forced scoring.
+- `infernix_qwen4_forward_real_test` takes `--rope-yarn-factor` for teacher-forced scoring.
 
 **Gate** (RTX 5090, int8 KV, `qwen3_8_flash_next_nvfp4_dense8m`; rig `fn/rigs/qsaattn` yarn/yarn2).
 - **Factor 1 is unchanged.** Greedy ids are identical to Gold `fec3faa6b` for prose2k, code MTP and
@@ -10790,7 +10883,10 @@ KV format the same day; model-quality.md 6.7):
   - The table's reduction order depends on the round's width, so the path couples a request to its
     round.
 - `gdn-conv-fused`: plain decode's Q8 GDN projection runs the causal convolution in its epilogue,
-  from FP32 instead of BF16.
+  from FP32 instead of BF16. Verification keeps the composed form, so where rows verify (a drafter or
+  n-gram copies, two or more lanes) a row's bits depend on whether it verified alone or decoded plain
+  beside others: it couples requests there (`request_invariant` false; NVIDIA Dense8 with DFlash2,
+  2026-12-02, two of three chat replies beside other lanes differed from their alone runs).
 - `qsa-prepare-fused`: one kernel per QSA layer (NInfer 30b489f62, fc4e3331a).
 - **Speed, jointly:**
   - Plain decode 117.5 / 118.1 → 119.35 / 119.34 tok/s (16k prompt) and 111.3 / 110.9 → 112.8 / 112.7
@@ -10927,7 +11023,7 @@ dispatched entries only (2026-11-07): a masked call (MoeColumnMask, a verificati
 not dispatch its masked columns' entries, and the map built over every output row read stale entries past the
 dispatched ones, which faulted on the Qwen3.5-122B-A10B's fixed MTP rounds of a 16-column copy window and moved
 live slots' rows (live outputs wrong by up to 6x their norm). The map is cleared to -1, holds the entries up to the
-furthest job's end, and a masked slot stores nothing; test_offloaded_moe_qwen3_5_122b's masked case runs the
+furthest job's end, and a masked slot stores nothing; test_offloaded_moe_geometries' masked case runs the
 two-term route (live entries within its unmasked bounds, masked ones never written).
 
 *Two terms first (2026-10-14/15).* `test_offloaded_moe_wide` against the exact arithmetic: mean
@@ -11137,7 +11233,7 @@ bit-identical greedy output, plain decode 397.4 → 398.6 tok/s (every four-bloc
   before loading here) it fits 4,096 at 4 x 262,144 (5,120 from the launch's own frames) and 11,648
   at one lane of 40,960, with no warning; the default route is unchanged (12,800, down to 5,120).
   The narrower chunk was not timed (5,120 against 8,192 cost 3.0 % above).
-- Wide prefill calls keep a request's bits over one call grid (`infernix_qwen4_exp_prefill_width_real_test`,
+- Wide prefill calls keep a request's bits over one call grid (`infernix_qwen4_prefill_width_real_test`,
   2026-10-31): reproducible-route prompts of 6,144-25,276 tokens whose calls start on one grid and
   end in the same last call, at chunks 1,024 / 3,072 / 6,144 (and 2,048 / 12,288 on IQ3_S), read
   out 256 next-token log-probabilities and the top token bit-identical in all 296 comparisons: IQ3_S,
@@ -11244,9 +11340,9 @@ resource-pressure preemption with Snapshot/Replay recovery, unit reservations, a
 admission. Only the final commit of the port builds; the replayed commits in between do not
 compile on their own, because the new contract changed the Program surface under them.
 
-**How Qwen4Exp maps onto the contract.**
+**How Qwen4 maps onto the contract.**
 
-| Contract step | Qwen4Exp |
+| Contract step | Qwen4 |
 |---|---|
 | `plan_request(PreparedPrompt&&)` | Keeps the prepared prompt on the plan; compiles a token constraint and checks readout tokens against the public token domain. |
 | `hybrid_sources` | Offers two sources: the prefix cache's affordable snapshot, chosen without a lane, then the root. Returns none while the request should wait for a prefilling sibling's snapshot (coalescing, below). |
@@ -11273,7 +11369,7 @@ as on Gold.
 - A constrained round stages one descriptor per logits column and masks with
   `ops::constrain_logits`: before the sampler (the prompt's first token and plain decode rounds)
   and before the greedy targets and draft acceptance of a verification round (MTP and n-gram
-  chains; Qwen4Exp verifies no trees). Column j of a row samples output step (generated tokens) + j.
+  chains; Qwen4 verifies no trees). Column j of a row samples output step (generated tokens) + j.
   An unconstrained round skips the op entirely.
 - The probability records of a round's licensed tokens become ConstrainedDraws as their tokens
   commit, so a rejected draft's draw is dropped with it.
@@ -11306,20 +11402,20 @@ ignored, which exposed these:
   blocks' write-through. Gold's Engine fails such a request ("terminal native sequence could not
   finish"), which crashed `/v1/decide` with MTP. The flush now stages the cell's RoPE position and
   block start. `finish` and `abort` report a failure through the diagnostic channel.
-- **Engine admission without a cache.** Qwen4Exp always runs on the hybrid resource manager, which
+- **Engine admission without a cache.** Qwen4 always runs on the hybrid resource manager, which
   refused to work with the context cache off. That broke the CLI and `infernix_bench`.
 - **Prefill interleaving.** A second lane's prefill could be scheduled during another lane's layer
   walk. `context_blocks` now reports such a lane, and the Engine's prefill turn skips blocked lanes.
-- **Options validated after the artifact is read.** The Qwen4Exp route skipped the Engine's common
+- **Options validated after the artifact is read.** The Qwen4 route skipped the Engine's common
   option checks. They now run, architecture-aware, before the artifact is opened.
 
-**Not carried over:** preemption. Under resource pressure a Qwen4Exp request is not paused and
+**Not carried over:** preemption. Under resource pressure a Qwen4 request is not paused and
 replayed, because its whole KV extent is reserved at binding. It matters only at concurrency
 above 1 when the KV pool is short. A request that does not fit waits in the queue, as on dev.
 
 ### 19.3.25 Exact imports: the GGUF IQ3_S and the official FP8 checkpoint (2026-10-10 to 10-17)
 
-Two recipes import other publishers' quantizations bit for bit and run them on the same Qwen4Exp
+Two recipes import other publishers' quantizations bit for bit and run them on the same Qwen4
 route. Usage, sizes and current speed are in the [user guide](../qwen3_8-flash-next.md#gguf-import-ista-daslab-gsq-rco-iq3_s);
 the formats in [tensor formats](tensor-formats.md) §3.6-3.7; the record and tile layouts in
 [storage layouts](storage-layouts.md) §7-9; the arithmetic in §16.2.2; the n-gram rows and RAM
@@ -11340,7 +11436,7 @@ rotated; every kept variant exact on the Op tests and the teacher-forced identit
   - Dense Q4_K, Q5_K, Q6_K and IQ4_XS matrices in `ggml_tiles16_v1` (the same blocks in 16-row
     tiles), IQ4_NL dense in `ggml_rows_v1`; the one Q8_0 tensor as identical `q8_g32_fp16` words (no
     code is −128); plain tensors at their exact values; the n-gram table byte for byte (§12.5).
-  - llama.cpp's export transforms are undone exactly and checked (`tools/convert/qwen4_exp_gguf.py`):
+  - llama.cpp's export transforms are undone exactly and checked (`tools/convert/qwen4_gguf.py`):
     the `+1` on zero-centred norm gammas (g − 1 must be a BF16 value), the GDN value heads in ggml's
     tiled order (rows permuted back: whole rows, exact), `A_log` stored as `−exp(A_log)` (kept as
     FP32 A and used directly), the indexer's fused q/k projection (concatenated again). A GGUF block
@@ -11511,7 +11607,7 @@ dispatches per format (`cuda/ggml_expert.cuh`, `cuda/fp8_expert.cuh`, `cpu/ggml_
 IQ3_S 3.5223 (KL 0.0905, top-1 89.3 %; 3.5198 / 0.0893 with the BF16 table); FP8 3.4870 (KL 0.0496,
 top-1 92.1 %). Teacher-forced over §16.5's texts (2,557 positions): IQ3_S 4.794 against recipe B
 4.653 (+0.030 ± 0.011 nats per token, mostly chat) and Strata's UD-Q4_K_XL 4.864 (−0.015 ± 0.012).
-Causal scoring runs on Qwen4Exp through the generation path (`program/score.cpp`), so the SSD-tier
+Causal scoring runs on Qwen4 through the generation path (`program/score.cpp`), so the SSD-tier
 FP8 artifact could be scored: on IQ3_S its perplexity equalled the Forward dump's (3.6877, |Δ log p|
 mean 0.00005, top-1 100 %) in RAM and through an 8 GiB tier.
 
@@ -12186,7 +12282,7 @@ the narrowed flag is re-measured in its own A/B (x_a8). Tests: (1)-(3)'s,
 `infernix_offloaded_moe_w4a8_test`, `infernix_offloaded_moe_w4a8_cpu_test`.
 
 **Prefill (2026-10-27).** By the owner's decision of 2026-10-27 the flag reaches prefill calls too, wherever an
-8-bit route exists and measures faster. Each family's `A8Routes` (`models/qwen4_exp/program/fast_paths.h`,
+8-bit route exists and measures faster. Each family's `A8Routes` (`models/qwen4/program/fast_paths.h`,
 `models/qwen3_5/program/planning/fast_paths.h`) sets each route, decode or prefill, on one line, which withdraws
 it per format; the engines accept the flag where any route applies, refuse it where none does, and log what
 takes 8-bit activations in decode and in prefill. The prefill routes: (4) a GGUF import's dense projections in
@@ -12247,7 +12343,7 @@ and the FP8 gate/up (`linear_swiglu`: the official NVFP4 27B import's MLP) admit
 that artifact at startup (all fixed; `infernix_gdn_input_proj_conv_snapshot_test` and `infernix_linear_swiglu_fp8_test`
 cover A8Only from one column). Tests: (4)'s and (7)'s kernel tests, `infernix_linear_fp8_a8_test` (MXFP8 block32 against the FP64
 oracle, and the GDN input projection's and QSA group's rows against linear's), `infernix_linear_swiglu_q4_w4a8_test`,
-and the routes' selection in `infernix_qwen4_exp_fast_paths_test` and `infernix_qwen3_5_fast_paths_test`.
+and the routes' selection in `infernix_qwen4_fast_paths_test` and `infernix_qwen3_5_fast_paths_test`.
 
 **The kernels of (4) and (7).** All three take (1)'s codes and slice scales unchanged and run int8 tensor cores
 whose int32 accumulators start at 1.5 * 2^23, so `fma(M + P, w, -M w)` turns an exact block or slice dot P into
@@ -12555,7 +12651,7 @@ first-use capture would. Bits are unchanged.
 (`INFERNIX_TMP_WARMUP_GRAPHS`, serve) and rejected a synthetic pre-READY round because it would need staged, gated
 and sampled state of lanes that never ran. This capture launches nothing, so it needs none of that state.
 
-**Test and A/B.** `infernix_qwen4_exp_startup_capture_real_test`: reproducible-route ids equal to first-use capture
+**Test and A/B.** `infernix_qwen4_startup_capture_real_test`: reproducible-route ids equal to first-use capture
 (each prompt alone, then two together) and no graph captured after startup on either route, plain, MTP and DFlash2.
 A/B: a fresh process per run against capture at first use, the first request's decode, startup time and idle VRAM
 (results at the head of this section).
@@ -12728,7 +12824,7 @@ unchanged; the decode after pp16413 unchanged (249.2 -> 249.8 tok/s, three pairs
 
 **Trade-off.** As for two or more streamed calls, a /v1/decide fan-out whose questions diverge in that last call
 cannot coalesce while the span runs (a running span's inner positions are not realizable taps,
-`prefix_await_sibling`). `infernix_qwen4_exp_decide_real_test`'s coalescing case (1,064-token prompts, one call, no
+`prefix_await_sibling`). `infernix_qwen4_decide_real_test`'s coalescing case (1,064-token prompts, one call, no
 walk) fails on FP4-Local with and without this change and on main c2afefb2 alike (leader 0, follower 0 reused
 tokens; not investigated here).
 
@@ -12757,8 +12853,12 @@ The 300-token row is below the stream boundary, where the rule does not act, so 
 knock-on of the turns around it or unexplained. Cold prompts of 4,096 tokens plus a 6-250-token last call, where the
 rule acts on the call grid: 1.69 s -> 1.20-1.54 s on Dense8, and on the reproducible route all 12 replies were identical
 with the rule on and off. That disagrees with 2026-10-27's pp4125 ABBA, which measured the walk level with chunk-major
-(Dense8 1.000x, IQ3_S 0.999x); the two are not reconciled, and IQ3_S was not measured here. A 16K-token call and its
-narrow last call still walk, so §19.3.42's pp16413 gain is untouched.
+(Dense8 1.000x, IQ3_S 0.999x); the two are not reconciled. IQ3_S, measured 2026-12-03 (`ddc4cc2c0` with a switch
+for the rule, MTP auto, INT8 KV, rule off/on/on/off, the rule's engagement read from the expert-stream log, replies
+identical in every arm): turns of 600 / 1,500 / 3,000 new tokens on a 30K conversation prefilled in 0.54x / 0.73x /
+0.96x the walk's time with every expert in RAM and 0.56x / 0.73x / 0.87x with 24 GiB of experts in RAM; its cold
+4,096-token prompts were level (0.99x, with the rule streaming 7.7-8.0K experts against the walk's 13.5-13.8K), as the
+10-27 ABBA found, where Dense8's gained. A 16K-token call and its narrow last call still walk, so §19.3.42's pp16413 gain is untouched.
 
 **A wider split for NVFP4 banks with every expert held (2026-11-24, issue #77 follow-up; same bits).** Past 4,096 columns
 a resumed turn's call and its narrow last call walked, and an echoing client's single call took the blind stream: both
@@ -12818,7 +12918,7 @@ measured them are removed):
   6-33 % on FP4-Local's default 16-bit route (§19.3.50's 2026-11-05 result agrees). Dense8 600-1,000 tokens resumed
   0.891-0.971x, cold 0.860-0.923x; FP4-Local's 4-bit opt-in 0.848-0.930x; 300-575 and 1,100-1,500 tokens level
   (0.993-1.012x). Assisting to 1,535 lost at 1,500 tokens (1.033x). An SSD tier was not measured and keeps 575.
-- Checks: `infernix_qwen4_exp_prefix_cache_real_test` and `_decide_real_test` passed on Dense8 with both on; on the
+- Checks: `infernix_qwen4_prefix_cache_real_test` and `_decide_real_test` passed on Dense8 with both on; on the
   reproducible route the assisted limit gave the same replies (seven of seven, an 817-token call assisted among them).
 
 ### 19.3.43 NVFP4 W4A16 banks split decode misses by the share form (2026-10-30; placement only; default)
@@ -12985,7 +13085,7 @@ tensor-core router route, it needs packed forms of both (513 rows take no whole-
 0.65 % of the dense bytes a token). The vision tower (855 MiB, pinned with vision offload): would need decoding after
 each copy into the encode window. The DFlash2 companion's codebooks [248320, 256] (rows gathered per candidate) and
 kernel projections. Qwen3.5 artifacts hold 0.41 GiB of BF16 matrices on the 27B (DFlash2 codebooks and kernel
-projections, GDN control) and 0.05 GiB on the 35B-A3B; packing stays a Qwen4Exp load option.
+projections, GDN control) and 0.05 GiB on the 35B-A3B; packing stays a Qwen4 load option.
 
 Measured end to end, as phase 1's A/B, three arms (nothing packed / phase 1 / phase 1 with the head and output
 projections): plain decode 89.7 / 95.4 / 99.1 tok/s (+10.4 %; that arm's two runs 102.1 and 96.0), MTP struct 259.3 /
@@ -13686,7 +13786,7 @@ tap then left the capturing run's tokens at the 29th (X12, 2026-11-11). The rout
 combine act column by column over both chunks; where a fast path picks a routed-expert kernel by the call's width
 (`expert-a4-residual` from nine columns), the tail's columns take the wider call's, as every other prompt column
 does. With the exact kernels a repeat that resumes at a tap a pair call captured generates what the capturing run
-did (`infernix_qwen4_exp_prefix_cache_real_test` X3, X5, X12, on FP4-Local, Dense8, recipe C and IQ3_S). The
+did (`infernix_qwen4_prefix_cache_real_test` X3, X5, X12, on FP4-Local, Dense8, recipe C and IQ3_S). The
 DFlash2 ring takes the head's positions, the tap copies the drafter's group, then the ring takes the tail's, after
 the call's logits are enqueued (the drafter resets the Forward's workspace). The tail's staged inputs have a second
 small io image (`pair_io`, the io prefix of 8 columns).
@@ -13773,9 +13873,13 @@ entries, so its columns can take another kernel than alone. There a group forms 
 `prefill-groups` fast path (`ProgramOptions::prefill_groups`). Startup logs which holds (`--log-level debug`:
 `prefill groups: exact up to N columns`, or with the path `coupled up to 512 columns ... past N`; `routes_by_width`
 is asked as a prefill call, since ggml-bf16-prefill's wide tiles are a prefill route: a GGUF import's groups are
-exact up to 511 columns). `infernix_qwen4_exp_prefill_group_real_test` compares
+exact up to 511 columns). `infernix_qwen4_prefill_group_real_test` compares
 each grouped prompt's readout, greedy reply and next-turn resume with its alone run's: bit for bit where the path
-is off, counted where it runs. With the path forced on QAD Dense8 the eight grouped prompts of one run (four token
+is off, counted where it runs. Both arms run without the selected fast paths that couple a decode round's columns
+(`q8-sliced-k`, the FP8 pair routes, `screened-lm-head`, `dflash2-pairs`, and `gdn-conv-fused` where rows verify):
+a reply decodes beside the other lanes, and with them 5 of NVIDIA Dense8's 14 replies decoded so differed from
+their alone runs with no group formed (2026-12-02; without `q8-sliced-k` and `dflash2-pairs` still 2 of the 3
+DFlash2 chat replies, from `gdn-conv-fused`). With the path forced on QAD Dense8 the eight grouped prompts of one run (four token
 prompts, three chat prompts in pair calls, their next turns resumed from the taps the joint call captured, and the
 DFlash2 pass) all equalled their alone runs bit for bit: an observation, not a guarantee.
 
@@ -13819,6 +13923,126 @@ and INT8 KV: QAD Dense8's configuration (model-quality 6.7), where INT8 KV's mak
 sixteen cell-rounds (plain C4 P200 3272 → 3026 / 3267 → 3019 ms). `--prefill-groups off` (EngineOptions::
 prefill_groups) turns every group off, the exact ones included.
 
+### 19.3.58 The multiplicity miss planner and its link factor (PR #97; 2026-12-04; same bits; default on NVFP4 W4A4 banks)
+
+**What it does.** PR #97 (young-developer) replaces, in generation rounds (decode and verification calls of at most the
+CPU channel's max_columns), the divisor/share split of a call's host-memory misses between the link and the CPU team
+(§19.3.12, §19.3.43, §19.3.47) by a cost cut (`ops/expert_miss_plan.h`; `cpu_plan_body`, fused in the route kernel up
+to 32 columns). The divisor plan already gave the CPU the narrowest misses first; the planner moves the cut to where
+max(link time, CPU time) is least. Link time: each staged miss costs the record's bulk copy time (record bytes over the
+measured link rate) times the link factor below, plus 1.8 µs a column. CPU time: base + per-column cost from the
+settled CPU rates (one-column experts/s, eight-column expert columns/s). Its CPU jobs run widest first. Its rounds' CPU
+job cap rises to lanes × max_width × top_k (at most min(E, 512)); every other call keeps `cpu_expert_jobs`. Between
+rounds (not on `--reproducible`) the link cost follows `CpuMissService::speed_ratio` (smoothed 0.9/0.1, within
+0.55-1.8; at factor 1, C=1, it is worth 1.5 %). Misses outside pinned RAM keep the divisor plan's rule: the CPU first,
+up to `cpu_expert_jobs` (the SSD tier's ring is sized for it), the fetch channel the rest. Thin experts give the same
+bits on either device (§16.2): speculative counters are identical between arms in every run below, the reproducible
+route at C=4 included.
+
+**The link factor.** As submitted, the link cost was the bulk copy time alone, and on this machine (RTX 5090 at PCIe 5.0
+x8, 27.6 GB/s; i9-13900K, 6 workers) the planner lost: QAD Dense8, DFlash2 auto, INT8 KV, `infernix_bench` pp8192 +
+tg256, 10 reps, against the same build with the planner off, full layout C=1 −8.1 % decode (three rounds, every
+planner run below every off run), default layout C=1 −5.4 %. A staged miss costs the round more than its copy. The
+scan, CPU rates pinned at 22,600 experts/s and 82,000 expert columns/s in every arm (the startup readings otherwise
+moved the planner's runs by up to 9 %):
+
+| Link factor | full layout C=1, decode (off 289.8 tok/s) | default layout C=2, decode (off 129.2 tok/s) |
+|---|---|---|
+| 1.0 | 271.7 (−6.5 %) | 133.3 (+3.1 %) |
+| 1.3 | 287.9 (−0.9 %) | — |
+| 1.6 | 293.3 (+1.2 %) | 142.3 (+10.1 %; repetition wall 5.364 → 5.171 s, −3.6 %) |
+| 2.0 | 295.5 (+2.0 %) | 141.6 (+9.6 %) |
+| 2.5 | 296.3 (one run) | 140.0 (+8.3 %) |
+| 3.0 | 294.1 (one run) | 139.5 (+7.9 %) |
+
+At C=2 the divisor plan with its divisor one step up (1/4, which a startup reading above ~23,450 experts/s picks on this
+link) decodes 141.7 tok/s: the old rule kept too many of a two-request round's misses on the link. This machine's
+saved quiet settles (20,300-20,900 experts/s) give it 1/3. `mult_link_factor` (runtime/expert_offload/
+mult_miss_controller.h) follows the measured rate: 1.0 at 47.9 GB/s (PCIe 5.0 x16, the PR's measurements, where the
+planner at 1.0 decoded +1.5 % at C=1 and +3.1 % at C=4 against the divisor plan), 2.0 at 27.6 GB/s, log-linear between
+and continued below (PCIe 4.0 x8, ~13.8 GB/s: 3.26, extrapolated, unmeasured), 1.0 above, 6.0 at most;
+`INFERNIX_TMP_MULT_LINK_FACTOR` fixes it. At 2.0, rates pinned as above: full layout C=4 (one clean round; a
+machine-wide slowdown voided the first) off 57.49 tok/s with a repetition wall of 11.353 s, 2.0 62.61 (+8.9 %;
+10.988 s, −3.2 %), 1.6 62.69 (+9.0 %), the divisor plan at 1/4 62.32 (+8.4 %); tier (20 GiB pinned, 20 GiB unpinned)
+C=2 off 71.43 (one run: its other run failed on the divisor plan's path, the SSD tier's read agent not landing a record
+within its bound with a cold page cache), 2.0 72.95 (two runs, +2.1 %; wall −1.4 %), 1.6 71.25 (−0.3 %); full layout
+C=1 (a third round) off 289.50, 2.0 297.37 (+2.7 %), the divisor plan at 1/4 299.49 (+3.5 %). On this link the planner
+at 2.0 is level with the divisor plan one step up (C=1 −0.7 %, C=2 level, C=4 +0.5 %): most of its gain over the 1/3
+this machine's settles give comes from sending more of the misses to the CPU.
+
+**Against main** (final build, planner on by default, against origin/main's bench; natural CPU rates, interleaved
+pairs, 10 reps each; both benches on 183692e73's engine sources; main picked divisor 1/3 in every run but one):
+
+| Configuration | main decode | planner decode | repetition wall | pairs ahead |
+|---|---|---|---|---|
+| default layout C=2 (3 pairs) | 129.55 tok/s | 142.11 (+9.7 %) | 5.368 → 5.184 s (−3.4 %) | 3 of 3 |
+| full layout C=4 (2 pairs) | 57.45 | 62.39 (+8.6 %) | 11.368 → 11.000 s (−3.2 %) | 2 of 2 |
+| full layout C=1 (2 pairs) | 290.85 | 294.96 (+1.4 %) | 2.539 → 2.525 s (−0.6 %) | 2 of 2 |
+| default layout C=1 (3 pairs) | 291.09 | 291.30 (+0.1 %) | 2.551 → 2.544 s (−0.3 %) | 2 of 3 (one −1.2 %) |
+| tier C=2 (one valid pair) | 72.42 (two runs) | 72.28 (−0.2 %) | 9.616 → 9.630 s (+0.1 %) | 1 of 1 |
+
+The full layout's planner runs started with CPU readings of 20,300-20,650 experts/s (this machine's saved settles:
+20,300-20,900); the default layout's read 21,150-24,670, so that layout was measured again at the saved rates
+(experiment build, CPU rates pinned at 20,500 experts/s and 80,000 expert columns/s in both arms, the planner at factor
+2.0 against the divisor plan, which picked 1/3 in every run; interleaved pairs, 10 reps each, speculative counters
+identical; no discard run, so the divisor plan's first C=2 run was the block's first run). C=2 (2 pairs): 119.58 →
+139.81 tok/s decode (+16.9 %; pairs +20.7 % and +13.4 %), repetition wall 5.646 → 5.292 s (−6.3 %); the divisor plan's
+two runs differ by 7 % and read below main's 129.55 above, so the size of that gain is uncertain, its sign is not.
+C=1 (3 pairs): 290.52 → 292.68 (+0.7 %; pairs +1.6 %, +0.7 %, −0.1 %), wall 2.557 → 2.549 s (−0.3 %). The planner's C=2
+decode at the saved rates is 1.6 % below its natural-rate reading above. The planner's other tier run failed two requests at layer 0, right after a prompt whose expert stream read 32.8 GiB from the
+SSD: the SSD tier's read agent did not land a fetch-served record within its bound (`kErrorFetchStalled`, 60 s with
+the responder beating). The same failure ended a planner-off run of the experiment build (block A, page cache cold);
+main's bench ran clean in both its tier runs. Fetched records a request are unchanged (193 under the divisor plan, 197
+under the planner), so the planner adds no load on that channel. The stalled call was most likely the first decode
+round after the first prompt's walk, inside one open tier round (a walk's tail always waits for the device: its last
+span ends in `sample()`'s synchronize); the cause is not established. Since then a fetch request still unlanded after
+5 s gets a stall report (`HostExpertTier::fetch_stall_report`: the device's request, response and consumed words, the
+first unlanded record's ticket and its place in the agent's queues, the ring's free and held slots, the reads and copies
+outstanding), appended to the `kErrorFetchStalled` message. A request still unlanded when the next tier round begins
+fails at once (ECANCELED) instead of waiting out the device's 60 s bound. `begin_round` first drains every ticket
+already created, queued ones included, so this catches a finished record that never landed, not a slow read. Its message
+carries the agent's view of that request at the round change (`HostExpertTier::fetch_cancel_report`). Untimed reproduction runs after the merge
+(2026-12-04): the two stalls came in 105 tier reps of the pre-merge builds; builds with the backstop ran 444 reps with
+neither a stall nor a cancel. Those were 176 like-for-like reps (tg 256, 20 GiB pinned + 20 GiB unpinned), 205 at tg 64
+and 63 at 30 GiB RAM / 10 GiB pinned, which fetches a median of ~7,000 records a request against ~25. In every timed
+rep at both budgets, the one decode round between the two prompts' walks made exactly one layer-0 fetch request
+(counted in a local build), so each rep meets that boundary once. 0 in 176 against 2 in 105 has P ~ 0.14 under one
+rate, so the cause stays open. A later code reading (2026-12-04, no GPU) ruled out a fetch record waiting for a ring
+slot: the tier layout's ring is max(128, 256 CPU jobs + 2 × 64 staging slots) = 384 slots, at most ring/16 = 24 of
+them sit out for record fills, and `begin_round` rebuilds the ring, so the first layers of a decode or verification
+round hold a handful of slots (assisted prefill calls, with up to 256 CPU jobs, were not checked). It found one path
+that gives this error: the agent read the tier's round under its lock but polled the channel
+after unlocking. A new round's first request, published while the agent thread was descheduled between the two, was
+taken under the last round's state. The agent's next pass then processed the round change and dropped the request from
+its bookkeeping, so its records were read but never landed (`kErrorFetchStalled` with the responder beating). Only a
+round's first fetch request is exposed, and in every timed rep the decode round between the walks made one at layer 0. With the
+backstop, the same race fails the request with ECANCELED, which the 444 reps never showed. The walk closes its round
+when its last span is sampled, a few milliseconds before that decode round begins, so there the race needs the agent
+descheduled inside a window of about 100 ns for that long. Between decode rounds the deferred settle and the next
+`begin_round` run back to back, so less is needed, but those rounds rarely fetch at their first layers. Its rate is not
+known. The poll now shares the round check's critical section, so a polled request
+always belongs to the current round. Checked on the GPU (2026-12-04, RTX 5090, QAD Dense8, the tier workload at C=2):
+the unit test that parks the agent between its round check and its poll fails on the old loop (the new round's request
+cancelled, 0 of 3 records landed) and passes on the new one. With a 3 ms sleep in the agent's idle passes between the
+round check and the poll, the old loop failed its first tier run (pp 8192, tg 64) with ECANCELED at layer 0 at a round
+change, the agent holding the new round's first request; the new loop, with the same sleep after its critical section,
+ran its warm-up and 3 reps clean (its prefill of the same 8192-token prompts ran 10-14 % slower than without the
+sleep). On the stall workload (pp 8192, tg 256, 10 reps a run, untimed) fix, old and fix ran clean at 68.4, 70.3 and
+70.1 decode tok/s (output 50.3, 52.1, 52.1; per-rep spread about 5 %): no cost was resolved, and one of a couple of
+percent is not excluded without a timed A/B. So, with the agent descheduled across a round boundary, the race fails a
+round's first fetch request, at layer 0, where both stalls were seen (`kErrorFetchStalled` with the responder beating,
+before the backstop). No other path to that error has been found; whether the race caused the two stalls is not
+established, as neither was caught with the agent's view.
+
+**Not taken from the PR.** Its tier change (SSD-only misses to the fetch channel instead of the CPU; tier with 20 GiB
+pinned and 20 GiB unpinned expert RAM, C=2, one pair: −12.5 % decode, fetched records 2,100 → 8,986 a request); its
+CPU-side unpinned resolver (the tier's `demand` already reads an unpinned record in place, with its ticket and its
+count); the raised cap alone under the divisor plan (full layout C=4: −3.1 %).
+
+**Unmeasured:** PCIe 5.0 x16 in the default layout; recipe A and NVIDIA Dense8 (on by kernel class: the same NVFP4 W4A4
+banks and CPU route as QAD Dense8); PCIe 4.0 x8; other banks keep the divisor plan (`INFERNIX_TMP_MULT_MISS_PLAN=on`
+runs the planner on them, `=off` keeps the divisor plan everywhere).
+
 ## 20. Documentation and authority changes
 
 When the implementation lands:
@@ -13844,7 +14068,7 @@ When the implementation lands:
 - [Weight conversion](../weight-conversion.md), [CLI](../cli.md), [serving](../serving.md): recipes A
   and B, the primary configuration, the options of §18, and `infernix-calibrate`.
 - `docs/performance/qwen3.8-flash-next.md` and a model card.
-- [Hybrid prefix cache spec](hybrid-prefix-cache-spec.md): a "Qwen4Exp binding" section, the
+- [Hybrid prefix cache spec](hybrid-prefix-cache-spec.md): a "Qwen4 binding" section, the
   authority for §19.3.1 (Host-born snapshots, zero Device slots, `insert_block(attach)`, saturating
   `call_seconds`, MTP rules, lineage exactness, call planner, defaults).
 - [User guide](../qwen3_8-flash-next.md): prefix cache and its exactness trade-off; vision usage in
@@ -13938,7 +14162,7 @@ Open questions answered by measurement, not assumption:
   - The review, its verifier dispositions and the per-track amendments are in
     `local/workdirs/fn/plans/strata-review.md` and `strata-amendments.md`.
 - ninfer-ext: https://github.com/giveen/ninfer-ext. Read from source at `259e819`: `README.md`,
-  `docs/maintainer/qwen4-exp-model.md`, `tools/convert/qwen4_exp.py`,
+  `docs/maintainer/qwen4-exp-model.md`, `tools/convert/qwen4.py`,
   `src/models/qwen3_5/execution/qwen4_*`, `src/ops/offload_moe/`, and
   `tools/bench/qwen4_prefill_width/`.
 - Model sources: https://huggingface.co/Qwen/Qwen3.8-Flash-Next and
@@ -13991,6 +14215,137 @@ Open questions answered by measurement, not assumption:
   [tensor formats](tensor-formats.md) §3.3-§3.4, [paged KV cache](paged-kv-cache.md) §4.3 and §9.3,
   [tree verification](tree-verification.md) (decode-vs-prefill agreement criterion), and
   [CLI](../cli.md) (`--kv-dtype`).
+
+## 23. External implementations survey (2026-12-04)
+
+Scope: what Strata, Basalt, TokenSpeed, SGLang, vLLM, Infernix forks and NInfer derivatives published for
+Qwen4-35B-A3B (`qwen4`) by 2026-12-04 ~20:00 GMT, read against the Qwen4-35B-A3B design
+([§4.1 Other engines](qwen4_35b_a3b-design.md), checked ~03:00-04:00 GMT) and this design. That table is not
+repeated here; this section holds only what is new, what contradicts it, and which ideas are worth a test.
+Nothing here was run: every figure is read from a source file, a commit or PR description, or a release note, and
+is labelled **S** (source or doc text), **D** (description or commit message, not re-run) or **U** (inference).
+No engine published a Qwen4-35B-A3B figure measured on a W4A4 NVFP4 route on an RTX 5090 with this design's kernels;
+the SGLang SM120 numbers are RTX PRO 6000, Basalt's use q8_1 activations, and Strata's are V100/A6000/R9700/3060.
+
+### 23.1 State of each engine
+
+| Engine | State at 2026-12-04 | Relevance |
+|---|---|---|
+| **SGLang** | PR #55182 (Qwen4 model) open, head b69214f35. Cookbook: RTX 5090 with RadixArk NVFP4, PLE table offloaded to host RAM (`--ple-offload-embedding`, ~25 GiB); on SM12x ModelOpt NVFP4 routed experts auto-select Marlin (W4A16), W4A4 only by `--moe-runner-backend flashinfer_cutlass`. Image `lmsysorg/sglang:qwen4`. Nine open SM120 kernel PRs (#55371-#55378, #55099 and others), measured on an RTX PRO 6000 (188 SMs, ~1.79 TB/s), none merged. | The comparator for the postponed quality run (it runs RadixArk's NVFP4 weights). Kernel numbers in §23.3. |
+| **vLLM** | Day-0 image `vllm/vllm-openai:qwen4`; blog: NVFP4 KV works on SM12x, n-gram table in pinned host memory, example uses Qwen's FP8 checkpoint. Open: #71847 (5090 NVFP4 recipe, 32K), #71783 (CuTe SM120 HC up+gate+mix, draft), #71869 (PRO 6000 FP8, 308.6 tok/s at 7.39 ms/step, MTP K=2), #71876 (SM100), #71906 (SM8x), #71919 (padded-row bug). | Kernel numbers and two bug classes (§23.3, §23.4). |
+| **TokenSpeed** | Core `qwen4*.py` unchanged since #4147/#4148; #4193 serves Qwen4-35B-A3B on gfx950 with existing kernels (+32 % at concurrency 1 with MTP 3, D). | Nothing new for sm_120. |
+| **Basalt** (v0.6.2; `main` newer) | Qwen4-35B-A3B on its own engine, today's commits and issues #1263, #1290, #1297 (`--kv nvfp4`), #1305, #1306, #1326. RTX 5090 at 400 W, `--kv int8`: plain decode 310-319 tok/s (Q6_K/Q8_0 dense, NVFP4 experts, D); prefill 15.2-16.4K tok/s at 16K, 18.1K at 64K (D). Activations are quantized to q8_1, so its experts are not W4A4 (S). | Plain-decode comparator (§23.5) and kernel and bug ideas. |
+| **Strata** v0.2.26 | Engine `strata-q4-lite`, tiers Compact 11.49 GB / Balanced 22.64 GB / Ultra 28.08 GB; top-1 against BF16 89.3 / 96.8 / 97.6 % on 36 prompts; `.strata` to 512K context (1M next release), Unsloth GGUF to 1M; MTP and a Loop add-on. No 5090 speed published; tier composition not published. | Facts in §23.6. |
+| **NInfer family** | `Neroued/ninfer` master has Qwen4-35B-A3B from 04:14Z to 18:48Z today: converter, loader, `qwen4` family, 5090 config. Experts NVFP4 with calibrated A4 allowed; projections, HC, shared expert, embedding and head row-scaled FP8 with A8 allowed; PLE NF4 10.7 GiB in RAM; ~20.5 GiB resident, FP8 KV, MTP depth 3 with a full-vocabulary Q4 A16 proposal head, no DFlash2 (S). No speed or quality numbers. **This supersedes the §4.1 NInfer row ("no NInfer Qwen4 model").** | Recipe comparator. |
+| **Forks** | Only `zubkovgb/Infernix-RTX5090` (branch `qwen4-35b-rtx5090`) and an `eugene-kamenev` GB10 fork carry Qwen4 work beyond merged items; others carry merged items only. | §23.5. |
+
+### 23.2 Corrections to the Qwen4-35B-A3B design
+
+1. **§4.2 "No engine has an SM120 fused mixer at H 2,048" is outdated.** SGLang #55375 and #55378 (deterministic
+   SM120 CUDA kernels for the HC mix and the layer boundary) and vLLM #71783 exist, all open. The §4.2 claim about
+   W4A4 resident experts is about a kernel the 35B does not ship: its experts run W4A16 by default and the A4 kernels
+   are not built at 2,048 × 512 (`docs/qwen4-35b-a3b.md`, Not supported yet). SGLang's new SM120 expert kernel
+   (#55373) is W4A16 on Marlin layouts, and its W4A4 is opt-in, so on this model every engine's default is W4A16
+   and Infernix's W4A4 lead is a future item, not a present difference.
+2. **§4.2 "No engine reads QSA decode KV in place" is outdated for SM120.** SGLang #55371 reads in place with FP4
+   dequantization in registers. It still holds for TokenSpeed.
+3. **§4.1 NInfer row** is stale (above).
+4. **§4.1 Strata row and §13: "3.09 GiB for 1M tokens".** Strata's own table gives INT8 KV as 10,560 B/token plus
+   1,280 B/token of indexer, about 10.3 GiB at 1M. The 3.09 GiB is likely the pinned share of a 3-GPU split (U, not
+   resolved). Do not use it as a comparison for §13 until its meaning is established.
+5. **vLLM's 5090 recipe (#71847, 32K context):** NVFP4 KV was slower than FP8 there (TPOT 4.27 vs 3.94 ms at 32,704
+   tokens) and held fewer tokens (56,880 vs 59,941) (D). It supports the §4.1 "16-32K caps" row and is a caution for
+   any claim that NVFP4 KV is faster at decode.
+
+### 23.3 Kernel numbers worth keeping as bench targets
+
+None is an Infernix measurement; each is a figure to beat or a floor to sanity-check on this design's own bench.
+
+| Item | External figure | Source (evidence) | Design section |
+|---|---|---|---|
+| QSA decode, in place, FP4 in registers, split-K | per layer 20.6 µs at 8 rows vs 34.5 µs gather; 12.2 vs 27.9 µs at 4 rows; 64-key splits at 8 rows (FP4) | SGLang #55371 (kernel S, numbers D; PRO 6000) | §9.2: this design splits at 128 keys; the bench should state the split choice at 4/8 rows |
+| HC layer boundary | combine deferred into the next stage's first kernel, four inject dots as extra rows of the down GEMV, weights loaded before `griddepcontrol.wait`: 16.5 → 9.3 µs at 4 rows, 14.7 → 9.8 µs at 8; +8 % end to end with NEXTN | SGLang #55378 (S, D) | §9.1: places the combine in the next kernel's prologue, this design in the epilogue; 9.3 µs against ~5 µs of bytes is consistent with §8.1's non-bandwidth allowance |
+| HC up + gate + mix | 2.7-2.9 µs at M ≤ 8, 3.7-3.8 µs at M 10-15, vs 5.3-5.9 µs unfused | vLLM #71783 (D) | §9.1 kernel B |
+| HC on a 5090 | fused two-kernel mix 6.5-6.9 µs at T=1 (DRAM bound 2.68 µs), unfused 18.4 µs, T=16 15.4 µs; a PDL wait costs ~3.5 µs per kernel; a cluster/DSMEM reduce saves 1.7-2.0 µs; decoding weights before the wait gave nothing; triggering after the wait costs 1.6-1.9 µs | Brontir/NInferno `kernel-proposals.md` (S; Q8_0 weights) | §8.1, §9.1: measures ~3.8-4.2 µs above the byte bound against §8.1's 2.5-4.0 µs allowance |
+| Wide-window HC | 8-token tiles side by side through PDL, each waiting only on its predecessor: HC share of GPU time 20 → 16 % at 32 streams, 64 streams 877 → 973 tok/s | Basalt 82e932df (D) | §12.1 route step past 8 columns |
+| NVFP4 2048×512 experts | 1,105 GB/s gate/up and 775 GB/s down over distinct experts at 32-row windows; 128-call unrolled gate/up row; single-stream MTP +4-7 % | Basalt c658d57b (D; q8_1 activations) | §9.4: bandwidth comparator, structure already L9-L12 |
+| W4A16 expert, 2-8 tokens | 41.1 → 31.7 µs at 4 tokens, 59.0 → 52.4 µs at 8; Marlin ~1.2 TB/s against ~1.5 TB/s plain read | SGLang #55373 (D) | §9.4: reference for the plain-read ceiling only |
+| BF16 PDL GEMV, weights in registers before the wait | router 2048→256 at 4 rows 4.70 → 1.25 µs; GDN `out_proj` 13.11 → 11.11 µs | SGLang #55372 (D) | §9.5, L14: 1.25 µs is the target for the single-CTA router |
+| GDN verify, 8-column value tiles | 32 V heads gave 128 single-warp CTAs on 188 SMs; tiles of 8 columns made the 4-8-token verify kernel 24 % faster, bit-identical | SGLang #55370 (D) | §9.3: state the CTA count at 16K/32V on 170 SMs |
+| QSA prompt kernels | INT8 attention at 42.5 KB/block, two blocks per SM: 23.8 → 19.0 ms/layer at 33K; fused norm+RoPE 23.0 → 11.0 ms and a gate epilogue −4 ms per 32K prompt | Basalt 45901112, b988940e, 86f29b42 (D) | §11, prompt attention comparators |
+| Union-sparse QSA decode | the 6-node chain loses to dense at 4K (42.0 vs 34.7 µs), wins 1.4× at 8K and 4.1× at 32K; at T=8 the union is 1.5-3 rows' worth | NInferno (S; RTX 4070 Ti) | §9.2: check on sm_120 whether short context wants a dense route |
+| Exact prefill top-512 | sample a threshold, rescore the keys above it, radix-select: 2.55 → 0.65 ms per layer on 5×48K | SGLang #55099 (D; SM100 only) | §9.2 prefill; the algorithm carries over, the kernel does not |
+| Draft candidates over a 64K hot-token map | head per step 684 → 180 µs (BF16, 248K rows), acceptance 3.31 → 3.21, +5 % DFlash, +16 % NEXTN | SGLang #55374 (D) | §9.7: `--lm-head-draft` is already a Q4 head, ~0.1 ms; estimated about even (U), low priority |
+| cuBLAS `lm_head` cliff | 248,320×2,048 is 3.2× slower at M=24 than M=32 (2,091 vs 645 µs) | vLLM #71869 (D) | §9.7: not applicable to own kernels; add M=24 to the head bench to confirm no cliff |
+
+### 23.4 Correctness hazards found elsewhere: tests to add
+
+- **QSA pending ring.** SGLang #54413 found that a pending ring of `ratio` rows corrupts compressed keys when the
+  verify width exceeds it (4 and 8 verify rows differed on 24 of 24 prompts, 8 and 12 were identical;
+  compressed-key error 0.60 relative L2 at 4 rows against 0.08 at 8, D). Infernix commits only accepted columns
+  (`qsa_commit_tails`), which probably avoids it (U). Test: verify widths 4, 8 and 12 give equal output on the
+  reproducible route.
+- **Padded rows on index-sharing MTP steps.** vLLM #71919: padding rows read a stale `valid_count` on draft steps that
+  skip top-k (D). Check Infernix's padded columns on the same steps.
+- **Segmented batch windows.** Basalt f16feaf7 (issue #1326): the indexer append left `pos_k` at the window's first
+  row, so later segments rotated their keys with the wrong positions and the pooled key of a block completed in
+  that window was wrong, also after the commit (S). Test the multi-segment indexer append with segments that
+  complete a pooled block.
+- **Root-boundary rule.** Basalt c97d9d66: Qwen4's encoder puts the reasoning-effort line in its own short system
+  turn before the client's, so the cache's root boundary landed a few tokens in, below the root minimum, and no
+  root checkpoint was taken; leading system turns now count as one (6.7K-token system prompt TTFT 0.45 → 0.05 s, D).
+  Check Infernix's root-boundary rule against the Qwen4 template.
+- **MTP conditioning.** NInfer `7525a87e`: the MTP stem takes the pre-mixer 4-stream residual with a global RMSNorm
+  over the full 4H width before `fc_hidden` (`pre_fc_norm_hidden`) (S). Basalt 891bfb62 (D), Strata
+  `docs/QWEN4_35B.md` §13 and vLLM report the same tap. Confirm Infernix's MTP stem matches (§9.8).
+
+### 23.5 Speed comparators and open questions
+
+- **Plain decode.** Basalt's 310-319 tok/s (drafter off, 5090, 400 W, INT8 KV, Q6_K/Q8_0 dense, NVFP4 experts, D)
+  is above this design's measured Dense8 plain 272 tok/s and inside the 305-324 tok/s B1 prediction of §2. Weights,
+  activation precision and power differ, so this is a flag to look at, not a verdict. The doc's decision to keep
+  dense decode at A16 (L24) is unaffected.
+- **Drafting.** Basalt's DFlash2 loses to MTP on prose (363 vs 394 tok/s, 62 % kept) and wins on structured output
+  (level on conversation, 500 vs 474); this design found DFlash2 1.8-2.2× MTP on three prompts and 29 % faster
+  over 16 segments (§12.1). Both fit "choose per round", not a contradiction, but Basalt's prose loss is a
+  segment class to include in the next A/B. NInferno's MTP:2 with a ranked head reached 521 tok/s at C1 on 3-bit
+  weights (not comparable).
+- **1M context.** The `zubkovgb` fork reports a cold 1,047,947-token needle in 72.1 s (~14.5K tok/s) on one 5090
+  with INT8 KV: 12 GiB KV pool in VRAM, all experts in host RAM (16.9 GiB), GPU expert cache 10,239 → 2,990 slots,
+  decode 269-374 tok/s offloaded against ~393 resident (D, one run each, synthetic records). It is a different trade
+  from §13's K4V2/VQ2 plan: capacity bought with decode speed.
+- **Recipe.** `eugene-kamenev`'s FastQ-RHT16 (21.2 GiB): HC and head Q8 g32 A16; shared expert and GDN output and
+  qkvz projections NVFP4, layers 14-33 plain and the rest in a 16-wide Hadamard-rotated layout
+  (`block_scale_k16_m128x4_rht16_v1`) (S for the recipe; no quality numbers published). The rotation is new relative
+  to the Dense4 variants in §6.1 and §8.2 R3 and would need the §14 qualification before it counted.
+
+### 23.6 Strata Qwen4 facts and the Loop add-on
+
+- **Tiers and context.** As in §23.1; INT8 KV costs 10,560 B/token plus 1,280 B/token of indexer (S). The PLE table is
+  IQ4_NL (11.52 GB), Q8_0 (21.76 GB) when RAM allows. GGUF reaches 1M with `--kv-resident 20480` and pinned host KV.
+  Compact's "experts 8.2 GiB" implies about 2.2 bits per expert weight (U).
+- **Speed.** Public figures are 100-104 tok/s on 3× V100 and MTP gains of 1.35× (A6000, Compact) and 1.59× (R9700)
+  at K=2; none on a 5090.
+- **Loop add-on** (`engine/src/q4lite/q4_loop.hpp`, S): two extra passes over core layers 12-27 with a gated mixer
+  and a LoRA (0.25·B(A x)) per pass, plus a coda LoRA on layers 28-39 after `</think>`; adapter
+  `Qwen4-35B-A3B-Loop.safetensors`, format `strata_dual_coda_loop_v1`. Quality and speed are unmeasured here.
+  Infernix has `--loop-adapter` for the 27B only; this is a candidate for the product owner's decision, not a
+  design change (it is a new mathematical variant, which AGENTS.md reserves for an explicit product change).
+
+### 23.7 Disposition
+
+| Item | Disposition |
+|---|---|
+| §23.2 corrections 1-5 | Apply to `qwen4_35b_a3b-design.md` §4.1/§4.2/§13 (owned by the Qwen4 session) |
+| §23.4 tests (ring widths, padded MTP rows, segmented indexer append, root boundary, MTP tap) | Candidates for the Qwen4 test list; none run |
+| §23.3 targets | Use as comparators when each op bench is written (L27); no design change |
+| GDN CTA count, M=24 head bench, short-context dense QSA | Cheap checks; may change a tile plan, not the architecture |
+| Wide-window HC, hot-token map, FastQ-RHT16, Loop add-on, 1M host-KV trade | Considered; no action without a measurement or an owner decision |
+
+**Not read or not accessible:** Strata `.strata` internals and tier composition; NInferno `qwen4-model.md` and
+`qwen4-qsa.md` (downloaded, not read); Basalt #1242, #1265 and its `docs/runs/rtx5090/qwen4-35b-a3b.md` in full;
+Neroued's feature branches; the SGLang BF16 routed-MoE, sparse GQA prefill and `hc_mix_sm120.cuh` diffs; vLLM
+#71783 end-to-end numbers; private or Discord material.
 
 ---
 

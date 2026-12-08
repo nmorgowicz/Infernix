@@ -22,6 +22,13 @@ infernix_add_test(infernix_direct_scratch_file_test SOURCES "${CMAKE_CURRENT_LIS
 infernix_add_test(infernix_read_only_file_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_read_only_file.cpp"
   LIBRARIES infernix_core)
 
+if(WIN32)
+  # Direct reads refused at submission with a transient resource error are submitted again; a
+  # persistent refusal or another error fails with its code (ReadFile intercepted; ~8.3 s).
+  infernix_add_test(infernix_read_only_retry_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_read_only_retry.cpp"
+    LIBRARIES infernix_core)
+endif()
+
 # Pinned host blocks registered whole or in slices at object boundaries (candidates SS-02; a CUDA device).
 infernix_add_test(infernix_host_memory_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_memory.cpp"
   LIBRARIES infernix_core)
@@ -160,7 +167,8 @@ add_test(NAME infernix_cuda_stack_tool_test
   COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/cuda_stack/test_check_cuda_stack.py)
 # Register spills and local arrays: no kernel of the server may use more per-thread stack or local
 # memory, or hold more local stores and loads (SASS STL, LDL) in its code, than
-# tools/cuda_stack/cuda_stack_allowlist.json records.
+# the platform's list records (tools/cuda_stack/cuda_stack_allowlist.json on Windows,
+# tools/cuda_stack/cuda_stack_allowlist_linux.json on Linux).
 if(TARGET infernix-serve)
   add_test(NAME infernix_cuda_stack_check
     COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tools/cuda_stack/check_cuda_stack.py check
@@ -170,8 +178,8 @@ endif()
 add_test(NAME infernix_pdl_wait_tool_test
   COMMAND ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/cuda_stack/test_check_pdl_wait.py)
 # PDL waits: no kernel may load, before its griddepcontrol.wait, from a parameter that
-# tools/cuda_stack/pdl_wait_allowlist.json does not record as reviewed (a producer's output read there is a race,
-# whether the source or the compiler put the load above the wait).
+# the platform's tools/cuda_stack/pdl_wait_allowlist*.json does not record as reviewed (a producer's output read
+# there is a race, whether the source or the compiler put the load above the wait).
 if(TARGET infernix_ops AND TARGET infernix_core AND TARGET infernix_nvfp4_non_rdc)
   file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/pdl_wait_objects_$<CONFIG>.txt"
        CONTENT "$<JOIN:$<TARGET_OBJECTS:infernix_ops>;$<TARGET_OBJECTS:infernix_core>;$<TARGET_OBJECTS:infernix_nvfp4_non_rdc>,\n>\n")

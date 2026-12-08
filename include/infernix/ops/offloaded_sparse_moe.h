@@ -2,6 +2,7 @@
 
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "infernix/ops/expert_miss_plan.h"
 #include "ops/offloaded_sparse_moe/cpu/fetch_request.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_request.h"
 #include "ops/offloaded_sparse_moe/cpu/w4a4_expert.h"
@@ -187,7 +188,7 @@ struct MoeCpuChannel {
     std::int32_t wide_share_from        = 0;
     // One-column calls (plain decode) use this divisor instead (0: pcie_divisor). When
     // one_column_divisor_device is set, they read it there at execution instead (a device I32 the
-    // caller rewrites between rounds, so captured graphs follow it: Qwen4Exp's plain decode by
+    // caller rewrites between rounds, so captured graphs follow it: Qwen4's plain decode by
     // context; 0 or less: pcie_divisor).
     std::int32_t one_column_divisor     = 0;
     const std::int32_t* one_column_divisor_device = nullptr;
@@ -210,6 +211,9 @@ struct MoeCpuChannel {
     // Whether the service computes 8-bit activation requests (CpuMissService::Options::ggml_a8); moe_experts
     // requires it to equal the source's MoeGgmlBank::a8 for a GGUF bank.
     std::int32_t ggml_a8 = 0;
+    // The expert geometry the service's jobs compute (CpuMissService::Options::shape); moe_experts requires it to
+    // equal the source's shape, since a service of another geometry would read the records as other matrices.
+    offloaded_moe::ExpertShape shape = offloaded_moe::kFlashNextShape;
 };
 
 /// Device memory a call warms into L2 while it waits for its CPU-served misses (design §19.3.3
@@ -306,7 +310,9 @@ struct MoeExpertSource {
     // (`--a8-activations` at prefill widths, LOSSY, opt-in; needs MoeGgmlBank::a8 for a GGUF bank or
     // NarrowA16::kA8 for an NVFP4 W4A16 bank): a call of more than 128 columns stays on the 8-bit activations,
     // its experts of at most kMaxColumns columns on the 8-bit narrow kernels (CPU-served misses on the CPU
-    // route's 8-bit functions) and its wider experts on int8 tensor-core tiles (offloaded_moe::WideA16).
+    // route's 8-bit functions) and its wider experts on int8 tensor-core tiles (offloaded_moe::WideA16). kBf16 (a prompt
+    // call of an NVFP4 W4A16 bank at offloaded_moe::b16_shape's geometry, no CPU or fetch channel): every job of the
+    // call, whatever its column count, on the BF16 prompt route (offloaded_moe::WideA16).
     offloaded_moe::WideA16 wide_a16 = offloaded_moe::WideA16::kExact;
     // W4A16 experts' narrow route (experts of at most kMaxColumns columns in the call): exact (default)
     // or expert-a4-residual-decode's two-term A4 with exact sums (offloaded_moe::NarrowA16; NVFP4 banks
@@ -328,6 +334,10 @@ struct MoeExpertSource {
     // W4A4 banks whose every expert shares its gate and up input scales (every NVIDIA export): their narrow jobs
     // then take the tensor-core narrow kernels (one A4 x per entry); otherwise the one-column kernels.
     bool a4_shared_input = false;
+    // With a4_shared_input: every routed expert's gate (= up) input scale is one value (Qwen4-35B-A3B's checkpoint: one
+    // per layer), so a column's A4(x) is the same for all its routed entries and the W4A4 routes quantize it once per
+    // column (the shared job's entries take its own scale, scales[E]). Qwen4-35B-A3B's geometry only.
+    bool a4_layer_input = false;
     std::uint8_t* staging_base  = nullptr;
     std::int32_t staging_slots  = 0;
     // With staging: the caller knows the call's misses fit the staging slots (a streamed chunk's experts evicted since
@@ -403,6 +413,12 @@ struct MoeExpertSource {
     // renormalisation). It changes the output; the routing and route log are unchanged, so the
     // expert is still credited as routed.
     std::int32_t tail_skip_rank = 0;
+    // Multiplicity miss planner (ops/expert_miss_plan.h): when `plan_cost_params` is non-null on a
+    // CPU-served generation call (decode or verification, across single or multiple lanes),
+    // `cpu_plan_body` cuts the PCIe-vs-CPU split by its cost model, fused inside
+    // `route_dispatch_plan_kernel` up to 32 columns and inside `cpu_plan_kernel` for wider
+    // verification calls. Null: the divisor/share plan.
+    const offloaded_moe::MissCostParams* plan_cost_params = nullptr;
 };
 
 /// Workspace of one moe_experts call of `columns` (T) columns and `entries` (k*T) routed entries
@@ -418,8 +434,15 @@ struct MoeExpertSource {
 /// ggml-bf16-prefill's BF16 tiles from 512 columns, the 8-bit tiles), or a call of more than 128 columns leaving the
 /// 8-bit routes. A call over such a call's trailing columns then takes its routes (MoeDispatch::route_offsets,
 /// MoeExpertSource::route_columns) to give its entries the same bits. The exact wide routes (W4A16's limbs, the GGUF
-/// and block-FP8 integer tiles) give the narrow kernels' bits.
+/// and block-FP8 integer tiles) give the narrow kernels' bits; the BF16 prompt route (WideA16::kBf16) gives every job
+/// one arithmetic at every width.
 [[nodiscard]] bool moe_routes_by_width(const MoeExpertSource& source, std::int32_t columns);
+
+/// The widest moe_experts call of a bank of this gate/up plane format under this wide route whose every job takes the
+/// narrow kernels: 16 columns for a block-FP8 bank on its exact route (its narrow kernels give the integer tiles' bits),
+/// 8 (offloaded_moe::kMaxColumns) for every other. Only such a call takes the fork route (a fork stream and staging
+/// slots for every job), so a Program sizes its staging for its widest decode call within this width.
+[[nodiscard]] std::int32_t moe_narrow_call_columns(QType gate_up_format, offloaded_moe::WideA16 wide_a16) noexcept;
 
 /// x: BF16 [H, T]. outputs: BF16 [H, k*T], column t*k + slot receives expert ids[slot, t]'s
 /// output for column t. max_jobs bounds the job count the grid covers (min(E, k*T)).
@@ -470,10 +493,10 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
                         const Tensor& inject, Tensor& residual, cudaStream_t stream);
 
 namespace testing {
-/// Process-wide counts of moe_experts calls of `columns` columns (1..8; 0 outside) offered the fork route (a fork
-/// stream and staging slots, off the lossless route), counted when enqueued or captured into a graph: those that took
-/// it, and those that lost it because their jobs did not fit the staging slots. Engine-level tests of a Program's
-/// staging rule.
+/// Process-wide counts of moe_experts calls of `columns` columns (1..16; 0 outside) offered the fork route (a fork
+/// stream and staging slots, off the lossless route, every job on the narrow kernels: at most 8 columns, a block-FP8
+/// bank's exact route 16), counted when enqueued or captured into a graph: those that took it, and those that lost it
+/// because their jobs did not fit the staging slots. Engine-level tests of a Program's staging rule.
 [[nodiscard]] std::uint64_t moe_forked_calls(std::int32_t columns) noexcept;
 [[nodiscard]] std::uint64_t moe_lost_forks(std::int32_t columns) noexcept;
 } // namespace testing

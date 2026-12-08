@@ -11,6 +11,7 @@
 #include "core/device.h"
 #include "core/pdl.cuh"
 #include "ops/common/canonical_math.h"
+#include "ops/common/four_over_six.cuh"
 #include "ops/ggml/ggml_a8.h"
 #include "ops/inkling2/column.cuh"
 #include "ops/offloaded_sparse_moe/cuda/a16_limbs.cuh"
@@ -205,7 +206,7 @@ constexpr int kPartial = kMaxSources - 1;
 
 // src: group A's `blocks` completed blocks at 0 .. blocks - 1 and its partial at kPartial (unused slots zero),
 // group B's sources at kMaxSources ..; normalized in place. Slot order is source order.
-template <int QA, int QB>
+template <int QA, int QB, bool Fast = false>
 __device__ __forceinline__ void mix_columns(float (&src)[Mix<QA, QB>::kS][8], int blocks,
                                             const float (&q)[Mix<QA, QB>::kQ][8], float (&out)[Mix<QA, QB>::kQ][8],
                                             float (&s1)[Mix<QA, QB>::kS][kWarpsH],
@@ -254,7 +255,11 @@ __device__ __forceinline__ void mix_columns(float (&src)[Mix<QA, QB>::kS][8], in
 #pragma unroll
         for (int s = 0; s < kMax; ++s) {
             if (active(s)) {
-                p[s] = canon::exp_c(canon::add_rn(p[s], -m));
+                if constexpr (Fast) {
+                    p[s] = canon::exp_nonpos(canon::add_rn(p[s], -m));
+                } else {
+                    p[s] = canon::exp_c(canon::add_rn(p[s], -m));
+                }
                 den  = canon::add_rn(den, p[s]);
             }
         }
@@ -272,6 +277,110 @@ __device__ __forceinline__ void mix_columns(float (&src)[Mix<QA, QB>::kS][8], in
     }
 }
 
+// mix_columns for the wide kernels: the sources stay packed (BF16 words, or the partial's FP32 values) and are unpacked and
+// normalized where they are used, and the queries are read one at a time, so the register count stays low enough for two
+// CTAs an SM. Every operation and order is mix_columns'. raw: the blocks at 0 .. blocks - 1, the partial at kPartial (with
+// FloatPartial its FP32 values are `part` instead), group B's two message sources at kMaxSources .. (with QB); the rest are zero.
+// query(i, v): the 8 elements of query i.
+struct MessageScales {
+    float r[2];    // the sources' norm factors
+    float p[3][2]; // each kind's two weights
+};
+template <int QA, int QB, bool FloatPartial, class Query>
+__device__ __forceinline__ void mix_columns_lean(const uint4 (&raw)[Mix<QA, QB>::kS], const float (&part)[8], int blocks,
+                                                 const Query& query, MessageScales& scales,
+                                                 float (&out)[Mix<QA, QB>::kQ][8],
+                                                 float (&s1)[Mix<QA, QB>::kS][kWarpsH],
+                                                 float (&s2)[Mix<QA, QB>::kD][kWarpsH]) {
+    using M = Mix<QA, QB>;
+    const auto in_a = [blocks](int s) { return s < blocks || s == kPartial; };
+    const auto values = [&](int s, float (&v)[8]) {
+        if (FloatPartial && s == kPartial) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { v[j] = part[j]; }
+        } else {
+            unpack8(raw[s], v);
+        }
+    };
+    float sq[M::kS];
+#pragma unroll
+    for (int s = 0; s < M::kS; ++s) {
+        sq[s] = 0.0F;
+        if (s >= kMaxSources || in_a(s)) {
+            float v[8];
+            values(s, v);
+            sq[s] = fold8(v, v);
+        }
+    }
+    cta_sum<M::kS>(sq, s1);
+    float r[M::kS];
+#pragma unroll
+    for (int s = 0; s < M::kS; ++s) { r[s] = rms_factor(sq[s], static_cast<float>(kHidden)); }
+    if constexpr (QB > 0) { scales.r[0] = r[kMaxSources], scales.r[1] = r[kMaxSources + 1]; }
+    // Source s normalized.
+    const auto normalized = [&](int s, float (&v)[8]) {
+        values(s, v);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { v[j] = canon::mul_rn(v[j], r[s]); }
+    };
+    float d[M::kD];
+#pragma unroll
+    for (int qi = 0; qi < M::kQ; ++qi) {
+        const bool a    = qi < QA;
+        const int first = a ? 0 : kMaxSources;
+        const int n     = a ? kMaxSources : M::kSB;
+        const int base  = a ? qi * kMaxSources : QA * kMaxSources + (qi - QA) * M::kSB;
+        float q[8];
+        query(qi, q);
+#pragma unroll
+        for (int s = 0; s < n; ++s) {
+            d[base + s] = 0.0F;
+            if (!a || in_a(s)) {
+                float v[8];
+                normalized(first + s, v);
+                d[base + s] = fold8(q, v);
+            }
+        }
+    }
+    cta_sum<M::kD>(d, s2);
+#pragma unroll
+    for (int qi = 0; qi < M::kQ; ++qi) {
+        const bool a       = qi < QA;
+        const int base     = a ? qi * kMaxSources : QA * kMaxSources + (qi - QA) * M::kSB;
+        const int first    = a ? 0 : kMaxSources;
+        constexpr int kMax = kMaxSources;
+        const auto active  = [&](int s) { return a ? in_a(s) : s < M::kSB; };
+        float p[kMax];
+        float m = canon::mul_rn(d[a ? base + kPartial : base], kMixScale); // an active source's score
+#pragma unroll
+        for (int s = 0; s < kMax; ++s) {
+            p[s] = active(s) ? canon::mul_rn(d[base + s], kMixScale) : 0.0F;
+            if (active(s)) { m = p[s] > m ? p[s] : m; }
+        }
+        float den = 0.0F;
+#pragma unroll
+        for (int s = 0; s < kMax; ++s) {
+            if (active(s)) {
+                p[s] = canon::exp_nonpos(canon::add_rn(p[s], -m));
+                den  = canon::add_rn(den, p[s]);
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < kMax; ++s) { p[s] = active(s) ? canon::div_rn(p[s], den) : 0.0F; }
+        if (!a) { scales.p[qi - QA][0] = p[0], scales.p[qi - QA][1] = p[1]; }
+        zero8(out[qi]);
+#pragma unroll
+        for (int s = 0; s < kMax; ++s) {
+            if (active(s)) {
+                float v[8];
+                normalized(first + s, v);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { out[qi][j] = canon::fma_rn(p[s], v[j], out[qi][j]); }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------- short-conv history
 
 using detail::Column;
@@ -284,12 +393,13 @@ using detail::Source;
 using detail::writes_ring;
 
 // The static conv of the thread's 8 channels: taps w[lag][j], values x[lag][j] (lag 0 the current position).
+template <bool Fast = false>
 __device__ __forceinline__ void conv8(const float (&w)[4][8], const float (&x)[4][8], float (&out)[8]) {
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const float wj[4] = {w[0][j], w[1][j], w[2][j], w[3][j]};
         const float xj[4] = {x[0][j], x[1][j], x[2][j], x[3][j]};
-        out[j]            = conv_static(wj, xj);
+        out[j]            = conv_static<Fast>(wj, xj);
     }
     round8(out);
 }
@@ -360,6 +470,7 @@ __device__ __forceinline__ void ring_history(const Ring& ring, const ColumnMap& 
 
 // The MLP tail of the previous visit for column col: out = bf16(cand + bf16(conv(combined))), the combined output
 // written to the ring. hist: ring_history's rows of tail.ring.
+template <bool Fast = false>
 __device__ __forceinline__ void mlp_tail(const MlpTail& tail, const ColumnMap& map, const Column& col, int c,
                                          const float (&w)[4][8], const TailRows& rows, const uint4 (&hist)[3],
                                          float (&out)[8]) {
@@ -374,7 +485,7 @@ __device__ __forceinline__ void mlp_tail(const MlpTail& tail, const ColumnMap& m
         }
     }
     float m[8];
-    conv8(w, x, m);
+    conv8<Fast>(w, x, m);
     float cand[8];
     unpack8(rows.cand, cand);
 #pragma unroll
@@ -383,11 +494,20 @@ __device__ __forceinline__ void mlp_tail(const MlpTail& tail, const ColumnMap& m
     if (writes_ring(map, col)) { store8(ring_row(tail.ring, col.lane, col.pos) + c, x[0]); }
 }
 
+// --dynamic-ablation: whether the column's lane is cut (ResidualCut::lane_on; null: every column). One CTA a column, so
+// the choice is uniform over the CTA and cut8's reduction stays convergent. Read after pdl::enter: the byte is written
+// on the stream between calls.
+__device__ __forceinline__ bool lane_cut_on(const std::uint8_t* lane_on, const Column& col) {
+    return lane_on == nullptr || lane_on[col.lane] != 0;
+}
+
 // mlp_tail in the entry's cut instances (--ablate): the conv's output is cut before the add, the ring keeping the uncut
-// combined output. A function of its own, so the plain instances' code is mlp_tail's alone.
+// combined output. A function of its own, so the plain instances' code is mlp_tail's alone. `on` false
+// (--dynamic-ablation, an uncut lane): no cut at all, the plain tail's arithmetic.
+template <bool Fast = false>
 __device__ __forceinline__ void mlp_tail_cut(const MlpTail& tail, const ColumnMap& map, const Column& col, int c,
                                              const float (&w)[4][8], const TailRows& rows, const uint4 (&hist)[3],
-                                             float (&out)[8], const float* direction, float alpha,
+                                             float (&out)[8], const float* direction, float alpha, bool on,
                                              float (*scratch)[1][kWarpsH]) {
     float x[4][8];
     combine_rows(rows.e, x[0]);
@@ -400,8 +520,8 @@ __device__ __forceinline__ void mlp_tail_cut(const MlpTail& tail, const ColumnMa
         }
     }
     float m[8];
-    conv8(w, x, m);
-    cut8(m, direction, alpha, scratch);
+    conv8<Fast>(w, x, m);
+    if (on) { cut8(m, direction, alpha, scratch); }
     float cand[8];
     unpack8(rows.cand, cand);
 #pragma unroll
@@ -417,6 +537,91 @@ template <>
 struct CutWords<true> {
     float d[8];
 };
+
+// ---------------------------------------------------------------------------- the wide kernels' low-register forms
+
+// Packs 8 BF16 values (exactly representable ones) as store8 does.
+__device__ __forceinline__ uint4 pack8(const float (&v)[8]) {
+    std::uint32_t u[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        u[j] = std::uint32_t{canon::f32_to_bf16_rn(v[2 * j])} | (std::uint32_t{canon::f32_to_bf16_rn(v[2 * j + 1])} << 16);
+    }
+    return make_uint4(u[0], u[1], u[2], u[3]);
+}
+
+// A row's line into L2 (a hint): 8 threads' 16 BF16 bytes share the line, 4 threads' 32 FP32 bytes.
+template <class T>
+__device__ __forceinline__ void prefetch_row(const T* p) {
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+}
+
+// combine8 with the 8 rows' raw words in registers instead of their FP32 values.
+__device__ __forceinline__ void combine8_raw(const std::uint16_t* experts, int t, int c, float (&v)[8]) {
+    uint4 e[kTopK];
+#pragma unroll
+    for (int j = 0; j < kTopK; ++j) { e[j] = raw8(experts + static_cast<std::size_t>(t * kTopK + j) * kHidden + c); }
+    combine_rows(e, v);
+}
+
+// conv_static (and conv8's rounding) over values given a lag at a time, lag 3 first: one lag's 8 values and taps in
+// registers at a time. lag(k, x): the values k positions back. The result is conv8's, x0 the current position's values.
+template <class Lag>
+__device__ __forceinline__ void conv_lean(const std::uint16_t* taps, int c, const Lag& lag, float (&out)[8],
+                                          float (&x0)[8]) {
+    float acc[8];
+    zero8(acc);
+#pragma unroll
+    for (int k = 3; k >= 0; --k) {
+        float x[8], w[8];
+        lag(k, x);
+        weight8(taps + k * kHidden + c, w);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            acc[j] = canon::fma_rn(w[j], x[j], acc[j]);
+            if (k == 0) { x0[j] = x[j]; }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        constexpr float kSqrt5 = 2.2360679774997896964F; // fl32(sqrt 5)
+        out[j] = canon::div_const(canon::add_rn(acc[j], x0[j]), kSqrt5, 1.0F / kSqrt5);
+    }
+    round8(out);
+}
+
+// mlp_tail / mlp_tail_cut with one lag's rows in registers at a time.
+template <bool Cut>
+__device__ __forceinline__ void mlp_tail_lean(const MlpTail& tail, const ColumnMap& map, const Column& col, int c,
+                                              const float* direction, float alpha, bool on, float (*scratch)[1][kWarpsH],
+                                              float (&out)[8]) {
+    const auto lag = [&](int k, float (&x)[8]) {
+        if (k == 0) {
+            combine8_raw(tail.experts, col.t, c, x);
+            return;
+        }
+        switch (history_source(map, col, k)) {
+        case Source::Zero: zero8(x); break;
+        case Source::Call: combine8_raw(tail.experts, col.t - k, c, x); break;
+        case Source::Ring: unpack8(raw8(history_row(tail.ring, col.lane, col.pos - k) + c), x); break;
+        }
+    };
+    float m[8], x0[8];
+    conv_lean(tail.conv, c, lag, m, x0);
+    if constexpr (Cut) {
+        if (on) {
+            float d[8];
+            weight8(direction, d);
+            cut8(m, d, alpha, scratch);
+        }
+    }
+    float cand[8];
+    unpack8(raw8(tail.cand + static_cast<std::size_t>(col.t) * kHidden + c), cand);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { out[j] = canon::add_rn(cand[j], m[j]); }
+    round8(out);
+    if (writes_ring(map, col)) { store8(ring_row(tail.ring, col.lane, col.pos) + c, x0); }
+}
 
 // ---------------------------------------------------------------------------- 8-bit rows (--a8-activations)
 
@@ -492,10 +697,10 @@ __device__ __forceinline__ void quantize_row(const float (&v)[8], const ExpertRo
         // adds the two half-trees, the top level of the block's error tree (canon::four_over_six_block's bits).
         const bool even = (g & 1) == 0;
         const float o   = __shfl_xor_sync(kAll, a, 1);
-        const canon::FourOverSixWords w = canon::four_over_six_words(o > a ? o : a, row);
+        const canon::FourOverSixWords w = canon::four_over_six_words_hw(o > a ? o : a, row);
         std::uint8_t c6[8], c4[8];
-        const float e6 = canon::four_over_six_half(v, w.six, row, c6);
-        const float e4 = canon::four_over_six_half(v, w.four, row, c4);
+        const float e6 = canon::four_over_six_half_hw(v, w.six, row, c6);
+        const float e4 = canon::four_over_six_half_hw(v, w.four, row, c4);
         const float p6 = __shfl_xor_sync(kAll, e6, 1), p4 = __shfl_xor_sync(kAll, e4, 1);
         const float err6 = even ? canon::add_rn(e6, p6) : canon::add_rn(p6, e6);
         const float err4 = even ? canon::add_rn(e4, p4) : canon::add_rn(p4, e4);
@@ -550,10 +755,87 @@ __global__ void __launch_bounds__(kThreads) embed_kernel(const std::int32_t* tok
     store8(out + static_cast<std::size_t>(t) * kHidden + c, x);
 }
 
+// entry_kernel's and entry_wide_kernel's outputs: the mixes' norms (or, in loop passes 2-3, the raw mixes and the gate's
+// inputs), `norm(i, w)` giving query i's norm weights. s3: the NQ + QB norms' reduction scratch. Wide: the instance of entry_wide_kernel, which may
+// write the message scales and the gate's inputs in halves (EntryArgs::message_scales, gate_m); the narrow one has no code for them.
+template <int NQ, bool Messages, bool Wide, class Args, class Norm>
+__device__ __forceinline__ void entry_emit(const Args& a, int t, int c, std::size_t row,
+                                           float (&out)[Mix<NQ, Messages ? 3 : 0>::kQ][8],
+                                           float (&s3)[NQ + (Messages ? 3 : 0)][kWarpsH], const Norm& norm,
+                                           const MessageScales* scales = nullptr) {
+    constexpr int QB = Messages ? 3 : 0;
+    float sq[NQ + QB];
+#pragma unroll
+    for (int i = 0; i < NQ + QB; ++i) { sq[i] = fold8(out[i], out[i]); }
+    cta_sum<NQ + QB>(sq, s3);
+    if constexpr (!Messages) {
+#pragma unroll
+        for (int i = 0; i < NQ; ++i) {
+            const float r = rms_factor(sq[i], static_cast<float>(kHidden));
+            float x[8], w[8];
+            norm(i, w);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { x[j] = canon::mul_rn(w[j], canon::mul_rn(out[i][j], r)); }
+            if constexpr (NQ == 1) {
+#pragma unroll
+                for (int k = 0; k < 3; ++k) {
+                    if (a.x[k] != nullptr) { store8(a.x[k] + row, x); }
+                    if (a.x8[k] != nullptr) {
+                        a8_row8(x, reinterpret_cast<std::uint8_t*>(a.x8[k] + static_cast<std::size_t>(t) * a.x8_stride));
+                    }
+                }
+            } else {
+                store8(a.x[i] + row, x);
+                if (a.x8[i] != nullptr) {
+                    a8_row8(x, reinterpret_cast<std::uint8_t*>(a.x8[i] + static_cast<std::size_t>(t) * a.x8_stride));
+                }
+            }
+        }
+    } else {
+        const std::size_t plane = static_cast<std::size_t>(gridDim.x) * kHidden;
+#pragma unroll
+        for (int i = 0; i < NQ; ++i) { store8(a.mixed + i * plane + row, out[i]); }
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            if constexpr (!Wide) {
+                store8(a.message + k * plane + row, out[NQ + k]);
+            } else if (scales == nullptr) {
+                store8(a.message + k * plane + row, out[NQ + k]);
+            } else if (threadIdx.x == 0) {
+                reinterpret_cast<float4*>(a.message_scales)[static_cast<std::size_t>(k) * gridDim.x + t] =
+                    make_float4(scales->r[0], scales->r[1], scales->p[k][0], scales->p[k][1]);
+            }
+            const int xi  = NQ == 1 ? 0 : k;
+            const float rx = rms_factor(sq[xi], static_cast<float>(kHidden));
+            const float rm = rms_factor(sq[NQ + k], static_cast<float>(kHidden));
+            float gx[8], gm[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                gx[j] = canon::mul_rn(out[xi][j], rx);
+                gm[j] = canon::mul_rn(out[NQ + k][j], rm);
+            }
+            const auto store_pair = [&] {
+                std::uint16_t* gi = a.gate_input + (static_cast<std::size_t>(k) * gridDim.x + t) * (2 * kHidden);
+                store8(gi + c, gx);
+                store8(gi + kHidden + c, gm);
+            };
+            if constexpr (!Wide) {
+                store_pair();
+            } else if (a.gate_m != nullptr) {
+                if (k == 0) { store8(a.gate_x + row, gx); }
+                store8(a.gate_m + k * plane + row, gm);
+            } else {
+                store_pair();
+            }
+        }
+    }
+}
+
 // visit_entry and final_mix. Layer0: the input unmixed; NQ: the attention mix's queries; Messages: loop passes 2-3;
-// Args = EntryCutArgs: the tail's conv output cut (--ablate), a separate instance.
+// Args = EntryCutArgs: the tail's conv output cut (--ablate), a separate instance. Calls of at most kNarrowColumns columns (wider: entry_wide_kernel).
 template <int NQ, bool Messages, bool Layer0, class Args = EntryArgs>
 __global__ void __launch_bounds__(kThreads) entry_kernel(const Args a) {
+    constexpr bool Fast = true;
     constexpr bool kCut = std::is_same_v<Args, EntryCutArgs>;
     constexpr int QA = NQ, QB = Messages ? 3 : 0;
     using M          = Mix<QA, QB>;
@@ -629,9 +911,10 @@ __global__ void __launch_bounds__(kThreads) entry_kernel(const Args a) {
     if (tail) {
         if constexpr (kCut) {
             __shared__ float s_cut[1][kWarpsH];
-            mlp_tail_cut(a.tail, a.map, col, c, conv, trows, hist, tail_h, cut_d.d, a.tail_cut.alpha, &s_cut);
+            mlp_tail_cut<Fast>(a.tail, a.map, col, c, conv, trows, hist, tail_h, cut_d.d, a.tail_cut.alpha,
+                               lane_cut_on(a.tail_cut.lane_on, col), &s_cut);
         } else {
-            mlp_tail(a.tail, a.map, col, c, conv, trows, hist, tail_h);
+            mlp_tail<Fast>(a.tail, a.map, col, c, conv, trows, hist, tail_h);
         }
         store8(a.tail_out + row, tail_h);
 #pragma unroll
@@ -671,61 +954,143 @@ __global__ void __launch_bounds__(kThreads) entry_kernel(const Args a) {
                 }
             }
         }
-        mix_columns<QA, QB>(src, a.blocks.count, q, out, s1, s2);
+        mix_columns<QA, QB, Fast>(src, a.blocks.count, q, out, s1, s2);
     }
 
-    float sq[NQ + QB];
+    entry_emit<NQ, Messages, false>(a, t, c, row, out, s3, [&](int i, float (&w)[8]) {
+        if constexpr (!Messages) {
 #pragma unroll
-    for (int i = 0; i < NQ + QB; ++i) { sq[i] = fold8(out[i], out[i]); }
-    cta_sum<NQ + QB>(sq, s3);
-    if constexpr (!Messages) {
+            for (int j = 0; j < 8; ++j) { w[j] = nw[i][j]; }
+        }
+    });
+}
+
+// entry_kernel for wide calls: the same arithmetic with the rows read and unpacked when they are used, so that two CTAs an SM
+// fit. Latency is hidden by the second CTA instead of by early loads (the rows the mix reads are prefetched into L2).
+template <int NQ, bool Messages, bool Layer0, class Args = EntryArgs>
+__global__ void __launch_bounds__(kThreads, Messages ? 2 : 3) entry_wide_kernel(const Args a) {
+    constexpr bool kCut = std::is_same_v<Args, EntryCutArgs>;
+    constexpr int QA = NQ, QB = Messages ? 3 : 0;
+    using M          = Mix<QA, QB>;
+    __shared__ float s1[M::kS][kWarpsH];
+    __shared__ float s2[M::kD][kWarpsH];
+    __shared__ float s3[NQ + QB][kWarpsH];
+    const int t = static_cast<int>(blockIdx.x), c = 8 * static_cast<int>(threadIdx.x);
+    const bool tail       = a.tail.experts != nullptr;
+    const std::size_t row = static_cast<std::size_t>(t) * kHidden + c;
+    pdl::enter();
+
+    if ((threadIdx.x & 7) == 0) {
+        if (a.input != nullptr) { prefetch_row(a.input + row); }
+        if constexpr (!Layer0) {
 #pragma unroll
-        for (int i = 0; i < NQ; ++i) {
-            const float r = rms_factor(sq[i], static_cast<float>(kHidden));
-            float x[8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j) { x[j] = canon::mul_rn(nw[i][j], canon::mul_rn(out[i][j], r)); }
-            if constexpr (NQ == 1) {
-#pragma unroll
-                for (int k = 0; k < 3; ++k) {
-                    if (a.x[k] != nullptr) { store8(a.x[k] + row, x); }
-                    if (a.x8[k] != nullptr) {
-                        a8_row8(x, reinterpret_cast<std::uint8_t*>(a.x8[k] + static_cast<std::size_t>(t) * a.x8_stride));
-                    }
-                }
-            } else {
-                store8(a.x[i] + row, x);
-                if (a.x8[i] != nullptr) {
-                    a8_row8(x, reinterpret_cast<std::uint8_t*>(a.x8[i] + static_cast<std::size_t>(t) * a.x8_stride));
-                }
+            for (int s = 0; s < kPartial; ++s) {
+                if (s < a.blocks.count && a.blocks.rows[s] != a.tail_out) { prefetch_row(a.blocks.rows[s] + row); }
             }
         }
+        if constexpr (Messages) {
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                if (a.message_sources[s] != a.tail_out) { prefetch_row(a.message_sources[s] + row); }
+            }
+        }
+    }
+    uint4 h{};
+    if (tail) {
+        const Column col = column_of(a.map, t);
+        __shared__ float s_cut[1][kWarpsH];
+        float v[8];
+        if constexpr (kCut) {
+            mlp_tail_lean<true>(a.tail, a.map, col, c, a.tail_cut.direction + c, a.tail_cut.alpha,
+                                lane_cut_on(a.tail_cut.lane_on, col), &s_cut, v);
+        } else {
+            mlp_tail_lean<false>(a.tail, a.map, col, c, nullptr, 0.0F, false, nullptr, v);
+        }
+        store8(a.tail_out + row, v);
+        h = pack8(v);
+    }
+    const uint4 tail_h = h;
+    if (a.input != nullptr) { h = raw8(a.input + row); }
+    MessageScales scales{};
+
+    float out[M::kQ][8];
+    if constexpr (Layer0) {
+        unpack8(h, out[0]);
     } else {
-        const std::size_t plane = static_cast<std::size_t>(gridDim.x) * kHidden;
+        uint4 raw[M::kS] = {};
 #pragma unroll
-        for (int i = 0; i < NQ; ++i) { store8(a.mixed + i * plane + row, out[i]); }
-#pragma unroll
-        for (int k = 0; k < 3; ++k) {
-            store8(a.message + k * plane + row, out[NQ + k]);
-            const int xi  = NQ == 1 ? 0 : k;
-            const float rx = rms_factor(sq[xi], static_cast<float>(kHidden));
-            const float rm = rms_factor(sq[NQ + k], static_cast<float>(kHidden));
-            float gx[8], gm[8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                gx[j] = canon::mul_rn(out[xi][j], rx);
-                gm[j] = canon::mul_rn(out[NQ + k][j], rm);
-            }
-            std::uint16_t* gi = a.gate_input + (static_cast<std::size_t>(k) * gridDim.x + t) * (2 * kHidden);
-            store8(gi + c, gx);
-            store8(gi + kHidden + c, gm);
+        for (int s = 0; s < kPartial; ++s) {
+            if (s < a.blocks.count) { raw[s] = tail && a.blocks.rows[s] == a.tail_out ? tail_h : raw8(a.blocks.rows[s] + row); }
         }
+        raw[kPartial] = h;
+        if constexpr (Messages) {
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                raw[kMaxSources + s] = tail && a.message_sources[s] == a.tail_out ? tail_h : raw8(a.message_sources[s] + row);
+            }
+        }
+        const auto query = [&](int i, float (&v)[8]) {
+            if (i < QA) {
+                weight8(a.queries + i * kHidden + c, v);
+            } else {
+                weight8(a.message_queries + (i - QA) * kHidden + c, v);
+            }
+        };
+        const float no_part[8] = {};
+        mix_columns_lean<QA, QB, false>(raw, no_part, a.blocks.count, query, scales, out, s1, s2);
+    }
+    entry_emit<NQ, Messages, true>(
+        a, t, c, row, out, s3, [&](int i, float (&w)[8]) { weight8(a.norms[i] + c, w); },
+        Messages && a.message_scales != nullptr ? &scales : nullptr);
+}
+
+// The mlp visit's outputs (see entry_emit): norm(w) the norm weights.
+template <bool Messages, bool Wide, class Args, class Norm>
+__device__ __forceinline__ void mlp_emit(const Args& a, int t, int c, std::size_t row, float (&out)[Mix<1, Messages ? 1 : 0>::kQ][8],
+                                         float (&s3)[1 + (Messages ? 1 : 0)][kWarpsH], float (&s4)[kWarpsH], const Norm& norm,
+                                         const MessageScales* scales = nullptr) {
+    constexpr int QB = Messages ? 1 : 0;
+    float sq[1 + QB];
+#pragma unroll
+    for (int i = 0; i < 1 + QB; ++i) { sq[i] = fold8(out[i], out[i]); }
+    cta_sum<1 + QB>(sq, s3);
+    if constexpr (!Messages) {
+        const float r = rms_factor(sq[0], static_cast<float>(kHidden));
+        float xm[8], w[8];
+        norm(w);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { xm[j] = canon::mul_rn(w[j], canon::mul_rn(out[0][j], r)); }
+        round8(xm);
+        store8(a.x + row, xm);
+        if (a.rows.rows != nullptr) { quantize_row(xm, a.rows, t, s4); }
+    } else {
+        store8(a.mixed + row, out[0]);
+        if constexpr (!Wide) {
+            store8(a.message + row, out[1]);
+        } else if (scales == nullptr) {
+            store8(a.message + row, out[1]);
+        } else if (threadIdx.x == 0) {
+            reinterpret_cast<float4*>(a.message_scales)[t] =
+                make_float4(scales->r[0], scales->r[1], scales->p[0][0], scales->p[0][1]);
+        }
+        const float rx = rms_factor(sq[0], static_cast<float>(kHidden));
+        const float rm = rms_factor(sq[1], static_cast<float>(kHidden));
+        float gx[8], gm[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            gx[j] = canon::mul_rn(out[0][j], rx);
+            gm[j] = canon::mul_rn(out[1][j], rm);
+        }
+        std::uint16_t* gi = a.gate_input + static_cast<std::size_t>(t) * (2 * kHidden);
+        store8(gi + c, gx);
+        store8(gi + kHidden + c, gm);
     }
 }
 
 // Args = MlpEntryCutArgs: the post-attention conv's output cut (--ablate), a separate instance.
 template <bool Messages, class Args = MlpEntryArgs>
 __global__ void __launch_bounds__(kThreads) mlp_entry_kernel(const Args a) {
+    constexpr bool Fast = true;
     constexpr bool kCut = std::is_same_v<Args, MlpEntryCutArgs>;
     constexpr int QB = Messages ? 1 : 0;
     using M          = Mix<1, QB>;
@@ -788,11 +1153,11 @@ __global__ void __launch_bounds__(kThreads) mlp_entry_kernel(const Args a) {
         }
     }
     float attn[8];
-    conv8(conv, x, attn);
+    conv8<Fast>(conv, x, attn);
     if (writes_ring(a.map, col)) { store8(ring_row(a.ring, col.lane, col.pos) + c, x[0]); }
     if constexpr (kCut) {
         __shared__ float s_cut[1][kWarpsH];
-        cut8(attn, cut_d.d, a.cut.alpha, &s_cut);
+        if (lane_cut_on(a.cut.lane_on, col)) { cut8(attn, cut_d.d, a.cut.alpha, &s_cut); }
     }
 
     float cand[8];
@@ -823,42 +1188,107 @@ __global__ void __launch_bounds__(kThreads) mlp_entry_kernel(const Args a) {
         for (int s = 0; s < 2; ++s) { unpack8(rmsg[s], src[kMaxSources + s]); }
     }
     float out[M::kQ][8];
-    mix_columns<1, QB>(src, a.blocks.count, q, out, s1, s2);
+    mix_columns<1, QB, Fast>(src, a.blocks.count, q, out, s1, s2);
 
-    float sq[1 + QB];
+    mlp_emit<Messages, false>(a, t, c, row, out, s3, s4, [&](float (&w)[8]) {
+        if constexpr (!Messages) {
 #pragma unroll
-    for (int i = 0; i < 1 + QB; ++i) { sq[i] = fold8(out[i], out[i]); }
-    cta_sum<1 + QB>(sq, s3);
-    if constexpr (!Messages) {
-        const float r = rms_factor(sq[0], static_cast<float>(kHidden));
-        float xm[8];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) { xm[j] = canon::mul_rn(nw[j], canon::mul_rn(out[0][j], r)); }
-        round8(xm);
-        store8(a.x + row, xm);
-        if (a.rows.rows != nullptr) { quantize_row(xm, a.rows, t, s4); }
-    } else {
-        store8(a.mixed + row, out[0]);
-        store8(a.message + row, out[1]);
-        const float rx = rms_factor(sq[0], static_cast<float>(kHidden));
-        const float rm = rms_factor(sq[1], static_cast<float>(kHidden));
-        float gx[8], gm[8];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            gx[j] = canon::mul_rn(out[0][j], rx);
-            gm[j] = canon::mul_rn(out[1][j], rm);
+            for (int j = 0; j < 8; ++j) { w[j] = nw[j]; }
         }
-        std::uint16_t* gi = a.gate_input + static_cast<std::size_t>(t) * (2 * kHidden);
-        store8(gi + c, gx);
-        store8(gi + kHidden + c, gm);
-    }
+    });
 }
 
-// One CTA per (column, kind): a kind's gating and norm need only its own vectors, so the kinds run side by side.
+// mlp_entry_kernel for wide calls (see entry_wide_kernel).
+template <bool Messages, class Args = MlpEntryArgs>
+__global__ void __launch_bounds__(kThreads, Messages ? 2 : 3) mlp_entry_wide_kernel(const Args a) {
+    constexpr bool kCut = std::is_same_v<Args, MlpEntryCutArgs>;
+    constexpr int QB = Messages ? 1 : 0;
+    using M          = Mix<1, QB>;
+    __shared__ float s1[M::kS][kWarpsH];
+    __shared__ float s2[M::kD][kWarpsH];
+    __shared__ float s3[1 + QB][kWarpsH];
+    __shared__ float s4[kWarpsH];
+    const int t = static_cast<int>(blockIdx.x), c = 8 * static_cast<int>(threadIdx.x);
+    const std::size_t row = static_cast<std::size_t>(t) * kHidden + c;
+    pdl::enter();
+
+    if ((threadIdx.x & 7) == 0) {
+        if (!a.boundary) { prefetch_row(a.h + row); }
+#pragma unroll
+        for (int s = 0; s < kPartial; ++s) {
+            if (s < a.blocks.count) { prefetch_row(a.blocks.rows[s] + row); }
+        }
+        if constexpr (Messages) {
+#pragma unroll
+            for (int s = 0; s < 2; ++s) { prefetch_row(a.message_sources[s] + row); }
+        }
+    }
+    const Column col = column_of(a.map, t);
+    // The post-attention conv of W_o's output (the call holds every column's o, so in-call history is a load).
+    const auto lag = [&](int k, float (&x)[8]) {
+        if (k == 0) {
+            unpack8(raw8(a.o + row), x);
+            return;
+        }
+        switch (history_source(a.map, col, k)) {
+        case Source::Zero: zero8(x); break;
+        case Source::Call: load8(a.o + row - static_cast<std::size_t>(k) * kHidden, x); break;
+        case Source::Ring: unpack8(raw8(history_row(a.ring, col.lane, col.pos - k) + c), x); break;
+        }
+    };
+    float attn[8], x0[8];
+    conv_lean(a.conv, c, lag, attn, x0);
+    if (writes_ring(a.map, col)) { store8(ring_row(a.ring, col.lane, col.pos) + c, x0); }
+    if constexpr (kCut) {
+        __shared__ float s_cut[1][kWarpsH];
+        if (lane_cut_on(a.cut.lane_on, col)) {
+            float d[8];
+            weight8(a.cut.direction + c, d);
+            cut8(attn, d, a.cut.alpha, &s_cut);
+        }
+    }
+
+    float cand[8];
+    if (a.boundary) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { cand[j] = attn[j]; }
+    } else {
+        float h[8];
+        load8(a.h + row, h);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { cand[j] = canon::add_rn(h[j], attn[j]); }
+    }
+    store8(a.cand + row, cand);
+
+    uint4 raw[M::kS] = {};
+#pragma unroll
+    for (int s = 0; s < kPartial; ++s) {
+        if (s < a.blocks.count) { raw[s] = raw8(a.blocks.rows[s] + row); }
+    }
+    if constexpr (Messages) {
+#pragma unroll
+        for (int s = 0; s < 2; ++s) { raw[kMaxSources + s] = raw8(a.message_sources[s] + row); }
+    }
+    const auto query = [&](int i, float (&v)[8]) { weight8((i == 0 ? a.query : a.message_query) + c, v); };
+    float out[M::kQ][8];
+    MessageScales scales{};
+    mix_columns_lean<1, QB, true>(raw, cand, a.blocks.count, query, scales, out, s1, s2);
+    mlp_emit<Messages, true>(
+        a, t, c, row, out, s3, s4, [&](float (&w)[8]) { weight8(a.norm + c, w); },
+        Messages && a.message_scales != nullptr ? &scales : nullptr);
+}
+
+// One CTA per (column, kind): a kind's gating and norm need only its own vectors, so the kinds run side by side. Wide (calls of more
+// than kNarrowColumns columns): a flat grid with a column's kinds together, the columns from the last down, so a column reads its
+// mix and message rows once for the three kinds and the projections' last-written rows first, while L2 still holds them.
+template <bool Wide>
 __global__ void __launch_bounds__(kThreads) gate_exit_kernel(const GateExitArgs a) {
     __shared__ float s1[1][kWarpsH];
     __shared__ float s2[kWarpsH];
-    const int t = static_cast<int>(blockIdx.x), k = static_cast<int>(blockIdx.y), c = 8 * static_cast<int>(threadIdx.x);
+    const int block = static_cast<int>(blockIdx.x);
+    const int k     = Wide ? block % a.kinds : static_cast<int>(blockIdx.y);
+    const int t     = Wide ? a.columns - 1 - block / a.kinds : block;
+    const int c     = 8 * static_cast<int>(threadIdx.x);
     // Selects, not a parameter array indexed at run time (which would copy the parameters to local memory).
     const std::uint16_t* norm = k == 0 ? a.norms[0] : (k == 1 ? a.norms[1] : a.norms[2]);
     std::uint16_t* xout       = k == 0 ? a.x[0] : (k == 1 ? a.x[1] : a.x[2]);
@@ -866,17 +1296,28 @@ __global__ void __launch_bounds__(kThreads) gate_exit_kernel(const GateExitArgs 
     weight8(norm + c, nw);
     pdl::enter();
 
-    const int columns       = static_cast<int>(gridDim.x);
+    const int columns       = a.columns;
     const std::size_t plane = static_cast<std::size_t>(columns) * kHidden;
     const std::size_t row   = static_cast<std::size_t>(t) * kHidden + c;
     float x[8], xv[8], m[8], f[8], g[8];
     load8(a.mixed + (a.shared_x ? 0 : k) * plane + row, xv);
-    load8(a.message + k * plane + row, m);
+    if (Wide && a.message_scales != nullptr) { // the narrow instance has no scales
+        const float4 sc = reinterpret_cast<const float4*>(a.message_scales)[static_cast<std::size_t>(k) * columns + t];
+        float v0[8], v1[8];
+        load8(a.message_sources[0] + row, v0);
+        load8(a.message_sources[1] + row, v1);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            m[j] = canon::fma_rn(sc.w, canon::mul_rn(v1[j], sc.y), canon::fma_rn(sc.z, canon::mul_rn(v0[j], sc.x), 0.0F));
+        }
+    } else {
+        load8(a.message + k * plane + row, m);
+    }
     const float* fg = a.fg + (static_cast<std::size_t>(k) * columns + t) * (2 * kHidden);
     load8(fg + c, f);
     load8(fg + kHidden + c, g);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) { x[j] = message_gate(xv[j], m[j], f[j], g[j]); }
+    for (int j = 0; j < 8; ++j) { x[j] = message_gate<true>(xv[j], m[j], f[j], g[j]); }
     float sq[1] = {fold8(x, x)};
     cta_sum<1>(sq, s1);
     const float r = rms_factor(sq[0], static_cast<float>(kHidden));
@@ -948,6 +1389,10 @@ void check_rows(const ExpertRows& rows, const char* op) {
     }
 }
 
+// Calls of at most this many columns run the narrow kernels (entry_kernel, mlp_entry_kernel, gate_exit_kernel<false>), wider ones the lean wide
+// ones. Both take the straight-line forms of the visit's scalar math (canonical_fast.cuh).
+constexpr std::int32_t kFastColumns = kNarrowColumns;
+
 pdl::LaunchConfig columns_launch(std::int32_t columns, cudaStream_t stream) {
     return {dim3(static_cast<unsigned>(columns)), dim3(kThreads), 0, stream};
 }
@@ -955,15 +1400,27 @@ pdl::LaunchConfig columns_launch(std::int32_t columns, cudaStream_t stream) {
 template <class Args>
 void launch_entry(const Args& a, cudaStream_t stream) {
     const bool messages = a.message_queries != nullptr;
+    const bool fast     = a.columns <= kFastColumns;
     const auto config   = columns_launch(a.columns, stream);
     if (a.queries == nullptr) {
-        CUDA_CHECK(pdl::launch_consumer(config, entry_kernel<1, false, true, Args>, a));
+        CUDA_CHECK(fast ? pdl::launch_consumer(config, entry_kernel<1, false, true, Args>, a)
+                        : pdl::launch_consumer(config, entry_wide_kernel<1, false, true, Args>, a));
     } else if (a.nq == 1) {
-        CUDA_CHECK(messages ? pdl::launch_consumer(config, entry_kernel<1, true, false, Args>, a)
-                            : pdl::launch_consumer(config, entry_kernel<1, false, false, Args>, a));
+        if (fast) {
+            CUDA_CHECK(messages ? pdl::launch_consumer(config, entry_kernel<1, true, false, Args>, a)
+                                : pdl::launch_consumer(config, entry_kernel<1, false, false, Args>, a));
+        } else {
+            CUDA_CHECK(messages ? pdl::launch_consumer(config, entry_wide_kernel<1, true, false, Args>, a)
+                                : pdl::launch_consumer(config, entry_wide_kernel<1, false, false, Args>, a));
+        }
     } else {
-        CUDA_CHECK(messages ? pdl::launch_consumer(config, entry_kernel<3, true, false, Args>, a)
-                            : pdl::launch_consumer(config, entry_kernel<3, false, false, Args>, a));
+        if (fast) {
+            CUDA_CHECK(messages ? pdl::launch_consumer(config, entry_kernel<3, true, false, Args>, a)
+                                : pdl::launch_consumer(config, entry_kernel<3, false, false, Args>, a));
+        } else {
+            CUDA_CHECK(messages ? pdl::launch_consumer(config, entry_wide_kernel<3, true, false, Args>, a)
+                                : pdl::launch_consumer(config, entry_wide_kernel<3, false, false, Args>, a));
+        }
     }
 }
 
@@ -997,6 +1454,33 @@ void check_x8(std::int32_t* const (&x8)[3], std::int32_t stride, const char* op)
 
 namespace {
 
+// The outputs of a visit with loop messages: the message mixes themselves, or (wide calls) the scales they are recomputed
+// from; one of the two.
+template <class Args>
+void check_message_outputs(const Args& a, const char* op) {
+    if constexpr (std::is_base_of_v<EntryArgs, Args>) {
+        // Only the wide kernel writes the gate's inputs in halves; the narrow one writes gate_input whatever gate_m is.
+        if (a.gate_m != nullptr && a.columns <= kNarrowColumns) {
+            throw std::invalid_argument(std::string(op) + ": the gate's inputs in halves (gate_m) are for wide calls");
+        }
+    }
+    const bool inputs = [&] {
+        if constexpr (std::is_base_of_v<EntryArgs, Args>) {
+            if (a.gate_m != nullptr) { return a.gate_x != nullptr && a.gate_input == nullptr && a.nq == 1; }
+        }
+        return a.gate_input != nullptr;
+    }();
+    if (a.message_sources[0] == nullptr || a.message_sources[1] == nullptr || a.mixed == nullptr || !inputs) {
+        throw std::invalid_argument(std::string(op) + ": messages need two sources and their outputs");
+    }
+    if ((a.message == nullptr) == (a.message_scales == nullptr)) {
+        throw std::invalid_argument(std::string(op) + ": messages are written, or their scales, one of the two");
+    }
+    if (a.message_scales != nullptr && a.columns <= kNarrowColumns) {
+        throw std::invalid_argument(std::string(op) + ": message scales are for wide calls");
+    }
+}
+
 // visit_entry's checks of the common arguments (both forms).
 void check_entry(const EntryArgs& a) {
     constexpr const char* op = "inkling2 visit_entry";
@@ -1018,10 +1502,7 @@ void check_entry(const EntryArgs& a) {
         throw std::invalid_argument("inkling2 visit_entry: layer 0 has no loop messages");
     }
     if (a.message_queries != nullptr) {
-        if (a.message_sources[0] == nullptr || a.message_sources[1] == nullptr || a.mixed == nullptr ||
-            a.message == nullptr || a.gate_input == nullptr) {
-            throw std::invalid_argument("inkling2 visit_entry: messages need two sources and three outputs");
-        }
+        check_message_outputs(a, op);
     } else {
         const int norms = a.queries == nullptr ? 1 : a.nq;
         for (int i = 0; i < norms; ++i) {
@@ -1048,10 +1529,7 @@ bool check_mlp_entry(const MlpEntryArgs& a) {
         throw std::invalid_argument("inkling2 mlp_entry: o, the conv taps, h, cand and the query are needed");
     }
     if (a.message_query != nullptr) {
-        if (a.message_sources[0] == nullptr || a.message_sources[1] == nullptr || a.mixed == nullptr ||
-            a.message == nullptr || a.gate_input == nullptr) {
-            throw std::invalid_argument("inkling2 mlp_entry: messages need two sources and three outputs");
-        }
+        check_message_outputs(a, op);
         return true;
     }
     if (a.norm == nullptr || a.x == nullptr) { throw std::invalid_argument("inkling2 mlp_entry: norm and x"); }
@@ -1076,16 +1554,26 @@ void visit_entry(const EntryCutArgs& a, cudaStream_t stream) {
 void mlp_entry(const MlpEntryArgs& a, cudaStream_t stream) {
     const bool messages = check_mlp_entry(a);
     const auto config   = columns_launch(a.columns, stream);
-    CUDA_CHECK(messages ? pdl::launch_consumer(config, mlp_entry_kernel<true, MlpEntryArgs>, a)
-                        : pdl::launch_consumer(config, mlp_entry_kernel<false, MlpEntryArgs>, a));
+    if (a.columns <= kFastColumns) {
+        CUDA_CHECK(messages ? pdl::launch_consumer(config, mlp_entry_kernel<true, MlpEntryArgs>, a)
+                            : pdl::launch_consumer(config, mlp_entry_kernel<false, MlpEntryArgs>, a));
+    } else {
+        CUDA_CHECK(messages ? pdl::launch_consumer(config, mlp_entry_wide_kernel<true, MlpEntryArgs>, a)
+                            : pdl::launch_consumer(config, mlp_entry_wide_kernel<false, MlpEntryArgs>, a));
+    }
 }
 
 void mlp_entry(const MlpEntryCutArgs& a, cudaStream_t stream) {
     const bool messages = check_mlp_entry(a);
     check_cut(a.cut, "inkling2 mlp_entry");
     const auto config = columns_launch(a.columns, stream);
-    CUDA_CHECK(messages ? pdl::launch_consumer(config, mlp_entry_kernel<true, MlpEntryCutArgs>, a)
-                        : pdl::launch_consumer(config, mlp_entry_kernel<false, MlpEntryCutArgs>, a));
+    if (a.columns <= kFastColumns) {
+        CUDA_CHECK(messages ? pdl::launch_consumer(config, mlp_entry_kernel<true, MlpEntryCutArgs>, a)
+                            : pdl::launch_consumer(config, mlp_entry_kernel<false, MlpEntryCutArgs>, a));
+    } else {
+        CUDA_CHECK(messages ? pdl::launch_consumer(config, mlp_entry_wide_kernel<true, MlpEntryCutArgs>, a)
+                            : pdl::launch_consumer(config, mlp_entry_wide_kernel<false, MlpEntryCutArgs>, a));
+    }
 }
 
 void gate_exit(const GateExitArgs& a, cudaStream_t stream) {
@@ -1093,8 +1581,12 @@ void gate_exit(const GateExitArgs& a, cudaStream_t stream) {
     check_columns(a.columns, op);
     check_x8(a.x8, a.x8_stride, op);
     if (a.kinds != 1 && a.kinds != 3) { throw std::invalid_argument("inkling2 gate_exit: 1 or 3 kinds"); }
-    if (a.mixed == nullptr || a.message == nullptr || a.fg == nullptr) {
-        throw std::invalid_argument("inkling2 gate_exit: mixed, message and the projections are needed");
+    if (a.mixed == nullptr || a.fg == nullptr) {
+        throw std::invalid_argument("inkling2 gate_exit: mixed and the projections are needed");
+    }
+    const bool scales = a.message_scales != nullptr;
+    if ((a.message == nullptr) != scales || (scales && (a.message_sources[0] == nullptr || a.message_sources[1] == nullptr))) {
+        throw std::invalid_argument("inkling2 gate_exit: the message mixes, or their scales and sources, are needed");
     }
     for (int k = 0; k < a.kinds; ++k) {
         if (a.norms[k] == nullptr || a.x[k] == nullptr) {
@@ -1105,9 +1597,13 @@ void gate_exit(const GateExitArgs& a, cudaStream_t stream) {
         if (a.kinds != 1) { throw std::invalid_argument("inkling2 gate_exit: the experts' rows belong to the mlp kind"); }
         check_rows(a.rows, op);
     }
-    const pdl::LaunchConfig config{dim3(static_cast<unsigned>(a.columns), static_cast<unsigned>(a.kinds)), dim3(kThreads),
-                                   0, stream};
-    CUDA_CHECK(pdl::launch_consumer(config, gate_exit_kernel, a));
+    if (a.columns <= kFastColumns) {
+        const pdl::LaunchConfig config{dim3(static_cast<unsigned>(a.columns), static_cast<unsigned>(a.kinds)), dim3(kThreads), 0, stream};
+        CUDA_CHECK(pdl::launch_consumer(config, gate_exit_kernel<false>, a));
+    } else {
+        const pdl::LaunchConfig config{dim3(static_cast<unsigned>(a.columns * a.kinds)), dim3(kThreads), 0, stream};
+        CUDA_CHECK(pdl::launch_consumer(config, gate_exit_kernel<true>, a));
+    }
 }
 
 namespace {

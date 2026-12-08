@@ -21,7 +21,7 @@ English reference text, English long-form text, Chinese reference text, and Infe
 The default evaluation uses a 4,096-token context and a 2,048-token stride. Use `--context` and
 `--stride` to change that protocol, or score one UTF-8 file with `--text FILE`. Each window is
 prefilled in passes of `--prefill-chunk` tokens (a multiple of 128, default 16384 for
-Qwen3.8-Flash-Next and 1024 otherwise), recorded in
+Qwen3.8-Flash-Next, 4096 for Qwen4-35B-A3B and 1024 otherwise; one window a call with `--lossless` on Qwen4), recorded in
 `report.json` as `prefill_chunk_tokens`; INT8, NVFP4, FP8 and K8V4 KV round it down to whole
 prompt-attention waves (896 tokens on Qwen3.8-27B). The pass size changes only the order of
 rounding, but on artifacts with 4-bit activations that order matters more than it seems: on the
@@ -177,8 +177,8 @@ configuration; it exists to measure a candidate. `--no-fast-path NAME` (repeatab
 without one path it selects (a leave-one-out arm; a path not selected fails startup). Qwen3.8-Flash-Next artifacts score through the
 same route as generation; `--ngram-volume FILE` names their n-gram volume when it is not
 `<artifact>.ngram`.
-`--expert-a4-activations` scores nvidia/Qwen3.8-Flash-Next-FP4-Local with 4-bit expert activations
-([guide](qwen3_8-flash-next.md#nvidia-fp4-local-checkpoint)); `report.json` records it as
+`--expert-a4-activations` scores nvidia/Qwen3.8-Flash-Next-FP4-Local or Qwen4-35B-A3B with 4-bit expert activations
+([FP4-Local](qwen3_8-flash-next.md#nvidia-fp4-local-checkpoint), [Qwen4-35B-A3B](qwen4-35b-a3b.md#routes-and-precision)); `report.json` records it as
 `expert_a4_activations`. `--a16-activations` scores the artifacts whose routed experts NVIDIA specifies as W4A4
 (NVFP4, NVFP4 Dense8 and NVFP4-QAD) with 16-bit expert activations and NVIDIA's NVFP4 Qwen3.8-27B artifacts with
 16-bit activations at every text projection, and `--a8-activations` scores infernix-serve's
@@ -187,7 +187,10 @@ same route as generation; `--ngram-volume FILE` names their n-gram volume when i
 (the same refusals), recorded as `q8_weights`. `--kv-window-dtype auto|bf16|bf16p|int8` scores Inkling 2 with its
 sliding windows in that format, as in `infernix-serve` (`auto`, the default, follows `--kv-dtype`: `int8` under the
 default `fp8`), recorded as `kv_window_dtype`. `--lora PATH` scores the model with a LoRA adapter applied
-([LoRA adapters](lora.md)); `report.json` names it in `execution.lora_adapter` (`null` without one). `--ablate FILE`
+([LoRA adapters](lora.md)); `report.json` names it in `execution.lora_adapter` (`null` without one). `--loop-adapter
+PATH` with `--loop-passes N`, `--loop-default-passes D` and `--loop-cd-omega X` scores the model with a loop
+adapter (Looped Qwen3.8-27B, or Looped Qwen4-35B-A3B at its fixed depth: [Looped Qwen](looped-qwen.md)); `report.json` names it in `execution.loop_adapter`
+(`null` without one). `--ablate FILE`
 scores the model with an ablation sidecar applied ([Ablation sidecars](ablate.md)); `report.json` names it in
 `execution.ablate_sidecar` (`null` without one). The
 [numerical acceptance policy](maintainer/model-quality.md#6-numerical-acceptance-policy-and-fast-paths)

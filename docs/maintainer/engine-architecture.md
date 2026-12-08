@@ -143,6 +143,20 @@ and refuse a parent format without one by name. An adapter instance keeps the ke
 returns the no-adapter kernel's bits) and the no-adapter instance is the kernel as it was, so `--lora` changes no
 route and costs nothing without it. Planning counts each site's `U` in the workspace the call uses.
 
+A loop adapter (`--loop-adapter`, [Looped Qwen3.8-27B](../looped-qwen.md)) is read and checked by the Qwen3.5 load
+plan (`models/qwen3_5/load/loop.h`). With two or more passes, the text configuration's layers are the adapter's
+visits (each core layer once per pass, then the coda). Each visit has its own KV or Gated DeltaNet state, so every
+store, the prefix cache and Replay work per visit unchanged. The per-pass low-rank updates are a `LoraBinding` over
+the visits, with each pass's gates folded into `B` before the BF16 rounding. The workspace entry, cross-pass mixers and
+LoopCD-Hidden are Ops (`include/infernix/ops/loop.h`). Parameters own the entry and mixer operands, a depth schedule
+for each request depth, and the depth variants' own sites (`execution/lora_parameters.h`: `prepare_loop`,
+`prepare_lora`, which shares equal factor regions between visits and variants). A request runs one depth (its `loop_passes`). A forward's rows must share it
+(`ProgramImpl::select_loop_depth`), so the Engine groups each decode and control round's rows by
+`Program::round_group`. The groups take turns, so no group waits more than one round per other group. CUDA Graphs
+replay only at the depth they were captured at (the default depth); other depths run eagerly. Prefix-cache keys mark
+a shallower depth, and a thinking-off request under LoopCD, so their states never cross. A verification call wider
+than 64 columns runs the loop Ops in 64-column slices, so a row's bytes do not depend on the round's other rows.
+
 Each Program exclusively owns:
 
 - the active sequences, committed prefix identity, execution ledger and backend state;
@@ -333,7 +347,7 @@ companions: one prompt a call.
   without MTP. Each lane's mixers run on its own columns and one MoE runs over all of them, so a layer's routed
   experts are staged, copied or CPU-served once for the group (Flash-Next design §19.3.57). Where no routed
   expert job takes its kernel by the call's width (W4A16, GGUF and block-FP8 experts) each lane's bits are its
-  unit alone's on every route (`infernix_qwen4_exp_prefill_group_real_test`); where some do (W4A4 experts,
+  unit alone's on every route (`infernix_qwen4_prefill_group_real_test`); where some do (W4A4 experts,
   `expert-a4-residual`) groups form only with the request-coupling `prefill-groups` fast path (registered on
   QAD Dense8's configuration, model-quality 6.7). Each lane brings CPU-served misses of its own, so a joint call costs far more than one call: the group
   finishes sooner than its calls one after another and the last prompt's first token comes earlier, but the

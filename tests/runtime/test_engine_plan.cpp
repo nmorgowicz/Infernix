@@ -12,6 +12,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -243,16 +244,41 @@ int main() {
         constexpr std::uint64_t kChunk = 64ULL << 20;
         // A GGUF import's layers of three record sizes: three pools, three chunks of slack in average frames.
         const std::uint64_t strides[] = {6'291'456, 5'242'880, 6'291'456, 4'194'304, 5'242'880};
-        failures += check(expert_offload::frame_pools(strides) == 3, "one pool per distinct record stride");
+        failures += check(expert_offload::frame_pool_layers(strides) == std::vector<std::uint32_t>{1, 2, 2},
+                          "one pool per distinct record stride, in increasing stride order, with its layers");
         // 192 MiB in frames of their mean stride (5,452,596 bytes): 36 whole frames.
         failures += check(expert_offload::pool_slack_frames(3, kChunk, 5'452'596) == 36,
                           "one chunk of slack per pool, in average frames");
         // One record size: one pool, whose last chunk still rounds up (64 MiB in 7 MiB frames: 9).
         const std::uint64_t nvfp4[] = {7'340'032, 7'340'032, 7'340'032};
-        failures += check(expert_offload::frame_pools(nvfp4) == 1 &&
+        failures += check(expert_offload::frame_pool_layers(nvfp4) == std::vector<std::uint32_t>{3} &&
                               expert_offload::pool_slack_frames(1, kChunk, 7'340'032) == 9,
                           "one record size: one pool and its chunk of slack");
         failures += check(expert_offload::pool_slack_frames(3, kChunk, 0) == 0, "no frame size: no slack");
+    }
+
+    // ---- the frames a start's pools back of its sized frames, which the plan reports ----
+    {
+        // Pools over 48 layers of 512 experts (the IQ3_S Flash-Next artifact's, whose layers' records differ in size)
+        // back the same count a layer, so 12,710 sized frames back 264 x 48 = 12,672 (its Linux start, 2026-12-07)
+        // and 12,722 back 12,720 (its Windows start).
+        const std::uint32_t iq3[] = {16, 24, 8};
+        failures += check(expert_offload::backed_pool_frames(12'710, iq3, 512) == 12'672 &&
+                              expert_offload::backed_pool_frames(12'722, iq3, 512) == 12'720,
+                          "several pools back a multiple of the layers");
+        const std::uint32_t limits[] = {16 * 512 - 1, 24 * 512 - 1, 8 * 512 - 1};
+        failures += check(expert_offload::split_pool_frames(12'710, iq3, limits) ==
+                              std::vector<std::uint32_t>{16 * 264, 24 * 264, 8 * 264},
+                          "each pool takes its layers' share");
+        // A pool's share past its limit (every expert but one) stops there.
+        failures += check(expert_offload::split_pool_frames(48 * 600, iq3, limits) ==
+                              std::vector<std::uint32_t>{16 * 512 - 1, 24 * 512 - 1, 8 * 512 - 1},
+                          "a pool takes at most its limit");
+        // One pool backs every frame up to its limit.
+        const std::uint32_t one[] = {48};
+        failures += check(expert_offload::backed_pool_frames(9'235, one, 512) == 9'235 &&
+                              expert_offload::backed_pool_frames(30'000, one, 512) == 48 * 512 - 1,
+                          "one pool backs every sized frame, up to its limit");
     }
 
     // ---- --vision-offload on: the weights' pool beside the arena, and its pinned tail mirror ----
@@ -272,6 +298,48 @@ int main() {
         failures += check(EvictableWeightPool::mirror_bytes(10 * kChunk + 5, 3 * kChunk + 9) == 3 * kChunk + 5,
                           "the mirror starts at the tail's first whole chunk");
         failures += check(EvictableWeightPool::mirror_bytes(10 * kChunk, 0) == 0, "no ladder: no mirror");
+    }
+
+    // ---- what a Qwen3.5-family start has taken when it reads free memory: whole 2 MiB pages and one block ----
+    {
+        // The start's measured shortfall against the bytes alone (RTX 5090, 2026-12-06): the official Qwen3.8-27B
+        // NVFP4 (weights and drafter 22,602,414,592 bytes, draft screen 357,580,800) 3,819,008 bytes; with an
+        // --ablate direction of 1,310,720 bytes 4,605,440; with the loop adapter at 3 passes (304,225,280 bytes)
+        // 5,777,920; with a LoRA adapter of 956,301,312 bytes (whole pages) 3,819,008.
+        constexpr std::uint64_t kWeights = 22602414592ULL, kScreen = 357580800ULL;
+        failures += check(planned_start_device_bytes(kWeights, kScreen, 0, 0) == kWeights + kScreen + 3819008ULL,
+                          "the 27B's weights and screen take their pages and one block");
+        failures += check(planned_start_device_bytes(kWeights, kScreen, 0, 1310720ULL) ==
+                              kWeights + kScreen + 1310720ULL + 4605440ULL,
+                          "an ablation direction takes a whole page");
+        failures += check(planned_start_device_bytes(kWeights, kScreen, 0, 304225280ULL) ==
+                              kWeights + kScreen + 304225280ULL + 5777920ULL,
+                          "the loop adapter's storage takes its pages");
+        failures += check(planned_start_device_bytes(kWeights, kScreen, 0, 956301312ULL) ==
+                              kWeights + kScreen + 956301312ULL + 3819008ULL,
+                          "an adapter of whole pages takes no more");
+        failures += check(planned_start_device_bytes(0, 0, 0, 0) == 2ULL << 20, "nothing allocated: the block alone");
+        // Inkling 2 Mini (RTX 5090, 2026-12-07): its arena, packed BF16 and 8-bit copies and draft head took
+        // 19,287,506,944 bytes when the start read free memory, 6,192,664 more than their bytes.
+        const std::uint64_t inkling[] = {18075996392ULL, 694001408ULL, 332665344ULL, 178651136ULL};
+        failures += check(planned_start_device_bytes(inkling) == 19287506944ULL,
+                          "Inkling 2's four allocations take their pages and one block");
+        // Qwen4 (RTX 5090, 2026-12-07, every allocation logged): the FP8 Qwen4-35B-A3B's arena and packed block took
+        // 5,213,519,872 bytes of free VRAM with the kernel images and the Parameters' scale tables (one shared chunk,
+        // which an ablation direction of 327,680 bytes joined); Flash-Next Dense8's arena and DFlash2 companion arena
+        // 5,479,858,176.
+        const std::uint64_t fp8[] = {4690144000ULL, 516750848ULL};
+        failures += check(planned_offload_start_device_bytes(fp8) == 5213519872ULL,
+                          "Qwen4: the weights' pages, the kernel images' block and the small tables' chunk");
+        const std::uint64_t fp8_ablate[] = {4690144000ULL, 516750848ULL, 327680ULL};
+        failures += check(planned_offload_start_device_bytes(fp8_ablate) == 5213519872ULL,
+                          "Qwen4: an allocation under 2 MiB shares the small tables' chunk");
+        const std::uint64_t dense8[] = {4695688704ULL, 776051200ULL, 0ULL};
+        failures += check(planned_offload_start_device_bytes(dense8) == 5479858176ULL,
+                          "Qwen4: the companion's arena takes its own pages; an absent allocation none");
+        const std::uint64_t page[] = {2ULL << 20};
+        failures += check(planned_offload_start_device_bytes(page) == 6ULL << 20,
+                          "Qwen4: an allocation of 2 MiB takes one page of its own");
     }
 
     // ---- the RAM totals ----

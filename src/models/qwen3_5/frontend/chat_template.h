@@ -4,6 +4,7 @@
 #include "text/jinja.h"
 
 #include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "models/qwen3_5/frontend/reasoning_framing.h"
 #include <infernix/types.h>
 
 #include <cstddef>
@@ -15,15 +16,6 @@
 #include <vector>
 
 namespace infernix::models::qwen3_5::frontend {
-
-// Qwen's reasoning close: the model's `</think>` token, then the fixed separator before the answer.
-// The canonical serialization adds the line break the model writes before the close.
-inline constexpr std::string_view kReasoningCloseMarker                 = "</think>";
-inline constexpr std::string_view kReasoningCloseSeparator              = "\n\n";
-inline constexpr std::string_view kCanonicalReasoningCloseSerialization = "\n</think>\n\n";
-static_assert(kCanonicalReasoningCloseSerialization.substr(1, kReasoningCloseMarker.size()) ==
-                  kReasoningCloseMarker &&
-              kCanonicalReasoningCloseSerialization.ends_with(kReasoningCloseSeparator));
 
 struct ToolCall {
     std::string id;
@@ -138,9 +130,9 @@ struct RenderedChat {
     std::vector<std::optional<std::size_t>> cache_boundaries;
     // Ascending bytes where an earlier reply's generated ids began: right after this request's own
     // generation opener, at the start of each closed assistant block that begins with that opener. The
-    // ids are encoded apart on each side (candidates ZH-03): a reply this server generated was its
-    // prompt's ids, then the model's from that byte on.
-    std::vector<std::size_t> generation_splits;
+    // text is encoded in one pass, as the reference tokenizer encodes it, so a token may span such a byte
+    // (the "\n\n" of a past turn whose reasoning is empty or was not sent back).
+    std::vector<std::size_t> reply_starts;
 };
 
 class CompiledChatTemplate {
@@ -158,6 +150,14 @@ public:
     // rather than rejected. A template that renders no System turn anywhere keeps its own rule:
     // see ChatTemplateRoleSupport in the public types.
     [[nodiscard]] ChatTemplateRoleSupport role_support() const noexcept { return role_support_; }
+    // How this template frames a turn's reasoning, measured by rendering one assistant turn while the template loads
+    // (ReasoningFormat). The output reads and constrains the close it generates by it, so a prompt that re-renders
+    // the turn repeats the generated tokens and the prefix cache resumes from the reply's end.
+    [[nodiscard]] const ReasoningFormat& reasoning_format() const noexcept { return reasoning_format_; }
+    // Whether this template joins a turn's consecutive tool calls directly (`</tool_call><tool_call>`, Qwen4's) rather
+    // than with a `\n` (Qwen3.5's, Qwen3.6's and Qwen3.8's), measured by rendering one two-call turn while the template
+    // loads. The constrained route's call framing reads the next call by it (CallFraming's `joined`).
+    [[nodiscard]] bool calls_joined() const noexcept { return calls_joined_; }
 
 private:
     CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens)
@@ -166,11 +166,16 @@ private:
     text::JinjaTemplate compiled_;
     nlohmann::ordered_json special_tokens_;
     // One bit per thinking effort, minimal through max, that the template renders without
-    // raising, found by rendering each once at resolve. A rejected effort renders as the nearest
-    // accepted one. Every bit is set until probing ends and whenever the probe cannot render.
-    std::uint8_t accepted_efforts_ = 0x3f;
+    // raising, found by rendering each once at resolve, and a seventh for 'none' beside thinking off.
+    // A rejected effort renders as the nearest accepted one, a rejected 'none' as thinking off alone.
+    // Every bit is set until probing ends and whenever the probe cannot render.
+    std::uint8_t accepted_efforts_ = 0x7f;
     // Measured by rendering each instruction position once at resolve; see role_support().
     ChatTemplateRoleSupport role_support_;
+    // Measured by rendering one assistant turn at resolve; see reasoning_format().
+    ReasoningFormat reasoning_format_;
+    // Measured by rendering one two-call turn at resolve; see calls_joined().
+    bool calls_joined_ = false;
 };
 
 // Rewrites the instruction roles the active template cannot render where they arrived: a leading

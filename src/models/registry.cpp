@@ -12,8 +12,11 @@ Architecture resolve_architecture(std::string_view architecture, std::string_vie
     if (architecture == "Qwen3_5MoeForCausalLM" && model_type == "qwen3_5_moe_text") {
         return Architecture::Qwen3_5Moe;
     }
-    if (architecture == "Qwen4ExpForCausalLM" && model_type == "qwen4_exp_text") {
-        return Architecture::Qwen4Exp;
+    // One implementation for Qwen3.8-Flash-Next's experimental architecture and Qwen4's official MoE (Qwen4-35B-A3B):
+    // the same mathematics at other widths (Transformers' qwen4_moe subclasses qwen4_exp).
+    if ((architecture == "Qwen4ExpForCausalLM" && model_type == "qwen4_exp_text") ||
+        (architecture == "Qwen4MoeForCausalLM" && model_type == "qwen4_moe_text")) {
+        return Architecture::Qwen4;
     }
     if (architecture == "Gemma4ForCausalLM" && model_type == "gemma4_text") {
         return Architecture::Gemma4;
@@ -31,7 +34,7 @@ std::string_view architecture_name(Architecture architecture) noexcept {
         return "Qwen3_5ForCausalLM";
     case Architecture::Qwen3_5Moe:
         return "Qwen3_5MoeForCausalLM";
-    case Architecture::Qwen4Exp:
+    case Architecture::Qwen4:
         return "Qwen4ExpForCausalLM";
     case Architecture::Gemma4:
         return "Gemma4ForCausalLM";

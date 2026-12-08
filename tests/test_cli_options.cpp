@@ -140,7 +140,7 @@ int run_tests() {
                       "--spec-min-p accepted a value above 1");
     failures += check(infernix::cli::usage_text("infernix").find("--spec-min-p") != std::string::npos,
                       "CLI help omits --spec-min-p");
-    // --spec auto: the Engine chooses the drafter; it needs an automatic draft length.
+    // --spec auto: the Engine chooses the drafter and its draft length.
     const auto automatic = parse({"infernix", "model.ninfer", "--prompt", "hello", "--spec", "auto",
                                   "--draft-tokens", "auto", "--lm-head-draft"});
     failures += check(automatic.speculative.backend_auto &&
@@ -152,6 +152,15 @@ int run_tests() {
                                        "--draft-tokens", "3"});
                       }),
                       "--spec auto was accepted with a fixed draft length");
+    // --spec auto implies --draft-tokens auto; a fixed length given before it still fails.
+    failures += check(parse({"infernix", "model.ninfer", "--prompt", "hello", "--spec", "auto"})
+                          .speculative.draft_tokens_auto,
+                      "--spec auto alone did not imply --draft-tokens auto");
+    failures += check(rejects([] {
+                          (void)parse({"infernix", "model.ninfer", "--prompt", "hello", "--draft-tokens", "3",
+                                       "--spec", "auto"});
+                      }),
+                      "--spec auto was accepted after a fixed draft length");
     // Without --spec the CLI speculates as --spec auto --draft-tokens auto; --spec off decodes plain, and a
     // setting of one drafter still needs its --spec.
     const auto unspecified = parse({"infernix", "model.ninfer", "--prompt", "hello", "--lm-head-draft"});
@@ -247,6 +256,24 @@ int run_tests() {
     failures +=
         check(ngram.speculative.ngram_draft_tokens == 15 && ngram.speculative.draft_tokens == 5,
               "CLI ngram widths changed");
+    // The loop adapter's options parse as infernix-serve's (the same helpers): passes 1 to 8, LoopCD weight 0 or more.
+    const auto looped = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-adapter", "adapters/looped",
+                               "--loop-passes", "3", "--loop-default-passes", "2", "--loop-cd-omega", "0.15"});
+    failures += check(looped.loop_adapter_path == std::filesystem::path("adapters/looped") && looped.loop_passes == 3 &&
+                          looped.loop_default_passes == 2 && looped.loop_cd_omega == 0.15F && !looped.loop_prompt_split,
+                      "CLI loop adapter options did not parse");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-adapter", "adapters/looped",
+                             "--loop-prompt-split"})
+                          .loop_prompt_split,
+                      "CLI --loop-prompt-split did not parse");
+    failures += check(rejects([] { (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-passes", "9"}); }) &&
+                          rejects([] {
+                              (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-default-passes", "0"});
+                          }) &&
+                          rejects([] {
+                              (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-cd-omega", "-1"});
+                          }),
+                      "CLI admitted loop passes outside 1 to 8 or a negative LoopCD weight");
     // auto leaves the copy window to the Engine; it needs a neural drafter.
     const auto ngram_auto = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "dflash2",
                                    "--draft-tokens", "auto", "--ngram-draft-tokens", "auto"});

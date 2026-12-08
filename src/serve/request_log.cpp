@@ -1,5 +1,6 @@
 #include "serve/request_log.h"
 #include "product/constraint_observation.h"
+#include "serve/ablation_gate_json.h"
 #include "product/logging/pretty_format.h"
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
@@ -555,6 +556,8 @@ std::string format_server_start_json(
              {"default_thinking",
               options.enable_thinking ? Json(*options.enable_thinking) : Json(nullptr)},
              {"default_thinking_budget", std::move(default_thinking_budget)},
+             {"max_thinking_budget",
+              options.max_thinking_budget ? Json(*options.max_thinking_budget) : Json(nullptr)},
              {"thinking_answer_room", options.thinking_answer_room},
              {"reasoning_loop", reasoning_loop_name(options.reasoning_loop)},
              {"default_preserve_thinking",
@@ -577,9 +580,13 @@ std::string format_server_start_json(
                                                           {"lora_adapter", load.lora_adapter.empty()
                                                                                ? Json(nullptr)
                                                                                : Json(load.lora_adapter)},
+                                                          {"loop_adapter", load.loop_adapter.empty()
+                                                                               ? Json(nullptr)
+                                                                               : Json(load.loop_adapter)},
                                                           {"ablate_sidecar", load.ablate_sidecar.empty()
                                                                                  ? Json(nullptr)
                                                                                  : Json(load.ablate_sidecar)},
+                                                          {"dynamic_ablation", load.dynamic_ablation},
                                                           {"load_seconds", load.load_seconds},
                                                           {"upload_seconds", load.upload_seconds}};
     const infernix::ContextCacheOptions& cache       = engine_options.context_cache;
@@ -787,10 +794,14 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
              {"reasoning_loop_run_on_chars", outcome.thinking.loop_run_on_chars},
              {"tool_call_count", outcome.tool_calls.size()},
              {"tool_call_parse", tool_call_parse_json(outcome.tool_call_parse)}};
+    const std::optional<double> per_output_token = time_per_output_token(outcome);
     record["timings_seconds"] = Json{
         {"prepare", outcome.timings.prepare_seconds}, {"ttft", outcome.timings.first_token_seconds},
         {"vision", outcome.timings.vision_seconds},   {"prefill", outcome.timings.prefill_seconds},
-        {"decode", outcome.timings.decode_seconds},   {"total", outcome.timings.total_seconds}};
+        {"decode", outcome.timings.decode_seconds},   {"total", outcome.timings.total_seconds},
+        {"output_pause_max", outcome.timings.max_output_gap_seconds ? Json(*outcome.timings.max_output_gap_seconds)
+                                                                    : Json(nullptr)},
+        {"per_output_token", per_output_token ? Json(*per_output_token) : Json(nullptr)}};
     record["engine_timing"]       = request_engine_timing_json(outcome.engine_timing);
     record["constraint"]    = product::constraint_observation_json(outcome.constraint);
     record["first_output_timing"] = outcome.first_output_timing
@@ -801,6 +812,8 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
                                          {"scheduling", scheduling_json(outcome.scheduling)},
                                          {"admission", admission_json(outcome.admission)}};
     record["prefix_miss"] = prefix_miss_json(outcome.prefix_miss);
+    // --dynamic-ablation on: the request's gate (null without the option, for raw tokens, or before its probe).
+    record["ablation_gate"] = outcome.ablation_gate ? ablation_gate_json<Json>(*outcome.ablation_gate) : Json(nullptr);
     // Only a request whose diagnosis gave up says so, so every other record stays as it was.
     if (outcome.prefix_miss_diagnostic_failed) {
         record["prefix_miss_diagnostic_failed"] = true;

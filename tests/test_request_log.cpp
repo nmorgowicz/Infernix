@@ -1,5 +1,6 @@
 #include "serve/operational_log.h"
 #include "serve/request_log.h"
+#include "serve/server_tools.h"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/logger.h>
@@ -12,6 +13,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -82,6 +84,7 @@ int main() {
     options.allow_prefix_reuse             = true;
     options.preserve_thinking              = true;
     options.default_thinking_budget        = 512;
+    options.max_thinking_budget            = 2048;
     options.sampling_overrides.temperature = 0.6F;
     options.startup_argv = {"infernix-serve", options.artifact_path, "--api-key", "<redacted>"};
 
@@ -185,6 +188,8 @@ int main() {
     failures += check(server.at("artifact").at("size_bytes") == 123456, "artifact size missing");
     failures += check(server.at("artifact").at("ablate_sidecar").is_null(),
                       "server_start names no ablation sidecar when none was applied");
+    failures += check(server.at("artifact").at("loop_adapter").is_null(),
+                      "server_start names no loop adapter when none was applied");
     failures += check(server.at("engine").at("max_context") == 262144, "max context missing");
     failures += check(server.at("engine").at("kv_capacity") == 524288, "KV capacity missing");
     failures += check(server.at("engine").at("kv_capacity_mode") == "explicit" &&
@@ -199,6 +204,8 @@ int main() {
                       "server_start did not record the thinking answer room");
     failures += check(server.at("server").at("default_thinking_budget") == 512,
                       "server thinking budget missing");
+    failures += check(server.at("server").at("max_thinking_budget") == 2048,
+                      "server_start did not record --max-thinking-budget");
     failures += check(server.at("engine").at("kv_cache") == "fp8-e4m3-row256", "KV type missing");
     failures += check(server.at("engine").at("logits_dtype") == "fp32", "logits dtype missing");
     failures += check(server.at("engine").at("kv_window_cache") == "auto", "the windows' KV format missing");
@@ -401,6 +408,32 @@ int main() {
                               text.find("chat template |", first + 1) == std::string::npos,
                           "the chat template role note is missing, unclear or repeated");
     }
+    {
+        // A top_k above the sampler's candidates says so once per process, as a warning; one within them adds nothing.
+        std::ostringstream stream;
+        auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(stream);
+        sink->set_pattern("%l %v");
+        auto logger = std::make_shared<spdlog::logger>("operational-test", sink);
+        const OperationalLog log(logger);
+        GenerationRequest wide = request;
+        wide.sampling.top_k    = 20;
+        log.request_start(make_request_log_context(7, "openai_chat_completions", wide, metadata, prepared));
+        wide.sampling.top_k = -1;
+        log.request_start(make_request_log_context(8, "openai_chat_completions", wide, metadata, prepared));
+        failures += check(stream.str().find("top_k |") == std::string::npos,
+                          "a top_k within the sampler's candidates was reported as narrowed");
+        wide.sampling.top_k = 64;
+        const RequestLogContext narrowed =
+            make_request_log_context(9, "openai_chat_completions", wide, metadata, prepared);
+        log.request_start(narrowed);
+        log.request_start(narrowed);
+        logger->flush();
+        const std::string text  = stream.str();
+        const std::size_t first = text.find("warning top_k | req#9: top_k 64 is above the sampler's 20 candidates; it "
+                                            "samples with top_k 20");
+        failures += check(first != std::string::npos && text.find("top_k |", first + 16) == std::string::npos,
+                          "the narrowed top_k note is missing, unclear or repeated");
+    }
     RequestLogContext default_thinking = context;
     default_thinking.requested_reasoning_effort.reset();
     default_thinking.thinking_budget.reset();
@@ -516,8 +549,11 @@ int main() {
     outcome.timings.prefill_seconds         = 0.2345678901234;
     outcome.timings.decode_seconds          = 5.3456789012345;
     outcome.timings.total_seconds           = 5.7037035803702;
+    outcome.timings.generation_wall_seconds = 5.115; // 1,023 intervals of 5 ms
+    outcome.timings.max_output_gap_seconds  = 0.7425;
     outcome.reused_prompt_tokens            = 101;
     outcome.computed_prefill_tokens         = 300;
+    outcome.prefilled_tokens                = 300;
     outcome.prefix_reuse_path               = infernix::PrefixReusePath::HybridSnapshot;
     outcome.engine_timing                   = {
         .queue_wait_seconds                   = 0.001,
@@ -599,6 +635,22 @@ int main() {
     }
     prepared.sampling.repetition_penalty = original_repetition;
     failures += check(done.at("prefix_miss").is_null(), "a request without a miss record logged one");
+    // --dynamic-ablation: null without a gate decision; the decision's fields with one.
+    failures += check(done.at("ablation_gate").is_null(), "a request without a gate decision logged one");
+    GenerationOutcome gated = outcome;
+    gated.ablation_gate     = infernix::AblationGateDecision{.score = 4.5, .threshold = 4.0772, .cut = true,
+                                                             .cut_prefill_tokens = 37, .stock_prefill_tokens = 12, .turn = 2};
+    const Json gate = Json::parse(format_request_done_json("serve-test", 3000, context, gated)).at("ablation_gate");
+    failures += check(gate.at("score") == 4.5 && gate.at("threshold") == 4.0772 && gate.at("cut") == true &&
+                          gate.at("cut_prefill_tokens") == 37 && gate.at("stock_prefill_tokens") == 12 &&
+                          gate.at("turn") == 2 && gate.size() == 6,
+                      "the gate decision lost its fields");
+    gated.ablation_gate->turn = std::nullopt; // stock, or a cut whose firing turn is not known
+    failures += check(Json::parse(format_request_done_json("serve-test", 3000, context, gated))
+                          .at("ablation_gate")
+                          .at("turn")
+                          .is_null(),
+                      "a gate decision without a turn logged one");
     GenerationOutcome missed = outcome;
     missed.prefix_miss       = PrefixMiss{.kind                      = PrefixMiss::Kind::Diverged,
                                           .earlier_engine_request_id = 990,
@@ -632,6 +684,7 @@ int main() {
     cancelled.finish_reason                   = infernix::FinishReason::Cancelled;
     cancelled.completion_tokens               = 0;
     cancelled.computed_prefill_tokens         = 128;
+    cancelled.prefilled_tokens                = 128;
     cancelled.timings.prefill_seconds         = 0.25;
     const Json cancelled_done =
         Json::parse(format_request_done_json("server-test", 123456789, context, cancelled));
@@ -643,6 +696,18 @@ int main() {
     failures += check(render_request_done(context, cancelled).message.find("prefill 512.0 tok/s") !=
                           std::string::npos,
                       "cancelled prefill rate must use completed work, not the remaining prompt");
+    {
+        // A response that continued after a server-side tool (issue #98): two generations of three tokens decoded
+        // four in their 80 ms of decode, each first token coming from its generation's prefill.
+        GenerationOutcome generation;
+        generation.completion_tokens      = 3;
+        generation.timings.decode_seconds = 0.040;
+        const ServerToolRound search{.outcome = generation};
+        const GenerationOutcome merged = combine_round_outcomes(std::span(&search, 1), generation);
+        const std::string line         = render_request_done(context, merged).message;
+        failures += check(line.find("decode 50.0 tok/s") != std::string::npos,
+                          ("a response's decode rate must exclude every generation's first token: " + line).c_str());
+    }
     failures += check(done.at("result").at("prefix_reuse_path") == "hybrid_snapshot",
                       "prefix reuse path missing");
     // Cached blocks past the reused prefix with no state to resume from (issue #59: a restored
@@ -701,6 +766,18 @@ int main() {
     failures += check(done.at("timings_seconds").at("ttft").get<double>() ==
                           outcome.timings.first_token_seconds,
                       "TTFT missing or lost precision");
+    failures += check(done.at("timings_seconds").at("output_pause_max").get<double>() == 0.7425 &&
+                          std::abs(done.at("timings_seconds").at("per_output_token").get<double>() - 0.005) < 1e-12,
+                      "longest output pause and time per output token recorded");
+    {
+        GenerationOutcome one_commit = outcome;
+        one_commit.timings.max_output_gap_seconds.reset();
+        one_commit.timings.generation_wall_seconds = 0.0;
+        const Json single = Json::parse(format_request_done_json("server", 1, context, one_commit));
+        failures += check(single.at("timings_seconds").at("output_pause_max").is_null() &&
+                              single.at("timings_seconds").at("per_output_token").is_null(),
+                          "one commit records neither a pause nor a time per output token");
+    }
     failures += check(done.at("speculative").at("backend") == "mtp", "speculative backend missing");
     failures += check(done.at("speculative").at("tree_side_accepted_tokens") == 11 &&
                           done.at("speculative").at("tree_rounds") == 0,

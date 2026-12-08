@@ -60,6 +60,11 @@ struct LauncherOptions {
 // Codex CLI's model-catalog refresh reads.
 [[nodiscard]] Json models_list_body(Json page, bool has_more);
 
+// The event line of a switch that ended in a ready model (Router::Switch): "switched from A to B in 24.1 s (waited
+// 2.3 s, 2.1 s of it draining; stopping A 1.4 s; starting B until ready 20.4 s)", or "loaded B in ..." when no
+// model ran.
+[[nodiscard]] std::string switch_summary(const Router::Switch& timing);
+
 class Launcher {
 public:
     explicit Launcher(LauncherOptions options);
@@ -117,8 +122,8 @@ private:
     [[nodiscard]] EnvVars effective_env(const std::string& config_id) const;
     [[nodiscard]] Args model_default_args(const ScannedModel& model, const LibraryScan& scan) const;
     // The context a configuration serves: its --max-context, or with --max-context auto the context the
-    // loaded server resolved (its /metrics engine.max_context) and, before it loads, the model's own
-    // (at most 262,144 tokens, what auto reaches with enough VRAM).
+    // loaded server resolved (its /metrics engine.max_context) and, before it loads, the model's native context
+    // (what auto reaches with enough VRAM; 1,048,576 tokens for Qwen4-35B-A3B).
     [[nodiscard]] std::uint64_t advertised_context(const std::string& config_id, const ScannedModel& model,
                                                    const Args& args) const;
     // The configuration using this model id, if any.

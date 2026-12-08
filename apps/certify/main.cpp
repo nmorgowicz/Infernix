@@ -22,6 +22,7 @@
 //                    [--prefix-reuse [--warm-tokens N]] [--kv-tokens N]
 //   route options: [--reproducible] [--fast-path NAME]... [--kv-dtype K] [--logits-dtype fp32|bf16]
 //                  [--prefill-chunk N] [--ngram-volume FILE] [--expert-a4-activations] [--a16-activations]
+//                  [--a8-activations]
 //
 // llama.cpp's KL-divergence measurement (llama_kld.h): the same exact reference as llama-perplexity's
 // `_logits_` base file, which llama-perplexity --kl-divergence scores llama.cpp against, and arms that score
@@ -132,6 +133,7 @@ struct Options {
     std::string ngram_volume;
     bool expert_a4_activations = false;
     bool a16_activations       = false; // --a16-activations (EngineOptions::expert_a16_activations)
+    bool a8_activations        = false; // --a8-activations (EngineOptions::a8_activations)
     std::vector<std::uint32_t> windows;
     std::uint32_t capture_tokens = 512;
     std::uint32_t capture_every  = 16;
@@ -277,6 +279,8 @@ Options parse(int argc, char** argv) {
             out.expert_a4_activations = true;
         } else if (option == "--a16-activations") {
             out.a16_activations = true;
+        } else if (option == "--a8-activations") {
+            out.a8_activations = true;
         } else if (option == "--windows") {
             out.windows = parse_list(value());
         } else if (option == "--tokens") {
@@ -423,6 +427,7 @@ void apply_route(const Options& options, infernix::EngineOptions& engine_options
     engine_options.fast_path_candidates  = options.candidates;
     engine_options.expert_a4_activations = options.expert_a4_activations;
     engine_options.expert_a16_activations = options.a16_activations;
+    engine_options.a8_activations        = options.a8_activations;
     if (options.prefill_chunk) { engine_options.prefill_chunk = *options.prefill_chunk; }
     if (!options.ngram_volume.empty()) { engine_options.ngram_volume_path = options.ngram_volume; }
 }
@@ -967,6 +972,28 @@ std::vector<std::uint32_t> llama_positions(const llama::BaseHeader& header) {
     return out;
 }
 
+// score_tokens returns at most kMaximumScoreLogitPositions whole logits vectors a request: a chunk with more scored
+// positions (a context above 512) is scored again, the same tokens, once per group of positions.
+infernix::ScoreResult score_llama_chunk(infernix::Engine& engine, const std::span<const TokenId> chunk,
+                                        const std::vector<std::uint32_t>& positions) {
+    const std::size_t group = infernix::kMaximumScoreLogitPositions;
+    infernix::ScoreResult all;
+    for (std::size_t first = 0; first < positions.size(); first += group) {
+        const std::size_t count = std::min(group, positions.size() - first);
+        infernix::ScoreResult part = engine.score_tokens(
+            std::vector<TokenId>(chunk.begin(), chunk.end()), 1,
+            infernix::ScoreOptions{.logits_positions = std::vector<std::uint32_t>(
+                                       positions.begin() + static_cast<std::ptrdiff_t>(first),
+                                       positions.begin() + static_cast<std::ptrdiff_t>(first + count))});
+        if (first == 0) {
+            all = std::move(part);
+        } else {
+            all.logits.insert(all.logits.end(), part.logits.begin(), part.logits.end());
+        }
+    }
+    return all;
+}
+
 // An arm's outputs: PREFIX.positions.csv (written as it goes), PREFIX.summary.txt (llama.cpp's summary, also
 // printed) and PREFIX.json.
 void finish_llama_arm(const Options& options, json meta, const llama::Summary& summary, const llama::PositionWriter& rows) {
@@ -1029,8 +1056,7 @@ int run_llama_reference(const Options& options) {
     std::optional<llama::BaseWriter> writer;
     for (std::int32_t c = 0; c < header.chunks; ++c) {
         const std::span<const TokenId> chunk = header.chunk(static_cast<std::size_t>(c));
-        const infernix::ScoreResult scored =
-            engine.score_tokens(std::vector<TokenId>(chunk.begin(), chunk.end()), 1, infernix::ScoreOptions{.logits_positions = positions});
+        const infernix::ScoreResult scored = score_llama_chunk(engine, chunk, positions);
         const std::size_t vocab = scored.logits.size() / positions.size();
         if (!writer) {
             if (header.vocab != 0 && static_cast<std::size_t>(header.vocab) != vocab) {
@@ -1116,8 +1142,7 @@ int run_llama_prefill(const Options& options) {
     for (std::int32_t c = 0; c < chunks; ++c) {
         const std::vector<std::uint16_t> base_rows = base.next_chunk();
         const std::span<const TokenId> chunk       = header.chunk(static_cast<std::size_t>(c));
-        infernix::ScoreResult scored =
-            engine.score_tokens(std::vector<TokenId>(chunk.begin(), chunk.end()), 1, infernix::ScoreOptions{.logits_positions = positions});
+        infernix::ScoreResult scored = score_llama_chunk(engine, chunk, positions);
         if (scored.logits.size() != positions.size() * static_cast<std::size_t>(header.vocab)) {
             throw std::runtime_error("the artifact's vocabulary differs from the base file's " + std::to_string(header.vocab));
         }

@@ -30,7 +30,8 @@ set(infernix_op_tests
   top_logprobs
   token_constraint
   position
-  ple)
+  ple
+  loop)
 set(infernix_op_family_add_bias elementwise)
 set(infernix_op_family_gelu elementwise)
 set(infernix_op_family_silu_mul elementwise)
@@ -63,6 +64,7 @@ set(infernix_op_family_top_logprobs sampling)
 set(infernix_op_family_token_constraint sampling)
 set(infernix_op_family_position elementwise)
 set(infernix_op_family_ple elementwise)
+set(infernix_op_family_loop elementwise)
 foreach(op IN LISTS infernix_op_tests)
   infernix_add_family_op_test(infernix_${op}_test FAMILY ${infernix_op_family_${op}}
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
@@ -98,11 +100,12 @@ set_tests_properties(infernix_offloaded_moe_a8_wide_test PROPERTIES TIMEOUT 900)
 infernix_add_family_op_test(infernix_offloaded_moe_fp8_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_fp8.cu"
   LIBRARIES infernix_ops)
-# Qwen3.5-122B-A10B's expert geometry (H 3072, I 1024) through the layer route (frames, zero-copy,
-# staged, forked and CPU-served misses; narrow and wide widths) against the exact host expert, bit for
-# bit, and its combine against the FP64 formula.
-infernix_add_family_op_test(infernix_offloaded_moe_qwen3_5_122b_test FAMILY offloaded_moe
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_qwen3_5_122b.cu"
+# The expert geometries beside Flash-Next's, Qwen3.5-122B-A10B's (H 3072, I 1024) and Qwen4-35B-A3B's (H 2048,
+# I 512), through the layer route (resident in a device bank, frames, zero-copy, staged, forked and CPU-served
+# misses; narrow and wide widths) against the exact host expert, bit for bit, and its combine against the FP64
+# formula.
+infernix_add_family_op_test(infernix_offloaded_moe_geometries_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_geometries.cu"
   LIBRARIES infernix_ops)
 # The shared expert as the call's last job on NVFP4 banks at Flash-Next's geometry (NVIDIA's NVFP4-QAD) in every
 # arithmetic its artifacts run (W4A4; --a16-activations' W4A16 exact; expert-a4-residual's terms; --a8-activations'
@@ -113,13 +116,29 @@ infernix_add_family_op_test(infernix_offloaded_moe_shared_a4_test FAMILY offload
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_shared_a4.cu"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_offloaded_moe_shared_a4_test PROPERTIES TIMEOUT 900)
-# The expert-a4-residual fast paths (two and three NVFP4 terms) at that geometry, 24 to 16,384 columns:
-# gate/up, down and end to end against the FP64 expert oracle, narrow entries against the exact host
-# expert bit for bit, repeat and staging determinism; 4,096 columns and more on the 64-token warp tiles.
-infernix_add_family_op_test(infernix_offloaded_moe_a4_residual_122b_test FAMILY offloaded_moe
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_a4_residual_122b.cu"
+# The expert-a4-residual fast paths (two and three NVFP4 terms) at the Qwen3.5-122B-A10B and Qwen4-35B-A3B
+# geometries, 24 to 16,384 columns: gate/up, down and end to end against the FP64 expert oracle, narrow entries
+# against the exact host expert bit for bit, repeat and staging determinism; 4,096 columns and more on the 64-token
+# warp tiles.
+infernix_add_family_op_test(infernix_offloaded_moe_a4_residual_geometries_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_a4_residual_geometries.cu"
   LIBRARIES infernix_ops)
-set_tests_properties(infernix_offloaded_moe_a4_residual_122b_test PROPERTIES TIMEOUT 900 RUN_SERIAL TRUE)
+set_tests_properties(infernix_offloaded_moe_a4_residual_geometries_test PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
+# The 16-bit experts' BF16 prompt route (WideA16::kBf16) at the Qwen4-35B-A3B geometry, 9 to 16,384 columns: h and
+# outputs against the FP64 expert oracle, RMS against the exact route's, repeat and staging determinism, a column's bits
+# in sub-calls of 1-24 columns, and a non-finite column.
+infernix_add_family_op_test(infernix_offloaded_moe_b16_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_b16.cu"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_offloaded_moe_b16_test PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
+# The W4A4 routes (--expert-a4-activations) at Qwen4-35B-A3B's geometry (Flash-Next's as the oracle's control), 1 to
+# 16,384 columns with the shared expert as the call's last job: narrow entries against the canonical arithmetic bit for
+# bit (tensor-core narrow and one-column kernels), wide entries' A4(h), down sums and outputs against the exact sums and
+# the FP64 chain, resident / frames / staged determinism, non-finite inputs.
+infernix_add_family_op_test(infernix_offloaded_moe_a4_geometries_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_a4_geometries.cu"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_offloaded_moe_a4_geometries_test PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
 # CSF host records (csf_record.h): compression to a well-formed table and expansion back to the record's bytes on the
 # host (also in place), on the GPU chunk by chunk (mapped host or device sources) and in place in device memory, both
 # geometries, realistic / outlier / raw / constant / mixed scales.
@@ -139,6 +158,27 @@ infernix_add_family_op_test(infernix_fp8_row_f32_test FAMILY projection
 infernix_add_family_op_test(infernix_rg16_linear_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_rg16_linear.cu"
   LIBRARIES infernix_ops)
+# The q8-dual-int8 GEMM (Q8G32 weights x two int8 limbs a value, and the one-limb 8-bit form) at Qwen4-35B-A3B's dense
+# prefill shapes: outputs against FP64 sums over independently decoded weights, accuracy against the current Q8 route,
+# token invariance across sub-calls, every output against the cp.async-fed ring (and, on Windows, through staged TMA
+# descriptors), non-finite tokens; --bench times it against the row-split ring and the cp.async feed.
+infernix_add_family_op_test(infernix_q8_dual_int8_test FAMILY projection
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_dual_int8.cu"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_q8_dual_int8_test PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
+# The GDN causal convolution fused into that GEMM's epilogue at the Q8 [12288,2048] parent: q, k, v, z and the conv state bit for
+# bit the composed route's (the production GEMM, then causal_conv1d_silu_split) at widths 1-4,096 and on forced tail tilings, and the
+# convolution against an FP64 evaluation; --bench times the composed route against the fused one.
+infernix_add_family_op_test(infernix_q8_gdn_conv_prefill_test FAMILY projection
+  SOURCES ${CMAKE_CURRENT_LIST_DIR}/test_q8_gdn_conv_prefill.cu
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_q8_gdn_conv_prefill_test PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
+# The producers of the q8-dual-int8 route's activations (gated_rmsnorm, sigmoid_mul writing the planes) against the Op
+# then linear(): the planes and the GEMM's outputs bit for bit, both forms, widths 1-4,096; --bench times them.
+infernix_add_family_op_test(infernix_q8_encoded_test FAMILY projection
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_encoded.cu"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_q8_encoded_test PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
 # GGUF block projections against an independent exact oracle (every ggml format, K, width).
 infernix_add_family_op_test(infernix_ggml_linear_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ggml_linear.cpp"
@@ -638,7 +678,7 @@ infernix_add_family_op_test(infernix_inkling2_canon_test FAMILY inkling2
 
 # Inkling 2's routed experts at [128, 2304, 1152] in both arithmetics: NVFP4 equals the exact pinned arithmetic bit for
 # bit, both within 2^-6 of an FP64 chain, column invariance (T = 1 against T = 32), and no state across calls.
-# A16 and A8 (--a8-activations: NVFP4 x int8) bit for bit their orders, the A8 prompt route the narrow route's bits.
+# A16 and A8 (--a8-activations: NVFP4 x int8) bit for bit their orders, their prompt routes the narrow route's bits.
 infernix_add_family_op_test(infernix_w4a4_sparse_moe_test FAMILY inkling2
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_w4a4_sparse_moe.cu"
   LIBRARIES infernix_ops)

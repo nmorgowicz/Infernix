@@ -144,7 +144,15 @@ One page, top to bottom:
 - **Requests**: per-request TTFT and decode speed, and the coding tools' requests as the launcher
   routed them (by pin, route, name or as the loaded model), with the client and API key and, while
   a long prompt is processed, its progress (tokens processed of the prompt, from the cache and
-  computed).
+  computed). **Recent requests** lists the server's settled requests with their prompt, the share
+  the prefix cache supplied (**Cached**) and the tokens the model computed (**Filled**); for a request
+  the ablation gate cut, **Filled** counts its stock pass and its cut pass, and hovering it splits the
+  two. With an ablation sidecar loaded ([`--ablate`](ablate.md)) the card names the mode: **every
+  request** (the sidecar always on), or **gated** (`--dynamic-ablation on`) with how many of the kept
+  requests the gate cut, and then an **Ablation** column marks each request **cut** or **stock**;
+  hovering gives the gate's score and threshold and the user turn that cut it. The figures come from `requests` and `engine.ablation` in the server's
+  `/metrics?format=json` ([serving](serving.md#json-representation)); an `infernix-serve` built
+  before 2026-12-02 reports neither, and the cells read —.
 - **Console**, at the bottom: the server's log, live, in a resizable box with level filters, search,
   follow and download (the last server's log stays after it stops). **Logs** shows it full height.
 
@@ -174,7 +182,12 @@ folder levels deep, reading file headers only:
   format with the direction file it names, named by the folder, with the layers it cuts. It is matched
   to the models whose hidden size and layer count it fits, the artifact it was fitted on (its
   `artifact_id`) first. A base direction that cuts no layer, another program's `sidecar.json` and the
-  trial sidecars inside a `tools/ablate` run folder are not listed; the run's exports are.
+  trial sidecars inside a `tools/ablate` run folder are not listed; the run's exports are. A sidecar
+  whose `sidecar.json` holds a `gate` object is marked "gated" in the **Ablation sidecar** field, where
+  **Dynamic ablation** (`--dynamic-ablation on|off`, shown for Inkling 2 and Qwen4-35B-A3B when the
+  server's `--help` lists it; other models leave it out) lets the gate decide per request whether the cut
+  applies; it needs a gated sidecar, and the plan warns when it is on without `--ablate` or with a
+  library sidecar that has no gate. The Ablation page's fit starts the plain model without either flag.
 
 Folders are rescanned when they change in the launcher, after a download and every minute. A folder
 whose listing fails part way (a network share that goes away, say) is marked as scanned only in
@@ -217,7 +230,11 @@ drops `--lm-head-draft`, which DSpine refuses, and clearing it returns to `--spe
 the defaults name it (not on the NVFP4 27Bs, whose DFlash2 drafts from the screened full head); the
 **Speculative decoding** select offers DSpine there too. The **LoRA adapter** picker (the dense
 27Bs and Inkling 2) lists the adapters found, those of the model's base first (another base's is marked, and
-picking it warns), or takes a folder or file elsewhere, and writes `--lora`. The full command line is previewed with
+picking it warns), or takes a folder or file elsewhere, and writes `--lora`. That picker, the **Ablation sidecar**
+field and every option that names a file or folder (the chat template, log and cache files, the SSD cache folder)
+have **Browse**, a browser of the folders and files of the computer running the launcher (a file the server writes
+may be given a new name there); a path pasted into a box loses the double quotes around it that Explorer's **Copy as
+path** adds. The full command line is previewed with
 warnings (an option this `infernix-serve` does not have, a missing file, a Flash-Next model without
 a volume). Every option of the installed `infernix-serve --help` is listed in the reference drawer,
 **All options** (read once per build of `infernix-serve`; a `--help` that fails is run again when
@@ -244,6 +261,14 @@ An explicit `--gemma4-sliding-kv bf16` always wins, independently of QK arithmet
 an FP8 ring. Other model families are unchanged. This is a launcher default; a raw Engine/CLI/
 `infernix-serve` command that omits `--gemma4-sliding-kv` still uses BF16 ring storage.
 
+**Help text.** Each control's **?** tooltip says what the option does and what it changes (its default
+included), then, under **When to use:**, how and when to use it: when to turn it on or change it, the
+trade-off, the recommended setting, or that it is for debugging or qualification runs and should stay
+unset. The fields the page draws itself (**Context length**, **Concurrent requests**, the drafter,
+n-gram volume, adapter and sidecar pickers) show the same two parts under their label. The texts are
+`help` and `usage` in `apps/launcher/web/src/pages/configure/options.ts`, taken from
+`infernix-serve --help` and these documents; the reference drawer, **All options**, shows the server's
+own text.
 
 **⋮** beside **All options** and **Duplicate** holds the rest: a new configuration, import and
 export of a launch script, copying the command line, **Restore defaults** and deleting a named
@@ -267,7 +292,9 @@ restored to the defaults.
 **Import and export.** **Import script** reads a `.bat`, `.cmd` or `.sh` that starts `infernix-serve`
 (pasted or dropped): its `set`/`export` variables become the environment and the options after the
 artifact become the launch parameters (the ones the launcher sets itself are dropped, and options
-this `infernix-serve` lacks are named), and its `--model-id` the model id. When the artifact is in a
+this `infernix-serve` lacks are named), and its `--model-id` the model id. A bare `--tolerant-tool-calls` (NInfer's
+form, and Infernix's before it took `on|off`) becomes `--tolerant-tool-calls on`, in an imported script and in a
+configuration saved by an earlier launcher alike. When the artifact is in a
 model folder (by path, else by file name), the import replaces one of that model's configurations
 or becomes a new named one; otherwise the launcher says which artifact it needs. **Download as .bat**
 and **Download as .sh** (in the **⋮** menu) write the configuration as a `.bat` (Windows; UTF-8, with
@@ -311,10 +338,11 @@ Defaults per family ([recommended settings per model](cli.md#recommended-setting
 
 | Family | Default launch parameters |
 |---|---|
-| all | `--max-concurrency 2 --kv-dtype int8 --preserve-thinking --tolerant-tool-calls --pending-timeout-ms 900000`, and `--spec auto --draft-tokens auto` when a drafter is available |
+| all | `--max-concurrency 2 --kv-dtype int8 --preserve-thinking --tolerant-tool-calls on --pending-timeout-ms 900000`, and `--spec auto --draft-tokens auto` when a drafter is available |
 | Qwen3.8-Flash-Next | `--max-context 262144 --lm-head-draft`, the best DFlash2 drafter found (`--draft-model`) and n-gram volume (`--ngram-volume`, unless `<artifact>.ngram` exists) |
 | Qwen3.8-27B | `--ngram-draft-tokens auto --max-context auto` (the context the GPU's memory holds beside the artifact, below); `--lm-head-draft` except on the NVFP4 conversions, whose DFlash2 drafts from the screened full head |
 | Qwen3.6-27B, Qwen3.6-35B-A3B | `--lm-head-draft` where the artifact has a proposal head; the 27B's context as for Qwen3.8-27B |
+| Qwen4-35B-A3B | `--lm-head-draft` and the n-gram volume found (`--ngram-volume`, unless `<artifact>.ngram` exists); on the NVFP4 artifacts, whose routed experts stay in VRAM, `--max-context auto` as for Qwen3.8-27B; on the FP8 artifact, whose experts are offloaded, `--max-context 262144` (a default: **Context length** takes any number up to the model's 1,048,576) |
 | Qwen3.5-122B-A10B | `--max-context 262144` |
 | Inkling 2 Mini | `--max-context auto`; for an artifact without the DSpark drafter, the DFlash2 companion found (`--draft-model`: `--spec auto` then drafts with it; beside DSpark it is left for you to choose, DSpark being faster in the agentic replay); and, with the artifact's token ranking and a drafter (DSpark or the companion), `--lm-head-draft` |
 
@@ -325,9 +353,13 @@ A 27B keeps all of its KV cache on the GPU, so its context is what the GPU holds
 weights: the launcher sets `--max-context auto`, and the server sizes the context at startup to the
 largest its KV cache holds beside the weights and the automatic headroom (256 MiB when NVML reports no
 display on the GPU, else 1 GiB). Raise it with `--vram-headroom-mib 0` when nothing else uses the
-GPU. Before the model loads, the launcher reports the model's own context for such a configuration
-(at most 262,144 tokens); once it is loaded, the one the server resolved. **Context length**'s
-**Auto** sets it for any model whose experts stay in VRAM; the plan reports what it resolves to.
+GPU. Before the model loads, the launcher reports the model's native context for such a configuration
+(1,048,576 tokens for Qwen4-35B-A3B); once it is loaded, the one the server resolved. **Context length**'s
+**Auto** sets it for any model whose experts stay in VRAM; the plan reports what it resolves to. On Qwen4-35B-A3B's
+NVFP4 artifacts an expert offload option (`--expert-ram-mib N`, `--expert-csf`, `--expert-stripe`,
+`--expert-tail-skip N`) keeps the routed experts offloaded, which share the VRAM with the KV cache, and the server
+refuses auto there: the launcher leaves `--max-context auto` out of such a launch (the server's default context,
+8,192 tokens, applies) and the preview says so, so give **Context length** a number.
 
 The launcher sets `--host`, `--port`, `--model-id` (the model id), `--any-model-name`,
 `--log-stats-panel off` and `--log-colours off` itself; they are removed from saved parameters.
@@ -405,7 +437,11 @@ steps:
    used as they are, without its own sidecar, since a sidecar is fitted to the model as you run it), the
    prompt set, the search (**Quick** 150 trials, **Standard** 300, the fitter's default, **Thorough**
    600) and the sidecar's name, then **Start the run**. The fitter reads the configuration first and
-   refuses one it cannot fit, with its reason, before anything changes.
+   refuses one it cannot fit, with its reason, before anything changes. The **Include the refusal gate**
+   switch (on by default) has the exported sidecar carry a refusal gate for the server's
+   `--dynamic-ablation on` (Inkling 2 and Qwen4-35B-A3B; the tool leaves it out on other models); off passes
+   `--no-gate`. The progress shows a Gate step between the test and the export (about 45 minutes:
+   it records the stock model on 480 prompts in five contexts and both thinking forms).
 
 A run takes the whole GPU. The loaded model is unloaded first, and no model loads until the run ends:
 requests for a model are refused with the reason, and **Load** and the memory plan say so. Each trial
@@ -500,7 +536,12 @@ OpenAI and Anthropic SDKs. **Endpoints**, at the top of every page, copies eithe
   model takes no new requests; once its running requests finish (or after the drain timeout, which
   cancels them) it stops and the next model starts. They fail with HTTP 503 (Anthropic: 529
   `overloaded_error`) if the model does not load within the load timeout (`Retry-After: 10`: the load
-  goes on). **Load** in the UI queues the same way, or switches at once when asked to.
+  goes on). **Load** in the UI queues the same way, or switches at once when asked to. Each switch
+  that ends in a ready model logs its split as one event, for example `switched from A to B in 24.1 s
+  (waited 2.3 s, 2.1 s of it draining; stopping A 1.4 s; starting B until ready 20.4 s)`, timed from
+  the first request for B (or **Load**); its fields `total_s`, `wait_s`, `drain_s`, `stop_s`,
+  `start_s` and `forced` carry the same seconds. The new server's own console log splits its start
+  further (CUDA initialization, weights, CUDA graphs).
 - **After a failed load** the model is held for 2 minutes: its requests are refused at once with the
   load's error and `Retry-After` in whole seconds (over 60, so Claude Code reports the error instead
   of retrying), rather than each retry starting another load that fails the same way (coding tools
@@ -606,7 +647,10 @@ closed mid-reply keeps the chat without that reply.
 **Usage** totals the requests the launcher served, per day, model and client (the API key's name,
 `launcher chat` for the Chat page, else the client's address): requests, failures, prompt tokens and those from the prefix cache,
 computed prefill tokens, output tokens, and prefill and decode time, with a chart and a table over
-the last 7, 30 or 90 days or this month. The figures are the server's own for each request, matched to the
+the last 7, 30 or 90 days or this month. The decode rate counts the output tokens decode produced:
+each generation's first token comes from its prefill (a response that continued after a server-side
+tool has one generation per round). For days saved before 2026-12-04, which kept no such count, it
+is estimated as the output tokens less one per request. The figures are the server's own for each request, matched to the
 launcher's record by its request label, and are kept in `infernix-launcher-usage.json` (written at
 most every 30 seconds and when the launcher stops). Requests a server ended before they reached its
 records (a crash) are not counted.
@@ -747,7 +791,10 @@ that fits up to 225,280 tokens of context. It crashes, locks up or stalls on req
 /fake/crash`, `/fake/hang`, `/fake/stall` on its own port) and fails or overfills its load with
 `--fake-fail-load TEXT` and `--fake-hog-mib N` in the model's parameters; `--fake-experts` there
 makes it an offloaded-expert model (an expert cache, experts in RAM and an SSD tier on the
-dashboard's **Memory**) and `--fake-no-memory` a server too old to report its memory. Its own
+dashboard's **Memory**) and `--fake-no-memory` a server too old to report its memory. With `--ablate FILE`
+it reports the sidecar on every request, and with `--dynamic-ablation on` as well its gate cuts a request whose
+body says `fake-cut` (a stock pass past the cache, then a cut pass from the root), so **Recent requests** shows both
+kinds. Its own
 `--help` lists a
 dozen options, and the Configure form shows a control only for an option the server lists: set
 `INFERNIX_FAKE_SERVE_HELP` to a text file holding a real `infernix-serve --help` and it prints that

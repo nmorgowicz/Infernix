@@ -23,6 +23,9 @@ struct ResolvedExecutionOptions {
     // next turn). False when its finished state is no conversation's next turn (a decision, set by the
     // Engine): the snapshot would only take a Device snapshot slot from a conversation that has one.
     bool publish_endpoint = true;
+    // A prompt the chat template rendered: its thinking form (the frontend's prompt starts in reasoning: any effort
+    // but off); none for raw tokens. --dynamic-ablation's gate reads templated prompts only, at its form's threshold.
+    std::optional<bool> templated_thinking;
 };
 
 // A row whose thinking is open at a call's first position: its end-of-turn tokens, and the tool-call opener when it
@@ -33,6 +36,12 @@ struct ReasoningBan {
     TokenId ends[2]  = {-1, -1};
     TokenId withheld = -1;
     [[nodiscard]] bool active() const noexcept { return close >= 0; }
+};
+
+// What an output's grammar masks did to a row's positions (TokenMaskProvider::fill).
+struct MaskFill {
+    std::uint64_t dead    = 0; // dead-end positions
+    std::uint64_t written = 0; // positions whose words were written (the rest stay as their slots hold them)
 };
 
 struct ResolvedRequestOptions {

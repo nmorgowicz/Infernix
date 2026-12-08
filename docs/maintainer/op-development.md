@@ -312,15 +312,34 @@ When a launch becomes a programmatic dependent, list its successors' pre-wait lo
 the transitive chain check of candidates XB-05) against the new upstream set.
 
 `infernix_pdl_wait_check` keeps that audit: `tools/cuda_stack/check_pdl_wait.py` reads the SASS of every CUDA
-object of `infernix_ops`, `infernix_core` and `infernix_nvfp4_non_rdc`, lists each waiting kernel's global loads
-before its first `ACQBULK` with the parameter each address traces to (`p+0x18`, `*p+0x8` for an address read
-from memory, `?` untraced), and fails on an origin `tools/cuda_stack/pdl_wait_allowlist.json` does not record.
+object of `infernix_ops`, `infernix_core` and `infernix_nvfp4_non_rdc`, follows each waiting kernel's control-flow
+paths until they execute `ACQBULK`, and lists global loads on those paths with the parameter each address traces
+to (`p+0x18`, `*p+0x8` for an address read from memory, `&infernix::ops::table` for a `__device__` variable,
+`?` untraced: a pointer reloaded from shared or local memory, or read through more than three loads). Only
+pointers are origins; thread indices, immediates and 32-bit scalar parameters only index an address. A load may
+have both a known and an untraced origin. When an object contains a reachable absolute device call or a
+`__device__` variable's address, the checker uses the CUDA image's relocation entries to resolve its target
+(and a call's return address). A relative call inside
+the same section uses the encoded target and return address. The checker traces reads in the callee and
+continues in the caller after a verified return. An unresolved control transfer is reported as
+`?control` and always fails. Other origins fail when the platform's reviewed list does not record them:
+`tools/cuda_stack/pdl_wait_allowlist.json` on Windows, `tools/cuda_stack/pdl_wait_allowlist_linux.json` on Linux.
+Each entry also records the kernel's parameter layout at its review (every parameter's offset and size, read
+from the image's `.nv.info.<kernel>` attributes): an origin names an offset, so when a struct parameter grows or
+a parameter is inserted (`2f20eed9a` shifted reviewed offsets by 0x10 when `MoeExpertSource` grew 16 bytes) the
+kernel fails until its origins are reviewed again, as a reviewed offset may now hold a producer's output.
+The lists differ because the host ABIs do: MSVC builds pass TMA descriptors through a pointer and GCC builds by
+value, so later parameters sit at other offsets, and the two mangle some kernel names differently (`int64_t`,
+dependent parameter types, internal linkage). A change reviewed on one platform is checked on the other too (on
+Windows, a WSL build of the three libraries).
 A new origin that is an immutable operand (weights, scales, descriptors, host-written ingress) is recorded after
-review with `python tools/cuda_stack/check_pdl_wait.py update --objects-file <build-dir>/pdl_wait_objects_Release.txt`;
+review with `python tools/cuda_stack/check_pdl_wait.py update --objects-file <build-dir>/pdl_wait_objects_Release.txt`
+(Release, or the build type a single-configuration tree uses), which writes the running platform's list;
 one that a producer writes is a race, fixed by reading it after the wait and dropping its `__restrict__`
 (`0e1c221d`, `0a2e3de5`). The check sees one kernel at a time: whether an allowed origin's writer is safely
-upstream still needs the chain review above, and an untraced load (`?`, 266 kernels when it was added) is
-allowed as a whole.
+upstream still needs the chain review above, and an untraced load (`?`, alone or under a dereference, in 576 of the
+1,712 Windows kernels with loads before their wait at 2026-12-07, 273 of them VQ grouped attention kernels, which build addresses
+from values in shared memory and lane shuffles) is allowed as a whole.
 
 Placing a read after the wait in the source does not keep it there: ptxas moved a non-coherent load
 (`const __restrict__`, `LDG.E.CONSTANT`) of the Flash-Next conv snapshot kernel's slot index above
@@ -693,9 +712,13 @@ rewritten:
    end-to-end claim; a kernel whose per-thread stack or local memory grows (a register spill or a
    local array), or whose SASS gains local stores or loads (STL, LDL), fails
    `infernix_cuda_stack_check`, which compares `cuobjdump`'s resource usage and the STL and LDL in the
-   code of `infernix-serve` with `tools/cuda_stack/cuda_stack_allowlist.json` (resource usage alone has
-   reported no spill for a kernel spilling inside its key-tile loop); fix the spill, or after review
-   record it with `python tools/cuda_stack/check_cuda_stack.py update BINARY`; a programmatic
+   code of `infernix-serve` with the platform's reviewed list,
+   `tools/cuda_stack/cuda_stack_allowlist.json` on Windows and
+   `tools/cuda_stack/cuda_stack_allowlist_linux.json` on Linux (resource usage alone has reported no
+   spill for a kernel spilling inside its key-tile loop); fix the spill, or after review record it
+   with `python tools/cuda_stack/check_cuda_stack.py update BINARY` on each platform (the host ABIs
+   name some kernels differently, as for the PDL lists; on Windows the Linux list comes from a WSL
+   build of `infernix-serve`); a programmatic
    dependent's load before its PDL wait from a parameter not yet reviewed fails
    `infernix_pdl_wait_check` (see the PDL rules above);
 9. integrate models only through semantic contract headers and explicit operands;

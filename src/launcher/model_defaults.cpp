@@ -76,13 +76,16 @@ Args default_args(const LibraryScan& scan, const ScannedModel& model) {
     const bool inkling               = model_kind(model) == ModelKind::Inkling2;
     const bool has_drafter_component = model.has_mtp || model.has_dflash || model.has_dflash2;
 
-    if (model.family == "qwen3.8-flash-next") {
+    if (model.family == "qwen3.8-flash-next" || (model.family == "qwen4-35b-a3b" && model.offloaded_experts)) {
+        // Offloaded experts (Flash-Next's, the FP8 35B's): the KV pool grows into the expert frames as contexts need it.
         add("--max-context", "262144");
-    } else if (model.family == "qwen3.8-27b" || model.family == "qwen3.6-27b" || inkling) {
+    } else if (model.family == "qwen3.8-27b" || model.family == "qwen3.6-27b" || model.family == "qwen4-35b-a3b" ||
+               inkling) {
         // Every KV page stays on the GPU: infernix-serve sizes the context at startup to the largest the KV
         // cache holds beside the weights and the headroom (2026-11-14, a headless 32 GB RTX 5090 with the 22 GB
         // NVIDIA NVFP4 artifact, INT8 KV, two lanes, DFlash2: 256,896 tokens, the whole KV pool). Inkling 2's lanes
-        // share its pool the same way, and a fixed default could exceed the card.
+        // share its pool the same way, as do Qwen4-35B-A3B's beside its resident experts, and a fixed default could
+        // exceed the card.
         add("--max-context", "auto");
     } else if (model.native_context != 0) {
         add("--max-context", std::to_string(std::min<std::uint64_t>(model.native_context, 262144)));
@@ -128,7 +131,7 @@ Args default_args(const LibraryScan& scan, const ScannedModel& model) {
     }
 
     add("--preserve-thinking");
-    if (!gemma4) { add("--tolerant-tool-calls"); }
+    if (!gemma4) { add("--tolerant-tool-calls", "on"); }
     // Agent clients queue several requests; let them wait for a lane instead of failing.
     add("--pending-timeout-ms", "900000");
     return args;

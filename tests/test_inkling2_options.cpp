@@ -91,6 +91,10 @@ std::string engine_error(EngineOptions options) {
 
 void test_refused_options() {
     // Read by the Qwen families only.
+    refused({"--loop-adapter", "adapters/looped"}, "--loop-adapter");
+    refused({"--loop-passes", "3"}, "--loop-passes");
+    refused({"--loop-default-passes", "2"}, "--loop-default-passes");
+    refused({"--loop-cd-omega", "0.15"}, "--loop-cd-omega");
     refused({"--kv-dtype", "int8", "--use-original-int8-prefill-kernel"}, "--use-original-int8-prefill-kernel");
     refused({"--kv-dtype", "nvfp4", "--use-original-nvfp4-prefill-kernel"}, "--use-original-nvfp4-prefill-kernel");
     refused({"--prefill-split-workspace-mib", "512"}, "--prefill-split-workspace-mib");
@@ -133,7 +137,8 @@ void test_refused_options() {
     // The server's thinking and tool options.
     refused({"--reasoning-loop", "stop"}, "--reasoning-loop");
     refused({"--preserve-thinking"}, "--preserve-thinking");
-    refused({"--tolerant-tool-calls"}, "--tolerant-tool-calls");
+    refused({"--tolerant-tool-calls", "on"}, "--tolerant-tool-calls on");
+    accepted({"--tolerant-tool-calls", "off"}); // what Inkling 2's parser does anyway
     refused({"--tool-parameter-names", "declared"}, "--tool-parameter-names");
 
     // Engine fields no serve flag sets alone (the API, infernix-certify).

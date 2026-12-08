@@ -15,8 +15,9 @@ from tools.artifact.reader import Artifact
 from .graft import Graft
 from .official_recipes import RECIPES
 from .pipeline import DEFAULT_MAX_BUFFERED_BYTES, convert
+from .refresh import refresh
 from .proposal import DEFAULT_RANKING, add_official_proposal, add_token_rank
-from . import dspine, inkling2_loop, qwen4_exp
+from . import dspine, inkling2_loop, qwen4
 from .screen import add_screen_heads
 from .gemma4 import build_model as build_gemma4
 from .qwen3_5 import build_model
@@ -133,8 +134,9 @@ def main(argv=None):
     parser.add_argument(
         "--components",
         default="text",
-        help="comma-separated text,vision,mtp,dflash,dflash2; dflash2 alone writes a Qwen4Exp or Inkling 2 "
-        "DFlash2 companion artifact (--model: the target checkpoint, its config and tokenizer)",
+        help="comma-separated text,vision,mtp,dflash,dflash2; with text, a Qwen3.5 or Qwen4 artifact bundles "
+        "the selected drafters (--source dflash2=PATH); dflash2 alone writes a Qwen4 or Inkling 2 DFlash2 "
+        "companion artifact (--model: the target checkpoint, its config and tokenizer)",
     )
     parser.add_argument(
         "--graft",
@@ -143,6 +145,12 @@ def main(argv=None):
         metavar="COMPONENT=ARTIFACT",
         help="Qwen3.5: copy this drafter (dflash or dflash2) byte for byte from an existing v3 artifact of "
         "the same geometry instead of converting it (not also in --components)",
+    )
+    parser.add_argument(
+        "--refresh",
+        metavar="COMPONENTS=ARTIFACT",
+        help="convert only these components (comma-separated, e.g. mtp) again and copy every other object of "
+        "ARTIFACT byte for byte (tools/convert/refresh.py); give the recipe and options ARTIFACT was converted with",
     )
     parser.add_argument(
         "--resource",
@@ -166,7 +174,7 @@ def main(argv=None):
     parser.add_argument(
         "--screen-heads",
         action="store_true",
-        help="Qwen4Exp: add 2-bit screens (q2_g64_fp16) of the LM head and, with --proposal, of the "
+        help="Qwen4: add 2-bit screens (q2_g64_fp16) of the LM head and, with --proposal, of the "
         "proposal head, for the screened heads (tools/convert/screen.py); the artifact's last objects",
     )
     parser.add_argument("--name", help="public instance name saved in metadata")
@@ -192,12 +200,12 @@ def main(argv=None):
     parser.add_argument(
         "--ngram-out",
         type=Path,
-        help="Qwen4Exp n-gram volume (default: OUT + '.ngram'); it may live on another drive",
+        help="Qwen4 n-gram volume (default: OUT + '.ngram'); it may live on another drive",
     )
     parser.add_argument(
         "--ngram-reuse",
         type=Path,
-        help="Qwen4Exp: bind the artifact to this existing volume of the same checkpoint instead of writing one; "
+        help="Qwen4: bind the artifact to this existing volume of the same checkpoint instead of writing one; "
         "a BF16 volume (tools.flash_next.ngram_bf16) binds the unquantized table, checked against the checkpoint's",
     )
     parser.add_argument(
@@ -206,14 +214,14 @@ def main(argv=None):
         action="append",
         default=[],
         metavar="SHARD",
-        help="import the weights bit-exactly from these GGUF shards (all of one split model): a Qwen4Exp "
+        help="import the weights bit-exactly from these GGUF shards (all of one split model): a Qwen4 "
         "GGUF, or a Qwen3.5 dense qwen35 GGUF (text only); --model then supplies the config, frontend "
-        "resources and, for Qwen4Exp with the mtp component, the MTP head",
+        "resources and, for Qwen4 with the mtp component, the MTP head",
     )
     parser.add_argument(
         "--mmproj",
         type=Path,
-        help="Qwen4Exp with --gguf and the vision component: the vision tower from this BF16 mmproj GGUF",
+        help="Qwen4 with --gguf and the vision component: the vision tower from this BF16 mmproj GGUF",
     )
     args = parser.parse_args(argv)
     components = tuple(args.components.split(","))
@@ -224,6 +232,16 @@ def main(argv=None):
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
     graft_paths = _pairs(args.graft, "graft")
+    refreshed = ()
+    if args.refresh is not None:
+        refreshed_names, separator, refresh_path = args.refresh.partition("=")
+        refreshed = tuple(refreshed_names.split(","))
+        if not separator or not refresh_path or not all(refreshed) or len(set(refreshed)) != len(refreshed):
+            raise ValueError("--refresh requires COMPONENT[,COMPONENT]=ARTIFACT")
+        if not set(refreshed) <= set(components):
+            raise ValueError("--refresh converts components that --components also names")
+        if graft_paths or args.ngram_out is not None:
+            raise ValueError("--refresh copies the artifact's grafts and n-gram binding; give no --graft or --ngram-out")
     with ExitStack() as stack:
         base = stack.enter_context(SafetensorsSource(args.model))
         if inkling2_loop.is_inkling2_loop(base.config):
@@ -240,9 +258,9 @@ def main(argv=None):
                     args.screen_heads or args.ngram_out or args.ngram_reuse or overrides:
                 raise ValueError("a DSpineDraftModel checkpoint converts with --components dspine and no other options")
         inkling = inkling2_loop.is_inkling2_loop(base.config)
-        qwen4 = qwen4_exp.is_qwen4_exp(base.config)
+        is_qwen4 = qwen4.is_qwen4(base.config)
         companion = "text" not in components and components != ("dspine",)
-        if graft_paths and (qwen4 or companion or args.gguf):
+        if graft_paths and (is_qwen4 or companion or args.gguf):
             raise ValueError("--graft copies a drafter into a Qwen3.5 artifact converted from its checkpoint")
         if set(graft_paths) & (set(components) | set(paths)):
             raise ValueError("a grafted drafter is not also converted (--components) or sourced (--source)")
@@ -252,7 +270,7 @@ def main(argv=None):
         ]
         if companion and (
             components != ("dflash2",)
-            or not (qwen4 or inkling)
+            or not (is_qwen4 or inkling)
             or args.gguf
             or args.mmproj
             or args.proposal
@@ -262,7 +280,7 @@ def main(argv=None):
             or overrides
         ):
             raise ValueError(
-                "without text, --components dflash2 writes a Qwen4Exp or Inkling 2 DFlash2 companion: --model "
+                "without text, --components dflash2 writes a Qwen4 or Inkling 2 DFlash2 companion: --model "
                 "is the target checkpoint and --source dflash2=PATH the drafter; no GGUF, proposal, "
                 "n-gram or resource options apply"
             )
@@ -273,8 +291,8 @@ def main(argv=None):
             gguf_store = stack.enter_context(GgufStore(args.gguf))
         mmproj = None
         if args.mmproj is not None:
-            if gguf_store is None or not qwen4:
-                raise ValueError("--mmproj supplies the vision tower of a Qwen4Exp --gguf import")
+            if gguf_store is None or not is_qwen4:
+                raise ValueError("--mmproj supplies the vision tower of a Qwen4 --gguf import")
             from .sources.gguf import GGUFSource
 
             mmproj = stack.enter_context(GGUFSource(args.mmproj))
@@ -293,13 +311,13 @@ def main(argv=None):
                 resource_overrides=overrides,
             )
         elif companion:
-            model = qwen4_exp.build_dflash2_companion(base, sources["dflash2"])
-        elif qwen4:
+            model = qwen4.build_dflash2_companion(base, sources["dflash2"])
+        elif is_qwen4:
             # The checkpoint's own table format; a BF16 volume (tools/flash_next/ngram_bf16.py) binds the
             # table as its unquantized rows.
             ngram_format = None
             if args.ngram_reuse is not None:
-                ngram_format = qwen4_exp.ngram_volume_format(base, args.ngram_reuse)
+                ngram_format = qwen4.ngram_volume_format(base, args.ngram_reuse)
                 if ngram_format == "bf16_p12":
                     raise ValueError("a BF16 P12 volume replaces a table at run time only (--ngram-volume); bind "
                                      "the BF16 volume it was packed from")
@@ -307,23 +325,30 @@ def main(argv=None):
                 if ngram_format == "bf16":
                     raise ValueError("a GGUF import binds its own IQ4_NL or Q8_0 volume; give it a BF16 volume at "
                                      "run time with --ngram-volume")
-                from . import qwen4_exp_gguf
+                from . import qwen4_gguf
 
-                model = qwen4_exp_gguf.build_model(
+                model = qwen4_gguf.build_model(
                     base, gguf_store, components=components, resource_overrides=overrides, mmproj=mmproj
                 )
-                table_of = lambda: qwen4_exp_gguf.GgufNgramTable(gguf_store, model.config["ngram_table"]["rows"])
+                table_of = lambda: qwen4_gguf.GgufNgramTable(gguf_store, model.config["ngram_table"]["rows"])
             else:
-                model = qwen4_exp.build_model(
-                    base, components=components, resource_overrides=overrides, ngram_format=ngram_format
+                model = qwen4.build_model(
+                    base,
+                    components=components,
+                    resource_overrides=overrides,
+                    ngram_format=ngram_format,
+                    drafter=sources["dflash2"] if "dflash2" in components else None,
                 )
-                table_of = lambda: qwen4_exp.ngram_table(base, model.config)
+                table_of = lambda: qwen4.ngram_table(base, model.config)
             # The volume id ties the separately placed n-gram volume to this artifact.
             if args.ngram_reuse is not None:
                 if args.ngram_out is not None:
                     raise ValueError("--ngram-reuse and --ngram-out are exclusive")
-                volume_id = qwen4_exp.read_ngram_volume_id(table_of(), args.ngram_reuse, bf16=ngram_format == "bf16")
+                volume_id = qwen4.read_ngram_volume_id(table_of(), args.ngram_reuse, bf16=ngram_format == "bf16")
                 model.config["ngram_table"]["volume_id"] = volume_id.hex()
+                ngram_out = None
+            elif refreshed:
+                # The refreshed artifact keeps the existing components record, n-gram volume id included.
                 ngram_out = None
             else:
                 ngram_out = args.ngram_out or Path(str(args.out) + ".ngram")
@@ -332,9 +357,9 @@ def main(argv=None):
                 model.config["ngram_table"]["volume_id"] = os.urandom(16).hex()
         else:
             if args.ngram_out is not None:
-                raise ValueError("--ngram-out applies only to Qwen4Exp sources")
+                raise ValueError("--ngram-out applies only to Qwen4 sources")
             if args.ngram_reuse is not None:
-                raise ValueError("--ngram-reuse applies only to Qwen4Exp sources")
+                raise ValueError("--ngram-reuse applies only to Qwen4 sources")
             gemma4 = (base.config.get("architectures") or [""])[0] == "Gemma4ForConditionalGeneration"
             if gemma4:
                 if gguf_store is not None:
@@ -372,8 +397,8 @@ def main(argv=None):
             add_token_rank(recipe, args.token_rank)
         if args.screen_heads:
             # After every other parameter: the copies are the artifact's last objects.
-            if not qwen4 or gguf_store is not None:
-                raise ValueError("--screen-heads screens a Qwen4Exp artifact converted from its checkpoint (not --gguf)")
+            if not is_qwen4 or gguf_store is not None:
+                raise ValueError("--screen-heads screens a Qwen4 artifact converted from its checkpoint (not --gguf)")
             add_screen_heads(recipe)
         if args.override:
             _function(args.override)(model, recipe, sources)
@@ -406,6 +431,23 @@ def main(argv=None):
             provenance["screen_heads"] = {"format": "q2_g64_fp16", "method": "grouped_mse_norm"}
         if grafts:
             provenance["grafts"] = {graft.component: graft.provenance() for graft in grafts}
+        if refreshed:
+            existing = stack.enter_context(Artifact(refresh_path))
+            report = refresh(
+                model,
+                recipe,
+                existing,
+                args.out,
+                components=refreshed,
+                sources=sources.provenance(),
+                device=args.device,
+                rows_per_chunk=args.rows_per_chunk,
+                max_file_bytes=args.max_file_bytes,
+                progress=progress,
+            )
+            print(f"wrote {args.out}: {', '.join(refreshed)} refreshed from {refresh_path} "
+                  f"({len(report['refresh']['objects'])} objects), {report['refresh']['seconds']:.1f}s", flush=True)
+            return
         report = convert(
             model,
             recipe,
@@ -424,13 +466,13 @@ def main(argv=None):
             f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, {report['seconds']:.1f}s",
             flush=True,
         )
-        if qwen4 and ngram_out is not None:
+        if is_qwen4 and ngram_out is not None:
             table = model.config["ngram_table"]
 
             def ngram_progress(index, total):
                 print(f"[ngram {index+1}/{total}]", flush=True)
 
-            qwen4_exp.write_ngram_volume(
+            qwen4.write_ngram_volume(
                 table_of(),
                 ngram_out,
                 bytes.fromhex(table["volume_id"]),

@@ -1,5 +1,6 @@
 #include "serve/score.h"
 
+#include "serve/ablation_gate_json.h"
 #include "serve/openai_chat.h"
 #include "serve/request_validation.h"
 
@@ -17,9 +18,9 @@ using Json = RequestJson;
 // Template options that only mean something when the template renders the prompt.
 constexpr std::array<std::string_view, 4> kTemplateFields{"enable_thinking", "preserve_thinking",
                                                           "chat_template_kwargs", "reasoning_effort"};
-constexpr std::array<std::string_view, 7> kScoreFields{"model",        "prompt", "messages",
+constexpr std::array<std::string_view, 9> kScoreFields{"model",        "prompt", "messages", "tools",
                                                        "apply_chat_template", "continuation",
-                                                       "top_k", "hidden_states"};
+                                                       "top_k", "hidden_states", "hidden_states_position"};
 
 bool known_field(std::string_view key) {
     for (const std::string_view field : kScoreFields) {
@@ -90,6 +91,10 @@ ScoreRequest parse_score_request(const Json& body) {
                             std::string(field), "template_option_without_template");
             }
         }
+        if (present(body, "tools")) { // the template renders the declarations
+            bad_request("tools are rendered by the chat template: apply_chat_template must be true", "tools",
+                        "tools_need_template");
+        }
     } else {
         // The Chat Completions parser, so the turns and template options mean exactly what they
         // mean on /v1/chat/completions.
@@ -104,6 +109,7 @@ ScoreRequest parse_score_request(const Json& body) {
             const std::string key(field);
             if (body.contains(key)) { chat[key] = body.at(key); }
         }
+        if (present(body, "tools")) { chat["tools"] = body.at("tools"); } // declared tools render as on chat
         request.chat = parse_chat_completion_request(chat, RequestLimits{}).generation;
         if (request.chat.media_item_count() != 0) {
             bad_request("scoring takes text only", "messages", "score_text_only");
@@ -123,6 +129,19 @@ ScoreRequest parse_score_request(const Json& body) {
             bad_request("hidden_states must be true or false", "hidden_states", "invalid_hidden_states");
         }
         request.hidden_states = body.at("hidden_states").get<bool>();
+    }
+    if (present(body, "hidden_states_position")) {
+        const Json& position = body.at("hidden_states_position");
+        if (!position.is_string() || (position.get_ref<const std::string&>() != "prompt_end" &&
+                                      position.get_ref<const std::string&>() != "last_user_end")) {
+            bad_request("hidden_states_position must be \"prompt_end\" or \"last_user_end\"", "hidden_states_position",
+                        "invalid_hidden_states_position");
+        }
+        request.hidden_states_at_last_user_end = position.get_ref<const std::string&>() == "last_user_end";
+        if (request.hidden_states_at_last_user_end && (!request.hidden_states || !request.apply_chat_template)) {
+            bad_request("hidden_states_position last_user_end needs hidden_states true and apply_chat_template true",
+                        "hidden_states_position", "invalid_hidden_states_position");
+        }
     }
     return request;
 }
@@ -159,6 +178,8 @@ RequestJson make_score_response(const std::string& model, const ScoreOutcome& ou
         }
         body["hidden_states"] = std::move(rows);
     }
+    // --dynamic-ablation on: the templated prompt's gate (present only then): with cut true the scores are the cut's.
+    if (outcome.ablation_gate) { body["ablation_gate"] = ablation_gate_json<Json>(*outcome.ablation_gate); }
     body["usage"]["prompt_tokens"]       = outcome.prompt_tokens;
     body["usage"]["continuation_tokens"] = outcome.positions.size();
     return body;

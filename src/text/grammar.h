@@ -41,6 +41,52 @@ struct ContentFraming {
     std::function<xgrammar::Grammar(const xgrammar::Grammar&)> wrap;
 };
 
+// A compiled grammar a companion reads part of the output with (Qwen's constrained tool values), apart from its
+// session's matcher. From a deferred compile it is pending until that compile ends; prepare() waits for it.
+class GrammarPart {
+public:
+    // One reading of the part's grammar over the bytes it is fed.
+    class Matcher {
+    public:
+        ~Matcher();
+        // Reads `bytes` as one step; false (state unchanged) when the grammar refuses them.
+        [[nodiscard]] bool accept(std::string_view bytes);
+        // Whether the bytes read so far are a whole sentence of the grammar.
+        [[nodiscard]] bool complete() const;
+        // Undoes the last `steps` accepted steps.
+        void rollback(int steps);
+        // The tokens the grammar admits next, one bit each over the vocabulary.
+        void fill(std::span<std::uint32_t> mask);
+        // An independent copy of this reading.
+        [[nodiscard]] std::unique_ptr<Matcher> fork() const;
+
+    private:
+        struct Impl;
+        explicit Matcher(std::unique_ptr<Impl> impl);
+        std::unique_ptr<Impl> impl_;
+        friend class GrammarPart;
+    };
+
+    ~GrammarPart();
+    // Whether a deferred compile is still running.
+    [[nodiscard]] bool pending() const noexcept;
+    // Waits for a deferred compile; throws its error.
+    void prepare();
+    // A reading at the grammar's start that has read `prefix` (the grammar must admit it).
+    [[nodiscard]] std::unique_ptr<Matcher> matcher(std::string_view prefix);
+    // How the grammar was obtained (as ConstraintObservation::cache), and its token-mask compile's time once a
+    // deferred compile was taken up (0 for a synchronous one, which is part of prepare, and for one another request
+    // ran).
+    [[nodiscard]] ConstraintCacheAccess cache() const noexcept;
+    [[nodiscard]] double compile_seconds() const noexcept;
+
+private:
+    class Impl;
+    explicit GrammarPart(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+    friend class GrammarCompiler;
+};
+
 // A request's companion to its grammar for rules the context-free grammar cannot express (Qwen
 // tool calls: a parameter name used once per call; a call token quoted in Markdown code is text).
 // It reads the tokens the matcher accepts and refuses tokens from its own state; the session keeps
@@ -48,6 +94,27 @@ struct ContentFraming {
 class GrammarStateConstraint {
 public:
     virtual ~GrammarStateConstraint() = default;
+    // A companion that reads the whole output (GrammarCompiler::native_session): its session has no matcher, so it
+    // fills every mask, refuses every token the output may not take there and ends the output at the turn's end token
+    // itself. A native companion's filter() and literal() are never called.
+    [[nodiscard]] virtual bool native() const noexcept { return false; }
+    // A native companion's mask of the tokens allowed next (every word written; the bits past the vocabulary clear);
+    // false when no token is.
+    virtual bool fill(std::span<std::uint32_t> mask);
+    // Whether a native companion read the turn's end (nothing may follow).
+    [[nodiscard]] virtual bool terminated() const noexcept { return false; }
+    // A native companion's mask in the current state when it is one of the vocabulary's fixed masks (free text, the
+    // reasoning): an address every request shares for the compiler's lifetime, whose words fill() would write; null
+    // otherwise.
+    [[nodiscard]] virtual const std::uint32_t* constant() const noexcept { return nullptr; }
+    // Whether the companion still waits for a deferred compile of its own (a GrammarPart).
+    [[nodiscard]] virtual bool pending() const noexcept { return false; }
+    // Waits for the companion's own compiles (the session's first use, or a continuation); throws their error.
+    virtual void prepare() {}
+    // Whether the output may end in the companion's state (with the matcher's completion, the observation's).
+    [[nodiscard]] virtual bool complete() const noexcept { return true; }
+    // The companion's own grammars: the session's observation reports their compiles with the matcher's.
+    [[nodiscard]] virtual std::vector<const GrammarPart*> parts() const { return {}; }
     // Clears the bits of the tokens refused in the current state.
     virtual void filter(std::span<std::uint32_t> mask) = 0;
     // Whether `token` is text the matcher does not see in the current state: the session advances
@@ -74,6 +141,16 @@ public:
     // position with failure() as the reason, as for any dead end.
     [[nodiscard]] std::uint64_t masks(std::span<const std::int32_t> drafts,
                                       std::span<std::uint32_t> words);
+    struct Masks {
+        std::uint64_t dead    = 0; // the dead-end positions, as masks() returns them
+        std::uint64_t written = 0; // the positions whose words were written
+    };
+    // masks() for a caller whose mask slots remember what they hold: `held[p]` is the fixed mask
+    // (GrammarStateConstraint::constant()) position p's slot holds, or null. A position whose mask is that one is left
+    // unwritten; every other position is written, and on return `held` names what each slot holds (null: a request's
+    // own mask). A throw leaves `held` unchanged. held.size() == drafts.size() + 1.
+    [[nodiscard]] Masks masks(std::span<const std::int32_t> drafts, std::span<std::uint32_t> words,
+                              std::span<const std::uint32_t*> held);
     // Whether a deferred compile is still running (masks() would wait for it).
     [[nodiscard]] bool pending() const noexcept;
     // A deferred compile's error, once masks() met it; null otherwise.
@@ -99,9 +176,10 @@ public:
     // Now: the call compiles (or takes the cached grammar) and returns a ready session. Deferred: on
     // a cache miss without continuation, the call still builds and validates the grammar, so every
     // request error is still the call's, and only the token-mask compile, the slow part, runs on
-    // one of the compiler's two workers; the session waits for it at its first use. A hit, a
-    // continuation (which must be checked against the grammar now) or a key another request is
-    // compiling take the Now path.
+    // one of the compiler's two workers; the session waits for it at its first use. A key whose
+    // deferred compile another request started (queued or running) shares it: no second build, a
+    // waited access and no compile time of its own. A hit or a continuation (which must be checked
+    // against the grammar now) takes the Now path, which also waits for such a shared compile.
     enum class Compile : std::uint8_t { Now, Deferred };
 
     // Empty entries explicitly identify forbidden/special IDs. EOS is supplied separately.
@@ -130,12 +208,36 @@ public:
                   const ReasoningFraming& reasoning, std::span<const std::int32_t> continuation,
                   std::unique_ptr<GrammarStateConstraint> companion = {},
                   Compile mode = Compile::Now);
+    // A session whose native companion reads the whole output: nothing compiles here (the companion's own grammars
+    // may still be pending, waited for at the first use as a deferred compile is); `continuation` is an assistant
+    // prefix the companion accepts as tokens.
+    [[nodiscard]] std::unique_ptr<GrammarSession> native_session(std::unique_ptr<GrammarStateConstraint> companion,
+                                                                 std::span<const std::int32_t> continuation);
+    // A model-owned grammar for a companion, cached as compile_model's (`build` runs only on a miss; Deferred defers
+    // only the token-mask compile, as there).
+    [[nodiscard]] std::shared_ptr<GrammarPart> compile_part(std::string_view identity,
+                                                            const std::function<xgrammar::Grammar()>& build,
+                                                            Compile mode = Compile::Now);
     // Each token's bytes (empty for special and invalid ids), shared with companions.
     [[nodiscard]] const std::shared_ptr<const std::vector<std::string>>& vocabulary() const noexcept;
-    // The tokens whose bytes contain '>' (ascending): the only ones that can end a tag.
-    [[nodiscard]] const std::shared_ptr<const std::vector<std::int32_t>>& tag_end_tokens() const noexcept;
+    // The tokens that end the output where a grammar may end.
+    [[nodiscard]] const std::vector<std::int32_t>& eos() const noexcept;
+    // Data a companion derives from the vocabulary, one per `key`: `make` builds it on first use, and every later
+    // call (from any thread) shares it.
+    template <class T, class Make>
+    [[nodiscard]] std::shared_ptr<const T> derived(std::string_view key, Make&& make) const {
+        return std::static_pointer_cast<const T>(
+            derived_data(key, [&]() -> std::shared_ptr<const void> { return std::forward<Make>(make)(); }));
+    }
+    // A request check that keeps nothing (a schema checked as the request's although no grammar of it compiles):
+    // `check` runs unless it already passed for `key`; it throws the request's error. The passed keys are kept up to
+    // a bounded size, the oldest forgotten first (a forgotten key is checked again).
+    void checked(std::string_view key, const std::function<void()>& check);
 
 private:
+    [[nodiscard]] std::shared_ptr<const void>
+    derived_data(std::string_view key, const std::function<std::shared_ptr<const void>()>& make) const;
+
     // Both compile() forms: the constraint's grammar, `frame` applied to it (none: as is), cached
     // under the constraint and `framing_key`.
     [[nodiscard]] std::unique_ptr<GrammarSession>

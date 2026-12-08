@@ -8,9 +8,11 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -185,6 +187,18 @@ int test_envelope_and_field_policy() {
     body["container"] = "container_1";
     failures += check(api_code([&] { (void)parse(body); }) == "container_not_supported",
                       "container execution was silently ignored");
+    // loop_passes (a loop adapter's per-request depth): 1 to 8 reaches the Engine, absent or null leaves the server's.
+    body = base_request();
+    failures += check(!parse(body).generation.loop_passes.has_value(), "no loop_passes leaves the server's depth");
+    body["loop_passes"] = 1;
+    failures += check(parse(body).generation.loop_passes == 1u, "loop_passes 1 did not reach the Engine");
+    body["loop_passes"] = nullptr;
+    failures += check(!parse(body).generation.loop_passes.has_value(), "a null loop_passes is not neutral");
+    for (const Json& bad : {Json(0), Json(9), Json(1.5)}) {
+        body["loop_passes"] = bad;
+        failures += check(api_param([&] { (void)parse(body); }) == "loop_passes",
+                          "loop_passes " + bad.dump() + " was accepted");
+    }
     return failures;
 }
 
@@ -2095,9 +2109,26 @@ int test_mid_conversation_tool_changes() {
     request = parse(body).generation;
     failures += check(request.messages.size() == 3 && request.reasoning_effort == RequestedReasoningEffort::Low,
                       "an effort-only system message was refused, rendered or ignored");
+    // 7. Claude Code's per-turn-control form: the effort on a system message with content (its environment message).
+    //    The content renders where it stands and the effort is the reply's.
     body["messages"][3]["content"] = "an instruction";
+    request                        = parse(body).generation;
+    failures += check(request.messages.size() == 4 && request.messages[3].role == infernix::ChatRole::System &&
+                          !request.messages[3].content.empty() &&
+                          request.messages[3].content[0].text == "an instruction" &&
+                          request.reasoning_effort == RequestedReasoningEffort::Low,
+                      "a system message with content and output_config was refused, dropped or lost its effort");
+    // ... and it keeps a content message's placement: not after an assistant turn.
+    body["messages"] = Json::array({Json{{"role", "user"}, {"content", "hi"}},
+                                    Json{{"role", "assistant"}, {"content", "Hello."}},
+                                    Json{{"role", "system"}, {"content", "an instruction"},
+                                         {"output_config", Json{{"effort", "low"}}}}});
     failures += check(api_param([&] { (void)parse(body); }) == "messages",
-                      "output_config on a system message with content was accepted");
+                      "a content system message with output_config was accepted after an assistant turn");
+    body["messages"] = Json::array(
+        {Json{{"role", "user"}, {"content", "hi"}, {"output_config", Json{{"effort", "low"}}}}});
+    failures += check(api_param([&] { (void)parse(body); }) == "messages",
+                      "output_config on a user message was accepted");
     return failures;
 }
 
@@ -2447,6 +2478,54 @@ int test_multi_round_cache_creation() {
     failures +=
         check(totals.reused_prompt_tokens == 52 + 90 && totals.cached_block_tokens == 64 + 90,
               "three generations did not sum their cached block tokens");
+    // The longest output pause is the longest inside any one generation, never a sum; a generation that committed
+    // at once has none.
+    {
+        GenerationOutcome first = one, middle = two, last = three;
+        first.timings.max_output_gap_seconds = 0.12;
+        middle.timings.max_output_gap_seconds = 0.74;
+        last.timings.max_output_gap_seconds.reset();
+        const std::vector<ServerToolRound> paused{ServerToolRound{.outcome = first}, ServerToolRound{.outcome = middle}};
+        const GenerationOutcome merged = combine_round_outcomes(paused, last);
+        const GenerationOutcome none   = combine_round_outcomes(rounds, three);
+        failures += check(merged.timings.max_output_gap_seconds == std::optional<double>(0.74) &&
+                              !none.timings.max_output_gap_seconds,
+                          "the longest output pause merges by maximum across generations");
+    }
+    // Time per output token is the generations' walls over the intervals inside them (issue #98): 12, 8 and 6
+    // tokens give 11 + 7 + 5 intervals, not 26 - 1; the tool rounds between them are in neither.
+    {
+        GenerationOutcome first = one, middle = two, last = three;
+        first.timings.generation_wall_seconds  = 0.110;
+        middle.timings.generation_wall_seconds = 0.070;
+        last.timings.generation_wall_seconds   = 0.050;
+        const std::vector<ServerToolRound> timed{ServerToolRound{.outcome = first}, ServerToolRound{.outcome = middle}};
+        const GenerationOutcome merged = combine_round_outcomes(timed, last);
+        const std::optional<double> tpot = time_per_output_token(merged);
+        const Json timed_response =
+            Json::parse(make_anthropic_messages_response(identity, segments, merged, std::nullopt));
+        const Json& timings = timed_response.at("timings");
+        failures += check(output_token_intervals(merged) == 11 + 7 + 5 && tpot && std::abs(*tpot - 0.010) < 1e-12 &&
+                              timings.at("predicted_n") == 26 &&
+                              std::abs(timings.at("predicted_per_token_ms").get<double>() - 10.0) < 1e-9 &&
+                              std::abs(timings.at("predicted_per_second").get<double>() - 100.0) < 1e-6,
+                          "time per output token counts only the intervals inside the generations " + timings.dump());
+        // One generation: its wall over its tokens minus one, unset when they all came in one commit.
+        GenerationOutcome single = three;
+        single.timings.generation_wall_seconds = 0.050;
+        GenerationOutcome at_once = three;
+        failures += check(output_token_intervals(single) == 5 && time_per_output_token(single) &&
+                              std::abs(*time_per_output_token(single) - 0.010) < 1e-12 &&
+                              !time_per_output_token(at_once),
+                          "one generation's time per output token is its wall over its tokens minus one");
+        // A generation that committed its tokens at once adds its intervals (each of no time) and no wall, as tokens
+        // a speculative round commits together do inside one generation: 11 + 5 intervals over 50 ms.
+        const ServerToolRound burst{.outcome = one};
+        const GenerationOutcome with_burst = combine_round_outcomes(std::span(&burst, 1), single);
+        failures += check(output_token_intervals(with_burst) == 11 + 5 && time_per_output_token(with_burst) &&
+                              std::abs(*time_per_output_token(with_burst) - 0.050 / 16.0) < 1e-12,
+                          "a generation committed at once adds its intervals to the response's");
+    }
 
     // The per-request counters every round reports: n-gram archive drafts, tree rounds, the per-position and
     // per-round records, and the expert cache's lookups (audit 2026-11-18 F-14: the archive and expert-cache
@@ -2473,6 +2552,28 @@ int test_multi_round_cache_creation() {
                           sum.expert_cache->hits == 65 && sum.expert_cache->decode_routed == 44 &&
                           sum.expert_cache->decode_hits == 22,
                       "server tool rounds did not sum their speculative and expert-cache counters");
+    // The dashboard's prefilled tokens are every generation's; a request any of whose generations ran cut ran cut.
+    a.prefilled_tokens = 1380;
+    a.ablated          = true;
+    b.prefilled_tokens = 40;
+    c.prefilled_tokens = 25;
+    const std::vector<ServerToolRound> filled_rounds{ServerToolRound{.outcome = a}, ServerToolRound{.outcome = b}};
+    const GenerationOutcome filled = combine_round_outcomes(filled_rounds, c);
+    failures += check(filled.prefilled_tokens == 1380 + 40 + 25 && filled.ablated,
+                      "server tool rounds did not sum their prefilled tokens or keep the cut");
+    // --dynamic-ablation on: the response's gate decision is every generation's, not the last one's: a stock first
+    // round, a cut second (its turn), a stock last round with no finite score.
+    a.ablation_gate = infernix::AblationGateDecision{.score = 0.2, .threshold = 0.5, .cut = false};
+    b.ablation_gate = infernix::AblationGateDecision{
+        .score = 0.7, .threshold = 0.5, .cut = true, .cut_prefill_tokens = 30, .stock_prefill_tokens = 10, .turn = 1};
+    c.ablation_gate = infernix::AblationGateDecision{
+        .score = std::numeric_limits<double>::quiet_NaN(), .threshold = 0.5, .cut = false, .turn = std::nullopt};
+    const std::vector<ServerToolRound> gated_rounds{ServerToolRound{.outcome = a}, ServerToolRound{.outcome = b}};
+    const GenerationOutcome gated = combine_round_outcomes(gated_rounds, c);
+    failures += check(gated.ablation_gate && gated.ablation_gate->cut && gated.ablation_gate->score == 0.7 &&
+                          gated.ablation_gate->threshold == 0.5 && gated.ablation_gate->cut_prefill_tokens == 30 &&
+                          gated.ablation_gate->stock_prefill_tokens == 10 && gated.ablation_gate->turn == 1U,
+                      "server tool rounds kept only the last generation's ablation gate decision");
     return failures;
 }
 

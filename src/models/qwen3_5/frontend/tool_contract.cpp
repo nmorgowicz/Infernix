@@ -357,6 +357,42 @@ std::optional<Json> nullable_text_branches(const Json& source, const Json& docum
     return branches.size() == 1 ? branches[0] : Json{{"anyOf", std::move(branches)}};
 }
 
+// Whether the grammar reads a raw string parameter of this schema as free text: the converter's Qwen XML string
+// (type string, no pattern, no length bound but a minLength of 0, no members or composition) rather than a
+// constrained string. Keywords of other types do not change a string's rule.
+bool free_text(const Json& source, const Json& document) {
+    std::set<std::string> seen;
+    const Json& node = resolve(source, document, seen);
+    if (!node.is_object()) return false;
+    const auto type = node.find("type");
+    if (type == node.end() || (*type != "string" && *type != Json::array({"string"}))) return false;
+    for (const char* key : {"pattern", "maxLength", "enum", "const", "anyOf", "oneOf", "allOf", "$ref"})
+        if (node.contains(key)) return false;
+    const auto minimum = node.find("minLength");
+    return minimum == node.end() || *minimum == 0;
+}
+
+// The grammar's schema document: `document` with its parameter object replaced by `object` (that object
+// with its nullable strings rewritten as raw text). The object is the document's root, or a location the
+// root reaches through a reference or a single allOf: prepare_json_schema's normalized composition makes
+// the root a reference to a definition, which a recursive value can share. Then `object` goes to a
+// definition of its own, which the root names, and every other location keeps the original.
+Json grammar_document(const Json& document, const Json& root, Json object) {
+    if (&root == &document) return object;
+    Json result = document;
+    Json& definitions = result["$defs"];
+    std::string name  = "tool_parameters";
+    while (definitions.is_object() && definitions.contains(name)) name += '_';
+    definitions[name]     = std::move(object);
+    const std::string ref = "#/$defs/" + name;
+    if (result.contains("$ref")) {
+        result["$ref"] = ref;
+    } else {
+        result["allOf"] = Json::array({Json{{"$ref", ref}}});
+    }
+    return result;
+}
+
 void prepare_strict_parameters(Contract::Tool& tool) {
     const Json document = Json::parse(text::prepare_json_schema(tool.schema_json));
     std::set<std::string> seen;
@@ -373,11 +409,12 @@ void prepare_strict_parameters(Contract::Tool& tool) {
                  parameter_path(tool) + "/" + assertion);
     tool.parameters.clear();
     tool.grammar_schema_json.clear();
+    tool.values_schema_json.clear();
     if (!root.contains("properties")) return;
     if (!root["properties"].is_object())
         fail("tool properties must be an object", parameter_path(tool));
-    Json grammar_document = document;
-    bool rewritten        = false;
+    Json grammar_object = root;
+    bool rewritten      = false;
     for (const auto& [name, schema] : root["properties"].items()) {
         if (!valid_parameter_name(name))
             fail("parameter name cannot be represented in Qwen tool format: " + name,
@@ -398,22 +435,34 @@ void prepare_strict_parameters(Contract::Tool& tool) {
                          "' lists the string \"null\" beside null, which its raw text cannot "
                          "tell apart",
                      parameter_path(tool));
-            if (!text || &root != &document)
+            if (!text)
                 fail("strict tool '" + tool.name + "' parameter '" + name +
                          "' mixes raw string and JSON value types beyond a nullable string",
                      parameter_path(tool));
-            grammar_document["properties"][name] = *text;
-            rewritten                            = true;
-            parameter.nullable                   = true;
+            grammar_object["properties"][name] = *text;
+            rewritten                          = true;
+            parameter.nullable                 = true;
+            parameter.plain                    = free_text(*text, document);
         } else if (string && types != type_bit(SchemaType::String)) {
             fail("strict tool '" + tool.name + "' parameter '" + name +
                      "' mixes raw string and JSON value types",
                  parameter_path(tool));
+        } else {
+            parameter.plain = string && free_text(schema, document);
         }
         parameter.encoding = string ? Contract::Encoding::RawString : Contract::Encoding::Json;
         tool.parameters.push_back(std::move(parameter));
     }
-    if (rewritten) { tool.grammar_schema_json = grammar_document.dump(); }
+    if (const auto required = root.find("required"); required != root.end() && required->is_array()) {
+        for (Contract::Parameter& parameter : tool.parameters)
+            parameter.required =
+                std::find(required->begin(), required->end(), Json(parameter.name)) != required->end();
+    }
+    Json values_object = grammar_object;
+    values_object.erase("required");
+    tool.values_schema_json = grammar_document(document, root, std::move(values_object)).dump();
+    if (rewritten)
+        tool.grammar_schema_json = grammar_document(document, root, std::move(grammar_object)).dump();
 }
 } // namespace
 
@@ -421,12 +470,13 @@ std::shared_ptr<const ToolCallOutputContract>
 build_tool_call_output_contract(std::span<const std::string> tool_jsons,
                                 std::span<const std::string> deferred_tool_jsons, bool open_names,
                                 bool declared_parameter_names,
-                                std::span<const std::string> withdrawn_tool_names) {
+                                std::span<const std::string> withdrawn_tool_names, bool joined_calls) {
     const std::size_t count = tool_jsons.size() + deferred_tool_jsons.size();
     if (count == 0) return {};
     auto result                      = std::make_shared<Contract>();
     result->open_names               = open_names;
     result->declared_parameter_names = declared_parameter_names;
+    result->joined_calls             = joined_calls;
     std::set<std::string> names;
     for (std::size_t i = 0; i < count; ++i) {
         const std::string& source = i < tool_jsons.size() ? tool_jsons[i]
@@ -496,6 +546,7 @@ select_tool_call_contract(const std::shared_ptr<const ToolCallOutputContract>& d
     selected->parallel   = choice.parallel;
     selected->open_names = declarations && declarations->open_names;
     selected->declared_parameter_names = declarations && declarations->declared_parameter_names;
+    selected->joined_calls             = declarations && declarations->joined_calls;
     if (declarations && choice.mode != ToolChoiceMode::None) {
         for (const auto& tool : declarations->tools) {
             if (!choice.allowed_names ||

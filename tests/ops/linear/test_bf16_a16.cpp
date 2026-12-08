@@ -469,11 +469,11 @@ int run_general_bf16_linear() {
     // Qwen3.8-Flash-Next's BF16 projections (hyper-connection down/up, GDN, QSA, shared expert,
     // PLE). Decode-sized calls (T <= 8) take the small-T path (a row per warp for N <= 256, as the GDN
     // control [96, 2560], at every width); T = 9 and 64 the tile GEMM.
-    const std::vector<std::pair<int, int>> qwen4_exp_shapes = {
+    const std::vector<std::pair<int, int>> qwen4_shapes = {
         {324, 10240}, {320, 10240}, {10240, 320}, {16384, 2560}, {96, 2560},
         {2560, 6144}, {13952, 2560}, {1280, 2560}, {2560, 640}, {12800, 2560},
     };
-    for (const auto& [n, k] : qwen4_exp_shapes) {
+    for (const auto& [n, k] : qwen4_shapes) {
         DeviceWeight weight(make_patterned(n, k, 423U));
         for (int tokens : {1, 2, 3, 5, 8, 9, 64}) { failures += run_bf16_linear_case(weight, tokens); }
         if (n <= 256) {
@@ -547,6 +547,20 @@ constexpr std::array kNewGeometries{
     Geometry{13952, 2560, {1, 8, 16, 32, 48, 64, 96, 128, 512}},
     Geometry{2560, 6144, {1, 8, 16, 32, 64, 96, 128, 512}},
     Geometry{2560, 2560, {1, 8, 32, 48, 64, 96, 128, 512, 2048}},
+    // Qwen4-35B-A3B's Dense8 BF16 projections: T <= 8 the small-T kernels, wider calls one TMA schedule (whose bits
+    // must not depend on the width: run_bf16_linear_case checks each width against the oracle).
+    Geometry{9856, 2048, {1, 8, 9, 16, 64, 128, 333, 512}},
+    Geometry{10240, 2048, {1, 8, 9, 16, 64, 129, 512}},
+    Geometry{64, 2048, {1, 4, 8, 9, 64, 129, 512, 2048}},
+    Geometry{12288, 2048, {1, 8, 9, 64, 200, 512}},
+    Geometry{2048, 4096, {1, 8, 9, 64, 200, 512}},
+    Geometry{1024, 2048, {1, 8, 9, 64, 200, 512}},
+    Geometry{2048, 512, {1, 8, 9, 64, 200, 512}},
+    // The bit-exact artifact's hyper-connection mixers (down and injection rows as one matrix, the final mixer's down,
+    // the up).
+    Geometry{260, 8192, {1, 8, 9, 64, 513, 1025}},
+    Geometry{256, 8192, {1, 8, 9, 64, 65}},
+    Geometry{8192, 256, {1, 8, 9, 64, 200, 512}},
     // Infernix's Qwen3.8-Flash-Next shapes.
     Geometry{16384, 2560, {1, 8, 32, 64, 128, 256, 512}},
     Geometry{1280, 2560, {1, 8, 64, 128, 384, 512}},
@@ -624,6 +638,10 @@ int run_new_bf16_geometry(const Geometry& shape) {
     }
     calls.push_back({17, CallForm::Policy, ops::LinearPolicy::AllowA8});
     calls.push_back({64, CallForm::Policy, ops::LinearPolicy::AllowA4});
+    // The column-invariant route (the skinny GEMV at every width), where the problem registers it.
+    if (ops::linear_column_invariant_route(QType::BF16, shape.n, shape.k)) {
+        for (int t : {1, 9, 16, 17, 40}) calls.push_back({t, CallForm::Policy, ops::LinearPolicy::A16ColumnInvariant});
+    }
     const std::uint32_t seed = static_cast<std::uint32_t>(shape.n + shape.k + 431);
     failures += run_shape("BF16_A16", ActivationCompute::A16, make_bf16_weight,
                           {shape.n, shape.k, seed,
@@ -680,6 +698,98 @@ int run_general_tile_widths() {
     }
     // A K that is not a multiple of the tile's 32 (the zero-padded tail) and an odd row count.
     return run_width_invariance(203, 2568, 256, {9, 16, 40, 64, 65}, 479U);
+}
+
+// Qwen4-35B-A3B's BF16 shapes (shapes/qwen4_35b.cu) change schedule with the width past 8 columns, all of them tiles
+// not split along K: a call's columns equal the same columns of a 4,096-column call, bit for bit, on each side of
+// every seam (a prompt column's bits must not depend on its chunk).
+int run_qwen4_35b_widths() {
+    int failures = 0;
+    std::uint32_t seed = 491U;
+    for (const auto& [n, k] : std::vector<std::pair<int, int>>{{9856, 2048}, {12288, 2048}, {2048, 4096}, {1024, 2048},
+                                                               {2048, 512}, {260, 8192}, {256, 8192}, {8192, 256},
+                                                               {64, 2048}, {10240, 2048}}) {
+        failures += run_width_invariance(n, k, 4096, {9, 16, 32, 33, 64, 65, 128, 129, 256, 257, 512, 513, 1024, 1025,
+                                                      2048, 2049, 3000},
+                                         seed += 2U);
+    }
+    return failures;
+}
+
+// The column-invariant route (A16ColumnInvariant: the skinny GEMV in launches of up to 16 columns) of [n, k]: every
+// column of a call of each width equals that column's one-column A16 call bit for bit (the skinny GEMV's bits, which
+// decode rounds of 1-8 columns give it). Columns 0..widest_columns - 1.
+int run_column_invariance(int n, int k, int widest_columns, std::initializer_list<int> widths, std::uint32_t seed) {
+    const auto host = infernix::test::linear::make_bf16_weight(n, k, seed);
+    std::vector<std::uint16_t> activation(static_cast<std::size_t>(k) * widest_columns);
+    std::uint32_t state = seed;
+    for (auto& bits : activation) {
+        state = state * 1664525U + 1013904223U;
+        bits  = infernix::test::f32_to_bf16(static_cast<float>(static_cast<std::int32_t>(state >> 8) - (1 << 23)) /
+                                            static_cast<float>(1 << 23));
+    }
+    void *weight = nullptr, *x = nullptr, *y = nullptr;
+    infernix::test::cuda_check(cudaMalloc(&weight, host.payload.size()), "weight");
+    infernix::test::cuda_check(cudaMalloc(&x, activation.size() * 2), "activation");
+    infernix::test::cuda_check(cudaMalloc(&y, static_cast<std::size_t>(n) * widest_columns * 2), "output");
+    infernix::test::cuda_check(cudaMemcpy(weight, host.payload.data(), host.payload.size(), cudaMemcpyHostToDevice),
+                               "upload weight");
+    infernix::test::cuda_check(cudaMemcpy(x, activation.data(), activation.size() * 2, cudaMemcpyHostToDevice),
+                               "upload activation");
+    const infernix::Weight w = host.device_weight(weight);
+    DeviceArena workspace(256);
+    const auto run = [&](int first, int t, ops::LinearPolicy policy) {
+        infernix::Tensor input(static_cast<std::uint16_t*>(x) + static_cast<std::size_t>(first) * k, infernix::DType::BF16,
+                               {k, t});
+        infernix::Tensor output(y, infernix::DType::BF16, {n, t});
+        infernix::ops::linear(input, w, output, policy, workspace, nullptr);
+        std::vector<std::uint16_t> out(static_cast<std::size_t>(n) * t);
+        infernix::test::cuda_check(cudaMemcpy(out.data(), y, out.size() * 2, cudaMemcpyDeviceToHost), "read columns");
+        return out;
+    };
+    std::vector<std::uint16_t> single(static_cast<std::size_t>(n) * widest_columns);
+    for (int column = 0; column < widest_columns; ++column) {
+        const std::vector<std::uint16_t> one = run(column, 1, ops::LinearPolicy::A16Only);
+        std::copy(one.begin(), one.end(), single.begin() + static_cast<std::ptrdiff_t>(column) * n);
+    }
+    int failures = 0;
+    for (int t : widths) {
+        const std::vector<std::uint16_t> out = run(0, t, ops::LinearPolicy::A16ColumnInvariant);
+        std::size_t differing = 0;
+        for (std::size_t i = 0; i < out.size(); ++i) differing += out[i] != single[i];
+        if (differing != 0) {
+            std::cerr << "BF16_A16 [" << n << "," << k << "] A16ColumnInvariant T=" << t << ": " << differing
+                      << " outputs differ from one-column calls'\n";
+            ++failures;
+        }
+    }
+    cudaFree(weight);
+    cudaFree(x);
+    cudaFree(y);
+    return failures;
+}
+
+// A16ColumnInvariant on a BF16 problem whose one-column route is the skinny GEMV (Qwen4-35B-A3B's shapes here) runs
+// that GEMV in launches of up to 16 columns instead of one launch a column: every width keeps the one-column bits; a
+// problem whose one-column route is another (a DSpine bridge's own GEMV) registers no such route.
+int run_column_invariant_widths() {
+    int failures       = 0;
+    std::uint32_t seed = 811U;
+    for (const auto& [n, k] : std::vector<std::pair<int, int>>{{9856, 2048}, {12288, 2048}, {2048, 4096}, {1024, 2048},
+                                                               {2048, 512}, {260, 8192}, {256, 8192}, {8192, 256},
+                                                               {64, 2048}, {10240, 2048}}) {
+        if (!ops::linear_column_invariant_route(QType::BF16, n, k)) {
+            std::cerr << "BF16_A16 [" << n << "," << k << "]: no column-invariant route\n";
+            ++failures;
+            continue;
+        }
+        failures += run_column_invariance(n, k, 40, {1, 5, 8, 9, 12, 15, 16, 17, 33, 40}, seed += 2U);
+    }
+    if (ops::linear_column_invariant_route(QType::BF16, 1024, 5120)) {
+        std::cerr << "BF16_A16 [1024,5120]: a column-invariant route registered over the bridge's own GEMV\n";
+        ++failures;
+    }
+    return failures;
 }
 
 // A call's columns against the same columns of a `widest`-column call of [n, k], bit for bit, at each width.
@@ -745,7 +855,11 @@ INFERNIX_OP_TEST(linear_bf16_a16) {
         } else if (argc != 1) {
             throw std::invalid_argument("usage: infernix_linear_bf16_a16_test [--shape N K]");
         }
-        const int failures = (n == 0 ? run_bf16_linear() + run_general_tile_widths() : 0) + run_new_bf16(n, k);
+        const int failures =
+            (n == 0 ? run_bf16_linear() + run_general_tile_widths() + run_qwen4_35b_widths() +
+                          run_column_invariant_widths()
+                    : 0) +
+            run_new_bf16(n, k);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " BF16_A16 Linear\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

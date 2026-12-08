@@ -115,7 +115,9 @@ struct ForwardBuffers {
     float* amax = nullptr;
     std::int32_t* emax = nullptr;     // A16: the limb rows' exponents
     std::uint16_t* experts = nullptr; // [columns * kTopK][H]
-    float *mixed = nullptr, *message = nullptr, *fg = nullptr; // [3][columns][H], [3][columns][H], [3][columns][2H]
+    // [3][columns][H]; [3][min(columns, kNarrowColumns)][H] (a narrow call's message mixes); [3][columns][4] (a wide
+    // call's, as scales: EntryArgs::message_scales); [3][columns][2H]
+    float *mixed = nullptr, *message = nullptr, *message_scales = nullptr, *fg = nullptr;
     std::uint16_t *gate_input = nullptr, *z = nullptr;          // [3][columns][2H], [3][columns][rank]
     // a8: a call's 8-bit inputs (projections_mma's x8): K2's three ([3][columns][projection_a8_column_words(H)]
     // words), then W_o's and the head's over the same memory; null without a8.
@@ -205,6 +207,9 @@ public:
     // of the target's (--lm-head-draft: out is [count][its rows]).
     void project_head(const std::uint16_t* x, std::int32_t count, float* out, cudaStream_t stream,
                       std::int32_t* x8 = nullptr, const Weight* head = nullptr) const;
+    // The prompt attention's candidate paths (FastPath::PromptPv16, PromptInt8Scores; AttentionArgs' flags): another arithmetic in
+    // prompt calls, each column's bits still its own. Before any call.
+    void set_prompt_paths(bool pv16, bool int8_scores) noexcept { prompt_pv16_ = pv16, prompt_int8_scores_ = int8_scores; }
     // Profiling: `marker` is called with each Op's name right after its launches (null: none), so a caller can record
     // events between them.
     void set_marker(std::function<void(const char*)> marker) { marker_ = std::move(marker); }
@@ -214,6 +219,23 @@ public:
     void set_hidden_capture(std::uint16_t* rows, std::int32_t column);
     void clear_hidden_capture() noexcept { hidden_rows_ = nullptr; }
     [[nodiscard]] const std::vector<std::uint8_t>& hidden_counts() const noexcept { return hidden_counts_; }
+
+    // --dynamic-ablation on (Program::gate_mask_): `lane_on` is a device byte a lane, which every --ablate cut reads
+    // (ops::inkling2::ResidualCut::lane_on). Set once, before any graph captures a call.
+    void set_gate_mask(const std::uint8_t* lane_on) noexcept { gate_mask_ = lane_on; }
+    // Whether the next calls run the cut instances (a lane of the call is cut, or a graph captures it, which any lane
+    // may later replay); false: the plain instances, the stock model's bits for every column. Only with a gate mask.
+    void set_cut_call(bool cut) noexcept { cut_call_ = cut; }
+    // A gate probe (--dynamic-ablation): while armed, the calls copy each of `layers`' output on its last visit at each
+    // column of `columns` to the pinned host rows `host` ([layers][H] BF16, in `layers`' order), on the stream;
+    // gate_captured() counts the copies.
+    struct GateColumn {
+        std::int32_t column = 0;
+        std::uint16_t* host = nullptr;
+    };
+    void set_gate_capture(std::span<const std::uint32_t> layers, std::vector<GateColumn> columns);
+    void clear_gate_capture() noexcept { gate_columns_.clear(); }
+    [[nodiscard]] std::uint32_t gate_captured() const noexcept { return gate_captured_; }
 
     [[nodiscard]] const ForwardBuffers& buffers() const noexcept { return b_; }
     // Points the MoE workspaces' error word (a down CTA's lost count sets kErrorDownStalled there) at `word`, a
@@ -252,8 +274,13 @@ private:
     void stage_window(const StateView& s, const VisitState& vs, bool in, cudaStream_t stream) const;
     // DSpark's context features: `rows` (a visit's input, or the final state) into the feature slot of its tap, if any.
     void tap(std::uint32_t visit, const std::uint16_t* rows, cudaStream_t stream) const;
-    // set_hidden_capture's copy of the visit's output (`rows`: where its successor's entry wrote it).
+    // set_hidden_capture's and set_gate_capture's copies of the visit's output (`rows`: where its successor's entry
+    // wrote it).
     void capture_hidden(std::uint32_t visit, const std::uint16_t* rows, cudaStream_t stream);
+    [[nodiscard]] bool capturing() const noexcept { return hidden_rows_ != nullptr || !gate_columns_.empty(); }
+    // A lane's --ablate cut on `visit` (Parameters::ablate_cut: its layer's alpha on that pass), with
+    // --dynamic-ablation's mask: none in a plain call.
+    [[nodiscard]] ops::inkling2::ResidualCut ablate_cut(std::uint32_t visit, AblateParameters::Lane lane) const noexcept;
 
     // A lane's columns in the call.
     struct CallLane {
@@ -268,6 +295,8 @@ private:
     std::int32_t capacity_  = 0;
     ops::w4a4_moe::ExpertActivation activation_ = ops::w4a4_moe::ExpertActivation::Checkpoint;
     bool a8_                 = false;
+    bool prompt_pv16_        = false;
+    bool prompt_int8_scores_ = false;
     bool bf16_logits_        = false;
     ops::inkling2::KvCodec window_codec_ = ops::inkling2::KvCodec::Bf16;
     std::int32_t max_groups_ = 0;
@@ -293,6 +322,11 @@ private:
     std::uint16_t* hidden_rows_ = nullptr;
     std::int32_t hidden_column_ = 0;
     std::vector<std::uint8_t> hidden_counts_;
+    const std::uint8_t* gate_mask_ = nullptr;
+    bool cut_call_                 = false;
+    std::vector<std::uint32_t> gate_layers_;
+    std::vector<GateColumn> gate_columns_;
+    std::uint32_t gate_captured_ = 0;
 
 public:
     // The expert prefetch (design §10.5): a decode call of at most kGuessColumns columns runs the next visit's router on

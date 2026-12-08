@@ -53,8 +53,21 @@ struct GenerationOutcome {
     std::uint32_t reused_prompt_tokens    = 0;
     std::uint32_t cached_block_tokens     = 0;
     std::optional<std::uint32_t> cache_created_prompt_tokens;
+    std::optional<infernix::AblationGateDecision> ablation_gate; // --dynamic-ablation on (GenerationResult)
+    // The prompt positions the model computed, the prefix cache's apart: computed_prefill_tokens, or for a request the
+    // gate cut its stock pass's and its cut pass's (AblationGateDecision); Replay's recomputation is not counted.
+    std::uint32_t prefilled_tokens = 0;
+    // It ran with the ablation sidecar's cut (docs/ablate.md): every request under --ablate, under
+    // --dynamic-ablation on those the gate cut.
+    bool ablated = false;
     infernix::PrefixReusePath prefix_reuse_path = infernix::PrefixReusePath::Root;
     infernix::GenerationTimings timings;
+    // A response that continued after server-side tools (combine_round_outcomes): the intervals between successive
+    // output tokens inside its generations, each generation's tokens minus one, summed. timings.generation_wall_seconds
+    // is those generations' summed walls, so the time a tool round takes between two generations is neither in the
+    // wall nor an interval. Unset for one generation, whose intervals are its completion tokens minus one
+    // (output_token_intervals).
+    std::optional<std::uint32_t> merged_output_intervals;
     infernix::GenerationEngineTiming engine_timing;
     std::optional<infernix::GenerationFirstOutputTiming> first_output_timing;
     infernix::GenerationSchedulingStats scheduling;
@@ -106,6 +119,31 @@ request_error_to_api_error(const infernix::RequestError& exception,
                            std::span<const std::string> tool_schema_params = {},
                            std::uint32_t retry_after_seconds               = 0);
 
+// The intervals between one generation's `tokens` successive output tokens, which its generation time spans (from
+// the first token to the last): one fewer than the tokens.
+[[nodiscard]] constexpr std::uint32_t token_intervals(std::uint32_t tokens) noexcept {
+    return tokens > 0 ? tokens - 1 : 0;
+}
+
+// The intervals between the outcome's successive output tokens that its generation wall
+// (GenerationTimings::generation_wall_seconds) spans: token_intervals of its completion tokens, or for a response
+// that continued after server-side tools the sum inside its generations (GenerationOutcome::merged_output_intervals).
+[[nodiscard]] std::uint32_t output_token_intervals(const GenerationOutcome& outcome) noexcept;
+
+// The outcome's time per output token: the wall time from its first output token to its last
+// (GenerationTimings::generation_wall_seconds) over the intervals between its output tokens (output_token_intervals);
+// for a response that continued after server-side tools, its generations' walls over their intervals, the tool
+// rounds between them in neither. None for fewer than two output tokens, or when all of them came in one commit.
+[[nodiscard]] std::optional<double> time_per_output_token(const GenerationOutcome& outcome) noexcept;
+
+// GenerationOutcome::prefilled_tokens of one generation: its computed prefill, or for a request the gate cut its stock
+// pass's and its cut pass's positions.
+[[nodiscard]] std::uint32_t prefilled_prompt_tokens(const infernix::GenerationResult& result) noexcept;
+
+// GenerationOutcome::ablated of one generation: under --dynamic-ablation on its gate's decision (stock when the gate did
+// not read the prompt), otherwise whether `engine` has a sidecar.
+[[nodiscard]] bool ran_ablated(const infernix::GenerationResult& result, const infernix::EngineOptions& engine) noexcept;
+
 // The sentence a context-overflow message appends for an aggregate vision overflow
 // (ContextLengthDetails::vision): its counts are image tokens against the per-prompt vision budget.
 // Empty for a text overflow.
@@ -137,6 +175,7 @@ struct PreparedRequest {
     // output-overlap figure, and its token ids, for the prefix-miss record; empty otherwise.
     std::vector<std::uint64_t> prompt_4grams;
     std::vector<infernix::TokenId> prompt_ids;
+    std::vector<infernix::PromptMediaItem> prompt_media;
     // With idle-time prefill (HybridPrefixCacheOptions::next_turn_prefill_quiet): the request's lowered
     // text conversation, to which run() appends the reply before handing it to
     // Engine::prefill_next_turn. Unset for requests the next turn cannot follow (media, assistant

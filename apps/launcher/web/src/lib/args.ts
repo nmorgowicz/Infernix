@@ -203,7 +203,6 @@ export const KNOWN_SWITCHES: ReadonlySet<string> = new Set([
   "--no-queue-holds",
   "--no-thinking",
   "--preserve-thinking",
-  "--tolerant-tool-calls",
   "--restore-reasoning",
   "--cors",
   "--usage-chunk-choice",
@@ -211,6 +210,7 @@ export const KNOWN_SWITCHES: ReadonlySet<string> = new Set([
   "--causal-scoring",
   "--greedy",
   "--ngram-native-sessions",
+  "--loop-prompt-split",
   "--use-original-int8-prefill-kernel",
   "--use-original-nvfp4-prefill-kernel",
 ]);

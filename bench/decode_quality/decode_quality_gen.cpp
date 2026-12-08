@@ -6,8 +6,10 @@
 // drafter with 4 drafts and the optimized proposal head; with `plain`, no speculation (one token per
 // round, the single-column decode kernels). Fast paths run as in infernix-serve; `reproducible`
 // runs the reproducible route (EngineOptions::fast_paths off), `a8` the 8-bit activation route
-// (--a8-activations), `a16` 16-bit activations everywhere (--a16-activations), and `path=NAME` also runs that fast
-// path whether or not it is qualified (qualification). Qwen3.8-Flash-Next's DFlash2 drafter is a companion artifact:
+// (--a8-activations), `a16` 16-bit activations everywhere (--a16-activations), `a4` the routed experts W4A4
+// (--expert-a4-activations), and `path=NAME` also runs that fast
+// path whether or not it is qualified (qualification), `no-path=NAME` leaves a selected one out (--no-fast-path).
+// Qwen3.8-Flash-Next's DFlash2 drafter is a companion artifact:
 // `draft-model=FILE` selects it (`drafts=N`, 1-7, its draft count, also MTP's; `auto` its per-round length;
 // `full-head` drafts with the text head instead of the proposal head); `dspine` with `draft-model=FILE` drafts with
 // that DSpine drafter artifact instead (--spec dspine, the full head). `concurrency=N` (1-8) keeps N
@@ -30,12 +32,14 @@
 //                                  <new_tokens> [ngram | ngram=N] [min-match=M] [ngram-tree=N] [tree=auto|N] [prompts]
 //                                  [concurrency=N] [lanes=N] [tree-paths=N]
 //                                  [mtp [auto] [min-p=P]] [dflash [auto]] [plain] [reproducible]
-//                                  [a16 | a8] [path=NAME]...
+//                                  [a16 | a8] [a4] [path=NAME]... [no-path=NAME]...
 //                                  [draft-model=FILE [drafts=N] [auto] [full-head]] (Qwen3.8-Flash-Next DFlash2)
 //                                  [dspine draft-model=FILE [drafts=N] [auto]] (a DSpine drafter)
 //                                  [temperature=T] [logits=fp32|bf16] (the head's logits; bf16 for comparisons)
 //                                  [ngram-volume=FILE] (Qwen3.8-Flash-Next; default <artifact>.ngram)
 //                                  [route-trace=FILE] (offloaded experts' route trace, route_trace.h)
+//                                  [debug] (every Engine diagnostic to stderr, Debug included: the rounds' measured
+//                                  costs and widths; not NInfer)
 // Output, one line per segment: <corpus token offset> <prompt_tokens> <generated ids...>
 
 #include "infernix/engine.h"
@@ -44,6 +48,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <fstream>
 #include <iostream>
@@ -69,9 +74,9 @@ int main(int argc, char** argv) {
         const auto new_tokens    = static_cast<std::uint32_t>(std::stoul(argv[6]));
         bool ngram = false, mtp = false, dflash = false, dspine = false, plain = false, reproducible = false, draft_auto = false,
              full_head = false, tree_auto = false, prompt_records = false, ngram_auto = false, a8 = false,
-             a16 = false;
+             a16 = false, a4 = false;
         std::uint32_t ngram_drafts = 15, ngram_min_match = 12, tree_nodes = 0, ngram_tree_nodes = 0, tree_paths = 0;
-        std::vector<std::string> paths;
+        std::vector<std::string> paths, excluded;
         std::string ngram_volume, route_trace, draft_model;
         std::uint32_t drafts = 7;
         bool drafts_set      = false;
@@ -82,6 +87,7 @@ int main(int argc, char** argv) {
         std::optional<float> min_p;
         infernix::KvCacheStorage kv = infernix::KvCacheStorage::Int8Group64;
         bool bf16_logits            = false;
+        bool debug                  = false;
         for (int i = 7; i < argc; ++i) {
             const std::string flag = argv[i];
             if (flag == "ngram") {
@@ -122,6 +128,8 @@ int main(int argc, char** argv) {
                 a8 = true;
             } else if (flag == "a16") {
                 a16 = true;
+            } else if (flag == "a4") {
+                a4 = true;
             } else if (flag.starts_with("ngram-volume=")) {
                 ngram_volume = flag.substr(13);
             } else if (flag.starts_with("route-trace=")) {
@@ -145,6 +153,10 @@ int main(int argc, char** argv) {
                 temperature = std::stof(flag.substr(12));
             } else if (flag.starts_with("path=")) {
                 paths.push_back(flag.substr(5));
+            } else if (flag.starts_with("no-path=")) {
+                excluded.push_back(flag.substr(8));
+            } else if (flag == "debug") {
+                debug = true;
             } else if (flag == "logits=fp32" || flag == "logits=bf16") {
                 bf16_logits = flag == "logits=bf16";
             } else if (flag.starts_with("kv=")) {
@@ -170,8 +182,8 @@ int main(int argc, char** argv) {
             } else {
                 std::cerr << "unknown option " << flag
                           << " (ngram, ngram=N, min-match=M, ngram-tree=N, tree=auto|N, prompts, mtp, dflash, dspine, auto, min-p=P, "
-                             "plain, reproducible, a16, a8, path=NAME, draft-model=FILE, drafts=N, full-head, temperature=T, "
-                             "ngram-volume=FILE, route-trace=FILE, kv=NAME, logits=fp32|bf16)\n";
+                             "plain, reproducible, a16, a8, a4, path=NAME, no-path=NAME, draft-model=FILE, drafts=N, full-head, temperature=T, "
+                             "ngram-volume=FILE, route-trace=FILE, kv=NAME, logits=fp32|bf16, debug)\n";
                 return 2;
             }
         }
@@ -209,9 +221,14 @@ int main(int argc, char** argv) {
         options.kv_cache      = kv;
 #if !defined(INFERNIX_DECODE_QUALITY_NINFER)
         options.logits_dtype  = bf16_logits ? infernix::LogitsDtype::BF16 : infernix::LogitsDtype::FP32;
+        if (debug) {
+            options.diagnostic_observer.callback = [](const infernix::Diagnostic& diagnostic) {
+                std::fprintf(stderr, "[engine] %s\n", diagnostic.message.c_str());
+            };
+        }
 #else
-        if (bf16_logits) {
-            std::cerr << "logits=bf16 is not available in NInfer\n";
+        if (bf16_logits || debug) {
+            std::cerr << "logits=bf16 and debug are not available in NInfer\n";
             return 2;
         }
 #endif
@@ -303,6 +320,8 @@ int main(int argc, char** argv) {
         options.a8_activations = a8;
         // --a16-activations: 16-bit activations where the artifact specifies 4- or 8-bit ones.
         options.expert_a16_activations = a16;
+        // --expert-a4-activations: the routed experts W4A4 at the checkpoint's static input scales.
+        options.expert_a4_activations = a4;
         for (const std::string& name : paths) {
             const std::optional<infernix::FastPath> path = infernix::parse_fast_path(name);
             if (!path) {
@@ -310,6 +329,15 @@ int main(int argc, char** argv) {
                 return 2;
             }
             options.fast_path_candidates.push_back(*path);
+        }
+        // `no-path=NAME`: --no-fast-path NAME, the leave-one-out arm of a selected path.
+        for (const std::string& name : excluded) {
+            const std::optional<infernix::FastPath> path = infernix::parse_fast_path(name);
+            if (!path) {
+                std::cerr << "unknown fast path " << name << '\n';
+                return 2;
+            }
+            options.fast_path_exclusions.push_back(*path);
         }
 #endif
         if (!ngram_volume.empty()) { options.ngram_volume_path = ngram_volume; }

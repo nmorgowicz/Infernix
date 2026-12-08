@@ -333,14 +333,21 @@ the grammar constraints read the FP32 logits; sampled requests draw by Gumbel-ma
 owner's call of 2026-11-24:** the Gumbel noise's uniform u (24 bits, plus 2^-25) rounded to exactly 1.0f at
 the top draw, which made that support entry's noise infinite, so it won whatever its probability (2^-24 an
 entry: about one draw in 800,000 over a 20-entry support); u is now held at the float below 1, so that one
-draw changes and every other keeps its bits. The prefix cache's
+draw changes and every other keeps its bits. **A framing fix, the owner's call of 2026-12-08:** on
+Qwen4-35B-A3B the frontend required Qwen3.5's framing (`\n\n` after `</think>`, `\n` between tool calls)
+where its chat template writes a bare `</think>` and joins calls directly; the framing is now read from the
+template ([constrained decoding](constrained-decoding.md), `ReasoningFormat`, `calls_joined`). Its kernels
+and logits keep their bits, but on that model the tokens of a request with a constraint (a tool grammar or
+an output constraint after thinking) and of a request whose thinking budget closes its thinking (the
+control now ends with the bare `</think>`) change; Qwen3.5, Qwen3.6, Qwen3.8 and Qwen3.8-Flash-Next
+artifacts, whose templates keep Qwen3.5's framing, keep theirs. The prefix cache's
 file records the route, so a lossless Engine never resumes another route's state.
 
 Attention's key ranges: a call with few CTAs (decode) splits each query's keys into ranges over more
 CTAs, a pass of partial maxima, a pass of partial int128 sums from the overall maximum, and a combine
 kernel adding them; exact sums make the split invisible in the output.
 
-On Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`; `src/models/qwen4_exp/execution/forward_lossless.cpp`,
+On Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`; `src/models/qwen4/execution/forward_lossless.cpp`,
 TextConfig::lossless) causal scoring takes the same Engine conditions (one call per window, no fast path,
 drafter or vision): Forward's layers run the lossless steps of §2a over the call's own columns. The
 projections take each weight's exact value whatever its format (BF16, Q8 and Q4 row-split, row FP8,
@@ -390,6 +397,13 @@ route). Every operation is the window form's on the same values, so a position's
 chunk, prefill or decode, the other requests or the prefix cache (whose snapshots are the lane's image and pages, exact
 copies; the file records the route); `infernix_inkling2_lossless_real_test` checks the cache form against the window
 form byte for byte. Sampling reads the FP32 logits; sampled requests draw by Gumbel-max.
+
+**Decode speed** (RTX 5090, `infernix-serve --lossless` from release `windows-2026.12.02`, one request, two runs of
+three short prompts with 128 greedy tokens each, the same replies in both, other CPU load on the machine at times,
+2026-12-03): Qwen3.5-122B-A10B NVFP4 (Ornith, every expert in RAM) 5.5-5.9 tok/s, Qwen3.8-27B NVFP4 4.8-4.9,
+Qwen3.8-Flash-Next Dense8 7.0-7.4, IQ3_S 8.9-9.0 and FP8 6.3-7.2 (the expert cache's hit rate 78 %, 93 % and 49 %).
+These include the shared narrow and split-K products (`6e3e3cf5e`, `38e1c1583`); no build before them was timed on
+these artifacts, so their share is not measured (the 122B's 4.7 tok/s is the only earlier figure).
 
 **Transcendental functions** (`src/ops/lossless/cr_math.cuh`): every one takes a binary32 argument, so
 its correct rounding is decidable: the double evaluation is accepted when both ends of its error

@@ -56,6 +56,9 @@ struct PreparedPromptData {
     // block and, with images, one cumulative image key per block (every image that begins before the block's end).
     std::vector<std::uint64_t> block_hashes;
     std::vector<std::uint64_t> block_extras;
+    // One an image, in prompt order: the key of the images from the first through it (what --dynamic-ablation's decision
+    // keys add at a user message's end). Empty without images.
+    std::vector<std::uint64_t> image_prefix_keys;
     // Where the prompt's structure suggests snapshots (runtime/prefix_cache/tap_planner.h): every message's start, the
     // leading system block's last message and its end, and the generation opener.
     std::vector<runtime::prefix_cache::TapHint> tap_hints;
@@ -63,6 +66,11 @@ struct PreparedPromptData {
     bool reusable = true;
     // The prompt ends with the answer's opener (PromptOptions::open_answer): the reply starts inside its answer.
     bool answer_opened = false;
+    // --dynamic-ablation: a chat prompt the template rendered for a reply, whose gate reads its user messages; false for
+    // raw tokens and the Engine's next-turn history pass (they run stock). `gate_thinking`: its form for the gate's
+    // thresholds (false: the template's lowest effort, "none"; true: every other effort).
+    bool gateable      = false;
+    bool gate_thinking = true;
     PromptPreparationStats stats;
 };
 
@@ -97,6 +105,9 @@ public:
     [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text) const;
     [[nodiscard]] std::string detokenize(std::span<const TokenId> token_ids) const;
     [[nodiscard]] std::string detokenize_bytes(std::span<const TokenId> token_ids) const;
+    // The output positions a thinking budget needs past itself with this frontend's control (PromptSummary::
+    // thinking_close_tokens; the same count validate_generation_capacity checks).
+    [[nodiscard]] std::uint32_t thinking_close_tokens() const noexcept;
     // The chat's ids and which of them the model writes: every assistant message, from its first <|message_model|>
     // through its <|content_model_end_sampling|> (the template's generation blocks; no other role writes either).
     [[nodiscard]] ChatTokens tokenize_chat(PromptInput input) const;

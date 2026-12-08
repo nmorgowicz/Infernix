@@ -22,9 +22,17 @@ namespace infernix::text {
 enum class TokenizerPipeline {
     // Qwen3.5/3.6/3.8: NFC, then Qwen's Split pattern (kQwenSplitPattern).
     Qwen,
+    // Qwen4 (tiktoken's semantics over Qwen3.5's vocabulary): no normalizer, Qwen's Split pattern, and a pre-tokenized
+    // word that is itself a vocabulary token emitted whole (model.ignore_merges).
+    Qwen4,
     // Inkling 2: no normalizer, then the o200k-style Split pattern with case classes (kInklingSplitPattern).
     Inkling,
 };
+
+// The Qwen pipeline a Qwen-family tokenizer.json describes: Qwen4 when its BPE model sets ignore_merges (Qwen4's
+// tokenizer-compat files, which also declare no normalizer), else Qwen. The Tokenizer validates the rest of the
+// description against the pipeline chosen.
+[[nodiscard]] TokenizerPipeline qwen_tokenizer_pipeline(std::string_view tokenizer_json);
 
 struct EncodeOptions {
     bool parse_added_tokens = true;
@@ -146,13 +154,10 @@ public:
 
     std::vector<int> encode(std::string_view text, EncodeOptions options = {}) const;
     // Literal spans suppress added-token recognition without splitting ordinary NFC/BPE runs.
-    // `forced_splits` (ascending bytes) do split them: the ordinary text on each side of one is encoded
-    // apart, as two separate encode calls would (a split inside an added token is ignored).
     BoundaryEncodedText
     encode_with_boundaries(std::string_view text, std::span<const std::size_t> byte_boundaries,
                            EncodeOptions options                         = {},
-                           std::span<const text::ByteSpan> literal_spans = {},
-                           std::span<const std::size_t> forced_splits    = {}) const;
+                           std::span<const text::ByteSpan> literal_spans = {}) const;
     // The ids' bytes joined as the artifact's decoder spells them, then validated: a sequence that
     // is invalid or incomplete throws, so a caller never sees a partial character.
     std::string decode(std::span<const int> ids, DecodeOptions options = {}) const;

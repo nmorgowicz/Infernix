@@ -47,20 +47,79 @@ namespace infernix::ops {
 /// compute the up linear and the collapse in one kernel that keeps u on chip, with the same bits as the
 /// separate steps. `workspace` is caller-owned transient
 /// storage of hyper_connection_mix_workspace_capacity_bytes; it must not overlap any operand.
+///
+/// Qwen4-35B-A3B's geometry (S = 4, H = 2048, rank 256) past 96 columns, with Q8_G32_FP16 RowSplit, BF16 or bf16_p12
+/// matrices, takes the prefill route (three kernels, every intermediate private in FP32 but the GEMMs' operands): one
+/// norm kernel forms the normalized values f in FP32, the injects from the injection rows' FP32 dots over f, and the
+/// down GEMM's operand; the down GEMM over the rank rows (BF16 tensor cores on Rn = bf16(f), the Q8 matrices decoded to
+/// bf16(code * scale); a Q8 W_down on int8 tensor cores with f as the q8-dual-int8 codec's two int8 limbs a value, or
+/// one with LinearRoutes::Q8Int8 in `routes`: --a8-activations, LOSSY) with m = bf16(SiLU(z / S)) in its store; the up
+/// GEMM (BF16, W_up decoded likewise) with the collapse from the FP32 u and f in its epilogue. A column's bits do not
+/// depend on the call's width or its other columns past 96 columns. Other calls ignore `routes`.
 void hyper_connection_mix(const Tensor& residual, const Tensor& norm_weight, const Weight& down,
                           const Weight& up, LinearPolicy policy, std::int32_t streams,
                           std::int32_t rank, float eps, Tensor& x, Tensor* inject,
-                          WorkspaceArena& workspace, cudaStream_t stream);
+                          WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
+
+/// Whether hyper_connection_inject_mix serves a call of `columns` columns of hyper_connection_mix (inject_rows null)
+/// or hyper_connection_mix_split (its injection rows, under one policy) in one pass: the prefill route.
+[[nodiscard]] bool hyper_connection_mix_takes_inject(const Weight& down, const Weight* inject_rows, const Weight& up,
+                                                     LinearPolicy policy, std::int32_t streams, std::int32_t rank,
+                                                     std::int32_t columns) noexcept;
+
+/// hyper_connection_inject (residual += pending * y: y BF16 [H, T], pending FP32 [S, T]), then hyper_connection_mix
+/// (inject_rows null) or hyper_connection_mix_split of the updated residual, where hyper_connection_mix_takes_inject
+/// says the prefill route serves the call: its norm kernel applies the inject, so the residual is read once. `inject`
+/// (the mix's injects, or null without injection rows) may be `pending` itself. Workspace: the mix's capacity query.
+void hyper_connection_inject_mix(const Tensor& y, const Tensor& pending, Tensor& residual, const Tensor& norm_weight,
+                                 const Weight& down, const Weight* inject_rows, const Weight& up, LinearPolicy policy,
+                                 std::int32_t streams, std::int32_t rank, float eps, Tensor& x, Tensor* inject,
+                                 WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
+
+/// A MoE layer's combine left for the next mix: the same operands as moe_combine_inject (offloaded_sparse_moe.h). Its
+/// value for column t is v = bf16(sum_{k < top_k} weights[k, t] * routed[:, t * top_k + k] + shared_gate[t] * shared[:,
+/// t]), the products accumulated in slot order in FP32 (one contracted multiply-add each, from 0), and the residual
+/// gets hyper_connection_inject's expression of v. `routed` BF16 [H, top_k * T], `weights` FP32 [top_k, T],
+/// `shared_gate` FP32 [T], `shared` BF16 [H, T]: contiguous, 16-byte aligned.
+struct MoeCombinePending {
+    Tensor routed;
+    Tensor weights;
+    Tensor shared_gate;
+    Tensor shared;
+};
+
+/// The top-k the combined mix is built for.
+inline constexpr std::int32_t kHyperConnectionCombineTopK = 8;
+
+/// Whether hyper_connection_combine_mix serves a call: hyper_connection_mix_takes_inject, and `top_k` the combined
+/// route's.
+[[nodiscard]] bool hyper_connection_combine_mix_supported(const Weight& down, const Weight* inject_rows, const Weight& up,
+                                                          LinearPolicy policy, std::int32_t streams, std::int32_t rank,
+                                                          std::int32_t columns, std::int32_t top_k) noexcept;
+
+/// moe_combine_inject (pending = the injects of the MoE's own mix, `moe` its operands, residual updated in place), then
+/// hyper_connection_mix or hyper_connection_mix_split of the updated residual, in one pass: the prefill route's norm
+/// kernel forms the combine's value from `moe` and applies it as hyper_connection_inject_mix applies its y, so the
+/// residual streams are read and written once. The residual, x and `inject` (which may be `pending`) have
+/// hyper_connection_inject_mix's bits for that y. Where hyper_connection_combine_mix_supported.
+void hyper_connection_combine_mix(const MoeCombinePending& moe, const Tensor& pending, Tensor& residual,
+                                  const Tensor& norm_weight, const Weight& down, const Weight* inject_rows,
+                                  const Weight& up, LinearPolicy policy, std::int32_t streams, std::int32_t rank, float eps,
+                                  Tensor& x, Tensor* inject, WorkspaceArena& workspace, cudaStream_t stream,
+                                  LinearRoutes routes = LinearRoutes::Exact);
 
 /// hyper_connection_mix where the injection rows are their own projection: down [rank, S*H] and inject_rows
 /// [S, S*H] in different formats or parents (a GGUF import whose down is Q8_0 and whose inject rows are plain
 /// values, stored as the GGUF holds them). It runs the composed route: z's two parts by their own linears (each
 /// with its policy), the gates over both, then W_up and the collapse as hyper_connection_mix does. `inject`: FP32
 /// [S, T]. `workspace`: hyper_connection_mix_split_workspace_capacity_bytes.
+/// On the prefill route (hyper_connection_mix's) the norm kernel takes the injection rows' dots. `routes`: as
+/// hyper_connection_mix's.
 void hyper_connection_mix_split(const Tensor& residual, const Tensor& norm_weight, const Weight& down,
                                 const Weight& inject_rows, const Weight& up, LinearPolicy policy,
                                 LinearPolicy inject_policy, std::int32_t streams, std::int32_t rank, float eps,
-                                Tensor& x, Tensor& inject, WorkspaceArena& workspace, cudaStream_t stream);
+                                Tensor& x, Tensor& inject, WorkspaceArena& workspace, cudaStream_t stream,
+                                LinearRoutes routes = LinearRoutes::Exact);
 
 /// `--a8-activations` (LOSSY, opt-in): hyper_connection_mix (the same x and inject bits) that also writes x's 8-bit
 /// columns for a GGUF projection of x on ggml_linear's 8-bit narrow route (ops/ggml/ggml_a8.h's codec: the words
@@ -89,16 +148,17 @@ void hyper_connection_repack_q8(Weight& w, void* scratch, cudaStream_t stream);
 /// bf16_p12.h): its fused route reads them through their codec (the BF16 weights' bits); wider calls decode them into
 /// the workspace for the BF16 steps (the same bits again).
 [[nodiscard]] bool hyper_connection_bf16_p12_supported(std::int32_t n, std::int32_t k) noexcept;
-/// The workspace hyper_connection_mix needs for every T in [1, max_tokens].
+/// The workspace hyper_connection_mix (and hyper_connection_inject_mix without injection rows of their own) needs for
+/// every T in [1, max_tokens] under `routes`.
 [[nodiscard]] std::size_t hyper_connection_mix_workspace_capacity_bytes(
     const Weight& down, const Weight& up, LinearPolicy policy, std::int32_t streams,
-    std::int32_t rank, std::int32_t max_tokens);
+    std::int32_t rank, std::int32_t max_tokens, LinearRoutes routes = LinearRoutes::Exact);
 
-/// The workspace hyper_connection_mix_split needs for every T in [1, max_tokens], and hyper_connection_mix over
-/// down alone (a call without injects).
+/// The workspace hyper_connection_mix_split (and hyper_connection_inject_mix with these injection rows) needs for every
+/// T in [1, max_tokens], and hyper_connection_mix over down alone (a call without injects).
 [[nodiscard]] std::size_t hyper_connection_mix_split_workspace_capacity_bytes(
     const Weight& down, const Weight& inject_rows, const Weight& up, LinearPolicy policy, LinearPolicy inject_policy,
-    std::int32_t streams, std::int32_t rank, std::int32_t max_tokens);
+    std::int32_t streams, std::int32_t rank, std::int32_t max_tokens, LinearRoutes routes = LinearRoutes::Exact);
 
 /// residual[s*H+d,t] = bf16(residual[s*H+d,t] + inject[s,t] * y[d,t]). y: BF16 [H, T];
 /// inject: FP32 [S, T]; residual: BF16 [S*H, T], updated in place.

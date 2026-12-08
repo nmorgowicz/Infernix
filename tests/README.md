@@ -84,7 +84,7 @@ ctest --test-dir build -R infernix_sampling_test --output-on-failure
 
 The op tests under `tests/ops` link into one executable per family (`infernix_ops_<family>_test`:
 `elementwise`, `recurrent`, `sampling`, `attention`, `projection`, `offloaded_moe`, `lossless`,
-`linear`, `linear_fused`, `lora`) instead of one each, which saves a link of the Ops library per test. Each
+`linear`, `linear_fused`, `lora`, `inkling2`) instead of one each, which saves a link of the Ops library per test. Each
 test keeps its own entry point (`INFERNIX_OP_TEST(name)`, `tests/ops/op_family.h`) and its CTest
 entries and names (`infernix_<name>_test`). The executable runs one test by name with that test's own
 arguments, `infernix_ops_<family>_test <name> [arguments]`, and `--list` names the family's tests.
@@ -119,7 +119,9 @@ no-term call plus the FP64 term at every route and policy, a zero `B`'s bits, `A
 the snapshot and record forms bit for bit against the projection with the term and the convolution over it. On the
 host, `infernix_artifact_peft_lora_test` covers the safetensors reader and PEFT configuration handling (patterns,
 rsLoRA, every refusal) and `infernix_qwen3_5_lora_binding_test` the module binding (the Gated DeltaNet modules
-included), ranks to 128 and its refusals (a rank above 128 by its wording). On Inkling 2,
+included), ranks to 128, its refusals (a rank above 128 by its wording) and the merge with a loop adapter's updates
+(the update's factors bit for bit, the adapter's from the next multiple of 16 with its scale folded, a merged rank
+above 128 refused). On Inkling 2,
 `infernix_inkling2_lora_test` checks the term Op (`lora_term_add`) against an FP64 oracle at the model's output shapes
 (K2's, W_o, the gates' down and their FP32 forget and message rows, a partial 16-row group for the sink) at ranks 16, 64
 and 128: a zero `B` keeps `y`'s bits, rows outside a target stay, and a column equals the column computed alone;
@@ -130,6 +132,17 @@ Mini's, which its kernels are built for, is refused at load;
 `infernix_inkling2_adapters_real_test` (a real artifact, generated adapter and sidecar) that a zero adapter keeps the
 logits' bits on the default, reproducible and lossless routes.
 
+`--loop-adapter` ([Looped Qwen3.8-27B](../docs/looped-qwen.md)): `infernix_loop_test` (the `elementwise` family) checks
+the workspace entry, the cross-pass mixer (alone, and a pass's mixers from one product, byte for byte as the mixer alone
+writes them), LoopCD-Hidden and their low-rank products against FP64 oracles at the 27B adapter's shapes, at decode,
+verification and prompt widths. It also checks that a column's bytes do not change with the width of a call of up to
+64 columns, and every refusal. On Qwen4-35B-A3B ([Looped Qwen4-35B-A3B](../docs/looped-qwen.md#looped-qwen4-35b-a3b))
+it also checks the hyper-connection stack's entry and mixers (`loop_stack_*`) against FP64 oracles at that adapter's
+shapes; `infernix_qwen4_loop_adapter_test` (host only, synthetic adapters) the adapter reader in both layouts, the
+gate-slot rule, the visits and every refusal; `infernix_qwen3_5_frontend_test` a request's `loop_passes` against a
+per-request and a fixed depth; and `infernix_ops_recurrent_test gdn_replay_fold` the replay fold at the looped visit
+counts.
+
 `--ablate` ([Ablation sidecars](../docs/ablate.md)): `infernix_direction_cut_test` checks the cut injects (the plain
 lane form and the fused MoE combine) at Flash-Next's shapes and the single-stream cut after a lane's write
 (`residual_delta_cut`) at the Qwen3.5 family's against an FP64 oracle (the latter also against the lane's ideal
@@ -139,8 +152,14 @@ the write) and that the fused combine equals `moe_combine` followed by the cut i
 `infernix_inkling2_visit_cut_test` checks Inkling 2's cut instances (the attn lane in `mlp_entry`, the mlp lane in the
 tail of `visit_entry` / `final_mix`) against an FP64 oracle over the plain instance's conv output: a negligible alpha keeps
 the plain bits, the rings hold the uncut input; `infernix_inkling2_adapters_real_test` the same through the Engine, the
-24 hidden-state rows at any prefill chunk and the refusal with `--lossless`.
-`infernix_qwen4_exp_ablate_real_test` (Flash-Next, the reproducible route) checks that a negligible cut keeps the
+24 hidden-state rows at any prefill chunk and the refusal with `--lossless`; also `--dynamic-ablation on`
+([Dynamic ablation](../docs/ablate.md#dynamic-ablation)): an ungated reply is the stock model's and a gated one the
+always-on sidecar's, alone, beside others and over a shared prefix; tool turns take their user turn's decision; a
+conversation stays cut from the first user turn that fires, with the decision table empty or warm; scores are the
+weighted sums of the recorded hidden states; `/v1/score` windows follow the same rule, and the turn scores survive a
+restart through the prefix cache file.
+`infernix_inkling2_engine_vision_real_test` also checks that the table tells two pictures with the same text apart.
+`infernix_qwen4_ablate_real_test` (Flash-Next, the reproducible route) checks that a negligible cut keeps the
 plain run's bits on every cut path, that cuts of the last layer's lanes and of layer 0's move the first-token
 readouts, that a strong cut's decode agrees with its own prefill, and that a cut prompt reads the same bits at two
 prefill chunks of one grid. `infernix_qwen3_5_ablate_real_test` (with its `_moe_` and `_offloaded_` entries: the 27B,
@@ -148,7 +167,11 @@ the 35B-A3B and the 122B-A10B, the reproducible route) checks the sidecar's laye
 every lane keeps the plain run's bits (readouts and greedy tokens), that single-lane cuts of the last and first layers
 move the readouts, the decode path's cut, that a strong cut keeps its bits across repeats, on two lanes and under each
 drafter (with drafts accepted), CausalScoring with a sidecar, and (with `INFERNIX_TEST_LORA` on the 27B) that a
-negligible cut keeps an adapter run's bits. `infernix_http_scoring_routes_test` covers a `--causal-scoring`
+negligible cut keeps an adapter run's bits; with `INFERNIX_TEST_LOOP_ADAPTER` too, the loop adapter beside a sidecar
+(a negligible cut keeps the looped run's bits, a per-pass list cuts only its pass) and beside the adapter (a zero-B copy
+keeps the looped run's bits, one pass gives the adapter run's readouts). `infernix_qwen3_5_invariance_real_test` takes
+`INFERNIX_TEST_LORA` and `INFERNIX_TEST_ABLATE` (a sidecar) beside `INFERNIX_TEST_LOOP_ADAPTER`, alone or together.
+`infernix_http_scoring_routes_test` covers a `--causal-scoring`
 server's routes over loopback HTTP (generation refused, `/v1/score` answered) and `infernix_score_schema_test` the
 `/v1/score` request and response. `infernix_http_decide_refusal_test` runs `/v1/decide` over loopback HTTP against a
 backend whose model applies no token constraint (Gemma4): a `number` or `scalar` (and, in `infernix_decide_schema_test`,
@@ -369,21 +392,21 @@ INFERNIX_TEST_OFFLOADED_ARTIFACT=$PWD/out/ornith_122b-00001-of-00003.infernix \
 exclusive RAM layout (`--expert-ram-layout exclusive`), the 262,144-token configuration in the default full layout
 with the elastic KV grown from the expert frames.
 
-The Qwen3.8-Flash-Next (`qwen4_exp`) artifact tests read `INFERNIX_QWEN4_ARTIFACT` instead (the first
+The Qwen3.8-Flash-Next (`qwen4`) artifact tests read `INFERNIX_QWEN4_ARTIFACT` instead (the first
 shard of a `.infernix` artifact) and, when the n-gram volume is not beside it,
 `INFERNIX_QWEN4_NGRAM`:
 
 ```bash
 INFERNIX_QWEN4_ARTIFACT=D:/out/qwen3_8_flash_next-00001-of-00003.infernix \
 INFERNIX_QWEN4_NGRAM=G:/out/qwen3_8_flash_next.ninfer.ngram \
-  ctest --test-dir build -R "infernix_qwen4_exp_.*real" --output-on-failure
+  ctest --test-dir build -R "infernix_qwen4_.*real" --output-on-failure
 ```
 
 They cover the forward pass against the FP64 reference, the SSD tier's records, the route trace, VRAM
 pressure, the prefix cache, preemption, `/v1/decide` and recovery from a failed expert read. Two use
-test hooks: `infernix_qwen4_exp_nonfinite_withdraw_real_test` reports a row's logits as non-finite
+test hooks: `infernix_qwen4_nonfinite_withdraw_real_test` reports a row's logits as non-finite
 after the request published prefix-cache entries (the entries are withdrawn, also from a saved cache
-file), and `infernix_qwen4_exp_vision_lend_real_test` (an artifact with the vision tower) limits the
+file), and `infernix_qwen4_vision_lend_real_test` (an artifact with the vision tower) limits the
 expert frames a Vision window may be lent (the image request waits or is refused alone with
 `media_budget_exceeded`). The hybrid prefix test's `nonfinite-withdraw` scenario
 (`INFERNIX_HYBRID_REAL_SCENARIO`) checks the withdrawal on Qwen3.5, and its `pair-window`,
@@ -395,7 +418,7 @@ ordinary request stays queued beside the free decision lane, and four decisions 
 three lanes) each take it and answer while the generations still hold theirs, none charging the waiting request's
 FIFO allowance or queueing behind it, and publish no endpoint snapshot (an ordinary request of its shape does: the
 positive control).
-`infernix_qwen4_exp_memory_exhausted_real_test` and `infernix_qwen3_5_memory_exhausted_real_test` (the
+`infernix_qwen4_memory_exhausted_real_test` and `infernix_qwen3_5_memory_exhausted_real_test` (the
 dense `INFERNIX_TEST_ARTIFACT`) make the N-th CUDA call of the Engine's work report no device memory, over a
 sweep of N from binding through prefill into decode (`tests/memory_exhausted_recovery.h`): the request in
 flight fails with the retryable out-of-memory error, or completes with its reference tokens; the next
@@ -403,27 +426,32 @@ request and a prefix-cached extension of the failed one return their cold tokens
 completes; and eight failures in a row stop the Engine. After each swept failure no cached block stays
 pinned and no Device state slot is left reserved. `INFERNIX_TEST_OOM_SWEEP_STRIDE=S` adds every S-th count
 up to 4181 to the sweep (28: 166 counts, about 5 minutes on the NVFP4 27B and 15 on FP4-Local).
-`infernix_qwen4_exp_wide_plan_real_test` (scenarios: the expert banks, the SSD tier, MTP, two lanes, causal
+`infernix_qwen4_wide_plan_real_test` (scenarios: the expert banks, the SSD tier, MTP, two lanes, causal
 scoring, `--a8-activations`, the packed BF16 KV cache, a chat prompt's pair call, `--reproducible`, every other KV
 storage, a 48K prompt's 32,768-column MoE group, and a walk whose chunks a structural tap cuts below the prefill
-chunk), `infernix_qwen4_exp_wide_plan_dflash2_real_test` (DFlash2, with `INFERNIX_QWEN4_DFLASH2` naming the
+chunk), `infernix_qwen4_wide_plan_dflash2_real_test` (DFlash2, with `INFERNIX_QWEN4_DFLASH2` naming the
 drafter; skipped without it) and
-`infernix_qwen4_exp_wide_plan_a4_real_test` (the expert-A4 routes, which only FP4-Local's W4A16 banks take)
+`infernix_qwen4_wide_plan_a4_real_test` (the expert-A4 routes, which only FP4-Local's W4A16 banks take)
 record every prefill call that runs in the wide workspace lent from the expert frames
 (`testing::record_wide_scopes`) and print its arena, the forward's plan for it (`Forward::plan_run` and its
 siblings, which sizes the arena) and its peak; a scope without a plan, given less than it, or peaking past
 it fails. An entry runs its scenarios one after another in one process (the executable takes any list of
 them), each with its own verdict line, and a failed scenario does not stop the rest.
-`infernix_qwen4_exp_prefill_group_real_test` (`INFERNIX_QWEN4_ARTIFACT`, and `INFERNIX_QWEN4_DFLASH2` for its
+`infernix_qwen4_prefill_group_real_test` (`INFERNIX_QWEN4_ARTIFACT`, and `INFERNIX_QWEN4_DFLASH2` for its
 DFlash2 pass) submits four token prompts and then three chat prompts (each a pair call with the generation opener's
 tap) behind a 900-token prompt on a four-lane Engine, so they are admitted together and prefill in prefill groups
 (Flash-Next design §19.3.57), and compares each prompt's readout (256 log-probabilities and the top token), its
 12-token greedy reply and its next turn's resume against the same prompts run one at a time on a fresh Engine.
+Both arms leave out the default-route fast paths that couple a decode round's columns (`q8-sliced-k`,
+`fp8-a8-pair`, `fp8-a8-pair-block32`, `screened-lm-head`, `dflash2-pairs`, and `gdn-conv-fused`, whose plain decode
+has other bits than verification while a DFlash2 row verifies alone and decodes plain beside others; those the
+configuration selects, read from a first Engine's load summary and printed): under them a reply decoded beside
+other lanes differs from its alone run's with no group formed (NVIDIA Dense8, 2026-12-02).
 It is judged by the Program's startup line (`prefill groups: ...`). Where groups are exact (the FP8 import and the
 GGUF imports on the default route, any W4A16 artifact under `--reproducible`), a group must form, the chat group must
 run a pair call on the default route, and readouts and replies must equal the alone runs' bit for bit; where only
 exact groups may form (W4A4 experts as on Dense8 and QAD, the `expert-a4-residual` configurations) no group may form;
-`infernix_qwen4_exp_prefill_group_candidate_real_test` (`INFERNIX_QWEN4_GROUP_CANDIDATE=1`) adds the `prefill-groups`
+`infernix_qwen4_prefill_group_candidate_real_test` (`INFERNIX_QWEN4_GROUP_CANDIDATE=1`) adds the `prefill-groups`
 fast path as a candidate, so groups form there and their differences are counted. `INFERNIX_QWEN4_REPRODUCIBLE=1`
 runs the reproducible route (FP4-Local: exact groups, judged bit for bit). With `INFERNIX_QWEN4_DFLASH2` the raw and
 chat scenarios run again under DFlash2.
@@ -438,12 +466,12 @@ prompt tokens as its reference's (the pair window's tap taken inside the group's
 reference's bit for bit. `INFERNIX_PREFILL_GROUP_SPEC=dflash2` runs both scenarios with the artifact's DFlash2 drafter.
 Not covered: a grammar-constrained request in a group, and a discarded row of a group's first-token batch.
 
-These tests start their Engines on one `EngineHost` per process (`tests/models/qwen4_exp/engine_host.h`).
+These tests start their Engines on one `EngineHost` per process (`tests/models/qwen4/engine_host.h`).
 Each start after the first takes the SSD expert tier's page-locked slots, and the expert records the
 last Engine left in them, instead of page-locking 59 GiB and reading 51 GiB again, and the CPU expert
 team's rates an earlier start of the same configuration settled (together about 22-26 s of a 30-34-s
 Dense8 start). Everything else in a start runs as without the host.
-`infernix_qwen4_exp_engine_host_real_test` checks that Engines on a reused host give the
+`infernix_qwen4_engine_host_real_test` checks that Engines on a reused host give the
 reproducible-route tokens of an Engine without one, and keep most of the records the last left. The
 hand-run tools (forward, score, route trace) and that test's reference Engine start without a host.
 
@@ -497,12 +525,10 @@ replay must be granted and complete at once), and runs the prefix cache's pause 
 cache: decode, prefill and long-prompt prefill pauses whose resumes must recompute exactly the tokens
 `pause_replay_tokens` predicted (none where the pause publishes the lane's state; with `dflash2` the long
 prompt's pause replays from its deepest tap, YE-01), a resume binding cancelled while its restore is staged
-and then resumed again, shutdown cleanup during a staged resume, each leaving no Device-pinned block, the
+and then resumed again, shutdown cleanup during a staged resume, each leaving no Device-pinned block, and the
 tap retry (with every Device snapshot slot held the long prompt's first planned tap is skipped; once they
 return, the next boundary must take it, one skip and one retry counted, and a prompt departing past it must
-resume there), and the prompt-end tap: a prompt marked with its reply's first id as unechoed (`prompt_end_tap_token`) must leave
-a snapshot at its end that a prompt departing there resumes from, and a control marked with another id must
-not. `infernix_serve_shutdown_real_test` starts `infernix-serve` and
+resume there). `infernix_serve_shutdown_real_test` starts `infernix-serve` and
 stops it (Ctrl+Break on Windows, SIGTERM elsewhere) while a client streams: the stream must end with an error
 event, the prefix cache file must be saved and the process must exit 0 within 30 s.
 
@@ -518,38 +544,42 @@ drafter).
 penalty 1.5.
 
 The resume entries (`infernix_qwen3_5_resume_cold_real_test` and
-`infernix_qwen4_exp_resume_cold_real_test`, arguments `mtp dflash2`; Qwen4Exp's DFlash2 case is its own entry,
-`infernix_qwen4_exp_resume_cold_dflash2_real_test`) decode 256 tokens with the
+`infernix_qwen4_resume_cold_real_test`, arguments `mtp dflash2`; Qwen4's DFlash2 case is its own entry,
+`infernix_qwen4_resume_cold_dflash2_real_test`) decode 256 tokens with the
 drafter, then compare the continuation resumed from the prefix cache with a cold run: on the
 reproducible route the tokens and the teacher-forced log-probabilities of the 16 tokens past the
 decoded text are bit-identical; on the default route, which resumes from the decode-computed
 endpoint, the mean log-probability difference stays within max(0.5, 4 x) (Qwen3.5) or max(0.1, 4 x)
-(Qwen4Exp) that of a resume from a prefill-made state. A stale state measured 3.99; the NVFP4 27B's
+(Qwen4) that of a resume from a prefill-made state. A stale state measured 3.99; the NVFP4 27B's
 decode-computed states differ from prefill-made ones by up to 0.185 over ten texts, since its prompt path
-takes 4-bit activations and its decode path 16 (the test's comment has the measurements). The Qwen4Exp DFlash2 entry
+takes 4-bit activations and its decode path 16 (the test's comment has the measurements). The Qwen4 DFlash2 entry
 runs only with `INFERNIX_QWEN4_DFLASH2`, and reports a skip without it: each Flash-Next test with a DFlash2 case
 (resume, startup capture, fork route, wide plan) registers it as an entry of its own, since a skipped case inside an
 entry that ran others read as a pass.
 Run directly, these entries and the startup-capture one need their arguments: with none they fail (exit 2), and
 when every named case is skipped they report a skip (77), never a pass with nothing checked.
 
-`infernix_qwen4_exp_startup_capture_real_test` (arguments `plain mtp`, and `dflash2` in
-`infernix_qwen4_exp_startup_capture_dflash2_real_test`; Flash-Next design §19.3.37; the
+`infernix_qwen4_startup_capture_real_test` (arguments `plain mtp`, and `dflash2` in
+`infernix_qwen4_startup_capture_dflash2_real_test`; Flash-Next design §19.3.37; the
 first-use Engine turns startup capture off through `testing::set_startup_capture`) runs two prompts, alone and then together, through an
 Engine that captures each CUDA graph at its first use and one that captures the graph set at startup: on the
 reproducible route the ids must be equal; on both routes no graph may be captured after the startup capture. It
 prints each Engine's construction time and free VRAM. It reads `INFERNIX_QWEN4_ARTIFACT`, `INFERNIX_QWEN4_NGRAM`,
 `INFERNIX_QWEN4_DFLASH2` (dflash2 skips without it) and `INFERNIX_QWEN4_KV`.
 
-`infernix_qwen4_exp_fork_route_real_test` (argument `mtp`; `dflash2` in
-`infernix_qwen4_exp_fork_route_dflash2_real_test`) starts an Engine per drafter with seven drafts and
+`infernix_qwen4_fork_route_real_test` (argument `mtp`; `dflash2` in
+`infernix_qwen4_fork_route_dflash2_real_test`) starts an Engine per drafter with seven drafts and
 two lanes on the default expert layout and runs a code prompt alone and two together: at every width every decode or
 verification expert call of at most eight columns that has the fork route's side stream must take it (its jobs within
 the staging slots), and an eight-column call must have. It prints the counts per width. The rule needs every routed
 expert in RAM or VRAM: a drafter whose start was short of RAM (the rest read from the artifact, 64 staging slots by
 design) is skipped and reported, so give it the RAM of an exclusive-layout start (about 60 GiB free). It reads
 `INFERNIX_QWEN4_ARTIFACT`, `INFERNIX_QWEN4_NGRAM` and `INFERNIX_QWEN4_DFLASH2` (dflash2 skips without it); run it on
-a shared-bank artifact (NVFP4-QAD) and a dense-shared one.
+a shared-bank artifact (NVFP4-QAD) and a dense-shared one. Its `rows` case (`infernix_qwen4_fork_route_rows_real_test`)
+runs Qwen4-35B-A3B's FP8 artifact with `INFERNIX_QWEN4_DFLASH2=bundled` on eight lanes and eight requests:
+dflash2-rows' rounds of up to eight rows verify in one call of up to 16 columns, every call of 1-16 columns must keep
+the fork and a 16-column call must have taken it; an artifact whose expert calls past 8 columns cannot fork (not a
+block-FP8 bank on its exact route) is skipped and reported.
 
 The entries above compare requests inside one Engine. `tools/reproducible_digest.py` compares two processes: it
 starts `infernix-serve --reproducible` twice with launch arguments of your choice (`--a`, `--b`: fewer expert frames
@@ -572,7 +602,11 @@ python3.11 -I tools/reproducible_digest.py --serve build/apps/infernix-serve --m
 shape guard (a table serves only its exact geometry), the conversion to the warm start's state, the built-in table
 (empty until generated, else 48 x 256 permutations), and that a usable saved state wins over the order while a
 missing, foreign or damaged file falls back to it and `--expert-state off` starts empty.
-`tests/test_expert_cache_calibrated_order.py` covers its generator (`tools/expert_cache_replay/calibrated_order.py`).
+`infernix_qwen4_expert_cache_test` checks the Qwen4 orders the same way by geometry: Qwen3.8-Flash-Next's
+(NInfer's table) and Qwen4-35B-A3B's (generated, 40 x 256 permutations), and that a near geometry has none.
+`tests/test_expert_cache_calibrated_order.py` covers their generator (`tools/expert_cache_replay/calibrated_order.py`:
+it leaves out the columns a layer routed no expert for and infernix-serve's warm-up requests at the head of a
+collected trace) and the committed 35B table.
 
 `infernix_qwen3_5_tokenizer_golden_real_test` compares the tokenizer's ids (`src/text/tokenizer.cpp`, Qwen
 pipeline) with Hugging Face `tokenizers` on about 2,600 adversarial strings (the shared corpus
@@ -648,14 +682,15 @@ in final hidden rows, last-column logits and state, bit for bit under every pool
 (the Engine's prefill groups); its header says what it reports rather than judges and why.
 `INFERNIX_INKLING2_PROMPT_LANES_PROFILE=n` (with `INFERNIX_INKLING2_PROMPT_WIDTH`, `INFERNIX_INKLING2_CONTEXT`) times
 one prompt call of n lanes against each lane's call alone. `INFERNIX_INKLING2_PACK` loads with the bf16_p12 packing (its bits must not change:
-`INFERNIX_INKLING2_LOGITS_GUARD` compares them); `INFERNIX_INKLING2_Q8` loads with `--q8-weights`' conversion (other
-bits, so the reference criteria do not apply: for its timing, its invariance checks and a census of its FP16 group
+`INFERNIX_INKLING2_LOGITS_GUARD` compares them); `INFERNIX_INKLING2_Q8` loads with `--q8-weights`' conversion and
+`INFERNIX_INKLING2_A8` runs `--a8-activations`, which implies it (8-bit projections: their teacher-forced stages are
+reported rather than held to 2^-5; the greedy continuation and the bit checks are judged; a census of the FP16 group
 scales). `infernix_inkling2_projections_test` (GPU) requires the fused
 projections launch to equal `linear()` bit for bit on one visit's real shapes (and W_o's) at widths 1-300 (past 16
 columns the wide kernel), BF16 and FP32 out, plain and packed (bf16_p12 segments, escapes included); with Q8 storage
 (`--q8-weights`) every output within the FP32 fold's bound of an FP64 sum of the stored codes and scales, and every
 column equal to the same column projected alone.
-`infernix_qwen4_exp_forward_real_test --pack-bf16` loads Flash-Next packed as the Engine does.
+`infernix_qwen4_forward_real_test --pack-bf16` loads Flash-Next packed as the Engine does.
 `infernix_inkling2_engine_real_test` (GPU, the same variables) runs Inkling 2 through the public Engine against an eager
 one-request Engine prefilling 16 columns a call: the golden prompt's greedy continuation, CUDA graphs, four sampled
 requests at C = 2, 4 and 8, prefill chunks of 7, three prompts queued behind a 900-token prompt at the default chunk
@@ -691,8 +726,10 @@ BF16, Q8 and NVFP4 weights the oracle decodes on the host; `INFERNIX_INKLING2_DF
 `_ORACLE_ONLY` run one half) runs the DFlash2 drafter against an FP64 oracle of its
 mathematics on the real context features of two of the repository's documents (700 and 2,300 tokens, read from an
 Engine prefill through a test seam): where the oracle's own BF16 roundings leave its argmax and its margin above twice
-their effect, the draft must be its argmax, and the confidence within twice the roundings' effect, with the text head
-and with `--lm-head-draft`. Through the Engine every request (greedy, top-20 and whole-vocabulary sampling, C = 1, 2, 4
+their effect, the draft must be its argmax, and the confidence within twice the roundings' effect (as log-odds where it
+lies within 1e-4 of neither 0 nor 1, since a probability's change shrinks near them, and within 2√2 times their effect,
+since the drafter's roundings and the oracle's are two independent realizations of them; saturated, as a probability), with
+the text head and with `--lm-head-draft`. Through the Engine every request (greedy, top-20 and whole-vocabulary sampling, C = 1, 2, 4
 and 8, graphs and eager, with and without `--lm-head-draft`, a prefix-cache resume) must give plain decoding's tokens;
 then acceptance gates: a request beside three others drafts as alone (within 0.05), the commit-written rings serve at
 least 0.75 of a prefill's, and DFlash2 accepts more than DSpark on a code and a maths prompt. It reports the sampled
@@ -734,14 +771,22 @@ and the 1,024-key window, a restored state) through a permuted block table; then
 the lossless scoring Engine's top tokens, prompt readouts (resumed from the prefix cache too) its log-probabilities bit
 for bit, and sampled requests give the same tokens alone, two at once, at another chunk, resumed, read back from the
 SSD tier and restored from a prefix cache file.
-`infernix_qwen3_5_echoed_empty_reasoning_test` (CPU only, the same directory) checks that a reply sent back
-as history renders as the prompt's ids then the ids the model generated, so its endpoint serves the next
-turn: through the real Frontend and the maintained Qwen3.8 and Qwen3.6 templates, an empty reasoning's
-`<think>` "\n" plus the model's "\n" `</think>` stay 198 198 (one encoding of the whole text would make them
-271), a reply with reasoning and a thinking-off answer render as generated too, and each history's latest
-reply frontier (where that reply's generated ids begin) is its generation prompt's end; a reasoning closed at
-once (`</think>` straight after the prompt) departs from its endpoint exactly there, and a prompt that opens
-the reasoning marks `</think>` as the first id the template will not echo (a thinking-off prompt marks none).
+`infernix_qwen3_5_echoed_empty_reasoning_test` (CPU only, the same directory) checks that past replies are encoded as
+the reference tokenizer encodes the rendered text, in one pass: through the real Frontend and the maintained Qwen3.8
+and Qwen3.6 templates, a reply whose reasoning is empty or was not sent back renders `<think>\n\n</think>` as the ids
+`<think>` 271 `</think>` (GitHub #95), and departs from the prompt and generated ids one id before the prompt's end; a
+reply with reasoning (opening with a letter, digit, quote, CJK, emoji or punctuation) and a thinking-off answer render
+as generated, so their endpoints serve the next turn; and each history has one reply frontier a reply, the reply's
+start or, for a merged start, the first token boundary past it.
+`infernix_qwen4_reply_echo_real_test` (CPU only; `INFERNIX_TEST_QWEN4_TOKENIZER_DIR`, a Qwen4-35B-A3B artifact's
+tokenizer files as the converter normalized them, which `generate_qwen4_tokenizer_golden.py` writes from an artifact,
+and its compat `chat_template.jinja`; the release's raw files keep `</think>` special, which the frontend refuses)
+checks that Qwen4's replies come back as generated: the template
+is read as `<think>` ... `</think>` with calls joined directly; a reply of reasoning and two joined calls, of reasoning,
+text and a call, of reasoning and an answer (unconstrained), and of a call with thinking off, taken as the next
+request's history holds it, is allowed id by id by the constrained route's masks, read by the output session as that
+reply, and rebuilt from what it published into the same history ids (the reply frontier is the generation prompt's
+end); and a thinking budget's control ends with a bare `</think>` that a call follows directly.
 
 The agent entry checks multi-turn continuation and branching. The preemption entry exercises
 Replay recovery and cancellation while paused or replaying; `INFERNIX_PREEMPTION_REAL_SCENARIO`
@@ -918,7 +963,7 @@ arm's up to their first difference, where both tokens must be a near-tie of the 
 1.5 nats on a CausalScoring Engine). Arguments: the drafter (`dflash2`, `mtp`, or `dflash` for the
 35B-A3B), the streams decoded at once and the KV format; CTest runs DFlash2 at one and two streams
 and MTP on the NVFP4 27B, and DFlash at two streams on the 35B-A3B. On Qwen3.8-Flash-Next,
-`infernix_qwen4_exp_ngram_tree_real_test` (`INFERNIX_QWEN4_ARTIFACT`, and `INFERNIX_QWEN4_DFLASH2`
+`infernix_qwen4_ngram_tree_real_test` (`INFERNIX_QWEN4_ARTIFACT`, and `INFERNIX_QWEN4_DFLASH2`
 for its DFlash2 section) runs both arms with the copy and tree choice overridden
 (`testing::set_ngram_policy_override`: copies to a two-path tree's depth, every eligible tree), as
 the cost policy rarely verifies a tree on an offloaded artifact, and checks the path-row trees

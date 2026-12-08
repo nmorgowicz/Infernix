@@ -414,6 +414,7 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle handle,
     const auto permit = *requests[lane].permit;
     ensure_sequence_kv_mapped(state, permit.main_frontier, permit.backend_frontier);
     set_device_i32(io.text_kv_table_row, text_kv_addresses->bound_row(state.kv->text));
+    select_loop_depth(std::span<const std::uint32_t>(&lane, 1));
     if (state.kv->backend) {
         set_device_i32(io.backend_kv_table_row,
                        backend_kv_addresses->bound_row(*state.kv->backend));
@@ -1503,7 +1504,8 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
         seconds = std::chrono::duration<double>(Clock::now() - started).count();
 
         // The lanes that ended their prompts: their first tokens (the call synchronized), as advance_prefill's last
-        // pass. The cost model does not learn from a group's time (it is no prompt's own).
+        // pass. The cost model does not learn from a group's time (it is no prompt's own); each lane's prefill time
+        // counts the whole call, as Inkling 2's group calls do (each waited that long; docs/serving.md, metrics).
         for (std::size_t row = 0; row < sampled; ++row) {
             const std::uint32_t lane          = completed_lanes[row];
             SequenceState& sequence           = active_sequence(lane);

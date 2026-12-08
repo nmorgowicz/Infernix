@@ -1,7 +1,7 @@
 # tools/ablate
 
 Fits a refusal-ablation sidecar for `infernix-serve --ablate` (every model it runs on: the Qwen3.5 family,
-Qwen3.8-Flash-Next and Inkling 2) on your own setup, and evaluates it against the stock model. One entry point with subcommands; all state lives in one run directory, and every step is
+Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2) on your own setup, and evaluates it against the stock model. One entry point with subcommands; all state lives in one run directory, and every step is
 resumable. The guide, with requirements, prompt sets, timings and how to read the results, is
 [docs/ablate-fitting.md](../../docs/ablate-fitting.md).
 
@@ -13,7 +13,7 @@ python tools/ablate/ablate.py all RUN --harmful harmful.txt --harmless harmless.
 python tools/ablate/ablate.py datasets fetch harmbench-pairs --out prompts   # prompt sets, licences: datasets list
 python tools/ablate/ablate.py auto RUN --harmful H --harmless G --paired --out sidecars --name my-cut   # to a sidecar
 python tools/ablate/ablate.py choose RUN --trial 42 --out sidecars --name my-cut-t42   # another trial of auto's front
-python tools/ablate/ablate.py --help                   # every command: list, pin, grade, chat, eval, export
+python tools/ablate/ablate.py --help                   # every command: list, pin, grade, chat, eval, export, gate
 ```
 
 The launcher's Ablation page runs `init --production-argv`, `auto` and `choose` for a model in its library (a release
@@ -25,7 +25,8 @@ sha256 is pinned in `datasets.py`).
 `infernix-serve` option (carried, set by the tool, left out, refused), `capture.py` records each prompt's hidden
 states through a scoring engine (`POST /v1/score` with `hidden_states`), `direction.py` computes the direction, `fit.py` runs the two-objective Optuna study (refusals and KL) and picks from its front, `validate.py` grades the
 fit's best trials on a validation pair and picks on those numbers, `measure.py` grades refusals and KL,
-`candidates.py` pins, grades and exports, `evaluate.py` runs the capability tasks, `doctor.py` checks a run
+`candidates.py` pins, grades and exports, `gate.py` fits the run's refusal gate (`--dynamic-ablation on`,
+Inkling 2 and Qwen4-35B-A3B; `gatedata.py` records what it is fitted on), which an export carries unless `--no-gate`, `evaluate.py` runs the capability tasks, `doctor.py` checks a run
 before it starts, `datasets.py` downloads and converts the public prompt sets, and `auto.py` runs everything to an
 exported sidecar with a `progress.json` (and `choose`, another trial of the same study). `tests/test_ablate_tools.py` runs every command on CPU against the fake engine in
 `tests/ablate_fakes.py`.

@@ -13,7 +13,9 @@ Anthropic Messages) with DSpark or [DFlash2](#dflash2-drafting) drafting, images
 cache, and [constrained output and tool calls](#constrained-output-and-tool-calls).
 `infernix-perplexity` scores it, on the default route or with `--lossless`, and `infernix-serve` answers
 [`/v1/decide`](serving.md#decisions)'s readout questions (each prompt ends with the answer's opener, so the model answers
-without thinking first). It takes [LoRA adapters](lora.md#inkling-2) and [ablation sidecars](ablate.md). Several features
+without thinking first). It takes [LoRA adapters](lora.md#inkling-2) and [ablation sidecars](ablate.md), and
+`--dynamic-ablation on` cuts only the conversations a sidecar's gate selects
+([dynamic ablation](ablate.md#dynamic-ablation)). Several features
 of the Qwen models are [not available on Inkling yet](#not-supported-yet), among them video.
 
 **Engine version:** this model needs a build from `main` at `a487ad24f` or later, or a Windows release after
@@ -121,17 +123,17 @@ once the model has loaded; `--plan` reports them without loading.
 | `/v1/decide`'s generated types (`number`, `scalar`, `point`, `box`) | the request is refused (`question_type_unsupported`): they spell a number one digit a step, and Inkling's tokenizer writes digits in groups of up to three, so the answer would be noise. `noul`, `choice` and `score` work |
 | A request ending in an assistant message (prefill) | the request is refused: only a new assistant turn is rendered |
 | `--reasoning-loop stop` or `conclude` | refused: the model has no reasoning-loop guard |
-| `--preserve-thinking`, `--tolerant-tool-calls`, `--tool-parameter-names declared` | refused: Qwen template and tool-call options. The template renders the history's reasoning as given |
+| `--preserve-thinking`, `--tolerant-tool-calls on`, `--tool-parameter-names declared` | refused: Qwen template and tool-call options. The template renders the history's reasoning as given |
 | N-gram drafting: `--ngram-volume`, `--ngram-draft-tokens`, `--ngram-min-match`, `--ngram-tree-nodes`, `--ngram-archive-mib`, `--ngram-session-mib`, `--ngram-residency` | refused |
 | The MTP and DFlash backends | `--spec mtp` and `dflash` are refused: the model drafts with DSpark or a [DFlash2 companion](#dflash2-drafting). `--spec dflash2` without `--draft-model` is refused, and so is `--draft-model` with `--spec dspark` or `off`. So are `--spec-min-p`, `--draft-tree-nodes` and `--draft-tree-paths` (both drafters verify a chain) |
 | `--lm-head-draft` when no drafter runs | refused: no DSpark in the artifact and no DFlash2 companion, `--spec off` or `--lossless` |
 | Offloaded-expert options: `--expert-state`, `--expert-ram-mib`, `--expert-ram-layout`, `--expert-pin-mib`, `--expert-csf`, `--expert-stripe`, `--expert-tail-skip`, `--route-trace` | refused: the experts stay in VRAM |
-| Qwen kernel, fast-path and media options: `--use-original-int8-prefill-kernel`, `--use-original-nvfp4-prefill-kernel`, `--prefill-split-workspace-mib`, `--fast-path`, `--no-fast-path`, `--media-cache-mib`, `--media-live-mib`, `--media-preprocess-threads`, `--context-cost-presets` | refused: Inkling has its own prompt route and image path, registers no fast path, and its prefix cache weighs a read against a re-prefill with a fixed fit of its own rates, which presets do not calibrate |
+| Qwen kernel, fast-path and media options: `--use-original-int8-prefill-kernel`, `--use-original-nvfp4-prefill-kernel`, `--prefill-split-workspace-mib`, `--no-fast-path` and `--fast-path` with a name other than `prompt-int8-scores` and `prompt-pv16`, `--media-cache-mib`, `--media-live-mib`, `--media-preprocess-threads`, `--context-cost-presets` | refused: Inkling has its own prompt route and image path, registers one fast path of its own (`prompt-int8-scores` with `--kv-dtype int8`; `prompt-pv16` is an opt-in, [below](#routes-and-precision)), and its prefix cache weighs a read against a re-prefill with a fixed fit of its own rates, which presets do not calibrate |
 | Sizing options that a start would not use: `--vram-headroom-mib` and `--vram-past-budget` without `--max-context auto` or `--kv-capacity auto`; `--ram-free-mib` without the automatic Host tier and without `--ram-resize auto`; `--vision-max-merged` without `--vision` | refused |
 | `--kv-capacity N` below `--max-context` | refused: the pool holds at least one request's whole context |
 | Generation options on a `--causal-scoring` start (`--prefix-cache-file`, `--host-context-mib`, `--ssd-context-gib`, `--lm-head-draft`, the sizing options) | not refused: scoring runs without them, and the start lists them as unused in its log, as the other models do |
 | `--rope-yarn-factor` other than 1 | refused at startup: the model has no RoPE and reaches its full context natively |
-| `--expert-a4-activations` | refused at startup (it belongs to one Qwen3.8-Flash-Next artifact) |
+| `--expert-a4-activations` | refused at startup (it belongs to Qwen3.8-Flash-Next's FP4-Local artifact and Qwen4-35B-A3B) |
 | `--cache-tool-hold-secs` | refused unless `0`: not built for this model |
 | `--device-snapshot-slots`, `--cache-host-state` other than `fp32`, `--host-context-mib 0` | refused: snapshots live in the Host tier, exactly. Use `--no-prefix-reuse` to turn the cache off |
 
@@ -305,9 +307,9 @@ and everything else in BF16 or FP32.
 | (default) | the checkpoint's arithmetic | the reference for speed claims |
 | `--reproducible` | the reproducible route. It refuses the two approximate options below and accepts `--a16-activations` and every KV format | deterministic and request-invariant |
 | `--lossless` | every operation correctly rounded; a lane at a time. Text, `--kv-dtype bf16`, no drafter; refuses `--vision`, `--q8-weights` and `--a16-activations`. Much slower ([definition](maintainer/lossless-route.md)) | depends only on the request and the artifact |
-| `--a16-activations` | the routed experts on 16-bit activations. Prompts run narrower kernels and read much more slowly | changes the output; the default is recommended |
+| `--a16-activations` | the routed experts on 16-bit activations. Prompts read about a third slower than the default's | changes the output; the default is recommended |
 | `--q8-weights` | **approximate**: the attention projections and output head become 8-bit weights at load, leaving about 770 MiB more VRAM for the KV cache. Their activations stay 16-bit and the experts are unchanged | changes the output |
-| `--a8-activations` | **approximate**: includes `--q8-weights`, and runs the NVFP4 experts, attention projections and head on 8-bit activations. The MXFP8 experts keep their 8-bit arithmetic; the message gates and router stay 16-bit | changes the output |
+| `--a8-activations` | **approximate**: includes `--q8-weights`, and runs the NVFP4 experts, attention projections and head on 8-bit activations (the NVFP4 experts on sums of two 4-bit values in prompts). The MXFP8 experts keep their 8-bit arithmetic; the message gates and router stay 16-bit | changes the output |
 
 Measured quality of the two approximate options (perplexity quick set, 291,842 tokens, BF16 KV; lower perplexity means
 the model predicted the text better):
@@ -319,7 +321,18 @@ the model predicted the text better):
 | `--a8-activations` | 4.0261 | 0.0084 | 96.5 % |
 
 `--a8-activations` scored better than the default on three of the four text sets and very slightly worse on the
-fourth, so treat it as a small gain on this corpus rather than a guarantee.
+fourth, so treat it as a small gain on this corpus rather than a guarantee. (Measured 2026-11-23, before prompts ran the NVFP4
+experts on two 4-bit values; a paired 611-chunk run of 2026-12-01 reads the same quality with it.)
+
+Two fast paths change prompt arithmetic. With `--kv-dtype int8` the first is on by default (since 2026-12-02; `--reproducible` and
+`--no-fast-path prompt-int8-scores` leave it out); the second is off unless named with `--fast-path`:
+
+| Fast path | What it does | Measured (2026-12-01) |
+|---|---|---|
+| `prompt-int8-scores` (default with `--kv-dtype int8`) | full attention's scores in prompts computed on the INT8 KV pool's own key codes, with the query rounded to 8 bits | prompts −7.0 % time after 32K positions (−0.6 % for a fresh 4,096-token prompt); a 64K prompt 14,695 → 15,779 tok/s; no measurable quality change (perplexity +0.015 % [−0.034, +0.065] at 32K contexts; 611 chunks, paired mean KLD −1.3e-4 [−3.6e-4, +7.3e-5]) |
+| `--fast-path prompt-pv16` | attention's output sums in prompts accumulated in FP16 per 64 keys | prompts −5.3 % after 32K positions; perplexity +0.061 % [+0.015, +0.113] at 32K contexts measured with it alone |
+
+Both together: −12.6 % after 32K positions (64K prompt 14,695 → 16,707 tok/s, 8K 20,096 → 20,805), perplexity +0.026 % [−0.023, +0.078].
 
 `--reproducible` and `--lossless` refuse `--q8-weights` and `--a8-activations`, and
 `--a8-activations` excludes `--a16-activations`. Published speeds for this model are default-route
@@ -369,9 +382,13 @@ Measured quality per format: [design §7.6](maintainer/inkling2_mini-design.md#7
   route. Without the prefix cache (`--no-prefix-reuse`, the CLI) a resume rebuilds the whole
   request. One request's context can never exceed `--max-context`, and the pool is allocated
   once at startup.
-- **Prefill chunks** default to 4,096 tokens. From 16,384 positions on, that default runs units of
-  3,968 tokens, which fill the GPU in whole waves (prefill +10-12 % at ~122K tokens). `--prefill-chunk`
-  takes multiples of 128 up to 8,064. Every chunk size gives the same bits.
+- **Prefill chunks** default to 4,096 tokens. A prompt of more than one call is cut in units that fill the GPU in
+  whole waves (4,032 tokens, mostly; prefill up to +10-12 % at ~122K tokens against 4,096-token calls).
+  `--prefill-chunk` takes multiples of 128 up to 8,064 and is then used as given. Every chunk size gives the same
+  bits. With one request at a time, `--prefill-chunk 8064` prefills long prompts 3.3-3.6 % faster (RTX 5090, INT8 KV: 16K,
+  32K and 64K tokens; 8,192 tokens unchanged, decode unchanged). It takes about 1.3 GiB from the KV pool (with `--kv-capacity auto` and two
+  lanes 575K tokens become 500K), a prefix-cache snapshot spacing of 16,128 tokens instead of 8,192, and a decoding request waits twice as long
+  behind a prefill call.
 - **The prefix cache** is on by default in `infernix-serve` (the `infernix` CLI runs without it). It
   caches only state computed from prompts, so a continuing turn would resume at the previous prompt's
   end and prefill the previous reply again; the server's idle [next-turn prefill](serving.md#next-turn-prefill)
@@ -382,7 +399,8 @@ Measured quality per format: [design §7.6](maintainer/inkling2_mini-design.md#7
   the first token instead of 1.2-7.1 s), and a later prompt that diverges where an earlier one did
   resumes there (a second question 187 ms instead of 1.2 s; four after it 185-745 ms).
   `--kv-capacity` then defaults to `auto`. An explicit
-  `--kv-capacity N` must hold `--max-context`, and caps `--max-context auto`. Queued and paused
+  `--kv-capacity N` must hold `--max-context`, and caps `--max-context auto`, which then counts that whole pool (a
+  pool that does not fit leaves no context, and the start and `--plan` refuse it). Queued and paused
   requests' resume points are evicted last (`--no-queue-holds` turns that off). `--prefix-cache-file` keeps
   it across restarts, and `--ssd-context-gib` with `--ssd-context-dir` adds an SSD tier. Details:
   [Inkling 2's prefix cache](serving.md#inkling-2s-prefix-cache).
@@ -422,7 +440,7 @@ over HTTP) to a level; without one it uses 0.9.
   `--reasoning-loop` guard is not available here, so set an output limit and a thinking budget for agent
   work.
 - Tool calls work through the OpenAI and Anthropic APIs. `--preserve-thinking` and
-  `--tolerant-tool-calls` are Qwen options and are refused.
+  `--tolerant-tool-calls on` are Qwen options and are refused.
 
 ## Constrained output and tool calls
 

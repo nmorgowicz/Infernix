@@ -87,9 +87,9 @@ public:
             return outputs[row] && (outputs[row]->constrained() || outputs[row]->reasoning_ban().active());
         }
 
-        std::uint64_t fill(std::size_t row, std::span<const TokenId> drafts,
-                           std::span<std::uint32_t> words) override {
-            return outputs[row]->grammar_masks(drafts, words);
+        MaskFill fill(std::size_t row, std::span<const TokenId> drafts, std::span<std::uint32_t> words,
+                      std::span<const std::uint32_t*> held) override {
+            return outputs[row]->grammar_masks(drafts, words, held);
         }
 
         void uploaded(std::size_t row, std::size_t bytes) noexcept override {
@@ -205,7 +205,7 @@ public:
         if (constraint_warm_.joinable()) { constraint_warm_.join(); }
     }
 
-    // The Program resizes resources outside rounds (Qwen4Exp's expert cache, design §19.3.7; the RAM
+    // The Program resizes resources outside rounds (Qwen4's expert cache, design §19.3.7; the RAM
     // tiers under memory pressure, --ram-resize) by asking for maintenance through this waker; the
     // worker runs it under the execution lock, maintain() while idle and maintain_busy() before its
     // next round while requests run.
@@ -773,6 +773,12 @@ private:
         if (!request->admitted_at || !request->first_token) {
             throw std::logic_error("committed output has no observed admission boundary");
         }
+        // The client's pause between two outputs: a speculative round commits several tokens at once, so the gap
+        // runs commit to commit.
+        if (request->last_token) {
+            const Clock::duration gap = now - *request->last_token;
+            if (!request->max_output_gap || gap > *request->max_output_gap) { request->max_output_gap = gap; }
+        }
         request->last_token = now;
         if (!request->observation.live_timings) { return std::nullopt; }
         if (request->generated.size() > std::numeric_limits<std::uint32_t>::max()) {
@@ -1051,6 +1057,11 @@ private:
         result.timings                 = request->generation_timings;
         result.timings.prepare_seconds = request->prepare_seconds;
         result.speculative             = std::move(request->speculative_stats);
+        result.ablation_gate           = request->ablation_gate;
+        if (request->ablation_gate) {
+            ++cumulative_stats_.ablation_gate_probes;
+            if (request->ablation_gate->cut) { ++cumulative_stats_.ablation_gate_cuts; }
+        }
         result.expert_cache            = request->expert_cache;
         result.cache_created_prompt_tokens = request->cache_created_prompt_tokens;
         result.thinking                = request->output.thinking_stats();
@@ -1083,6 +1094,10 @@ private:
         }
         result.timings.prompt_wall_seconds     = prompt_wall_seconds;
         result.timings.generation_wall_seconds = generation_wall_seconds;
+        if (request->observation.phase_timings && request->max_output_gap) {
+            result.timings.max_output_gap_seconds =
+                std::chrono::duration<double>(*request->max_output_gap).count();
+        }
         result.timings.total_seconds =
             request->prepare_seconds +
             std::chrono::duration<double>(Clock::now() - request->submitted).count();
@@ -1093,6 +1108,11 @@ private:
         finish_engine_phase(completion, EngineHostPhase::CommitOutput);
         result.engine_timing       = request->host_timing.public_snapshot();
         result.first_output_timing = request->first_output_timing;
+        // The snapshot runtime_stats() returns is published before the result: a caller that reads the counters
+        // after its result sees this request's (its ablation gate decision, its last round's tokens). Every
+        // caller is on the worker thread, which owns the state the snapshot reads; the gauges still count this
+        // request as running until the publication after its slot is released.
+        publish_runtime_stats();
         {
             std::lock_guard lock(request->mutex);
             if (request->response_done) { return; }
@@ -1173,6 +1193,7 @@ private:
                 note_device_error_after_release(aborted.device_error);
                 request->generation_timings = aborted.timings;
                 request->speculative_stats  = std::move(aborted.speculative);
+                if constexpr (requires { aborted.ablation_gate; }) { request->ablation_gate = aborted.ablation_gate; }
             }
             complete_error(request, failure);
             remove_completed_slot(lane);
@@ -1261,6 +1282,7 @@ private:
             request->generation_timings = finished.timings;
             request->speculative_stats  = std::move(finished.speculative);
             request->constrained_draws  = std::move(finished.constrained_draws);
+            if constexpr (requires { finished.ablation_gate; }) { request->ablation_gate = finished.ablation_gate; }
             request->expert_cache                = finished.expert_cache;
             request->cache_created_prompt_tokens = finished.cache_created_prompt_tokens;
             request->terminal_reason.reset();
@@ -1313,6 +1335,7 @@ private:
             note_device_error_after_release(aborted.device_error);
             request->generation_timings = aborted.timings;
             request->speculative_stats  = std::move(aborted.speculative);
+            if constexpr (requires { aborted.ablation_gate; }) { request->ablation_gate = aborted.ablation_gate; }
             finish_engine_phase(boundary, EngineHostPhase::Boundary);
             if (auto published = commit_output(lane, request, true)) {
                 append_output(request, std::move(*published));
@@ -1670,6 +1693,11 @@ private:
         ++cumulative_stats_.host_work.prefill_units;
         ++request->host_timing.prefill_units;
         cumulative_stats_.computed_prefill_tokens += progress.processed_prompt_tokens;
+        // Inkling 2's --dynamic-ablation: a cut pass's positions below the prompt frontier the request was admitted at,
+        // computed again: the server's prefill work, not the request's computed prompt.
+        if constexpr (requires { progress.recut_prompt_tokens; }) {
+            cumulative_stats_.computed_prefill_tokens += progress.recut_prompt_tokens;
+        }
         if (request->background) { next_turn_counters_.tokens += progress.processed_prompt_tokens; }
         if (!request->admitted_begin) {
             throw std::logic_error("prefill progress has no committed admission summary");
@@ -1684,15 +1712,27 @@ private:
             throw std::logic_error("prefill unit exceeded the admitted prompt suffix");
         }
         request->computed_prompt_tokens += progress.processed_prompt_tokens;
+        // A Program that rewinds a prompt after the unit (Inkling 2's --dynamic-ablation: a gated prompt prefilled again
+        // with the cut) takes those positions back, so the prompt's progress, the scheduler's remaining work and the
+        // final computed count follow the pass that completes it.
+        bool rewound = false;
+        if constexpr (requires { progress.rewound_prompt_tokens; }) {
+            if (progress.rewound_prompt_tokens > request->computed_prompt_tokens ||
+                (progress.complete && progress.rewound_prompt_tokens != 0)) {
+                throw std::logic_error("prefill unit rewound more than the request computed, or completed");
+            }
+            request->computed_prompt_tokens -= progress.rewound_prompt_tokens;
+            rewound = progress.rewound_prompt_tokens != 0;
+        }
         if (progress.complete && request->computed_prompt_tokens != suffix_tokens) {
             throw std::logic_error("completed prefill did not reach the admitted prompt frontier");
         }
-        if (progress.processed_prompt_tokens != 0) {
+        if (progress.processed_prompt_tokens != 0 || rewound) {
             request->last_progress = Clock::now();
             publish_prompt_progress(request);
             publish_progress_observation(request);
         }
-        // Between a long prompt's calls (Qwen4Exp: after each layer-walk span) the frames it borrows
+        // Between a long prompt's calls (Qwen4: after each layer-walk span) the frames it borrows
         // can be returned, so a request waiting for KV growth need not wait for the whole prompt
         // (GitHub #24: admitted after the first 65,536-token span instead of expiring in the queue).
         // A snapshot this unit published may be the one a queued request waits for (a sibling's tap where
@@ -1716,7 +1756,7 @@ private:
         phase.finish();
         commit_pending(std::move(*progress.pending), lanes, false, cancelled_at_unit_start);
         progress.pending.reset();
-        // A completed prompt returns what its prefill held (Qwen4Exp lends expert frames to a long
+        // A completed prompt returns what its prefill held (Qwen4 lends expert frames to a long
         // prompt), which a request waiting for KV growth may need.
         request_admission_check();
     }
@@ -2323,7 +2363,7 @@ private:
                     continue;
                 }
                 if (!reservation) {
-                    // A request no state of the Engine admits, with the Program's own error (Qwen4Exp:
+                    // A request no state of the Engine admits, with the Program's own error (Qwen4:
                     // a Vision window its expert cache cannot lend): it fails alone, now.
                     if (reservation.refusal) {
                         trace_admission(*request, decision, "refused by the Program");
@@ -2685,6 +2725,32 @@ private:
                 if (!prefill_companions_.empty()) { prefill_primary_ = *prefill; }
             }
         }
+    }
+
+    // The round group of a sequence (Program::round_group: a loop adapter's depth on Qwen3.5); 0 for a Program without
+    // groups. Rows of different groups never share a decode or control round.
+    [[nodiscard]] std::uint32_t round_group_of(SequenceHandle sequence) const {
+        if constexpr (requires { instance_.program->round_group(sequence); }) {
+            return instance_.program->round_group(sequence);
+        } else {
+            return 0;
+        }
+    }
+
+    // The group this cycle's round runs among the ready rows: the next one after `last`, the group the same kind of
+    // round ran last (in key order, wrapping), so no group waits behind another for more than one round each.
+    template <class Ready, class Group>
+    static std::uint32_t choose_round_group(std::uint32_t& last, std::size_t rows, Ready&& ready, Group&& group_of) {
+        std::optional<std::uint32_t> next, first;
+        for (std::size_t row = 0; row < rows; ++row) {
+            if (!ready(row)) { continue; }
+            const std::uint32_t group = group_of(row);
+            if (!first || group < *first) { first = group; }
+            if (group > last && (!next || group < *next)) { next = group; }
+        }
+        const std::uint32_t chosen = next ? *next : first.value_or(0);
+        if (first) { last = chosen; }
+        return chosen;
     }
 
     void run_decode_round(const RoundMembership& membership,
@@ -3322,9 +3388,15 @@ private:
                 auto controls = scheduler_.build_control_membership(slots_, max_concurrency_);
                 ControlMembership selected_control;
                 selected_control.row_stride = controls.row_stride;
+                const auto control_ready = [&](std::size_t row) {
+                    return runnable_units_[controls.lanes[row]] &&
+                           !slots_[controls.lanes[row]]->cancelled.load(std::memory_order_acquire);
+                };
+                const std::uint32_t control_group = choose_round_group(
+                    last_control_group_, controls.size, [&](std::size_t row) { return control_ready(row); },
+                    [&](std::size_t row) { return round_group_of(controls.sequences[row]); });
                 for (std::size_t row = 0; row < controls.size; ++row) {
-                    if (!runnable_units_[controls.lanes[row]] ||
-                        slots_[controls.lanes[row]]->cancelled.load(std::memory_order_acquire)) {
+                    if (!control_ready(row) || round_group_of(controls.sequences[row]) != control_group) {
                         continue;
                     }
                     selected_control.lanes[selected_control.size]       = controls.lanes[row];
@@ -3349,13 +3421,18 @@ private:
                 auto decode = scheduler_.build_round_membership(slots_, max_concurrency_);
                 {
                     RoundMembership selected;
+                    const auto decode_ready = [&](std::size_t row) {
+                        return runnable_units_[decode.lanes[row]] &&
+                               !slots_[decode.lanes[row]]->cancelled.load(std::memory_order_acquire) &&
+                               std::find(controls.lane_span().begin(), controls.lane_span().end(),
+                                         decode.lanes[row]) == controls.lane_span().end();
+                    };
+                    // A round's rows share one round group (a loop adapter's depth): the others wait a cycle.
+                    const std::uint32_t decode_group = choose_round_group(
+                        last_decode_group_, decode.size, [&](std::size_t row) { return decode_ready(row); },
+                        [&](std::size_t row) { return round_group_of(decode.sequences[row]); });
                     for (std::size_t row = 0; row < decode.size; ++row) {
-                        if (!runnable_units_[decode.lanes[row]] ||
-                            slots_[decode.lanes[row]]->cancelled.load(std::memory_order_acquire)) {
-                            continue;
-                        }
-                        if (std::find(controls.lane_span().begin(), controls.lane_span().end(),
-                                      decode.lanes[row]) != controls.lane_span().end()) {
+                        if (!decode_ready(row) || round_group_of(decode.sequences[row]) != decode_group) {
                             continue;
                         }
                         selected.lanes[selected.size]     = decode.lanes[row];
@@ -3562,6 +3639,10 @@ private:
     // order"): lanes whose whole remaining prompt joins the permit's prompt call. Empty without one.
     std::optional<std::uint32_t> prefill_primary_;
     std::vector<std::uint32_t> prefill_companions_;
+    // The round group the last control round and the last decode round ran (choose_round_group): apart, so a group
+    // that keeps control rows does not decide which group decodes.
+    std::uint32_t last_control_group_ = 0;
+    std::uint32_t last_decode_group_  = 0;
     std::atomic<bool> admission_check_pending_{false};
     // worker: a queued request's last quote had no source because it waits for a prefilling sibling's
     // snapshot; every prefill boundary then re-arms admission (hybrid-prefix-cache-spec §12.2).

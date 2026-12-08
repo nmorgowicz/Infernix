@@ -26,6 +26,7 @@
 #include "ops/common/a4_mma.cuh"
 #include "ops/common/a4_native.cuh"
 #include "ops/common/canonical_math.h"
+#include "ops/common/four_over_six.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/ggml/ggml_a8.h"
 #include "ops/ggml/ggml_a8_mma.cuh"
@@ -35,6 +36,8 @@
 #include "ops/linear/fp8/fp8_a16_codec.cuh"
 #include "ops/offloaded_sparse_moe/cuda/a16_limbs.cuh"
 #include "ops/w4a4_sparse_moe/expert_math.cuh"
+#include "ops/w4a4_sparse_moe/swiglu_batch.cuh"
+#include "ops/w4a4_sparse_moe/mx_a16_math.cuh"
 
 #include <cuda_runtime.h>
 
@@ -98,7 +101,10 @@ struct Shape {
 
 __device__ __forceinline__ float bf16f(std::uint16_t v) { return canon::bf16_to_f32(v); }
 
-using detail::swiglu;
+// detail::swiglu's bits (swiglu_batch.cuh), straight-line at the model's softcaps.
+__device__ __forceinline__ std::uint16_t swiglu(std::uint16_t g, std::uint16_t u, float gamma, float gate_cap, float up_cap) {
+    return detail::swiglu_any(g, u, gamma, gate_cap, up_cap);
+}
 
 __device__ __forceinline__ std::uint64_t global_ns() {
     std::uint64_t now;
@@ -237,10 +243,12 @@ __device__ void dispatch_block(const std::int32_t* routed, int columns, int expe
     __syncthreads();
 }
 
-constexpr int kDispatchWarps    = kDispatchThreads / 32;
 // Calls dispatching at least this many entries take the segmented form; narrower ones (decode, verification, short
-// prompts) keep the one-warp form, whose fixed cost is smaller there.
-constexpr int kSegmentedEntries = 1024;
+// prompts) keep the one-warp form, whose fixed cost is smaller there. From kWideSegmentedEntries the segmented form has a
+// warp a segment of 32 (1,024 threads), else of 8 (256 threads).
+constexpr int kSegmentedEntries     = 1024;
+constexpr int kWideSegmentedEntries = 8192;
+constexpr int kExpertSlots          = 256; // experts an CTA's threads own
 
 // dispatch_block's result for a wide call (n >= kSegmentedEntries; 2026-11-29: the router stage of a 4,096-column
 // prompt call 13.9 -> 4.3 ms over its 48 visits): counts, offsets, jobs and entries as dispatch_block writes them. Each warp owns
@@ -250,22 +258,31 @@ constexpr int kSegmentedEntries = 1024;
 // and in warp order, so each expert's entries come out in ascending order, as one warp walking all n would write
 // them. One block scan gives each expert its offset and its job index together (count in the low 16 bits,
 // has-entries in the high ones), so no thread walks the experts.
+template <int Warps>
 __device__ void dispatch_block_segmented(const std::int32_t* routed, int columns, int experts, const Workspace& ws) {
-    __shared__ std::int32_t segment_cursor[kDispatchWarps][256]; // per (warp, expert): its count, then its cursor
-    __shared__ std::int32_t warp_sums[kDispatchWarps];
+    constexpr int kThreadsD  = 32 * Warps;
+    constexpr int kSlotWarps = kExpertSlots / 32; // the warps that own experts (the first; a smaller CTA has no others)
+    static_assert(Warps >= kSlotWarps, "a thread an expert");
+    __shared__ std::int32_t segment_cursor[Warps][kExpertSlots]; // per (warp, expert): its count, then its cursor
+    __shared__ std::int32_t warp_sums[kSlotWarps];
     const int tid = static_cast<int>(threadIdx.x), lane = tid % 32, warp = tid / 32, n = columns * kTopK;
-    const int segment = (n + 32 * kDispatchWarps - 1) / (32 * kDispatchWarps) * 32;
+    const int segment = (n + 32 * Warps - 1) / (32 * Warps) * 32;
     const int seg0 = min(n, warp * segment), seg1 = min(n, seg0 + segment);
+    const bool slot = tid < kExpertSlots;
+    if (slot) {
 #pragma unroll
-    for (int w = 0; w < kDispatchWarps; ++w) { segment_cursor[w][tid] = 0; }
+        for (int w = 0; w < Warps; ++w) { segment_cursor[w][tid] = 0; }
+    }
     if (tid < experts) { ws.job_done[tid] = 0U; }
-    for (int i = tid; i < n; i += kDispatchThreads) { ws.h_amax[i] = 0U; }
+    for (int i = tid; i < n; i += kThreadsD) { ws.h_amax[i] = 0U; }
     __syncthreads();
     for (int i = seg0 + lane; i < seg1; i += 32) { atomicAdd(&segment_cursor[warp][routed[i]], 1); }
     __syncthreads();
     int count = 0;
+    if (slot) {
 #pragma unroll
-    for (int w = 0; w < kDispatchWarps; ++w) { count += segment_cursor[w][tid]; }
+        for (int w = 0; w < Warps; ++w) { count += segment_cursor[w][tid]; }
+    }
     const int packed = count | ((count != 0 ? 1 : 0) << 16);
     int inclusive    = packed;
 #pragma unroll
@@ -273,29 +290,33 @@ __device__ void dispatch_block_segmented(const std::int32_t* routed, int columns
         const int v = __shfl_up_sync(0xFFFFFFFFU, inclusive, o);
         if (lane >= o) { inclusive += v; }
     }
-    if (lane == 31) { warp_sums[warp] = inclusive; }
+    if (slot && lane == 31) { warp_sums[warp] = inclusive; }
     __syncthreads();
     int before = 0;
-    for (int w = 0; w < warp; ++w) { before += warp_sums[w]; }
+    if (slot) {
+        for (int w = 0; w < warp; ++w) { before += warp_sums[w]; }
+    }
     const int exclusive = before + inclusive - packed;
     const int offset = exclusive & 0xFFFF, job = exclusive >> 16;
-    if (tid < experts) {
-        ws.counts[tid]  = count;
-        ws.offsets[tid] = offset;
-        if (count != 0) { ws.jobs[job] = tid; }
-    }
-    if (tid == kDispatchThreads - 1) {
-        const int total = before + inclusive; // every expert slot past `experts` has count 0
-        ws.offsets[experts] = total & 0xFFFF;
-        *ws.job_count       = total >> 16;
-    }
-    // Each warp's starting cursor for this thread's expert: the offset, then the earlier segments' counts.
-    int running = offset;
+    if (slot) {
+        if (tid < experts) {
+            ws.counts[tid]  = count;
+            ws.offsets[tid] = offset;
+            if (count != 0) { ws.jobs[job] = tid; }
+        }
+        if (tid == kExpertSlots - 1) {
+            const int total = before + inclusive; // every expert slot past `experts` has count 0
+            ws.offsets[experts] = total & 0xFFFF;
+            *ws.job_count       = total >> 16;
+        }
+        // Each warp's starting cursor for this thread's expert: the offset, then the earlier segments' counts.
+        int running = offset;
 #pragma unroll
-    for (int w = 0; w < kDispatchWarps; ++w) {
-        const int c          = segment_cursor[w][tid];
-        segment_cursor[w][tid] = running;
-        running += c;
+        for (int w = 0; w < Warps; ++w) {
+            const int c            = segment_cursor[w][tid];
+            segment_cursor[w][tid] = running;
+            running += c;
+        }
     }
     __syncthreads();
     // Each segment's entries in ascending order within each expert: 32 entries a step, ranks by matching lanes.
@@ -315,11 +336,11 @@ __device__ void dispatch_block_segmented(const std::int32_t* routed, int columns
     __syncthreads();
 }
 
-template <bool Segmented>
-__global__ void __launch_bounds__(kDispatchThreads) dispatch_kernel(Routing routing, int columns, int experts,
-                                                                     Workspace ws) {
-    if constexpr (Segmented) {
-        dispatch_block_segmented(routing.experts, columns, experts, ws);
+template <int Warps> // 0: the one-warp form; 8 or 32: the segmented one
+__global__ void __launch_bounds__(Warps == 0 ? kDispatchThreads : 32 * Warps) dispatch_kernel(Routing routing, int columns, int experts,
+                                                                                              Workspace ws) {
+    if constexpr (Warps != 0) {
+        dispatch_block_segmented<Warps>(routing.experts, columns, experts, ws);
     } else {
         __shared__ std::int32_t cursor[256];
         dispatch_block(routing.experts, columns, experts, ws, cursor);
@@ -589,10 +610,10 @@ __global__ void __launch_bounds__(kGuThreads) gate_up_a4_kernel(Args a) {
             }
         }
         const float other = __shfl_xor_sync(0xFFFFFFFFU, mag, 1);
-        const canon::FourOverSixWords words = canon::four_over_six_words(other > mag ? other : mag, row);
+        const canon::FourOverSixWords words = canon::four_over_six_words_hw(other > mag ? other : mag, row);
         std::uint8_t c6[8], c4[8];
-        const float e6 = canon::four_over_six_half(xv, words.six, row, c6);
-        const float e4 = canon::four_over_six_half(xv, words.four, row, c4);
+        const float e6 = canon::four_over_six_half_hw(xv, words.six, row, c6);
+        const float e4 = canon::four_over_six_half_hw(xv, words.four, row, c4);
         const float p6 = __shfl_xor_sync(0xFFFFFFFFU, e6, 1), p4 = __shfl_xor_sync(0xFFFFFFFFU, e4, 1);
         const float err6 = half == 0 ? canon::add_rn(e6, p6) : canon::add_rn(p6, e6);
         const float err4 = half == 0 ? canon::add_rn(e4, p4) : canon::add_rn(p4, e4);
@@ -908,8 +929,8 @@ __global__ void __launch_bounds__(Shape<G, false>::kDownThreads) down_a16_kernel
 
 // ---------------------------------------------------------------------------- NVFP4 A8 (--a8-activations)
 
-// The header's A8 contract on the narrow route (decode and verification calls of more than one column; moe_single
-// takes one column, the prompt route wide_expert_a8.cuh's grouped GEMM, both with these bits): a warp owns a row group
+// The header's A8 contract on the narrow route (decode and verification calls of more than one column; moe_single takes one
+// column, with these bits; prompt calls run two-term FP4 rows, wide.cu): a warp owns a row group
 // (16 rows: eight intermediates' interleaved gate and up rows, or 16 down rows) over the whole K, in passes of
 // kPass columns, one m16n8k16 s8 MMA per 144-byte unit (lane (g, t): rows g and g + 8 at K 4t .. 4t + 3 of the block,
 // the low and high nibbles of the unit's code word 32t + 4g; column g's codes at the same K), its int32 accumulators
@@ -1330,14 +1351,8 @@ __global__ void __launch_bounds__(Shape<G, true>::kDownThreads) down_a8_kernel(A
 // ---------------------------------------------------------------------------- MXFP8 A16 (--a16-activations)
 
 // W8A16: one mxfp8_expert_rg16_v1 unit times column g's BF16 values at the unit's 32-block (`col`: the block's first
-// element). Lane (g, t)'s codes (rows g and g + 8, elements 4t..4t+3 and 16+4t..+3) widen exactly to BF16 as two
-// m16n8k16 A fragments (k-step 0: elements 4t..4t+3 in slots 2t, 2t+1, 2t+8, 2t+9; k-step 1: 16 more), the column's
-// values in the same slots; the block's two MMAs run from zero, then acc = fma(block, 2^(s_row - 127), acc) (a power of
-// two: the product is exact). L: the column's load (non-coherent for x, L2 for the h another grid writes).
-__device__ __forceinline__ float ue8m0_value(std::uint32_t e) {
-    return e == 0 ? canon::f32_from_bits(0x00400000U) : e == 255 ? canon::f32_from_bits(0x7FC00000U) : canon::f32_from_bits(e << 23);
-}
-
+// element), mx_a16_math.cuh's block arithmetic (the prompt route's grouped GEMM shares it). L: the column's load
+// (non-coherent for x, L2 for the h another grid writes).
 template <a16::LimbLoad L>
 __device__ __forceinline__ void mx_a16_unit(const std::uint8_t* unit, const std::uint16_t* col, int lane, int g, int t,
                                             float (&c)[4]) {
@@ -1350,15 +1365,8 @@ __device__ __forceinline__ void mx_a16_unit(const std::uint8_t* unit, const std:
         x0 = __ldg(reinterpret_cast<const uint2*>(col + 4 * t));
         x1 = __ldg(reinterpret_cast<const uint2*>(col + 16 + 4 * t));
     }
-    const auto bf = [](unsigned pair) { return ::infernix::ops::detail::fp8_e4m3x2_to_bf16x2_bits(pair); };
-    float d[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-    mma_bf16(d[0], d[1], d[2], d[3], bf(w.x), bf(w.y), bf(w.x >> 16), bf(w.y >> 16), x0.x, x0.y);
-    mma_bf16(d[0], d[1], d[2], d[3], bf(w.z), bf(w.w), bf(w.z >> 16), bf(w.w >> 16), x1.x, x1.y);
-    const float s_lo = ue8m0_value(unit[512 + g]), s_hi = ue8m0_value(unit[520 + g]);
-    c[0] = __fmaf_rn(d[0], s_lo, c[0]);
-    c[1] = __fmaf_rn(d[1], s_lo, c[1]);
-    c[2] = __fmaf_rn(d[2], s_hi, c[2]);
-    c[3] = __fmaf_rn(d[3], s_hi, c[3]);
+    detail::mx_a16_block(detail::mx_a16_fragment(w), x0, x1, detail::ue8m0_value(unit[512 + g]),
+                         detail::ue8m0_value(unit[520 + g]), c);
 }
 
 template <class G>
@@ -1372,6 +1380,7 @@ struct GateUpMxA16Smem {
 template <class G>
 __global__ void __launch_bounds__(kGuThreads) gate_up_mx_a16_kernel(Args a) {
     using S = Shape<G, true>;
+    static_assert(kSplit == detail::kMxA16GateUpChains, "the prompt route's grouped W8A16 GEMM keeps these chains");
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto& sm = *reinterpret_cast<GateUpMxA16Smem<G>*>(smem_raw);
     pdl::trigger_dependents();
@@ -1917,10 +1926,10 @@ __global__ void __launch_bounds__(kSingleThreads, 1) single_kernel(const SingleA
                 }
             }
             const float other = __shfl_xor_sync(0xFFFFFFFFU, mag, 1);
-            const canon::FourOverSixWords words = canon::four_over_six_words(other > mag ? other : mag, fos);
+            const canon::FourOverSixWords words = canon::four_over_six_words_hw(other > mag ? other : mag, fos);
             std::uint8_t c6[8], c4[8];
-            const float e6 = canon::four_over_six_half(xv, words.six, fos, c6);
-            const float e4 = canon::four_over_six_half(xv, words.four, fos, c4);
+            const float e6 = canon::four_over_six_half_hw(xv, words.six, fos, c6);
+            const float e4 = canon::four_over_six_half_hw(xv, words.four, fos, c4);
             const float p6 = __shfl_xor_sync(0xFFFFFFFFU, e6, 1), p4 = __shfl_xor_sync(0xFFFFFFFFU, e4, 1);
             const float err6 = half == 0 ? canon::add_rn(e6, p6) : canon::add_rn(p6, e6);
             const float err4 = half == 0 ? canon::add_rn(e4, p4) : canon::add_rn(p4, e4);
@@ -2024,15 +2033,25 @@ Workspace layout(std::int32_t experts, std::int32_t intermediate, std::int32_t c
     w.h          = reinterpret_cast<std::uint16_t*>(take(m * i * 2));
     w.h_amax     = reinterpret_cast<std::uint32_t*>(take(m * 4));
     w.h_rows     = reinterpret_cast<std::uint8_t*>(take(m * h_row));
-    if (activation == ExpertActivation::A16) { w.h_limbs = reinterpret_cast<std::uint8_t*>(take(m * (i / 64 * 192))); }
-    if (activation == ExpertActivation::A8) { w.h_a8 = reinterpret_cast<std::uint8_t*>(take(m * (i + i / 8))); }
+    // Only the narrow route encodes h (a prompt call's experts take the BF16 h): its widest call's entries.
+    const std::size_t narrow = std::min(c, static_cast<std::size_t>(kMaxColumns)) * kTopK;
+    if (activation == ExpertActivation::A16) { w.h_limbs = reinterpret_cast<std::uint8_t*>(take(narrow * (i / 64 * 192))); }
+    if (activation == ExpertActivation::A8) { w.h_a8 = reinterpret_cast<std::uint8_t*>(take(narrow * (i + i / 8))); }
     w.error      = reinterpret_cast<std::uint32_t*>(take(4));
     w.single     = reinterpret_cast<std::uint32_t*>(take(kSingleCounters * 4));
-    w.x_plane    = reinterpret_cast<std::uint8_t*>(take(m * kPromptXRowBytes));
-    w.h_plane    = reinterpret_cast<std::uint8_t*>(take(m * kPromptHRowBytes));
-    w.tiles      = reinterpret_cast<std::int32_t*>(take(2 * (e + m / 64 + 1) * 4));
-    w.pass_tiles = reinterpret_cast<std::int32_t*>(take(2 * 4));
+    if (activation != ExpertActivation::A16) { // A16 prompt calls quantize no row; A8's prompt rows hold two terms
+        const std::size_t terms = activation == ExpertActivation::A8 ? 2 : 1;
+        w.x_plane = reinterpret_cast<std::uint8_t*>(take(m * terms * kPromptXRowBytes));
+        w.h_plane = reinterpret_cast<std::uint8_t*>(take(m * terms * kPromptHRowBytes));
+    }
+    if (activation == ExpertActivation::A8) {
+        w.slots  = reinterpret_cast<std::int32_t*>(take(m * 4));
+        w.x_amax = reinterpret_cast<float*>(take(c * 4));
+    }
+    w.tiles      = reinterpret_cast<std::int32_t*>(take(2 * (e + m / 16 + 1) * 4)); // tiles of 16 entries or more
+    w.pass_tiles = reinterpret_cast<std::int32_t*>(take(4 * 4));
     w.job_records = reinterpret_cast<const std::uint8_t**>(take(e * sizeof(void*)));
+    w.swiglu     = reinterpret_cast<float*>(take(std::size_t{2} * 65536 * 4));
     return w;
 }
 
@@ -2103,9 +2122,16 @@ void moe_dispatch(const Routing& routing, std::int32_t columns, std::int32_t exp
     if (columns <= 0 || columns > workspace.capacity || experts <= 0 || experts > 256) {
         throw std::invalid_argument("w4a4_sparse_moe dispatch: 1..capacity columns and at most 256 experts");
     }
-    CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, {dim3(1), dim3(kDispatchThreads), 0, stream},
-                                columns * kTopK >= kSegmentedEntries ? dispatch_kernel<true> : dispatch_kernel<false>,
-                                routing, columns, experts, workspace));
+    const int n = columns * kTopK;
+    const pdl::LaunchConfig narrow{dim3(1), dim3(kDispatchThreads), 0, stream};
+    if (n >= kWideSegmentedEntries) {
+        CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, {dim3(1), dim3(1024), 0, stream}, dispatch_kernel<32>, routing,
+                                    columns, experts, workspace));
+    } else {
+        CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, narrow,
+                                    n >= kSegmentedEntries ? dispatch_kernel<8> : dispatch_kernel<0>, routing, columns,
+                                    experts, workspace));
+    }
     check_launch("dispatch");
 }
 
@@ -2221,6 +2247,9 @@ void moe_experts(const Activations& x, const Routing& routing, const Bank& bank,
     }
     if (x.columns <= 0 || x.columns > workspace.capacity) {
         throw std::invalid_argument("w4a4_sparse_moe: 1..capacity columns");
+    }
+    if (x.activation != ExpertActivation::Checkpoint && bank.format == ExpertFormat::Nvfp4FourOverSix && x.columns > kMaxColumns) {
+        throw std::invalid_argument("w4a4_sparse_moe: NVFP4 A16 and A8 calls take at most 128 columns (a workspace's h rows)");
     }
     const Args args{x, routing, bank, workspace, outputs};
     // A job per expert with entries: at most min(E, columns * top_k) jobs; CTAs past the job count exit.

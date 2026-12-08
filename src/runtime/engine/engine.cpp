@@ -10,6 +10,7 @@
 #include "core/vram_budget.h"
 #include "infernix/ops/kernel_images.h"
 #include "infernix/ops/lossless_ops.h"
+#include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
 #include "runtime/engine/causal_score_core.h"
@@ -18,7 +19,7 @@
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/inkling2_instance.h"
-#include "runtime/engine/qwen4_exp_instance.h"
+#include "runtime/engine/qwen4_instance.h"
 #include "runtime/engine/gemma4_instance.h"
 #include "runtime/expert_offload/host_slot_pool.h"
 
@@ -27,6 +28,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <functional>
@@ -103,8 +105,8 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
         const artifact::Reader reader(engine_options.artifact_path);
         if (models::gemma4::is_gemma4(reader)) {
             architecture = models::Architecture::Gemma4;
-        } else if (runtime::artifact_is_qwen4_exp(reader)) {
-            architecture = models::Architecture::Qwen4Exp;
+        } else if (runtime::artifact_is_qwen4(reader)) {
+            architecture = models::Architecture::Qwen4;
             const SpeculativeOptions& speculative = engine_options.speculative;
             if (speculative.backend_auto && speculative.draft_model.empty() && !engine_options.lossless &&
                 engine_options.purpose == EnginePurpose::Generation) {
@@ -254,6 +256,9 @@ public:
     PromptSummary summary;
     PromptPreparationStats prepare;
     SamplingMode sampling_mode = SamplingMode::Thinking;
+    // Rendered by the chat template (Engine::prepare), not raw tokens (prepare_tokens): --dynamic-ablation's gate
+    // reads it (ResolvedExecutionOptions::templated_thinking).
+    bool templated = false;
     Value value;
 };
 
@@ -277,6 +282,29 @@ const PromptPreparationStats& PreparedPrompt::preparation_stats() const noexcept
 std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
     if (impl_ == nullptr) { return {}; }
     return std::visit([](const auto& value) { return value.token_ids(); }, impl_->value);
+}
+
+std::vector<PromptMediaItem> PreparedPrompt::media_items() const {
+    std::vector<PromptMediaItem> items;
+    if (impl_ == nullptr) { return items; }
+    if (const auto* qwen = std::get_if<models::qwen3_5::PreparedPrompt>(&impl_->value); qwen != nullptr && *qwen) {
+        // An item's identity: the leading bytes of its encoded bytes' SHA-256.
+        for (const models::qwen3_5::VisionItem& item : models::qwen3_5::PreparedPromptAccess::view(*qwen).vision_items) {
+            if (item.token_spans.empty()) { continue; }
+            std::uint64_t content = 0;
+            std::memcpy(&content, item.content_digest.data(), sizeof(content));
+            items.push_back({.first_token = static_cast<std::uint32_t>(item.token_spans.front().begin), .content = content});
+        }
+    } else if (const auto* inkling = std::get_if<models::inkling2::PreparedPrompt>(&impl_->value);
+               inkling != nullptr && *inkling) {
+        // An image's identity: the prefix-cache key of the images from the first through it.
+        const models::inkling2::PreparedPromptData& data = inkling->data();
+        for (std::size_t i = 0; i < data.images.size(); ++i) {
+            items.push_back({.first_token = data.images[i].first_token,
+                             .content     = i < data.image_prefix_keys.size() ? data.image_prefix_keys[i] : 0});
+        }
+    }
+    return items;
 }
 
 PreparedPrompt::operator bool() const noexcept { return impl_ != nullptr; }
@@ -365,19 +393,20 @@ public:
     using GenerationCore = runtime::EngineCore<runtime::ModelInstance>;
     using ScoringCore    = runtime::CausalScoreCore<runtime::ModelInstance>;
     // Qwen3.8-Flash-Next: the common cores over its own Program.
-    using Qwen4ExpCore        = runtime::EngineCore<runtime::Qwen4ExpInstance>;
-    using Qwen4ExpScoringCore = runtime::CausalScoreCore<runtime::Qwen4ExpInstance>;
+    using Qwen4Core        = runtime::EngineCore<runtime::Qwen4Instance>;
+    using Qwen4ScoringCore = runtime::CausalScoreCore<runtime::Qwen4Instance>;
     using Gemma4Core = runtime::EngineCore<runtime::Gemma4Instance>;
     using Gemma4ScoringCore = runtime::CausalScoreCore<runtime::Gemma4Instance>;
-    using Inkling2Core = runtime::EngineCore<runtime::Inkling2Instance>;
+    // Inkling 2: the common cores over its own frontend and Program.
+    using Inkling2Core        = runtime::EngineCore<runtime::Inkling2Instance>;
     using Inkling2ScoringCore = runtime::CausalScoreCore<runtime::Inkling2Instance>;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
-                              std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Qwen4ExpScoringCore>,
+                              std::unique_ptr<Qwen4Core>, std::unique_ptr<Qwen4ScoringCore>,
                               std::unique_ptr<Gemma4Core>, std::unique_ptr<Gemma4ScoringCore>,
                               std::unique_ptr<Inkling2Core>, std::unique_ptr<Inkling2ScoringCore>>;
     template <class CoreState>
     static constexpr bool kScoring = std::is_same_v<CoreState, std::unique_ptr<ScoringCore>> ||
-                                     std::is_same_v<CoreState, std::unique_ptr<Qwen4ExpScoringCore>> ||
+                                     std::is_same_v<CoreState, std::unique_ptr<Qwen4ScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Gemma4ScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Inkling2ScoringCore>>;
 
@@ -437,20 +466,20 @@ public:
             finalize_phase.complete();
             return;
         }
-        if (architecture == models::Architecture::Qwen4Exp) {
-            auto constructed  = runtime::construct_qwen4_exp(options, device, nullptr, std::move(slot_pool));
+        if (architecture == models::Architecture::Qwen4) {
+            auto constructed  = runtime::construct_qwen4(options, device, nullptr, std::move(slot_pool));
             options           = std::move(constructed.options);
             qwen4             = std::move(constructed.instance);
             load              = std::move(constructed.load);
             model_metadata    = std::move(constructed.model_metadata);
             load.cuda_sync_mode = device.sync_mode();
-            load.temporary_switches = temporary_switches::describe(temporary_switches::Scope::Qwen4Exp);
+            load.temporary_switches = temporary_switches::describe(temporary_switches::Scope::Qwen4);
             sampling_defaults = qwen4->frontend.sampling_defaults();
             StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
             if (options.purpose == EnginePurpose::CausalScoring) {
-                core = std::make_unique<Qwen4ExpScoringCore>(*qwen4, device);
+                core = std::make_unique<Qwen4ScoringCore>(*qwen4, device);
             } else {
-                core = std::make_unique<Qwen4ExpCore>(*qwen4, device, options);
+                core = std::make_unique<Qwen4Core>(*qwen4, device, options);
             }
             finalize_phase.complete();
             return;
@@ -513,7 +542,7 @@ public:
 
     [[nodiscard]] bool persists_prefix_cache() const noexcept {
         return (std::holds_alternative<std::unique_ptr<GenerationCore>>(core) ||
-                std::holds_alternative<std::unique_ptr<Qwen4ExpCore>>(core) ||
+                std::holds_alternative<std::unique_ptr<Qwen4Core>>(core) ||
                 std::holds_alternative<std::unique_ptr<Inkling2Core>>(core)) &&
                options.context_cache.enabled &&
                !options.context_cache.hybrid.persistent_file.empty();
@@ -573,7 +602,7 @@ public:
     EngineOptions options;
     DeviceContext device;
     std::unique_ptr<runtime::ModelInstance> active;
-    std::unique_ptr<runtime::Qwen4ExpInstance> qwen4;
+    std::unique_ptr<runtime::Qwen4Instance> qwen4;
     std::unique_ptr<runtime::Gemma4Instance> gemma;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
     LoadSummary load;
@@ -681,8 +710,8 @@ EnginePlan Engine::plan(EngineOptions engine_options) {
         (void)runtime::construct_gemma4(options, device, &plan);
     } else if (architecture == models::Architecture::Inkling2Loop) {
         (void)runtime::construct_inkling2(options, device, &plan);
-    } else if (architecture == models::Architecture::Qwen4Exp) {
-        (void)runtime::construct_qwen4_exp(options, device, &plan);
+    } else if (architecture == models::Architecture::Qwen4) {
+        (void)runtime::construct_qwen4(options, device, &plan);
     } else {
         (void)runtime::construct_model(options, device, &plan);
     }
@@ -699,14 +728,16 @@ PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& cont
     return impl_->with_frontend([&](const auto& frontend) {
         auto prepared = frontend.prepare(std::move(input), control);
         PromptSummary info = prepared.summary();
+        info.thinking_close_tokens = frontend.thinking_close_tokens();
         const SamplingMode sampling_mode =
             info.starts_in_reasoning ? SamplingMode::Thinking : SamplingMode::NonThinking;
         if (info.prompt_tokens > impl_->capacity()) {
             throw std::logic_error("target Frontend admitted a prompt beyond Engine capacity");
         }
         const PromptPreparationStats preparation = prepared.preparation_stats();
-        return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
-            info, preparation, sampling_mode, std::move(prepared)));
+        auto impl       = std::make_unique<PreparedPrompt::Impl>(info, preparation, sampling_mode, std::move(prepared));
+        impl->templated = true;
+        return PreparedPrompt(std::move(impl));
     });
 }
 
@@ -722,6 +753,7 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
     return impl_->with_frontend([&](const auto& frontend) {
         auto prepared = frontend.prepare_tokens(std::move(token_ids), allow_prefix_identity);
         PromptSummary info = prepared.summary();
+        info.thinking_close_tokens = frontend.thinking_close_tokens();
         if (info.prompt_tokens > impl_->capacity()) {
             throw std::logic_error("target Frontend admitted prompt tokens beyond capacity");
         }
@@ -800,7 +832,13 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
     if (options.prompt_hidden_states && impl_->options.lossless) {
         throw std::invalid_argument("score_tokens prompt_hidden_states is not offered on the lossless route");
     }
-    const bool hidden_states = options.prompt_hidden_states;
+    // The last user message's end is found by Qwen4-35B-A3B's Program (its gate's turn ends); the Program refuses
+    // another Qwen4 artifact's prompt, and the other families have no such readout.
+    if (options.hidden_states_at_last_user_end &&
+        !std::holds_alternative<std::unique_ptr<Impl::Qwen4ScoringCore>>(impl_->core)) {
+        throw std::invalid_argument("score_tokens hidden states at the last user message's end are Qwen4-35B-A3B's only");
+    }
+    const bool hidden_states          = options.prompt_hidden_states;
     const bool argmax_only = options.argmax_only;
     bool argmax_by_top_k = false;
     if (argmax_only) {
@@ -885,6 +923,9 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     }
     runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
         impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options));
+    if (prompt.impl_->templated) {
+        resolved_options.execution.templated_thinking = prompt.impl_->summary.starts_in_reasoning;
+    }
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
     const auto in_domain = [&](TokenId id) {
         return id >= 0 && static_cast<std::uint64_t>(id) < impl_->model_metadata.vocab_size;

@@ -102,10 +102,20 @@ enum class LinearRoutes : std::uint16_t {
     /// (`--gemma4-q5-prefill int8-g32`), under every policy except A16ColumnInvariant (which ignores every flag); calls
     /// of fewer columns and every other problem run their exact routes. Needs the workspace overload and
     /// linear_q5_int8_prefill_workspace_bytes().
-    Q5Int8G32 = 1024,
+    Q5Int8G32 = 4096,
     /// q5-int8-g64: q5-int8-g32 with the activation scale per 64 values of K (the weights' group): the integer dot
     /// of both 32-value halves is chained in one int32 and scaled once, half the scale work.
-    Q5Int8G64 = 2048,
+    Q5Int8G64 = 8192,
+    /// q8-dual-int8: Q8 projections of an admitted problem (ops/linear/q8/q8_dual_int8_ops.h: K >= 2,048 and
+    /// N >= 1,024) on int8 tensor cores with each activation encoded per 32 values of K as a 16-bit fixed point under
+    /// a power-of-two scale (two int8 limbs: exact for values within 2^8 of the group's largest), each group's exact
+    /// integer sum times its weight scale into an FP32 chain; a column's bits do not depend on the call. The caller
+    /// sets it on prefill calls only; it needs the workspace linear_workspace_capacity_bytes reports under it.
+    Q8DualInt8 = 1024,
+    /// a8-activations on Q8 projections (the same problems): one int8 limb per value (8-bit codes per 32 values
+    /// under a power-of-two scale). LOSSY and opt-in, never on the reproducible route; it takes precedence over
+    /// Q8DualInt8 where both are set.
+    Q8Int8 = 2048,
 };
 
 [[nodiscard]] constexpr LinearRoutes operator|(LinearRoutes a, LinearRoutes b) noexcept {
@@ -120,7 +130,7 @@ enum class LinearRoutes : std::uint16_t {
     constexpr std::uint16_t kBoth = static_cast<std::uint16_t>(LinearRoutes::Q5Int8G32) |
                                     static_cast<std::uint16_t>(LinearRoutes::Q5Int8G64);
     const auto bits = static_cast<std::uint16_t>(routes);
-    return (bits & ~std::uint16_t{4095}) == 0 && (bits & kBoth) != kBoth;
+    return (bits & ~std::uint16_t{16383}) == 0 && (bits & kBoth) != kBoth;
 }
 
 [[nodiscard]] constexpr bool valid_linear_policy(LinearPolicy policy) noexcept {
@@ -160,14 +170,16 @@ enum class LinearRoutes : std::uint16_t {
 
 /**
  * Returns the caller-owned transient capacity required by Linear for every T in the inclusive
- * `[min_tokens,max_tokens]` interval. Invalid registered profiles, policies, or intervals throw;
- * a legal route that requires no transient storage returns zero.
+ * `[min_tokens,max_tokens]` interval under `routes` (the encoded activations of Q8DualInt8 / Q8Int8).
+ * Invalid registered profiles, policies, or intervals throw; a legal route that requires no transient
+ * storage returns zero.
  */
 [[nodiscard]] std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_rows,
                                                           std::int32_t input_rows,
                                                           LinearPolicy policy,
                                                           std::int32_t min_tokens,
-                                                          std::int32_t max_tokens);
+                                                          std::int32_t max_tokens,
+                                                          LinearRoutes routes = LinearRoutes::Exact);
 
 /**
  * Whether the problem registers a dedicated column-invariant route. Without one,
@@ -307,8 +319,9 @@ void q5_widen_e4m3(const Weight& weight, Tensor& codes, Tensor& row_scales, cuda
  * registered problem, T and `routes`. A16ColumnInvariant makes each column's result independent of
  * the call's width and other columns, on every registered problem: a problem with a dedicated
  * column-invariant route (linear_column_invariant_route: FP8's text problems, Q8 [248320, 5120],
- * Q6 [248320, 5120], [248320, 2048] and [34816, 5120]) runs one A16 route for every T; any other
- * runs its exact A16 route once per column (T = 1 each).
+ * Q6 [248320, 5120], [248320, 2048] and [34816, 5120], bf16_p12, and every BF16 problem whose
+ * one-column route is the skinny GEMV, which then serves every T in launches of up to 16 columns)
+ * runs one A16 route for every T; any other runs its exact A16 route once per column (T = 1 each).
  *
  * @par Routes
  * Under LinearRoutes::Q8SlicedK, Q8 `[16384,2560]` and `[2560,6144]` (Qwen3.8-Flash-Next's GDN q/k/v/z
@@ -363,16 +376,18 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
 
 /**
- * The QSA group projection of Qwen3.8-Flash-Next, `[13952,2560]` (query 6,144, gate 6,144, key 512,
- * value 512, index query 512 and index key 128 rows), with each row segment written to its own
- * contiguous BF16 `[rows, T]` tensor: the bits linear() writes to those rows under the same policy and
- * routes. Registered for Q8_G32_FP16 (Dense8) and FP8_E4M3FN_G32_E8M0 (FP4-Local) weights;
- * linear_qsa_group_supported() says whether a weight and segment layout has it (else a caller splits
- * linear()'s output). Its workspace is linear_workspace_capacity_bytes() of `[13952,2560]`.
+ * The QSA group projection, with each row segment (query, gate, key, value, index query, index key) written to its
+ * own contiguous BF16 `[rows, T]` tensor: the bits linear() writes to those rows under the same policy and routes.
+ * Registered for Qwen3.8-Flash-Next's `[13952,2560]` (6,144, 6,144, 512, 512, 512 and 128 rows) on Q8_G32_FP16
+ * (Dense8) and FP8_E4M3FN_G32_E8M0 (FP4-Local) weights, and for Qwen4-35B-A3B's `[9856,2048]` (4,096, 4,096, 512,
+ * 512, 512 and 128 rows) on Q8_G32_FP16 where `routes` takes linear()'s q8-dual-int8 / Q8 int8 route (its prompt
+ * copy under the 8-bit dense route). linear_qsa_group_supported() says whether a weight, segment layout, policy and
+ * routes have it (else a caller splits linear()'s output). Its workspace is linear_workspace_capacity_bytes() of the
+ * parent problem.
  */
 inline constexpr std::int32_t kQsaGroupSegments = 6;
-[[nodiscard]] bool linear_qsa_group_supported(const Weight& w, const Tensor* const* parts,
-                                              LinearPolicy policy) noexcept;
+[[nodiscard]] bool linear_qsa_group_supported(const Weight& w, const Tensor* const* parts, LinearPolicy policy,
+                                              LinearRoutes routes = LinearRoutes::Exact) noexcept;
 void linear_qsa_group(const Tensor& x, const Weight& w, Tensor* const* parts, LinearPolicy policy,
                       WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
 

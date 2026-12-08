@@ -157,7 +157,7 @@ export const api = {
   cancelDownload: (id: string) => request<unknown>("POST", `downloads/${enc(id)}/cancel`),
   removeDownload: (id: string) => request<unknown>("DELETE", `downloads/${enc(id)}`),
 
-  listDir: (path: string) => request<FsListing>("GET", `fs?path=${enc(path)}`),
+  listDir: (path: string, files = false) => request<FsListing>("GET", `fs?path=${enc(path)}${files ? "&files=1" : ""}`),
   mkdir: (path: string) => request<unknown>("POST", "fs/mkdir", { path }),
 
   serveOptions: () => request<ServeOptions>("GET", "serve/options"),
@@ -191,7 +191,7 @@ export const api = {
   ablationDetectPython: () => request<AblationState>("POST", "ablation/python/detect"),
   ablationSetup: () => request<AblationState>("POST", "ablation/setup"),
   ablationFetch: (preset: string) => request<AblationState>("POST", `ablation/prompts/${enc(preset)}`),
-  ablationStart: (body: { config: string; preset: string; trials: number; name: string }) =>
+  ablationStart: (body: { config: string; preset: string; trials: number; name: string; gate: boolean }) =>
     request<AblationState>("POST", "ablation/runs", body),
   ablationChoose: (trial: number, name: string) => request<AblationState>("POST", "ablation/choose", { trial, name }),
   ablationStop: (now = false) => request<AblationState>("POST", "ablation/stop", { now }),

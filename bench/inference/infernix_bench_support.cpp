@@ -473,13 +473,13 @@ std::string usage_text(std::string_view program) {
         << "  --ngram-volume <path>       Qwen3.8-Flash-Next n-gram volume: the artifact's, or any FP8,\n"
         << "                              IQ4_NL, Q8_0, NVFP4, BF16 or BF16 P12 volume of the table\n"
         << "                              (default: <weights>.ngram)\n"
-        << "  --ngram-residency <mode>    Qwen3.8-Flash-Next n-gram table: auto, ram (all of it in RAM,\n"
+        << "  --ngram-residency <mode>    Qwen4 n-gram table (Qwen3.8-Flash-Next, Qwen4-35B-A3B): auto, ram (all of it in RAM,\n"
         << "                              locked for the CPU) or volume (rows read on demand) (default: auto)\n"
         << "  --expert-state <path|off>   offloaded experts' cache state: warm-start from and save to this\n"
         << "                              file, as infernix-serve does from <weights>.expert-state; off: an empty\n"
         << "                              cache (cold); default: seeded from the model's built-in calibrated\n"
-        << "                              order, no file (Qwen3.8-Flash-Next; half the frames on the\n"
-        << "                              Qwen3.5-122B-A10B)\n"
+        << "                              order, no file (Qwen3.8-Flash-Next, the Qwen4-35B-A3B FP8\n"
+        << "                              artifact; half the frames on the Qwen3.5-122B-A10B)\n"
         << "  --expert-stripe <path>      offloaded experts' stripe (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B):\n"
         << "                              the SSD tier reads each record's tail from it (a second drive)\n"
         << "                              beside its head in the artifact\n"
@@ -507,9 +507,11 @@ std::string usage_text(std::string_view program) {
         << "                              Flash-Next's W4A4 NVFP4 experts (Dense8, recipe A, NVFP4-QAD) and the\n"
         << "                              NVFP4 and FP8 layers of NVIDIA's NVFP4 Qwen3.8-27B (changes the\n"
         << "                              output; default off)\n"
-        << "  --expert-a4-activations     nvidia/Qwen3.8-Flash-Next-FP4-Local only: routed experts with 4-bit\n"
-        << "                              (NVFP4) activations, using the activation scales NVIDIA calibrated\n"
-        << "                              for them (changes the output; default: 16-bit, as NVIDIA serves it)\n"
+        << "  --expert-a4-activations     nvidia/Qwen3.8-Flash-Next-FP4-Local and Qwen4-35B-A3B only: routed\n"
+        << "                              experts with 4-bit (NVFP4) activations, using the checkpoint's\n"
+        << "                              calibrated static activation scales (Qwen4-35B-A3B: prompts only,\n"
+        << "                              Dense8's dense prompt projections 8-bit too; lossier, changes the\n"
+        << "                              output; default: 16-bit)\n"
         << "  --a8-activations            8-bit activations in the matmuls that have the route: GGUF dense\n"
         << "                              projections' and GGUF or NVFP4 W4A16 routed experts' decode and\n"
         << "                              verification calls (int8, one scale per 32 values), and the prefill\n"
@@ -577,6 +579,7 @@ std::string usage_text(std::string_view program) {
         << "  --draft-model <path>       Qwen3.8-Flash-Next and Inkling 2 DFlash2: the drafter's companion artifact\n"
         << "  --lora <path>              Qwen3.5 dense and Inkling 2: a LoRA adapter applied at runtime (PEFT directory)\n"
         << "  --ablate <path>            an ablation sidecar applied at runtime, every model (sidecar.json)\n"
+        << "  --dynamic-ablation on|off  Inkling 2, Qwen4-35B-A3B; a gated sidecar: each prompt stock unless its gate cuts it\n"
         << "  --spec-min-p <p>           MTP (Flash-Next: fixed --draft-tokens only), Flash-Next DFlash2\n"
         << "                             draft-confidence gate 0..1 (default 0: every draft)\n"
         << "  --ngram-draft-tokens <n>   copy proposals 1..63; 0 disables (default: 0)\n"
@@ -816,6 +819,10 @@ BenchOptions parse_args(int argc, char** argv) {
             options.lora_path = value("--lora");
         } else if (arg == "--ablate") {
             options.ablate_sidecar_path = value("--ablate");
+        } else if (arg == "--dynamic-ablation") {
+            const std::string mode = value("--dynamic-ablation");
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--dynamic-ablation must be on or off"); }
+            options.dynamic_ablation = mode == "on";
         } else if (arg == "--spec-min-p") {
             options.speculative.draft_min_p = product::parse_draft_min_p(value("--spec-min-p"));
         } else if (arg == "--ngram-draft-tokens") {
@@ -1145,6 +1152,8 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " expert_state=" << env.expert_state
         << " lora=" << (env.lora_path.empty() ? "none" : env.lora_path)
         << " ablate=" << (env.ablate_sidecar_path.empty() ? "none" : env.ablate_sidecar_path)
+        << " dynamic_ablation=" << (env.dynamic_ablation ? "on" : "off")
+        << " prefill_groups=" << (env.prefill_groups ? "on" : "off")
         << " ngram_volume=" << (env.ngram_volume_path.empty() ? "default" : env.ngram_volume_path)
         << " ngram_residency=" << ngram_residency_name(env.ngram_residency)
         << " expert_stripe=" << (env.expert_stripe_path.empty() ? "none" : env.expert_stripe_path)
@@ -1316,6 +1325,8 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"expert_state\": \"" << json_escape(env.expert_state) << "\",\n"
         << "    \"lora\": \"" << json_escape(env.lora_path) << "\",\n"
         << "    \"ablate\": \"" << json_escape(env.ablate_sidecar_path) << "\",\n"
+        << "    \"dynamic_ablation\": " << (env.dynamic_ablation ? "true" : "false") << ",\n"
+        << "    \"prefill_groups\": " << (env.prefill_groups ? "true" : "false") << ",\n"
         << "    \"ngram_volume\": \"" << json_escape(env.ngram_volume_path) << "\",\n"
         << "    \"ngram_residency\": \"" << ngram_residency_name(env.ngram_residency) << "\",\n"
         << "    \"expert_stripe\": \"" << json_escape(env.expert_stripe_path) << "\",\n"

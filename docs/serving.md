@@ -122,19 +122,24 @@ nothing else on it, Windows, 2026-10-31.) Sizes are bytes; `null` marks a quanti
 the options do not have. On that machine a start with the same options reports the same capacity:
 the plan's `kv_tokens` matched the start's `capacity` line on the 27B (222,272 tokens, INT8 KV, two
 lanes) and on Qwen3.8-Flash-Next (524,416), and a context above `max_context` was refused with the
-plan's `error`.
+plan's `error`. On Qwen4-35B-A3B's three artifacts (2026-12-06, the same machine without a display) it
+matched in every configuration checked: on the NVFP4 artifacts the 16-, 8- and 4-bit prompt routes, MTP,
+DFlash2 and no drafter, one, two and eight lanes, prefill chunks of 4,096 and 16,384 tokens, BF16 KV, an
+ablation sidecar with `--dynamic-ablation`, `--vision` and an expert offload, where `max_context` was
+also the context a `--max-context auto` start logged; on the FP8 artifact the same routes, lanes and
+chunks and its RAM layout and n-gram residency options.
 
 | Field | Meaning |
 |---|---|
 | `fits`, `error` | whether a start passes its memory checks now, and otherwise the first check's refusal in the start's words (the dense weights against free VRAM with offloaded experts, the KV capacity's reservation, Qwen3.8-Flash-Next's expert-cache check, the pinned weights against free RAM, an `--expert-ram-mib` the ledger cannot give) |
 | `gpu` | the device's `name` and `total_bytes`, its `free_bytes` now (on Windows with a video-memory budget, the budget less this process's use), and that budget, `budget_bytes`, where Windows reports one |
-| `vram.weights_bytes` | the dense weights' device arena (with offloaded experts everything but the routed experts) |
+| `vram.weights_bytes` | the dense weights' device arena (with offloaded experts everything but the routed experts), and copies the load makes beside it (Qwen4-35B-A3B Dense8 under `--a8-activations` or `--expert-a4-activations`: the attention parents' 8-bit prompt copies, 205 MiB) |
 | `vram.kv_bytes`, `kv_tokens` | the KV cache's payload and token capacity as the start sizes them (Qwen3.8-Flash-Next: the KV at `--max-context`; its pool starts smaller and grows from the expert cache) |
 | `vram.minimum_reservation_bytes` | the least the Program needs beside the weights at these options: persistent state, the smallest KV a start accepts, workspace and CUDA Graph allowance (Qwen3.8-Flash-Next: its fixed allocations) |
 | `vram.bytes_per_page_group`, `page_group_tokens` | Qwen3.5 family: each further 64-token KV page group's bytes, the capacity curve's slope |
 | `vram.workspace_bytes`, `graph_allowance_bytes` | the Program workspace and the CUDA Graph allowance (Qwen3.8-Flash-Next: the expert cache's reserve for graph executables) |
 | `vram.expert_frames`, `expert_cache_bytes` | offloaded experts: the VRAM expert cache's frames and bytes |
-| `vram.draft_screen_bytes`, `adapter_bytes` | Beside the weights' arena: the Qwen3.5 family's DFlash2 proposal-head screen, and a LoRA adapter's factors (`--lora`, Qwen3.5 dense and Inkling 2) and an ablation sidecar's direction (`--ablate`; their per-call workspace is in `workspace_bytes`); `null` when the start has none |
+| `vram.draft_screen_bytes`, `adapter_bytes` | Beside the weights' arena: the Qwen3.5 family's DFlash2 proposal-head screen, and a LoRA adapter's factors (`--lora`, Qwen3.5 dense and Inkling 2), a loop adapter's factors, entry and mixers (`--loop-adapter`) and an ablation sidecar's direction (`--ablate`; their per-call workspace is in `workspace_bytes`); `null` when the start has none |
 | `vram.headroom_bytes` | VRAM left free for the display and other programs (`--vram-headroom-mib` or the automatic headroom) |
 | `vram.planned_bytes`, `left_bytes` | everything planned on the device (the weights, the draft screen and the adapter, the Program's reservation, the expert cache), and what free VRAM leaves beside it, the headroom and the expert cache's reserve |
 | `ram.total_bytes`, `available_bytes`, `ram_free_bytes` | physical RAM, what is available now, and the reserve (`--ram-free-mib`) |
@@ -152,21 +157,50 @@ What is exact and what is estimated (`estimated` is always `true`):
   n-gram table) and Qwen3.8-Flash-Next's device plan and expert-frame sizing. Qwen3.8-Flash-Next's
   start makes these checks before it reads any weight, as it refuses a `--fast-path` candidate or
   `--a8-activations` that does not apply, so `fits` is the start's own decision (the plan compiles
-  the chat template as the start's frontend does); its Program then re-plans with the fast paths
-  selected, so its actual frames can differ slightly from `expert_frames`. Both families'
-  `expert_frames` leave off the 64 MiB chunk per record-size pool a start keeps free (a GGUF import's
-  layers have up to seven). A start reads the CUDA kernel images (about 1.5 GiB of RAM) on a thread of
-  its own beside its weight read, after its RAM ledger, which counts them as process growth, as the
-  plan does (it launches no kernel).
+  the chat template as the start's frontend does) and sizes the Program with the fast paths the
+  start selects. It counts the device memory a start has taken when it sizes the frames as the
+  driver takes it (measured on the RTX 5090 under Windows and WSL2 Linux, 2026-12-07): each
+  allocation of 2 MiB or more in whole 2 MiB pages (the weights' arena, a packed copy, the DFlash2
+  companion's arena, the 8-bit prompt copies, an adapter's operands, the Program's buffers, which it
+  carves from one block, and the expert cache's route log), one 2 MiB chunk for the smaller ones
+  together, and one 2 MiB block for the kernel images the first launches load. On the RTX 5090
+  (2026-12-07: 22 offloaded starts of the FP8 Qwen4-35B-A3B and five Flash-Next artifacts under
+  Windows, with MTP, DFlash2, the LM-head drafter or none, `--ablate`, a loop adapter,
+  `--a8-activations`, `--reproducible`, vision, BF16 KV, 8 lanes, a 1,024-token prefill chunk and
+  the 1,048,576-token context; the FP8 Qwen4-35B-A3B and two Flash-Next artifacts alike under WSL2
+  Linux) that is the free VRAM the start sized its frames from, to the byte, and `expert_frames`
+  are the start's. The one exception is a load that packs
+  BF16 weights on the device: their packed size depends on the data, so the plan counts its upper
+  bound, and where the packed weights take fewer pages than the bound (the IQ3_S, FP8 and FP4-Local
+  Flash-Next imports, and the FP8 Qwen4-35B-A3B with BF16 KV or `--reproducible`, which pack more
+  of its weights: up to 12 MiB) a start gets up to 2 frames more; the lossless route read 2 MiB
+  more than the forecast, with the same frames. With resident experts (the
+  Qwen4-35B-A3B Dense8 artifact) the same count gives the start's automatic context.
+  Both families' `expert_frames` leave off the 64 MiB chunk per record-size pool a start keeps free
+  (a GGUF import's layers have up to seven), and with several pools count the frames they back:
+  every layer the same number, so frames beyond a multiple of the layers stay unused. A start reads
+  the CUDA kernel images (about 1.5 GiB of RAM) on a thread of its own beside its weight read, after
+  its RAM ledger, which counts them as process growth, as the plan does (it launches no kernel).
 - The Qwen3.5 family's capacity is resolved against the free VRAM read where a start reads it
   (under Windows with a DXGI budget, at most the budget less the process's usage, which can be GiBs
   below the driver's free figure; a KV sized past it would be demoted to system memory), less
   the weights' arena the plan did not upload (with `--vision-offload on`, in whole 16 MiB chunks: the
   vision window borrows the evicted ones) and the draft screen and adapter it did not allocate (a start
-  allocates both before it sizes the KV). A start reads it after the upload, which may differ by the
-  driver's allocation granularity; an automatic `kv_tokens` and `kv_bytes` follow from it.
-- The CUDA Graph allowance is the planned one. When a start's graphs need more, an automatic KV
-  capacity retries once with 1 GiB more headroom (fewer KV pages); the plan cannot see that.
+  allocates both before it sizes the KV), each rounded up to the driver's 2 MiB allocation pages,
+  and 2 MiB more for the kernel images the start's first launches load; an automatic `kv_tokens`
+  and `kv_bytes` follow from it. Measured on Qwen3.8-27B and Qwen3.6-35B-A3B (RTX 5090,
+  2026-12-07), that is the free VRAM a start reads, to the byte, with and without the draft screen,
+  a LoRA adapter, a loop adapter or an ablation sidecar. Inkling 2's plan counts its weights the same
+  way (its arena, its packed BF16 and 8-bit copies and its draft head, each in whole pages, and the
+  kernel images' 2 MiB; its adapters come after the start sizes the pool), and checks an explicit
+  `--max-context` or `--kv-capacity` against what is left as the start does: on Inkling 2 Mini
+  (RTX 5090, 2026-12-07) the plan's context and pool were the start's, and the largest explicit
+  context it passed started while 64 tokens more were refused.
+- The CUDA Graph allowance is the planned one. The Qwen3.5 family's grows with each executable's
+  layer visits (a loop adapter's, at `--loop-default-passes`, the depth its graphs run), LoRA
+  sites (a loop adapter's included) and an ablation sidecar's cut lanes. When a start's graphs need
+  more, an automatic KV capacity retries once with 1 GiB more headroom (fewer KV pages); the plan
+  cannot see that.
 - A Qwen3.5 model with offloaded experts (Qwen3.5-122B-A10B) sizes its expert frames from a live
   reading once the Program's allocations exist. The plan takes the weights, the Program's
   reservation less its graph allowance (with the elastic KV region whole, as with every lane's
@@ -368,12 +402,31 @@ The endpoint supports:
 - nonnegative `max_completion_tokens` and the legacy `max_tokens` spelling; zero performs prompt
   processing without generation. As an extension (OpenAI rejects it), `-1` means no explicit limit:
   the field is treated as omitted, so the other spelling or `--default-max-tokens` applies;
-- `temperature` (`0..10`), `top_p`, presence/frequency penalties (`-5..5`), and signed integer `seed` ([Sampler ranges](#sampler-ranges));
-- the compatible `top_k` (any integer `>= -1`: above the loaded model's ceiling, `64` for Gemma4 and `20` for Qwen, it is clamped to the ceiling and not refused; zero and `-1` ("disabled" in vLLM and SillyTavern's text-completion slider) use the model's preset candidate width, normally `64` for Gemma4 and `20` for Qwen; on Inkling 2, zero with `top_p` 1 and `min_p` 0 is no limit: the whole vocabulary ([Inkling 2 Mini](inkling2-mini.md))) and `min_p` (`0..1`) sampler extensions;
-- Gemma4 `repetition_penalty`, or the compatible alias `repeat_penalty`, finite `[0.01,100]` with `1` disabled; conflicting values for the two spellings are refused, and other families accept only `1`;
+- `temperature`, `top_p`, presence/frequency penalties, and signed integer `seed`;
+- the compatible `top_k` (0 or -1 is no limit: the whole vocabulary on Inkling 2 with `top_p` 1 and `min_p` 0
+  ([Inkling 2 Mini](inkling2-mini.md)), the 20-candidate cap otherwise and on the other models (Gemma4's ceiling is 64); a value above the ceiling
+  samples with it, which the server's log says the first time) and `min_p` (`0..1`) sampler extensions;
 - up to four non-empty stop strings, applied to the answer only: not to reasoning, and not inside a
-  tool call the model opened with its `<tool_call>` token (between it and `</tool_call>`), whose
-  arguments are the tool's data (as on the Responses and Messages endpoints);
+  tool call, whose arguments are the tool's data (as on the Responses and Messages endpoints). A call
+  opens where the tool-call parser opens one: at the model's `<tool_call>` token, and with
+  `tool_constraints:"auto"` also at a bare `<function=`, `<invoke` or `<function_calls>` opener; an
+  opener quoted in Markdown code is text. It ends at the first `</tool_call>` after the token, or the
+  bare opener's own `</function>`, `</invoke>` or `</function_calls>`, outside the calls its value
+  quotes (a `<tool_call>` token, then a function opener, up to its own `</tool_call>`), as the parser
+  reads them. Closing lines a value spells without the token still end the call there, even when the
+  value meant to quote them; a later call opens again. An opener that is never closed, even one written in
+  prose, keeps stop strings off to the end of the answer. A call an assistant prefill left open counts
+  from the first generated byte. A stop string that ends on the call's opening byte (the token's first, a bare
+  opener's last) does not match. The strict parser returns a call followed by other text as text, which
+  can then hold a stop string from inside the call. A matched stop string is left out of the answer, or kept at its
+  end with vLLM's `include_stop_str_in_output: true`;
+- vLLM's `stop_token_ids`: token ids of the model's vocabulary (an id outside it is refused with
+  `invalid_token_id`) that end generation once generated, in reasoning, answer or a tool call alike, with
+  `finish_reason` `stop`; the stop token itself is not published, as the model's end-of-sequence token is not.
+  `ignore_eos` (below) leaves them in force. Like stop strings, they cannot be combined with an output
+  constraint or constrained tools;
+- vLLM's `ignore_eos`: the model's own end-of-sequence tokens no longer end generation, which runs to its output
+  limit or a caller's stop;
 - `n:1`, text-only `modalities`, and `response_format: {"type":"text"}`;
 - non-streaming responses and server-sent event streams;
 - `stream_options.include_usage`, optionally shaped by `--usage-chunk-choice` for strict client
@@ -467,7 +520,8 @@ The `grammar` and `guided_*` aliases are not accepted.
 Constrained responses include a Infernix `constraint` observation. `branch` is `undecided`, `content`,
 or `tools`; `complete` means the committed language can end, and `terminated` means it accepted EOS.
 A complete JSON value can therefore have `complete:true`, `terminated:false` and a length finish
-reason. The observation also includes `cache` (`hit`, `built`, `waited`), `mask_positions`,
+reason. The observation also includes `cache` (`hit`, `built`, `waited`; a Qwen tool request that
+compiles no grammar, with no strict tool and no JSON answer beside its calls, reports `hit`), `mask_positions`,
 `mask_upload_bytes`, and `timings_seconds` for preparation, a new grammar's compile run beside the
 prefill (`compile`) and the time the first mask waited for it (`wait`), CPU mask work and matcher work.
 These times are parts of existing request time and can overlap GPU execution. A new grammar (a cache
@@ -488,9 +542,12 @@ place for a participant name. It does not participate in tool identity, prompt r
 so two participants that share a role are not told apart. Non-string values are malformed. The
 legacy `function` role keeps `name` as the function name.
 
-For commonly generated OpenAI-compatible payloads, `mm_processor_kwargs` is accepted when empty or
-containing only null values. String-form image/video URLs are also accepted. Gemma4 executes
-`repetition_penalty` (alias `repeat_penalty`); other families accept only the neutral value `1`.
+For commonly generated OpenAI-compatible payloads, Gemma4 executes `repetition_penalty` (alias `repeat_penalty`);
+the other families accept it only at its neutral value `1`, and `mm_processor_kwargs` when empty or containing only null values. String-form
+image/video URLs are also accepted. vLLM's `min_tokens` is accepted only at `0`
+(`min_tokens_not_supported` otherwise), and `bad_words` and `allowed_token_ids` only as empty lists
+(`bad_words_not_supported`, `allowed_token_ids_not_supported`): the Engine has no transform that withholds tokens
+from sampling, so a request that sets one is refused rather than answered without it.
 
 Malformed protocol values return field-specific HTTP 400 errors. Invalid media sources, bytes, or
 decoded content use `invalid_media`; remote fetch and timeout failures retain their dedicated
@@ -545,15 +602,27 @@ Basic protection's included (it keeps a call's form, not its schema; a strict to
 On the unconstrained route, string parameters preserve function/tool-call markers and balanced nested
 `<parameter=...>...</parameter>` text as value bytes. The Qwen wire format has no delimiter escape,
 so a standalone `</parameter>` ends a value only when whitespace and then another parameter, the
-function's closer, or the end of the output follow it; any other one is value text, such as a shell
-command that echoes the markup. When the call's own closers follow it and then other text that is
-not another call, a later closer that ends the call (before the next `<tool_call>` token) makes those
-closing lines value text: a file whose content documents the call format keeps them, and so does a
-command such as `echo '</parameter></function>'`. An unmatched nested parameter opener, or a quoted
+function's closer, or the end of the output (which may fall inside that tag) follow it; any other one
+is value text, such as a shell command that echoes the markup. When the call's own closers follow it
+and then other text that is not another call, a later closer that ends the call makes those closing
+lines value text: a file whose content documents the call format keeps them, and so does a command
+such as `echo '</parameter></function>'`. The search for that later closer skips the calls the value
+quotes (a `<tool_call>` token and a function opener, up to its `</tool_call>`) and stops at any other
+`<tool_call>` token. An unmatched nested parameter opener, or a quoted
 closer followed by another parameter's opener, cannot be represented unambiguously and makes that
 tool-call region ordinary content. Later content is still examined:
 the first tool-call region (any accepted marker form) that parses becomes the structured turn, and any
-quoted markup before it stays ordinary content. One `<tool_call>` may hold several `<function=...>`
+quoted markup before it stays ordinary content. A marker inside a parameter value that a region which
+did not parse read is that value's text, never a later candidate: the model writes a quoted
+`<tool_call>` as its token, so a file documenting the call format holds whole calls. A value no closer
+ends runs to its call's own closing lines where the output ends or another call begins (the calls it
+quotes skipped), else to the end of the output, so a cut write of such a file never runs a call quoted
+inside its value, nor does a call rejected for its tool name. A value that quotes a call's closing lines
+and then a call stays ambiguous when the output is cut before the value's own closer: those closing
+lines end the value there, and what follows reads as prose and a call. The cost: a call the model
+abandons inside a value and then writes again is text too (with `--tolerant-tool-calls` and a cut
+generation, the first call is kept cut, holding the second).
+One `<tool_call>` may hold several `<function=...>`
 blocks in a row before its `</tool_call>` (Qwen models sometimes write them so); each is a call, and a
 malformed one among them fails the region like any other. A marker inside Markdown code of the answer is a
 quoted example and stays content even when it is a complete call, on this route and on the
@@ -573,16 +642,26 @@ container's content (after at most three columns of indentation) is never inside
 earlier line: a response cannot know that such a backtick run is never closed (CommonMark then makes
 it text), and a stray backtick in a sentence before the call must not turn the call into text. Only
 the text before the marker decides, so streamed and complete responses agree. A marker after a closed
-fence, or after a sentence on the same line, still opens a call.
+fence, or after a sentence on the same line, still opens a call. So does the model's `<tool_call>` token
+straight after a fence's run (three or more backticks or tildes starting the line, nothing between), whether
+that run would open a fence or close the open one: the model closes its code on the call's line (a
+Qwen4-35B-A3B output closed a file it had shown that way, and its call was published as text), while a
+quoted example usually puts the token on the next line or in a code span. The cost: a quoted example that
+puts the token on the fence's own line (```` ```<tool_call> ```` with the call on the lines after), or quotes
+it in a three-backtick span at a line's start (```` ```<tool_call>``` ````), opens a call. An info string or a
+blank between the run and the token, a run shorter than the open fence's, and a bare opener after a run stay
+code.
 
-By default the unconstrained parser keeps that all-or-nothing behaviour. With
-`--tolerant-tool-calls` the server recovers a call instead when the model adds a suffix after a
+By default the unconstrained parser keeps that all-or-nothing behaviour (Qwen4-35B-A3B's default is the
+reverse, below). With `--tolerant-tool-calls on` the server recovers a call instead when the model adds a suffix after a
 complete call, a second call is malformed, a single final call is cut by the output budget before
 its closing tags, or the closing bracket after the function name is missing: the recovered call is
 reported structurally with a `truncated_tail` diagnostic (logged at Info severity) rather than
 demoted to text, and an undeclared tool name stays structured for the consumer to judge. A value cut
 inside its closer keeps no part of it: a trailing line break and start of `</parameter>` (such as
-`\n</param`) is dropped, so a cut file write or command ends with its own last byte. A final
+`\n</param`) is dropped, so a cut file write or command ends with its own last byte. An output cut
+inside the tag after a complete closer (the call's `</function>`, or the next parameter's opener)
+keeps that value whole and the call cut there. A final
 call is kept cut only when the generation was cut short (the output limit, the context window, or
 a cancellation); when the model itself ended the turn inside a parameter value or before the
 function's closing tag (its end-of-turn token, or a stop string), the call may be missing input, so
@@ -610,7 +689,11 @@ parameter the tool declares and the call has not given is the call's next parame
 skipped the value's closer before it. When no closer ends the value, the model skipped its closer,
 or the closer lost its `>`: the value ends at the first later line that opens a parameter the tool
 declares and the call has not given, else before the call's `</function>`, and a trailing
-`</parameter` without its `>` is dropped. A call read either way reports `tolerant_recovered`. Any
+`</parameter` without its `>` is dropped. A call the value quotes, opened by a `<tool_call>` token and
+a function opener, is value text up to its `</tool_call>`: none of its closers ends the value, and
+none of its lines is the call's next parameter, so an output cut right after a quoted call's closing
+lines leaves the value's call cut there (kept only when the generation was cut short), never complete
+with the rest of its value lost. A call read either way reports `tolerant_recovered`. Any
 other opener on a line of its own (`Example:\n<parameter=limit>\n25\n</parameter>` then `</function>`)
 is the same bytes as a quoted unmatched opener, and keeps that reading. A parameter name holds no
 line break or `<` (as the constraint's names do not), so a parameter opener that lost its `>` is not
@@ -621,7 +704,8 @@ its stop token without closing the thinking, so no call reached the answer. Unde
 `--end-in-thinking refuse` neither the call token nor the stop token can be produced inside thinking (see
 below), so this applies with `allow`. If, from some marker to
 the end of that thinking, there is nothing but complete calls to declared tools (parsed strictly),
-those calls become the structured turn (logged at Info severity). The thinking before them stays
+those calls become the structured turn (logged at Info severity); a marker inside a parameter value
+of an earlier marker's region is that value's text, as in the answer. The thinking before them stays
 reasoning and is never published as content. Nothing is recovered when the thinking was closed,
 when the turn published any content, when it ended at the output limit, context capacity or a
 cancellation, or when prose or a cut call follows the last call. Constrained tool output (below) is
@@ -635,14 +719,30 @@ thinking. A `</think>` token after the reasoning has closed (or in a turn withou
 stray framing and publishes nothing, so it never enters the history a client sends back; the CLI's raw
 output (`--raw-output`, preserved special tokens; the server has none) keeps its bytes. The same spellings written with ordinary text
 tokens (for example while the model discusses a chat template) stay text in their channel. The model writes the marker tokens when it
-quotes them too: a quoted `</think>` token ends the reasoning, and a quoted `<tool_call>` token stays
-text only by the Markdown code rule above or when its region does not parse. Leading whitespace of
+quotes them too: a quoted `<tool_call>` token stays text by the Markdown code rule above, inside a
+parameter value (above), or when its region does not parse, and a quoted `</think>` token ends the
+reasoning. Leading whitespace of
 the answer after `</think>` is dropped; with an output constraint the grammar requires exactly `\n\n`
 after the token, and only that separator is dropped. The wrapper-less forms agent harnesses drift
 into (`<function=...>`, `<invoke ...>`, `<function_calls>`) have no token of their own and are read
 by their spelling on the unconstrained route, except directly inside a `<tool_call>` spelled with
 ordinary tokens, which stays text. An assistant prefill is the client's text, so a `<tool_call>` it
 spells is the opener of the call it continues.
+
+**Qwen4-35B-A3B** (`Qwen4MoeForCausalLM`) runs `--tolerant-tool-calls on` unless the option is given (for now): the
+parser described above, with every normalization and recovery it makes; `off` is its strict form, as for the other
+models. Its release's reference parser, `qwen4_detector.py` (SGLang's `--tool-call-parser qwen4`), reads a well-formed
+call alike, except where the conversion above differs from its schema rules: an integer property keeps an integral
+number as written (`5.0`, where the reference gives `5`); a value that is JSON, or a boolean in any case, keeps that JSON
+type for a property of another type (the reference keeps such text as a string); `null` is the null value wherever the
+property admits it; an empty value of a non-string property is left out (the reference keeps `""`); and an enum that
+mixes types is a string property. Whitespace held before the first call is not part of the answer text, and a
+`<tool_call>` inside Markdown code is answer text (the reference starts the calls there). On malformed output the
+reference reads every call it can find and drops the region's other text; here the strict form keeps such a region as
+text and the tolerant form recovers as described above (after a complete call it drops the rest of the region as a
+suffix, a later call too, reported as `truncated_tail`), and on the unconstrained route a parameter key is stripped of
+surrounding whitespace, closing lines followed by more value text are the value's, and a value keeps its `\r\n`.
+`infernix_qwen4_tool_calls_test` reads the release's golden turns on both routes.
 
 ### Tool constraints
 
@@ -677,9 +777,10 @@ each at most once and in any order (a tool that declares none keeps open names, 
 unchanged). A value then also keeps a `\n</parameter>\n<parameter=NAME>` line whose NAME its call
 cannot take, one the tool does not declare or the call has already given, as its own text: an edit to
 a file that quotes a tool call keeps that quote in its value instead of ending there, while a declared
-name not given yet opens that parameter (candidates ZA-01). The grammar keeps both readings and the
-decoder applies that rule, streamed or whole. A quoted line naming a declared parameter not given yet
-still ends the value. The unconstrained routes parse as before.
+name not given yet opens that parameter (candidates ZA-01). The constraint's masks and the
+decoder apply that rule, streamed or whole, so a line that opens a
+parameter is followed by that parameter's value line, never by more text. A quoted line naming a
+declared parameter not given yet still ends the value. The unconstrained routes parse as before.
 
 Without it, non-strict parameter names and order remain open. Their schema supplies the existing value
 normalization hints; it is not compiled as a strict constraint. Open objects, root unions, and
@@ -722,9 +823,19 @@ A raw value holds the delimiter `\n</parameter>` only inside the whole call's cl
 (`\n</parameter>\n</function>\n</tool_call>`) that more value text follows, as in a file that documents
 the call format: the call ends where the output then ends or a newline and the next call's token
 begin (the token is not admitted straight after the closing lines), so a streamed call's last
-fragment arrives with that next token or with the end of the turn. A value
-cannot hold `\n</parameter>` followed by a parameter opener; a string with a length bound or a pattern
-cannot hold the closing lines either. Unsatisfiable required values are rejected.
+fragment arrives with that next token or with the end of the turn. Such a free-text value (any value
+of a non-strict tool, or a strict string without a pattern, length bound or members) may also quote
+whole calls, as an edit or a file that documents the call format does: the model's `<tool_call>` token
+followed by `\n<function=` opens a quoted call, which is the value's text up to its closing lines, so
+none of its parameter lines or `\n</parameter>` closers ends the value. After a quoted call's closing
+lines, a newline and the `<tool_call>` token open another quoted call (not the next call), other text
+continues the value, and the end of the output closes the call, unless the output was cut (token limit,
+context or cancellation), which leaves the call cut. After a quoted parameter's closer, a line opening
+a parameter that the outer call declares and has not given yet ends the value and opens that
+parameter, as a snippet that stops inside a quoted parameter needs; any other parameter line there is
+the quoted call's text. Otherwise a value cannot hold `\n</parameter>` followed by a parameter opener;
+a string with a length bound or a pattern cannot hold the closing lines either. Unsatisfiable required
+values are rejected.
 Integer arguments use signed 64-bit values; number arguments use finite binary64-compatible
 representations. Unsupported schemas fail with HTTP 400 before generation.
 
@@ -747,8 +858,9 @@ are then incomplete JSON) and closes with the terminal status; it stays out of t
 and of stored history. Each protocol renders the steps in its own events (below). Free tool output
 (`tool_constraints:"auto"` without a constraint that applies) still publishes its calls whole in the
 terminal event sequence, since a malformed region there reverts to text.
-Assistant continuation may finish a partial call; a prefix containing a completed call is rejected.
-The call such a prefix began streams from its start, prefix included.
+Assistant continuation may finish a partial call; a prefix containing a completed call, or ending with
+closing lines on which the output could end the call, is rejected (a quoted call's closing lines and
+their newline leave it open). The call such a prefix began streams from its start, prefix included.
 
 Messages enter the selected template in their input order. The maintained Qwen templates keep
 system/developer messages at their original positions. Where the selected template cannot render an
@@ -825,25 +937,29 @@ for the answer, 1,024 leaves 256. It applies to:
   with the default `max_tokens` of 8,192 thinks for at most 6,144 tokens, and one that sends
   32,768 for the full 16,384;
 - a request's own budget at or above its output limit, which the limit would reach first (clients
-  such as Qwen Code send a fixed budget while shrinking `max_tokens` to the context left).
+  such as Qwen Code send a fixed budget while shrinking `max_tokens` to the context left);
+- a request's own budget so close below its output limit that the thinking could not close before
+  it: closing takes the early-close control and one more token (four positions with Inkling 2's
+  canonical close, more with a longer `--thinking-budget-message`). The Anthropic API accepts any
+  budget below `max_tokens`, and Qwen Code's context compaction sends `max_tokens` 20,000 with
+  `budget_tokens` 19,999; such a request thinks for at most 15,000 tokens here instead of being
+  refused.
 
-A request's own budget below its output limit stands as sent. The output limit is `max_tokens`,
+Any other budget of a request's own below its output limit stands as sent. Where there is no answer
+room (below 1,024, or with `--no-thinking-answer-room`), a budget the thinking could not close in
+time, the request's, `--default-thinking-budget` or `--max-thinking-budget`, comes down to the last
+one that can. The output limit is `max_tokens`,
 or the room the prompt leaves in `--max-context` when that is less: a client that sends
 `max_tokens` 32,000 with a 250,000-token prompt at 262,144 context can emit 12,145 tokens, so
 thinking closes after 9,109 rather than running to the end of the context. Below 1,024 the budget
 is as set, and `--no-thinking-answer-room` lets thinking use all of the output limit again. The
 request log's `thinking_budget` shows the budget a request ran with.
 
-At the cap boundary, Engine first honors a natural thinking close, stop condition, cancellation, or
-total output/context limit. If thinking remains open, it commits the model's control span to the same
-model sequence without sampling, streams the notice in it as a reasoning delta, and continues normal
-content or tool-call generation. The span is a short notice followed by the model's own thinking close:
-on Qwen, [its canonical early-close guidance](https://github.com/QwenLM/Qwen3/blob/main/docs/source/getting_started/thinking_budget.md)
-and `</think>`; on Gemma 4, "Considering the limited thinking time, I have to give my answer now,
-based on my thinking so far." after a blank line, then a line break and `<channel|>`. On Gemma the budget
-counts the model's tokens in the thought channel its prompt opened, from the first thought token to
-`<channel|>`. `--thinking-budget-message S` replaces the notice with `S`, appending the close (`\n</think>\n\n`
-on Qwen, `\n<channel|>` on Gemma 4) when `S` lacks it. Inserted tokens count in
+At the cap boundary, Engine first honors a natural `</think>`, stop condition, cancellation, or
+total output/context limit. If thinking remains open, it commits Qwen's canonical early-close
+guidance and close marker to the same model sequence without sampling, streams the guidance as a
+reasoning delta, and continues normal content or tool-call generation. `--thinking-budget-message S`
+replaces that guidance with `S`, closed as the model's chat template closes thinking (Qwen3.5, Qwen3.6 and Qwen3.8 with a line break, `</think>` and a blank line, Qwen4 with a bare `</think>`); a close `S` already ends with, in either spelling, gives way to the template's. Inserted tokens count in
 completion usage and the request's `max_tokens`/`max_output_tokens` budget. If the effective output
 capacity extends past the cap but cannot fit the complete tokenizer-derived control suffix plus one
 post-close model token, preparation is rejected with HTTP 400 code
@@ -870,8 +986,8 @@ penalties do not catch because every pass varies a little.
   Qwen3.8-Flash-Next: the longest chain 0-56 characters in normal thinking, 203-1,569 in degenerate
   runs).
 - **`stop`** ends the reply there with `finish_reason` `length` (Anthropic `max_tokens`).
-- **`conclude`** commits the same control span a reached thinking budget does (the model's notice, or
-  `--thinking-budget-message`, plus its thinking close), so the model answers from the thinking
+- **`conclude`** commits the same control span a reached thinking budget does (Qwen's early-close
+  guidance, or `--thinking-budget-message`, plus `</think>`), so the model answers from the thinking
   it has; no prompt is read again. When the remaining output budget cannot hold the span and one
   more token, it stops instead.
 - The console line and the request log (`reasoning_loop_detected`, `reasoning_loop_thinking_tokens`,
@@ -892,6 +1008,15 @@ tool grammars already withhold it there): a call written inside unclosed thinkin
 vLLM #55420 saw such turns run to the output limit with thousands of calls (about 1 in 150 agentic requests), so
 the model closes its thinking before it calls. `allow` keeps the model's own distribution for both. The output
 changes only where a request would have ended, or opened a call, inside its thinking.
+
+With a loop adapter (`--loop-adapter`), every generation route (`/v1/chat/completions`, `/v1/responses`,
+`/v1/messages`) takes a top-level `loop_passes` (an integer, 1 to `--loop-passes`): the passes over the loop's core this
+request runs. Absent or `null` runs `--loop-default-passes` (reasoning effort never changes it); a value above
+`--loop-passes` is refused with `invalid_prompt`, and a value outside 1 to 8 with `invalid_request_error` on
+`loop_passes`. A server without a loop adapter ignores the field. Rows of different depths never share a
+round, and a depth other than `--loop-passes` keeps prefix-cache states of its own
+([Looped Qwen3.8-27B](looped-qwen.md#per-request-depth)). On Qwen4-35B-A3B every request runs `--loop-passes`: a
+`loop_passes` other than it is refused with `invalid_prompt` ([Looped Qwen4-35B-A3B](looped-qwen.md#looped-qwen4-35b-a3b)).
 
 For Chat Completions, `reasoning_effort: "none"` requests disabled thinking. The selected template
 interprets the other standard values (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
@@ -999,7 +1124,10 @@ suffix, so `cache_n + prompt_n` equals `usage.prompt_tokens`. Prompt time starts
 commits that exact reuse choice and ends when the first output token is committed. Generation time
 starts at that first token and ends at the last committed output token. Accordingly, generation
 speed uses `max(predicted_n - 1, 0)` token intervals; the first token belongs to prompt latency and
-is not counted again as a decode interval. Zero-token, one-token, zero-duration, and exact-cache-hit
+is not counted again as a decode interval. A [Messages](#anthropic-messages) response that
+continued after a server-side tool sums its generations: `predicted_ms` is their generation times
+and the intervals are each generation's tokens minus one, so the tool rounds between them count in
+neither. Zero-token, one-token, zero-duration, and exact-cache-hit
 cases report finite zero rates rather than `NaN` or infinity. Speculative requests additionally
 include terminal `draft_n` and `draft_n_accepted` when draft work occurred. Qwen3.8-Flash-Next
 responses additionally include `expert_routed_n`, the request's routed (layer, expert) uses, and
@@ -1184,7 +1312,7 @@ wire response contains typed `output` Items.
 | `max_output_tokens` | non-negative integer; omission executes with `--default-max-tokens` but remains `null` in the Response object. `-1` (an extension) is treated as omitted |
 | `stream` | boolean; `true` selects Responses SSE rather than a JSON body |
 | `store` | boolean, default `true`; controls local retrieval and continuation state |
-| `temperature` | finite number in `[0,10]` |
+| `temperature` | finite number in `[0,2]` |
 | `top_p` | finite number in `[0,1]` |
 | `metadata` | at most 16 string pairs; keys at most 64 characters and values at most 512 |
 | `client_metadata` | Codex client extension; an object or `null`, accepted as opaque tracing metadata with no generation effect |
@@ -1501,7 +1629,10 @@ template rejects them there, Infernix instead renders them under the User role (
 text or position). As in the Anthropic API, a System message with content follows a User message
 (or an Assistant message ending in a server tool's result) and ends `messages` or precedes an
 Assistant message; an empty one that only sets `output_config.effort` may follow any turn, renders
-nothing and sets the reply's effort (the latest one wins over the top-level value).
+nothing and sets the reply's effort (the latest one wins over the top-level value). A System message
+with content may carry `output_config.effort` too, as Claude Code's `per-turn-control` beta sends it
+on its environment message: the content renders where it stands under the placement rule above, and
+the effort counts as an empty one's would. `output_config` on a User or Assistant message is refused.
 
 Mid-conversation tool changes: a System message may also carry `tool_addition` and `tool_removal`
 blocks (Anthropic's `mid-conversation-tool-changes` / `inline-tools` betas; the headers are not
@@ -1566,8 +1697,8 @@ prefill does, and the response has empty `content`, `stop_reason:"max_tokens"`, 
 one token after the prefill, which the response leaves out). A pre-warm cannot stream, use
 `thinking.type:"enabled"` or `output_config.format`, or force a tool call (`tool_choice` `any` or `tool`):
 each is a 400. Put the breakpoint on the last block the sessions share (the system prompt or the
-tools), followed by a short placeholder user message. `temperature`, `top_p`, `top_k`, and
-`stop_sequences` enter Engine execution. A matched custom stop is returned as
+tools), followed by a short placeholder user message. `temperature`, `top_p`, `top_k` (0 or -1 is no limit, and a
+value above 20 samples with 20, as on Chat Completions), and `stop_sequences` enter Engine execution. A matched custom stop is returned as
 `stop_reason:"stop_sequence"` together with the actual `stop_sequence`; context exhaustion returns
 `model_context_window_exceeded`.
 
@@ -1582,7 +1713,10 @@ budget (`--default-thinking-budget`, none unless set), as with `adaptive`. Inkli
 or above `max_tokens` is accepted, and the answer room ([Chat Completions](#openai-chat-completions))
 takes its place: the
 output limit would end thinking first, with no answer. Clients such as Qwen Code send a fixed
-budget while shrinking `max_tokens` to the context left. Visible
+budget while shrinking `max_tokens` to the context left. The answer room also takes the place of a
+budget just below `max_tokens` (which the Anthropic API accepts) when it leaves too few tokens to
+close the thinking: Qwen Code's compaction sends `max_tokens` 20,000 with `budget_tokens` 19,999.
+Visible
 Thinking is returned with an opaque compatibility signature; SSE emits its `signature_delta`
 before closing the block. A model that thinks in several blocks (Inkling 2) may think again after
 text: a stream then closes the text block and opens a new Thinking block (and text after it a new text
@@ -1900,7 +2034,8 @@ deferred members and the named functions; unknown names load nothing. The respon
 after the generation's other call Items, and the next generation's Items follow. A search Item has
 no events of its own beyond `response.output_item.added` and `.done`. A Response that reaches the
 generation limit, or the request's `max_tool_calls` hosted searches, ends `completed` after its last
-searches; one whose budget or context runs out ends `incomplete`.
+searches; one whose budget or context runs out ends `incomplete`. A cancelled generation runs no search:
+its hosted `tool_search_call` Items are `incomplete`, with no `tool_search_output`.
 
 With `"execution":"client"`, the model sees the client's `description` and `parameters` (a default
 `query` string otherwise), and its call ends the Response as a `tool_search_call` Item carrying a
@@ -1997,8 +2132,7 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   (`"10"` one token, as Inkling 2's does) never writes a number that way, so the digits' share of the
   distribution collapses and the answer is noise (a spider's legs read 60 at a mass of 5e-9 on Inkling
   2): such a server refuses the generated types (`question_type_unsupported`, HTTP 400) and serves
-  the readout types. Gemma4 applies no token constraint, so it refuses them the same way (the request
-  as a whole, before any of its questions is asked) and serves `noul`, `choice` and `score`.
+  the readout types.
 - **Option order is part of the prompt**: each option is shown under the label at its position, so
   reordering options asks a different question.
 - **`answer_mass`** is the declared labels' share of the whole next-token distribution. Near 1 the
@@ -2069,9 +2203,11 @@ log-likelihood requests of evaluation harnesses such as lm-evaluation-harness.
 | `prompt` | A string. With the template it is one user message. |
 | `messages` | Chat Completions turns, text only (`score_text_only` otherwise). Needs `apply_chat_template: true`. Exactly one of `prompt` and `messages`. |
 | `enable_thinking`, `reasoning_effort`, `preserve_thinking`, `chat_template_kwargs` | Template options, parsed as on `/v1/chat/completions`. Refused when `apply_chat_template` is false (`template_option_without_template`). |
+| `tools` | Tool declarations, parsed as on `/v1/chat/completions`, rendered by the chat template (a scored agent prompt). Needs `apply_chat_template: true` (`tools_need_template`); nothing is called or generated. |
 | `continuation` | **Required**, non-empty. Encoded as raw text after the prompt; each of its tokens is one scored position. Position 0 is the prompt's own next-token distribution, whatever the continuation's first token is. Raw text (here and a raw `prompt`) encodes a special token's text as that token on every model, as Hugging Face's tokenizers do by default: on Inkling 2, whose chat prompt ends after a closed message, a continuation that starts with `<\|message_model\|><\|content_text\|>` scores the reply header at positions 0 and 1 and the answer's first token at position 2. |
 | `top_k` | `0` to `256`: the most probable tokens returned per position, in descending order. Above `256` is refused (`top_k_out_of_range`), never narrowed. |
-| `hidden_states` | Optional, `true` or `false` (default). Qwen families: `true` returns every layer's hidden state at the prompt's last token, whose distribution is position 0. Gemma4 and `--lossless` refuse this option (`invalid_score_request`); ordinary Gemma scoring remains supported. |
+| `hidden_states` | Optional, `true` or `false` (default). `true` also returns every layer's hidden state at the prompt's last token, the position whose distribution is position 0 (below). Not on `--lossless` (`invalid_score_request`). |
+| `hidden_states_position` | Optional, `"prompt_end"` (default) or `"last_user_end"`: with `hidden_states` true and `apply_chat_template` true, the hidden states at the end of the prompt's last user message (its closing `<\|im_end\|>`, where [`--dynamic-ablation`](ablate.md#dynamic-ablation)'s gate reads) instead of its last token. Qwen4-35B-A3B only (another model answers `invalid_score_request`); anything else is `invalid_hidden_states_position`. |
 | `model` | Optional. Resolved as on `/v1/chat/completions`: another name than the server's answers `404` `model_not_found` (unless `--any-model-name`). The response's `model` is the server's public model ID. |
 
 An unknown field is refused with `400` and `code: "unknown_field"`. Prompt plus continuation must fit
@@ -2121,6 +2257,13 @@ visit (the 24 physical layers, a core layer's on the loop's third pass). It is w
 [fitting an ablation sidecar](ablate-fitting.md) measures directions from; the scores are the same with and without
 it. A 27B's rows are 64 x 5,120 numbers, so the response grows by a few MB.
 
+Under `--dynamic-ablation on` ([Dynamic ablation](ablate.md#dynamic-ablation)) a request with `apply_chat_template`
+true is gated as a generation request is: the response then carries `ablation_gate`, `{"score", "threshold", "cut",
+"cut_prefill_tokens", "stock_prefill_tokens", "turn"}` (the highest score of the prompt's user turns, the positions
+the cut pass and, before the gate cut the window, the stock pass computed, and the first turn that reached the
+threshold), and with `cut` true every value above is the cut model's (the window scored again with it). A raw prompt
+is scored on the stock model and the response has no `ablation_gate`.
+
 ## Authentication and CORS
 
 Pass `--api-key VALUE` to require the same value as an OpenAI bearer token or Anthropic
@@ -2139,11 +2282,6 @@ curl http://127.0.0.1:8080/v1/models \
 
 The table lists executable defaults. The startup example selects a long-context FP8/MTP3 profile.
 
-Gemma4 keeps its own one-lane text/MTP route. It does not inherit Qwen runtime LoRA/ablation,
-hidden-state capture, SSD/persistent prefix caches, lossy recurrent snapshot precision,
-or multi-lane serving merely because these options share a parser. Unsupported combinations
-are refused; source vision objects may be retained by conversion but are not text-serving inputs.
-
 | Option | Meaning | Default |
 |---|---|---:|
 | `--config FILE` | read options, and the artifact path, from a TOML file ([Configuration file](#configuration-file)); command-line options override it, except that a repeatable option's values add to the file's and a flag the file sets stays set | unset |
@@ -2154,17 +2292,23 @@ are refused; source vision objects may be retained by conversion but are not tex
 | `--model-id ID` | override the public OpenAI model alias | artifact `metadata.name`, or architecture name |
 | `--any-model-name` | serve OpenAI-route requests whatever non-empty `model` they name, reporting the public model ID (see Chat Completions) | off: other names are 404 `model_not_found` |
 | `--chat-template FILE` | replace the artifact's chat template at startup; it must be one the target accepts | artifact template |
-| `--lora PATH` | apply a LoRA adapter at runtime: a Hugging Face PEFT adapter's folder, or its `adapter_model.safetensors` with `adapter_config.json` beside it. Qwen3.5 dense models (the 27Bs) and Inkling 2; Gemma4 refuses it; `--lossless` computes it as PEFT does. `--model-id` names the adapted model ([LoRA adapters](lora.md)) | none |
-| `--ablate FILE` | apply an ablation sidecar at runtime: `sidecar.json` and the direction file it names, cutting one direction from the residual writes of the layers and lanes it lists. Every model but Gemma4, which refuses it; refused with `--lossless` ([Ablation sidecars](ablate.md)) | none |
+| `--loop-adapter PATH` | apply a recurrent-depth loop adapter at runtime: a Looped Qwen3.8-27B, Looped Qwen4-35B-A3B or Looped Qwen3.8-Flash-Next adapter's folder, or its `ckpt_*.safetensors` with the `.json` of the same name beside it. Qwen3.5 dense models, Qwen4-35B-A3B and Qwen3.8-Flash-Next ([Looped Qwen](looped-qwen.md); beside `--ablate` on each and `--lora` on the Qwen3.5 dense models) | none |
+| `--loop-passes N` | passes over the loop adapter's core layers, 1-8 (1 is the base model) | 3 (Qwen4-35B-A3B: the adapter's `num_passes`) |
+| `--loop-default-passes N` | the loop depth of a request that names none in its `loop_passes` field (1 to `--loop-passes`, which is the deepest a request may run) ([Looped Qwen3.8-27B](looped-qwen.md#per-request-depth)) | `--loop-passes` |
+| `--loop-cd-omega X` | LoopCD-Hidden on the loop's last pass with weight `X` (the release uses 0.15), for requests that think; a request with thinking off runs without it and shares no cached prefix with one that runs with it ([Looped Qwen3.8-27B](looped-qwen.md)) | 0 (off) |
+| `--loop-prompt-split` | prompt chunks run the loop's core once and give the later passes that state; decode and verification run every pass. Faster prompts, changed output. Qwen4-35B-A3B only ([Prompt split](looped-qwen.md#prompt-split---loop-prompt-split)) | off |
+| `--lora PATH` | apply a LoRA adapter at runtime: a Hugging Face PEFT adapter's folder, or its `adapter_model.safetensors` with `adapter_config.json` beside it. Qwen3.5 dense models (the 27Bs) and Inkling 2; `--lossless` computes it as PEFT does. `--model-id` names the adapted model ([LoRA adapters](lora.md)) | none |
+| `--ablate FILE` | apply an ablation sidecar at runtime: `sidecar.json` and the direction file it names, cutting one direction from the residual writes of the layers and lanes it lists. Every model; refused with `--lossless` ([Ablation sidecars](ablate.md)) | none |
+| `--dynamic-ablation on\|off` | `on` (Inkling 2, with `--ablate` and a sidecar that has a `gate`): each request runs on the stock model unless the gate, read at the end of each of its user messages, sends it to the cut, which it then prefills again with, and its conversation's later requests stay cut ([Dynamic ablation](ablate.md#dynamic-ablation)); `off`: `--ablate` cuts every request | `off` |
 | `--claude-code-prompt as-sent\|local` | Anthropic Messages from Claude Code: use its System prompt as sent, or replace its Claude-specific parts with a short local-agent preamble ([Anthropic Messages](#anthropic-messages)) | `as-sent` |
 | `--rope-yarn-factor F` | startup-fixed runtime YaRN factor, finite `[1,4]`; extends allowed ceiling only; Inkling 2 refuses it (no RoPE: it reaches 1,048,576 positions natively) | `1` |
-| `--max-context N\|auto` | logical context ceiling of each sequence. `auto` sizes it at startup to the largest context whose smallest reservation fits beside the weights (what `--plan` reports as `max_context`), within the model's positions, so one request may fill the KV cache; startup logs the value and `/v1/models` and `/metrics` report it. With it the KV capacity defaults to `auto` (also with `--no-prefix-reuse`), and an explicit `--kv-capacity N` is its ceiling. Qwen3.5-family models whose experts stay in VRAM (the 27Bs, the 35B-A3B); offloaded experts and Qwen3.8-Flash-Next refuse it, as the KV cache would take their expert cache's VRAM. Inkling 2: the lanes share one KV pool, so `auto` is the largest context one request holds beside the weights (a pool of that one context), on the 64-token page grid, up to 1,048,576. Gemma4 `auto` instead requires automatic KV and fits page-aligned resident VRAM up to 131072/native, refusing below 9216 ([16 GB profile](weight-conversion.md#opt-in-16-gb-memory-profile)); numeric contexts never shrink | `8192` |
+| `--max-context N\|auto` | logical context ceiling of each sequence. `auto` sizes it at startup to the largest context whose smallest reservation fits beside the weights (what `--plan` reports as `max_context`), within the model's positions, so one request may fill the KV cache; startup logs the value and `/v1/models` and `/metrics` report it. With it the KV capacity defaults to `auto` (also with `--no-prefix-reuse`), and an explicit `--kv-capacity N` is its ceiling. Qwen3.5-family models whose experts stay in VRAM (the 27Bs, the 35B-A3B) and Qwen4-35B-A3B (its experts resident); offloaded experts and Qwen3.8-Flash-Next refuse it, as the KV cache would take their expert cache's VRAM. Inkling 2: the lanes share one KV pool, so `auto` is the largest context one request holds beside the weights (a pool of that one context), on the 64-token page grid, up to 1,048,576 | `8192` |
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory (with offloaded experts, as on Qwen3.8-Flash-Next and Qwen3.5-122B-A10B, `auto` is `--max-context` x `--max-concurrency` and the expert cache takes the rest); omitted means `auto` with the prefix cache and `--max-context` with `--no-prefix-reuse`. Inkling 2: the pool the lanes share, with or without the prefix cache; it holds at least `--max-context` (one request's whole context), and when the lanes outgrow it a request pauses with its output unchanged ([Inkling 2's prefix cache](#inkling-2s-prefix-cache)) | `auto` |
 | `--vram-headroom-mib N\|auto` | VRAM in MiB that startup sizing leaves free for the display and other programs (`auto` = 1024 with a display on the GPU or when that is unknown, 256 without). Qwen3.5: after `--kv-capacity auto` sizes the KV pool (requires `auto`). Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B): after the expert cache takes the rest ([details](qwen3_8-flash-next.md#vram)). Inkling 2: what `--max-context auto` and the prefix cache's `--kv-capacity auto` leave; a start that sizes neither refuses it | `auto` |
 | `--vram-past-budget` | Windows: also size into the VRAM the Windows per-process budget withholds (~0.6 GiB on an RTX 5090), measured at startup: with offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B) the expert cache (~240 more expert frames), otherwise the KV pool of `--kv-capacity auto` (more KV, so more context in VRAM and a larger Device prefix cache). Every startup reading, the Program's check that its allocations landed in VRAM and the free VRAM the server reports count it. That memory may be moved to system memory if another program needs VRAM: an expert cache then shrinks, while a KV pool stays and runs slower until the VRAM frees ([details](qwen3_8-flash-next.md#vram)). Inkling 2: for `--max-context auto` and the prefix cache's `--kv-capacity auto` only (a start that sizes neither refuses it) | off |
 | `--expert-tail-skip R` | Artifacts with offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B), approximate: trades quality for decode speed. In decode and verification rounds, a routed expert missing from VRAM that every token of the round routes at top-k rank `R` or lower (`1..k-1`, 0-based, with k = 10 on Flash-Next and 8 on the 122B; k-1 skips least) is neither copied nor computed: it adds zero and the other experts keep their router weights. The output changes, is slightly worse, and depends on which experts the cache holds; prefill is unchanged; the reproducible route (`--reproducible`) refuses it. Strata does the same by default at rank 7 (`STRATA_ROUTE_TAIL_SKIP=7`) ([details](qwen3_8-flash-next.md#expert-tail-skip)) | off |
-| `--expert-state FILE\|off` | Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B): the expert cache's saved state. At startup the engine fills the VRAM expert cache with the experts the file ranks highest (about 1 s for a full cache) and starts their use counts from it; it writes the file when it stops and every 10 minutes between requests (through `FILE.tmp` and a rename). A file from another artifact or of another size is ignored and replaced. Without a usable file Qwen3.8-Flash-Next seeds the cache from a built-in calibrated expert order instead, and with one the SSD tier's RAM takes the experts the file never ranked in that order; the 122B seeds half its frames the same way from its own built-in calibrated order. `off` starts with an empty cache, no seed, and saves nothing; cold benchmarks need it. Beside it, `FILE.cpu-rates` keeps the CPU expert team's settled rates for this CPU, artifact and team. With `--cpu-rates saved` (the default) a start that finds its entry takes those rates as the session's with no readings; with `--cpu-rates measure` every start still reads the rates, and when its first two readings agree with the stored ones within 10 % it skips the 4 s settling pause (otherwise it settles in full and, on a quiet CPU, stores its own); a measuring session uses that start's readings, and a changed machine or configuration is simply a new entry | `<artifact>.expert-state` |
-| `--cpu-rates saved\|measure` | Qwen3.8-Flash-Next: `saved` takes the CPU expert team's rates from the stored entry beside the expert state (`<expert state>.cpu-rates`) when there is one, with no readings at startup (each reading waits up to 20 s for a quiet CPU, which on a busy desktop made a start take minutes); `measure` reads them at every start, as before. A first start, or a deleted file, measures and stores; a reading that only confirms the stored rates records nothing, so the entry is never ratcheted. Any other model refuses the flag by name (the offloaded Qwen3.5-122B-A10B settles its CPU team's rates at every start) | `saved` |
+| `--expert-state FILE\|off` | Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B, the Qwen4-35B-A3B FP8 artifact): the expert cache's saved state. At startup the engine fills the VRAM expert cache with the experts the file ranks highest (about 1 s for a full cache) and starts their use counts from it; it writes the file when it stops and every 10 minutes between requests (through `FILE.tmp` and a rename). A file from another artifact or of another size is ignored and replaced. Without a usable file Qwen3.8-Flash-Next and the Qwen4-35B-A3B FP8 artifact seed the cache from their built-in calibrated expert orders instead, and with one the SSD tier's RAM takes the experts the file never ranked in that order; the 122B seeds half its frames the same way from its own built-in calibrated order. `off` starts with an empty cache, no seed, and saves nothing; cold benchmarks need it. Beside it, `FILE.cpu-rates` keeps the CPU expert team's settled rates for this CPU, artifact and team. With `--cpu-rates saved` (the default) a start that finds its entry takes those rates as the session's with no readings; with `--cpu-rates measure` every start still reads the rates, and when its first two readings agree with the stored ones within 10 % it skips the 4 s settling pause (otherwise it settles in full and, on a quiet CPU, stores its own); a measuring session uses that start's readings, and a changed machine or configuration is simply a new entry | `<artifact>.expert-state` |
+| `--cpu-rates saved\|measure` | Qwen3.8-Flash-Next and Qwen4-35B-A3B (the FP8 artifact's offloaded experts; on the NVFP4 artifacts, whose experts are resident and have no CPU team, it changes nothing): `saved` takes the CPU expert team's rates from the stored entry beside the expert state (`<expert state>.cpu-rates`) when there is one, with no readings at startup (each reading waits up to 20 s for a quiet CPU, which on a busy desktop made a start take minutes); `measure` reads them at every start, as before. A first start, or a deleted file, measures and stores; a reading that only confirms the stored rates records nothing, so the entry is never ratcheted. Any other model refuses the flag by name (the offloaded Qwen3.5-122B-A10B settles its CPU team's rates at every start) | `saved` |
 | `--expert-stripe FILE` | Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B) with the SSD expert tier: an expert stripe (`tools/flash_next/expert_stripe.py`) holding the tail of every expert record on a second drive; each record not in RAM is then read in two parts, its head from the artifact and its tail from the stripe, at the same time. The stripe must belong to the artifact. Unused when every expert fits in RAM ([guide](qwen3_8-flash-next.md#ssd-expert-tier)) | none |
 | `--max-concurrency N` | resident execution lanes; valid range `1..8` | `1` |
 | `--causal-scoring` | start the engine for teacher-forced scoring (the `CausalScoring` purpose `perplexity` and `certify` use): `POST /v1/score` answers and nothing generates, so there is no warm-up ([Teacher-forced scoring](#teacher-forced-scoring)) | off |
@@ -2174,19 +2318,19 @@ are refused; source vision objects may be retained by conversion but are not tex
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `30000` |
 | `--keep-alive-timeout-sec N` | how long an HTTP connection stays open after its response finishes, for the client's next request on the same connection (valid range `1..3600`). The server advertises it as `Keep-Alive: timeout=N` and closes an idle connection 10 s later. Client pools reuse connections between turns; when the server closes a connection first, a client can write its next request onto it (even one that checks a pooled socket before reusing it, if the close is in flight between the check and the write) and loses that request: Bun's `fetch` and the AI SDK do not retry a POST. The timeout close is graceful (a FIN first, then a short drain of anything the client sent), and a request that does arrive re-arms the window on both sides. Two kinds of client pool meet it: one that reads `Keep-Alive: timeout` retires the connection by the advertised deadline, before the server's close; one that ignores the header keeps its own idle timeout, which the window must exceed. Bun's `fetch` (opencode's client) is of the second kind, with a 5-minute idle timeout that fires 4-5 minutes after the last response, so the default outlasts it. Set the window above the longest idle timeout of the header-blind client pools you serve. Each open connection holds a request worker (an idle one wakes every 10 ms) for its whole idle window; the pool ceiling (`--max-http-clients`) bounds how many | `360` |
 | `--max-http-clients N` | ceiling on simultaneous open HTTP connections. cpp-httplib runs each connection's keep-alive loop as a request-worker task, so an open connection — idle or not — holds a worker; the pool spawns on demand from the admission-sized base up to this ceiling, and connections beyond it queue (`--max-pending-requests` deep) before the accept loop refuses them. Values below the admission requirement are raised to it at startup | `64` |
-| `--prefill-chunk N\|auto` | positive text-prefill chunk in multiples of 128. Gemma4-only `auto` plans each width `2048`, `1024`, `512`, `256`, `128` and selects the largest fitting the complete page-rounded `--max-context` plus VRAM headroom; it refuses if none fits and never shrinks context. Qwen quantized KV rounds chunks down to whole prompt-attention waves (896 tokens for the 24-head model on RTX 5090, so `4096` runs as `3584`) unless an original prompt kernel is selected. With offloaded experts, Qwen fits the chunk down to the prefill workspace its expert cache can lend with every lane's context full | Gemma4 `128` (launcher: `auto`); offloaded Qwen `16384`; other Qwen `1024`. Omission is the model default, not auto; explicit `0` is refused |
+| `--prefill-chunk N` | text-prefill chunk; with INT8, NVFP4, FP8, K8V4, VQ2 or K4V2 KV (unless an original INT8 or NVFP4 prompt kernel is selected) it is rounded down to whole prompt-attention waves, 896 tokens for the 24-head model on RTX 5090 (`4096` runs as `3584`). With offloaded experts it is fitted down to the widest chunk whose prefill workspace the expert cache can lend (Qwen3.5-122B-A10B: with every lane's context full, at startup, with a warning naming both chunks) | `16384` with offloaded experts: Qwen3.8-Flash-Next (its reproducible route measured identical across chunks, and wide chunks prefill long prompts faster), Qwen3.5-122B-A10B (narrow chunks are bound by the PCIe link) and the Qwen4-35B-A3B FP8 artifact; `4096` on Inkling 2 and on Qwen4-35B-A3B with its experts resident (as fast as 16,384, with a quarter of its workspace and a finer resume grid); `1024` otherwise |
 | `--use-original-int8-prefill-kernel` | prefill INT8-KV prompt attention with the original kernel at the requested `--prefill-chunk`. Without it INT8 KV uses the fast kernel (FP16 per-tile PV accumulation; a chunk whose row blocks alone would leave SMs idle splits its keys across CTAs within `--prefill-split-workspace-mib`) and rounds `--prefill-chunk` down to whole prompt-attention waves (896 tokens for the 24-head model on RTX 5090: `4096` runs as `3584`); requires `--kv-dtype int8` (startup rejects it with any other KV format) | off |
 | `--use-original-nvfp4-prefill-kernel` | prefill NVFP4-KV prompt attention with the tiled kernel. Without it a chunk that sees more than 768 keys uses the fast kernel (the MX-FP8 tiled kernel with NVFP4 keys), which runs QK on block-scaled FP4 Tensor Cores directly over the stored K codes (Q as two NVFP4 terms), decodes each V tile once per CTA with FP16 per-tile PV accumulation, and splits the chunk's keys across CTAs when that is cheaper than leaving SMs idle (within `--prefill-split-workspace-mib`); shorter chunks keep the tiled kernel. Requires `--kv-dtype nvfp4` (startup rejects it with any other KV format) | off |
 | `--prefill-split-workspace-mib N` | workspace in MiB, `0..16384`, that the FP32 partials of one prompt-attention launch may take when it splits its keys across SMs (the INT8 and NVFP4 fast prompt kernels, FP8 and K8V4 KV, and the VQ2 and K4V2 prompt kernels); a launch that would need more runs fewer splits. Less frees KV cache but slows prompt chunks of about 1-2K tokens over long context, such as follow-up turns. Per attention layer against unlimited, 1024-2048-token chunks take 17-25 % longer at `64` over 32K-128K cached keys, 2-5 % at `128`, and under 1 % from `192`; 3-4K-token chunks over 128K keys take up to 5 % longer below `384`. `0` turns splitting off (short chunks over long context up to 3× slower). With 4096-token chunks the startup workspace is about 515 MiB at the default, 380 MiB at `64` and 810 MiB unlimited (FP8 and K8V4 used no limit before). BF16 KV and the original INT8 and NVFP4 kernels ignore it | `256` |
 | `--reproducible` | run the reproducible route. By default every fast path qualified for the loaded artifact's configuration (the kernels it runs and its KV format; artifacts with the same kernels share one) and measured faster there runs: faster kernels (such as 8-bit P×V in prompt attention) whose output is not bit-exact with the reproducible route but whose measured quality cost stays within Infernix's [numerical acceptance policy](maintainer/model-quality.md#6-numerical-acceptance-policy-and-fast-paths). Startup logs the paths selected (`fast paths \| ...`) and `server_start` records them. The reproducible route is deterministic and request-invariant: on a given engine build and GPU, the same request (input, sampling parameters and seed) with the same artifact and options always gets the same response, and concurrent requests, the prefix cache's contents and KV pressure do not change it (another engine version may give other bits; the lossless route's never change) (an unsupported artifact keeps this at a large decode cost, and startup warns `UNSUPPORTED ARTIFACT`), and neither does speculation: sampled tokens are drawn by Gumbel-max keyed by the seed, position and token (on Inkling 2 only with `--lossless`) (see [`--reproducible` in the CLI reference](cli.md) for what it gives up); the [fast-path registry](maintainer/model-quality.md#67-fast-path-registry) lists each path, the configurations it is qualified for, and its measured cost and speedup | fast paths on |
 | `--lossless` | run the lossless route: every operation of the model's Hugging Face forward pass computed exactly and rounded once to the dtype it has there (weights decoded exactly, sums exact, logits correctly rounded to `--logits-dtype`, FP32 by default), so a request's output depends on the request and the artifact alone: not on the build, the prefill chunk, prefill or decode, other requests, the prefix cache or preemption. Text requests with `--kv-dtype bf16` (whose pages then hold V as BF16) and no speculation; no fast path runs, so it is slower than the reproducible route. Sampled tokens are drawn by Gumbel-max keyed by the seed, position and token ([definition](maintainer/lossless-route.md)). Qwen3.8-Flash-Next GGUF imports whose routed experts hold IQ2_XXS, IQ2_XS or Q5_0 records (GSQ-RCO IQ3_XXS, Unsloth's dynamic quants) are refused at load: the lossless expert pass has no arms for them yet | off |
-| `--fast-path NAME` | also run this fast path (a name from the [registry](maintainer/model-quality.md#67-fast-path-registry)), qualified for the configuration or not; repeatable. For qualification and timing runs (with `--reproducible`, it times one path against the reproducible route): a path that cannot apply to the loaded model fails startup | none |
+| `--fast-path NAME` | also run this fast path (a name from the [registry](maintainer/model-quality.md#67-fast-path-registry)), qualified for the configuration or not; repeatable. For qualification and timing runs (with `--reproducible`, it times one path against the reproducible route): a path that cannot apply to the loaded model fails startup (Inkling 2 takes `prompt-int8-scores` and `prompt-pv16`, [guide](inkling2-mini.md)) | none |
 | `--no-fast-path NAME` | leave this fast path out of the default route's selection; repeatable. For leave-one-out timing runs (the default route against itself without one path): a path the configuration does not select, one also given to `--fast-path`, `--reproducible` and `--lossless` fail startup | none |
-| `--expert-a4-activations` | [nvidia/Qwen3.8-Flash-Next-FP4-Local](qwen3_8-flash-next.md#nvidia-fp4-local-checkpoint) only: run the routed experts with 4-bit NVFP4 activations (W4A4) at the activation scales NVIDIA calibrated for this checkpoint, instead of the 16-bit activations NVIDIA serves it with. Changes the output (a saved prefix-cache file from the other setting is not loaded). Every other artifact refuses it: their experts' arithmetic is fixed by the conversion | off: 16-bit expert activations |
-| `--a16-activations` | 16-bit activations where the checkpoint specifies fewer bits. Qwen3.8-Flash-Next artifacts whose routed experts are NVIDIA's W4A4 NVFP4 (Dense8, recipe A and the NVFP4-QAD artifacts, whose shared experts follow): run them with 16-bit activations, the weight-only banks' exact arithmetic, instead of the 4-bit activations the checkpoint specifies at NVIDIA's calibrated scales. NVIDIA's NVFP4 Qwen3.8-27B artifacts (and NVFP4-QAD's bit-exact conversion): every text projection 16-bit, its NVFP4 layers instead of 4-bit and its FP8 layers instead of 8-bit prompt activations (with its own fast paths, those measured faster under the flag: [model-quality](maintainer/model-quality.md#67-fast-path-registry)). Inkling 2: its routed experts take 16-bit activations instead of the checkpoint's four-over-six NVFP4 ones (Qwen3.8-Flash-Next's exact W4A16 arithmetic, the experts' amax / denominator as the multiplier) and MXFP8 ones (W8A16: E4M3 weights widened exactly to BF16 on tensor cores); deterministic and request-invariant, so `--reproducible` accepts it. Measured (inkling2-mini, RTX 5090, infernix_bench C = 1, 2026-11-22): decode 184.9 → 188.1 tok/s, prefill 16,387 → 3,383 tok/s at 2,048 (prompt calls run the narrow kernels: no A16 grouped GEMM yet). Changes the output, and the engine warns at launch: the default follows NVIDIA's specification and reads long prompts faster (Dense8, RTX 5090, 2026-10-31: 128K prompts 16.7 s against 12.2 s; decode rounds 2-6 % faster; [guide](qwen3_8-flash-next.md#a16-activations)). Artifacts whose experts already run 16-bit accept it unchanged; `--expert-a4-activations`, `--a8-activations` and `--lossless` refuse it | off |
-| `--a8-activations` | Approximate: 8-bit activations instead of a projection's own arithmetic where that measured faster (a route stays only where it does), and on the NVFP4 Qwen3.8-27B artifacts at every NVFP4 and FP8 projection (below). Decode and verification calls: int8 codes with an FP32 scale per 32 values (as llama.cpp's Q8_1) in a GGUF import's dense projections (calls of up to 31 columns) and in routed experts (GGUF blocks, NVFP4 W4A16 banks; calls of up to 128 columns) with their CPU-served misses. Prefill calls: on the same codec, a GGUF import's dense projections (32 or more columns) and those routed experts (more than 128 columns, in place of `expert-a4-residual`'s A4 terms where that runs); a groupwise Q4 MLP gate/up with int8 activations per token (the groupwise 27B artifacts with Q4 gate/up; 256 or more columns); MXFP8 dense projections with two E4M3 terms per 32 values (NVIDIA FP4-Local). Every call, decode included: a dense artifact whose NVFP4 projections permit 4-bit activations and whose other 4- and 8-bit text projections are NVFP4 or row-scaled FP8 (the NVFP4 Qwen3.8-27B artifacts: NVIDIA's exports and NInfer's official NVFP4, Quasar and Uncensored, all in their form) takes 8-bit activations at every width of every such projection, for precision comparisons rather than speed (NVFP4: the codec above; FP8: one E4M3 term, the static scale where the artifact stores one); the head and the drafters keep their routes. Every other call keeps its route: the Q8, FP8, NVFP4 and BF16 dense projections of other artifacts, resident experts, and block-FP8 experts; NVIDIA's W4A4 experts (Dense8, recipe A, and the NVFP4-QAD artifacts' routed and shared experts) take the 8-bit route in place of their 4-bit one, with a launch warning (on Dense8 it decodes 5-9 % faster but reads long prompts 28 % slower). On a GGUF import it also rewrites the BF16 hyper-connection matrices as 8-bit weights at load, lossy too ([guide](qwen3_8-flash-next.md#a8-activations)). Inkling 2: 8-bit activations in every call at every width, as Basalt runs the model (not only where faster): the attention input and output projections and the head on the `--q8-weights` matrices (the flag implies it) with the codec above on int8 tensor cores, and the NVFP4 layers' routed experts W4A8 instead of the checkpoint's 4-bit four-over-six activations (decode, verification and prompt calls give an entry the same bits); the MXFP8 experts keep their W8A8, the message gates and the router 16-bit activations. Measured (inkling2-mini, RTX 5090, 2026-11-23, perplexity quick set, bf16 KV): PPL 4.0261 against the default's 4.0314, KL from the default 0.0084 (`--q8-weights` alone 0.0106); [design](maintainer/inkling2_mini-design.md). Changes the output (a saved prefix-cache file from the other setting is not loaded); `--reproducible`, `--lossless` and artifacts with none of these routes refuse it (the Qwen3.6-35B-A3B and the official FP8 import among them) | off |
+| `--expert-a4-activations` | [nvidia/Qwen3.8-Flash-Next-FP4-Local](qwen3_8-flash-next.md#nvidia-fp4-local-checkpoint) and [Qwen4-35B-A3B](qwen4-35b-a3b.md#routes-and-precision)'s NVFP4 artifacts (resident experts) only: run the routed experts with 4-bit NVFP4 activations (W4A4) at the checkpoint's calibrated static activation scales: on FP4-Local in every call instead of its default 16-bit activations, on Qwen4-35B-A3B in prompt calls only instead of the default three A4 terms (`expert-a4-residual-3`; decode and verification keep the 16-bit experts), where Dense8's wide dense projections and hyper-connection mixers of prompt calls take the 8-bit routes of `--a8-activations` too (the BF16 QSA parent through an 8-bit copy made at load; not under `--reproducible`). Lossier; changes the output (a saved prefix-cache file from the other setting is not loaded). Every other artifact refuses it: their experts' arithmetic is fixed by the conversion | off: FP4-Local's 16-bit expert activations; Qwen4-35B-A3B's three A4 terms in prompts |
+| `--a16-activations` | 16-bit activations where the checkpoint specifies fewer bits. Qwen3.8-Flash-Next artifacts whose routed experts are NVIDIA's W4A4 NVFP4 (Dense8, recipe A and the NVFP4-QAD artifacts, whose shared experts follow): run them with 16-bit activations, the weight-only banks' exact arithmetic, instead of the 4-bit activations the checkpoint specifies at NVIDIA's calibrated scales. NVIDIA's NVFP4 Qwen3.8-27B artifacts (and NVFP4-QAD's bit-exact conversion): every text projection 16-bit, its NVFP4 layers instead of 4-bit and its FP8 layers instead of 8-bit prompt activations (with its own fast paths, those measured faster under the flag: [model-quality](maintainer/model-quality.md#67-fast-path-registry)). Inkling 2: its routed experts take 16-bit activations instead of the checkpoint's four-over-six NVFP4 ones (Qwen3.8-Flash-Next's exact W4A16 arithmetic, the experts' amax / denominator as the multiplier) and MXFP8 ones (W8A16: E4M3 weights widened exactly to BF16 on tensor cores); deterministic and request-invariant, so `--reproducible` accepts it. Measured (inkling2-mini, RTX 5090, infernix_bench C = 1, 2026-11-22): decode 184.9 → 188.1 tok/s, prefill 16,387 → 3,383 tok/s at 2,048 (prompt calls run the narrow kernels: no A16 grouped GEMM yet). Changes the output, and the engine warns at launch: the default follows NVIDIA's specification and reads long prompts faster (Dense8, RTX 5090, 2026-10-31: 128K prompts 16.7 s against 12.2 s; decode rounds 2-6 % faster; [guide](qwen3_8-flash-next.md#a16-activations)). Qwen4-35B-A3B: its experts run 16-bit activations by default in decode and verification (the FP8 artifact's block-FP8 experts on their exact route), but for the NVFP4 artifacts' prompt experts, which take three A4 terms by default (`expert-a4-residual-3`): the option keeps those on the 16-bit prompt route (BF16 tensor cores with FP32 sums, as `--reproducible`'s), changes nothing else there and refuses a `--fast-path expert-a4-residual`, `expert-a4-residual-3` or `expert-a4-residual-3h2` request beside it ([guide](qwen4-35b-a3b.md#routes-and-precision)). Artifacts whose experts already run 16-bit accept it unchanged; `--expert-a4-activations`, `--a8-activations` and `--lossless` refuse it | off |
+| `--a8-activations` | Approximate: 8-bit activations instead of a projection's own arithmetic where that measured faster (a route stays only where it does), and on the NVFP4 Qwen3.8-27B artifacts at every NVFP4 and FP8 projection (below). Decode and verification calls: int8 codes with an FP32 scale per 32 values (as llama.cpp's Q8_1) in a GGUF import's dense projections (calls of up to 31 columns) and in routed experts (GGUF blocks, NVFP4 W4A16 banks; calls of up to 128 columns) with their CPU-served misses. Prefill calls: on the same codec, a GGUF import's dense projections (32 or more columns) and those routed experts (more than 128 columns, in place of `expert-a4-residual`'s A4 terms where that runs); a groupwise Q4 MLP gate/up with int8 activations per token (the groupwise 27B artifacts with Q4 gate/up; 256 or more columns); MXFP8 dense projections with two E4M3 terms per 32 values (NVIDIA FP4-Local). Every call, decode included: a dense artifact whose NVFP4 projections permit 4-bit activations and whose other 4- and 8-bit text projections are NVFP4 or row-scaled FP8 (the NVFP4 Qwen3.8-27B artifacts: NVIDIA's exports and NInfer's official NVFP4, Quasar and Uncensored, all in their form) takes 8-bit activations at every width of every such projection, for precision comparisons rather than speed (NVFP4: the codec above; FP8: one E4M3 term, the static scale where the artifact stores one); the head and the drafters keep their routes. Qwen4-35B-A3B: the NVFP4 artifacts' routed experts' prefill calls on `expert-a4-residual`'s two A4 terms in place of their default (Dense8's three A4 terms, the bit-exact artifact's 16 bits); the FP8 artifact's block-FP8 experts' prompt jobs of more than 8 columns on one MXFP8 term per activation (an E4M3 code under a power-of-two scale per 32 values, FP8 tensor cores) in place of `expert-fp8-pair`'s two, their narrower jobs and CPU-served misses exact; Dense8 also its wide Q8 dense projections of prefill calls (N 1,024 or more, K 512 or more: among them the shared expert's gate/up, then SwiGLU from BF16 gate and up) with one int8 code per value under a power-of-two scale per 32 values on int8 tensor cores, in place of q8-dual-int8's two, its BF16 QSA parent through an 8-bit copy made at load for prefill calls only (about 205 MiB of VRAM; decode and verification read the BF16 matrix), and its Q8 hyper-connection mixers' prefill calls on one int8 code per 32 values on int8 tensor cores ([guide](qwen4-35b-a3b.md#routes-and-precision)). Every other call keeps its route: the Q8, FP8, NVFP4 and BF16 dense projections of other artifacts, resident experts, and block-FP8 experts (but the Qwen4-35B-A3B FP8 artifact's above); NVIDIA's W4A4 experts (Dense8, recipe A, and the NVFP4-QAD artifacts' routed and shared experts) take the 8-bit route in place of their 4-bit one, with a launch warning (on Dense8 it decodes 5-9 % faster but reads long prompts 28 % slower). On a GGUF import it also rewrites the BF16 hyper-connection matrices as 8-bit weights at load, lossy too ([guide](qwen3_8-flash-next.md#a8-activations)). Inkling 2: 8-bit activations in every call at every width, as Basalt runs the model (not only where faster): the attention input and output projections and the head on the `--q8-weights` matrices (the flag implies it) with the codec above on int8 tensor cores, and the NVFP4 layers' routed experts W4A8 instead of the checkpoint's 4-bit four-over-six activations (decode, verification and prompt calls give an entry the same bits); the MXFP8 experts keep their W8A8, the message gates and the router 16-bit activations. Measured (inkling2-mini, RTX 5090, 2026-11-23, perplexity quick set, bf16 KV): PPL 4.0261 against the default's 4.0314, KL from the default 0.0084 (`--q8-weights` alone 0.0106); [design](maintainer/inkling2_mini-design.md). Changes the output (a saved prefix-cache file from the other setting is not loaded); `--reproducible`, `--lossless` and artifacts with none of these routes refuse it (the Qwen3.6-35B-A3B and Qwen3.8-Flash-Next's official FP8 import among them) | off |
 | `--q8-weights` | Approximate: 8-bit weights where they measured faster. Inkling 2's attention input and output projections and head become int8 with an FP16 scale per 32 values at load (the head in place of its lossless bf16_p12 packing), and their BF16 copies are freed; the activations stay 16-bit and every route stays request-invariant ([options](cli.md)). Changes the output; `--reproducible`, `--lossless` and other artifacts refuse it | off |
-| `--embedding-host` | Qwen3.5-family, Inkling 2 and Gemma 4 artifacts: keep the token embedding in pinned host memory and read its rows zero-copy, as artifacts with offloaded experts always do, so its VRAM (1.18 GiB on the 27B, 1.375 GiB on the 26B-A4B) goes to the KV and prefix caches. Same output; a prompt chunk reads its rows over PCIe. With `--vision-offload on` the encode window then borrows only the output head and whichever proposal head and MTP drafter the artifact has, so an image whose window needs more is refused (on the 27B the largest image `--vision-max-merged 12288` admits still fits) | off: in VRAM |
+| `--embedding-host` | Qwen3.5-family and Inkling 2 artifacts: keep the token embedding in pinned host memory and read its rows zero-copy, as artifacts with offloaded experts always do, so its VRAM (1.18 GiB on the 27B) goes to the KV and prefix caches. Same output; a prompt chunk reads its rows over PCIe. With `--vision-offload on` the encode window then borrows only the output head and whichever proposal head and MTP drafter the artifact has, so an image whose window needs more is refused (on the 27B the largest image `--vision-max-merged 12288` admits still fits) | off: in VRAM |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
 | `--log-stats-panel on\|off` | pin the session statistics panel beneath the console log on an interactive terminal | `on` |
 | `--log-colours on\|off` | colour the console statistics lines; never applies to file logs | `off` |
@@ -2214,17 +2358,11 @@ are refused; source vision objects may be retained by conversion but are not tex
 | `--route-trace PATH` | Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B) only: write the expert-routing trace `tools/expert_cache_replay/host_tier.py` replays — a header, one record per prefill, forced, decode and verify round, and one per CUDA-graph instantiation; no decode-path work when unset. `PATH` may not be the model artifact or another output file (`--log-file`, `--request-log-jsonl`, `--prefix-cache-file`) | disabled |
 | `--kv-dtype bf16\|bf16p\|int8\|fp8\|nvfp4\|k8v4\|vq2\|k4v2` | KV-cache storage; `vq2` and `k4v2` are the 2-bit and 4-bit-K vector-quantized formats ([CLI](cli.md#context-and-memory)); `bf16` stores K as BF16 and V as FP16 (exact for every BF16 value with 2^-17 <= \|v\| < 2^16), and with `--lossless` V as BF16; `bf16p` stores the same values as `bf16` losslessly in 12 bits a value plus an 8-byte side record per row, 23 % fewer bytes (the same memory holds 1.31 times the tokens, in the KV cache and the prefix cache), with the same output as `bf16`; a request whose K or V holds a row with more than 6 values outside its 14-binade exponent window fails with an error (none was seen in the 27B's or 35B-A3B's KV). Inkling 2: the format of its full visits' pools (`bf16`, `bf16p`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`), its sliding windows following it (`bf16` and `bf16p` in their own format, every other format as `int8`) unless `--kv-window-dtype` names theirs ([options](cli.md)) | `bf16` |
 | `--kv-window-dtype auto\|bf16\|bf16p\|int8` | Inkling 2 only (other artifacts refuse a value): the storage of its 40 sliding visits' windows (170 MiB a lane as `bf16`, 138 MiB as `bf16p` with the same values, 88 MiB as `int8`, which changes the output slightly); `auto` follows `--kv-dtype` (`bf16` under `bf16`, `bf16p` under `bf16p`, `int8` under every other format). `--lossless` takes `bf16` or `auto` only; `server_start.engine.kv_window_cache` records it ([options](cli.md)) | `auto` |
-| `--gemma4-qk bf16\|fp8` | Gemma4 only: global (D512) attention QK compute precision, independent of sliding storage. `bf16` (native default) expands global codes before QK; `fp8` runs QK on FP8 codes for prompt chunks of 64+ tokens (shorter chunks and sliding attention keep BF16 math). FP8 QK requires global `--kv-dtype fp8`; other formats/families refuse it. `--gemma4-qk bf16` does not select a BF16 ring: use `--gemma4-sliding-kv bf16` explicitly. Startup reports requested/global/sliding storage, QK and payload bytes | `bf16` |
-| `--gemma4-key-only-kv` | Gemma4 only, experimental: keep global FP8 K and reconstruct V in attention, halving global KV payload; the sliding ring follows `--gemma4-sliding-kv`. Requires `--kv-dtype fp8` and compatible constant key-normalization weights. Changes arithmetic and can slow long-context attention; omission retains stored K/V. No environment variable enables it. The opt-in `cm2-24gb` launcher profile enables it (the measured 65k, 1,290 MiB lever with no 65k quality cost, ledger C14); `--no-gemma4-key-only-kv` when generating a launcher drops it, since this server switch has no negation | off |
-| `--gemma4-sliding-kv bf16\|fp8` | Gemma4 sliding K/V storage, separate from QK compute. FP8 E4M3 codes plus one FP16 scale per 256-value row take 50.4% of BF16 payload (31B: 900→454 MiB at chunk128; current shared-staging layout 1248→628.9 MiB at chunk2048); attention expands values to BF16 and sliding QK/PV stay BF16 math. Requires global `--kv-dtype fp8`. Native commands default BF16; compatible global-FP8 roleplay builder/profile/generated-launcher routes select FP8, including general and `q5-long-context`; the `q5-quality` fidelity profile pins BF16 (2026-11-28 follow-up). Explicit ring wins; global BF16 resolves an omitted builder ring to BF16; BF16 QK alone does not. No new implicit key-only KV, except the documented opt-in `cm2-24gb` profile default (above). Its own prefix-cache identity prevents cross-format restores; startup and `memory.gemma4_kv.sliding` report it. Lossy storage: [current and historical evidence](maintainer/gemma4-benchmarks.md#fp8-sliding-ring). No environment variable enables it | `bf16` (native) |
-| `--gemma4-q5-prefill a16\|fp8\|int8-g32\|int8-g64` | Gemma4 native Q5 trunk only. Default `a16` preserves the artifact's A16Only/AllowA8 policy (it does not force A16 on an A8-tagged artifact). On one A16Only Q5 artifact choose A16, `fp8` (existing row-E4M3 bake + FP8 activations), or groupwise INT8 activations on exact codes. Overrides are lossy and apply to all trunk projections at 64+ columns; narrower decode/MTP verification stays native A16. No artifact rewrite or persistent weight copy; transient scratch uses the planned arena. Other models, artifacts without native Q5 trunk weights and lossless execution refuse opt-ins. Mode-specific prefix-cache signature. [Details and evidence](maintainer/gemma4-q5-prefill.md) | `a16` |
-| `--allow-shared-memory` | Gemma4 only, opt-in: start even when weights plus runtime do not fit the free VRAM; with `--max-context auto` the 9216-token minimum is taken when nothing fits and an explicit context is never reduced. What does not fit lives in shared GPU memory (system RAM over PCIe). A loud startup warning states the estimated shared bytes; measured cost is none up to about 0.5 GiB short and 3x slower decode beyond ~0.8 GiB ([measurements](maintainer/gemma4-benchmarks.md#shared-gpu-memory---allow-shared-memory)). Refused for other families; default off = refuse | off |
-| `--shared-memory-placement runtime\|blind` | with `--allow-shared-memory`: `runtime` (default) holds the runtime state's bytes before the weights upload so the overflow lands on the weights, `blind` leaves placement to the driver; measured no consistent difference | `runtime` |
 | `--logits-dtype fp32\|bf16` | the vocabulary head's logits, which the sampler, greedy selection, draft acceptance, constraints and scoring read, on every route: `fp32`, the head's sums without a final rounding, or `bf16`, each logit rounded once to BF16 as Hugging Face Transformers returns them (near-equal logits then become exact ties, which selection breaks by token id; Inkling 2: the head's sums rounded to BF16, then its FP32 softcap, as Transformers computes it); for comparisons with engines and references that round them. With `--lossless` each exact sum is correctly rounded to the chosen dtype | `fp32` |
-| `--spec auto\|off\|mtp\|dflash\|dflash2\|dspark\|dspine` | speculative backend. `dspine` (a Qwen3.5-family model, never chosen by `auto`): the DSpine drafter artifact that `--draft-model` names, verified as DFlash2's chains; it takes no tree verification or `--lm-head-draft` ([DSpine](maintainer/dspine.md)). Inkling 2 Mini: `dspark` drafts with the artifact's bundled DSpark drafter and `dflash2` with the DFlash2 companion `--draft-model` names (`--draft-tokens 1..7`, or `auto`: the calibrated count of 7 drafts a round verifies), requests decoding together drafting together (their drafts shared out by how likely each request's are to be accepted; [Inkling 2 Mini](inkling2-mini.md#dspark-drafting)); greedy and sampled output equal plain decoding's, token for token; `auto` (with `--draft-tokens auto`) drafts with the bundled DSpark drafter (measured faster than plain: on the sampled prose fixture 194.5 against 191.2 tok/s, infernix_bench, 2026-11-22, RTX 5090; and faster than the DFlash2 companion in the agentic replay, where that took 2.4 % more wall time over three seeds, 2026-11-27), with the DFlash2 companion when `--draft-model` names it (served against DSpark, output tok/s by wall: 15-27 % faster one request at a time on short prompts, 16-19 % at four and eight requests, 7 % slower on a 122K-token prefix; [Inkling 2 Mini](inkling2-mini.md#speed-and-memory-against-dspark)) or, for an artifact without DSpark, when it is the only one beside the artifact, plainly when there is neither ([options](cli.md)). `auto` (with `--draft-tokens auto`; a fixed length and `--spec-min-p` are refused) takes the drafter measured fastest overall among those the artifact can run ([recommended settings](cli.md#recommended-settings-per-model)): on Qwen3.8-Flash-Next DFlash2 when `--draft-model` gives its drafter or the drafter's companion artifact is the only one in the model's folder (with several there, MTP until `--draft-model` names one), else MTP; on a Qwen3.5-family artifact with offloaded experts (the 122B-A10B) MTP; on any other Qwen3.5-family artifact DFlash2 (the Qwen3.8-27Bs), then MTP (the Qwen3.6-35B-A3B and 27Bs), then DFlash, as bundled; plain decode without one and on `--lossless`. Startup reports the choice; `/metrics` and the request log name the chosen backend. Without `--spec` the server runs `auto` with `--draft-tokens auto`, so a fixed `--draft-tokens N` or `--spec-min-p` needs a named backend; `off` decodes plain | `auto` |
-| `--draft-tokens N\|auto` | MTP `1..7` (Qwen3.5/3.6 `1..5`); DFlash/DFlash2 `1..15` (Qwen3.8-Flash-Next DFlash2 `1..7`). `N` drafts and verifies N tokens every round (fewer only near the output limit). Gemma4's assistant (`--spec mtp`, which `--spec auto` never selects) drafts `1..7` greedy tokens a round, `auto` 6; a row with an output constraint decodes plainly. `auto` with DFlash or DFlash2: each round drafts the whole block and verifies the number its drafts' calibrated probabilities make fastest; on Qwen3.8-Flash-Next DFlash2 a block of 7 ([guide](qwen3_8-flash-next.md#run)); on Qwen3.5/3.6 the `adaptive-dflash` fast path where that is qualified (the NVFP4 Qwen3.8-27B, a block of 15 whose rounds of several requests verify 7; the Qwen3.6-35B-A3B, a block of 7; [DFlash](maintainer/dflash.md#automatic-verify-width-qwen38-27b--qwen36-35b-a3b)), elsewhere, and with `--reproducible`, the artifact's fastest fixed length every round (7 on the 27B, 3 on the 35B-A3B). On the 122B-A10B, whose verify columns each bring their own expert misses, `auto` with either drafter decodes without one (no draft length was faster than plain decode; the drafter is not loaded). `auto` (MTP): each round drafts the length the request's learned acceptance makes fastest, `0..7` on Qwen3.8-Flash-Next (whose one-request rounds also apply the cumulative acceptance cut, [design §11.3](maintainer/qwen3_8-flash-next-design.md#113-draft-length)); on Qwen3.5/3.6 it is the `adaptive-mtp` fast path (`1..5`) where that is qualified (the NVFP4 Qwen3.8-27B and Qwen3.6-35B-A3B); elsewhere, and with `--reproducible`, every round drafts the artifact's fastest fixed length (5 on the NVFP4 27B, 3 otherwise; none on the 122B-A10B, as above), which startup reports | unset |
+| `--spec auto\|off\|mtp\|dflash\|dflash2\|dspark\|dspine` | speculative backend. `dspine` (a Qwen3.5-family model, never chosen by `auto`): the DSpine drafter artifact that `--draft-model` names, verified as DFlash2's chains; it takes no tree verification or `--lm-head-draft` ([DSpine](maintainer/dspine.md)). Inkling 2 Mini: `dspark` drafts with the artifact's bundled DSpark drafter and `dflash2` with the DFlash2 companion `--draft-model` names (`--draft-tokens 1..7`, or `auto`: the calibrated count of 7 drafts a round verifies), requests decoding together drafting together (their drafts shared out by how likely each request's are to be accepted; [Inkling 2 Mini](inkling2-mini.md#dspark-drafting)); greedy and sampled output equal plain decoding's, token for token; `auto` (with `--draft-tokens auto`) drafts with the bundled DSpark drafter (measured faster than plain: on the sampled prose fixture 194.5 against 191.2 tok/s, infernix_bench, 2026-11-22, RTX 5090; and faster than the DFlash2 companion in the agentic replay, where that took 2.4 % more wall time over three seeds, 2026-11-27), with the DFlash2 companion when `--draft-model` names it (served against DSpark, output tok/s by wall: 15-27 % faster one request at a time on short prompts, 16-19 % at four and eight requests, 7 % slower on a 122K-token prefix; [Inkling 2 Mini](inkling2-mini.md#speed-and-memory-against-dspark)) or, for an artifact without DSpark, when it is the only one beside the artifact, plainly when there is neither ([options](cli.md)). `auto` (it implies `--draft-tokens auto`; a fixed length and `--spec-min-p` are refused) takes the drafter measured fastest overall among those the artifact can run ([recommended settings](cli.md#recommended-settings-per-model)): on Qwen3.8-Flash-Next DFlash2 when `--draft-model` gives its drafter or the drafter's companion artifact is the only one in the model's folder (with several there, MTP until `--draft-model` names one), else MTP; on Qwen4-35B-A3B, whose artifacts bundle both drafters, its DFlash2 drafter (1.8-2.2 times MTP's decode speed on three prompts, 2026-12-04; on the FP8 artifact, with experts in RAM, 1.11 times at one lane, 1.06 at two and 1.005-1.02 at four and eight, 2026-12-05); on a Qwen3.5-family artifact with offloaded experts (the 122B-A10B) MTP; on any other Qwen3.5-family artifact DFlash2 (the Qwen3.8-27Bs), then MTP (the Qwen3.6-35B-A3B and 27Bs), then DFlash, as bundled; plain decode without one and on `--lossless`. Startup reports the choice; `/metrics` and the request log name the chosen backend. Without `--spec` the server runs `auto` with `--draft-tokens auto`, so a fixed `--draft-tokens N` or `--spec-min-p` needs a named backend; `off` decodes plain | `auto` |
+| `--draft-tokens N\|auto` | MTP `1..7` (Qwen3.5/3.6 `1..5`); DFlash/DFlash2 `1..15` (Qwen3.8-Flash-Next DFlash2 `1..7`). `N` drafts and verifies N tokens every round (fewer only near the output limit). `auto` with DFlash or DFlash2: each round drafts the whole block and verifies the number its drafts' calibrated probabilities make fastest; on Qwen3.8-Flash-Next DFlash2 a block of 7 ([guide](qwen3_8-flash-next.md#run)); on Qwen3.5/3.6 the `adaptive-dflash` fast path where that is qualified (the NVFP4 Qwen3.8-27B, a block of 15 whose rounds of several requests verify 7; the Qwen3.6-35B-A3B, a block of 7; [DFlash](maintainer/dflash.md#automatic-verify-width-qwen38-27b--qwen36-35b-a3b)), elsewhere, and with `--reproducible`, the artifact's fastest fixed length every round (7 on the 27B, 3 on the 35B-A3B). On the 122B-A10B, whose verify columns each bring their own expert misses, `auto` with either drafter decodes without one (no draft length was faster than plain decode; the drafter is not loaded). `auto` (MTP): each round drafts the length the request's learned acceptance makes fastest, `0..7` on Qwen3.8-Flash-Next (whose one-request rounds also apply the cumulative acceptance cut, [design §11.3](maintainer/qwen3_8-flash-next-design.md#113-draft-length)); on Qwen3.5/3.6 it is the `adaptive-mtp` fast path (`1..5`) where that is qualified (the NVFP4 Qwen3.8-27B and Qwen3.6-35B-A3B); elsewhere, and with `--reproducible`, every round drafts the artifact's fastest fixed length (5 on the NVFP4 27B, 3 otherwise; none on the 122B-A10B, as above), which startup reports | unset |
 | `--lm-head-draft` | optimized proposal head. Inkling 2 Mini (with `--spec dspark`, `dflash2` or `auto`): DSpark or the DFlash2 companion drafts from a shortlist of the most frequent tokens, built at load from the artifact's stored ranking (`proposal/token_rank`; an artifact without one is refused). Drafts only: the output is unchanged | off |
-| `--draft-model FILE` | Qwen3.8-Flash-Next and Inkling 2 Mini with `--spec dflash2` (or `auto`, which then takes it): the DFlash2 drafter's companion artifact (`tools.convert --components dflash2`, recipes `qwen3_8_flash_next_dflash2` and `inkling2_mini_dflash2_nvfp4_mlp`, which is published in the `drafter` folder of [wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix/tree/main/drafter)); `auto` without it looks for the companion in the model's folder (on Inkling 2 Mini only for an artifact without its DSpark drafter). On Inkling 2 Mini the bundled DSpark drafter is then not loaded ([guide](inkling2-mini.md#dflash2-drafting)). Qwen3.5/3.6 artifacts bundle their drafters and refuse it for those. With `--spec dspine` (required): the DSpine drafter artifact, for example WaveCut's `Qwen3.8-27B-DSpine-b16-ninfer-v3.ninfer` beside a Qwen3.8-27B | unset |
+| `--draft-model FILE` | Qwen3.8-Flash-Next and Inkling 2 Mini with `--spec dflash2` (or `auto`, which then takes it): the DFlash2 drafter's companion artifact (`tools.convert --components dflash2`, recipes `qwen3_8_flash_next_dflash2` and `inkling2_mini_dflash2_nvfp4_mlp`, which is published in the `drafter` folder of [wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix/tree/main/drafter)); `auto` without it looks for the companion in the model's folder (on Inkling 2 Mini only for an artifact without its DSpark drafter). On Inkling 2 Mini the bundled DSpark drafter is then not loaded ([guide](inkling2-mini.md#dflash2-drafting)). Qwen3.5/3.6 artifacts bundle their drafters and refuse it for those. A Qwen4 artifact that bundles its DFlash2 drafter (Qwen4-35B-A3B's) runs it with `--spec dflash2` alone; `--draft-model` then names a companion in its place. With `--spec dspine` (required): the DSpine drafter artifact, for example WaveCut's `Qwen3.8-27B-DSpine-b16-ninfer-v3.ninfer` beside a Qwen3.8-27B | unset |
 | `--spec-min-p P` | `--spec mtp`, and `--spec dflash2` on Qwen3.8-Flash-Next (other combinations refuse it at startup). On Qwen3.8-Flash-Next MTP it applies to a fixed `--draft-tokens N` only (startup refuses it with `auto`): with `auto` its one-request argmax rounds verify the drafts before the first whose product of binned acceptance rates falls below an adaptive threshold (0.35 falling toward 0.25 as the request's drafts beat the table; on Dense8 with `--draft-tokens auto` 1.05x on conversational text and flat on structured output against the 0.5 cut, [design §11.3](maintainer/qwen3_8-flash-next-design.md#113-draft-length)), and its sampled-draft rows verify every draft. On Qwen3.5/3.6 it defaults to 0 (no measured default yet); with `--draft-tokens auto` a cut round verifies at the cut's width while the drafter keeps proposing the `adaptive-mtp` length, and with `--fast-path sampled-mtp-drafts` every draft is verified. A one-request round verifies its drafts up to the first whose drafter probability (Qwen3.5/3.6 MTP's draft head, DFlash2's candidate selector) is below `P`, `0..1`; `0` verifies every draft. It changes how many drafts a round verifies, not the target's distribution: with `--reproducible` greedy output still equals plain decoding, fast paths whose arithmetic depends on the round's width (on Qwen3.8-Flash-Next the default `q8-sliced-k`, `gdn-conv-fused` and `qsa-prepare-fused`, [registry](maintainer/model-quality.md#67-fast-path-registry)) can change near-tie greedy tokens with the verify width, and sampling keeps its distribution (only the realization of a seeded run may differ) | `0` |
 | `--draft-tree-nodes auto\|LIST` | DFlash2, DFlash or MTP tree verification, each row's tree built on the device from the drafter's candidates (DFlash2's candidate lattice, DFlash's 16 most probable tokens per position, alternatives beside each MTP draft, which need `--fast-path sampled-mtp-drafts`); works with every `--kv-dtype`. `auto` (recommended) lets every all-neural round of up to four rows choose the chain or a tree of `draft tokens + 5` or `+ 9` columns from measured round time and acceptance at its batch size and context length; on an artifact whose GDN input projections cannot verify trees, and beside `--draft-tokens auto`'s `adaptive-dflash` widths (which verify chains faster), it keeps chain verification and logs a warning. A LIST fixes the column count by batch size: entry *c* (anchor included, `draft tokens + 2..32`) applies to rounds of *c* rows, the last entry repeats for larger batches and `0` keeps chain verification; `--reproducible`, and a configuration without adaptive speculation (which verifies chains at a fixed width), refuse a LIST; see [tree verification](maintainer/tree-verification.md) | off |
 | `--draft-tree-paths N` | most root-to-leaf paths per tree row, `2..8` | `8` |
@@ -2237,11 +2375,11 @@ are refused; source vision objects may be retained by conversion but are not tex
 | `--default-max-tokens N` | output limit when omitted by a request; startup logs an `output limit` note when `--max-context` is at least four times it | `8192` |
 | `--default-thinking-budget N` | positive thinking cap inherited by thinking-enabled requests, lowered by the answer room where it would leave the answer less. Inkling 2: every request, `--no-thinking` included (its lowest effort still thinks) | unset |
 | `--max-thinking-budget N` | positive ceiling over every thinking request's budget: a client's own above N (Claude Code sends 31,999), the default above N, and a request with none all think at most N tokens; a lower budget of the request's own, and the answer room, still apply | unset |
-| `--no-thinking-answer-room` | thinking may use all of the output limit (by default, from an output limit of 1,024, it closes early enough to leave a quarter for the answer: with no budget, under `--default-thinking-budget`, or with a request budget at or above the limit; the limit is `max_tokens` or the context the prompt leaves, whichever is less). On Inkling 2 the answer room applies to every request, `--no-thinking` included | answer room on |
-| `--thinking-budget-message S` | text committed when a thinking budget ends thinking, replacing the model's built-in notice (Qwen's early-close guidance); the thinking close is appended when `S` lacks it, and `S` may contain that close only as its final close and no tool-call marker (on Gemma 4 no other control token either). Inkling 2: `S`, then the `<|end_message|>` that alone closes its block without one | the model's built-in notice |
+| `--no-thinking-answer-room` | thinking may use all of the output limit (by default, from an output limit of 1,024, it closes early enough to leave a quarter for the answer: with no budget, under `--default-thinking-budget`, or with a request budget at or above the limit or too close below it to close the thinking; the limit is `max_tokens` or the context the prompt leaves, whichever is less). On Inkling 2 the answer room applies to every request, `--no-thinking` included | answer room on |
+| `--thinking-budget-message S` | text committed when a thinking budget ends thinking, replacing Qwen's early-close guidance; `S` is closed as the chat template closes thinking (a close it already ends with gives way to the template's), and `S` may contain `</think>` only as that final close and no `<tool_call>` token. Inkling 2: `S`, then the `<|end_message|>` that alone closes its block without one | Qwen guidance |
 | `--reasoning-loop MODE` | `off`, `stop` or `conclude` (Inkling 2 has no guard and refuses the last two at startup): reasoning-loop guard for thinking requests without a token constraint (details under [OpenAI Chat Completions](#openai-chat-completions)) | `off` |
 | `--end-in-thinking MODE` | `refuse` or `allow`: whether a reply may end, or with tools open a call, while its thinking is open (`refuse`: the end-of-turn tokens, and `<tool_call>` when tools are declared, get no probability until the thinking closes; details under [OpenAI Chat Completions](#openai-chat-completions)). On Inkling 2 it applies to every request, `--no-thinking` included (its lowest effort still thinks) | `refuse` |
-| `--vision` | enable media input and load Vision GPU allocations. Gemma4 refuses it (text route only). Inkling 2: images (no video) from an artifact converted with `--components text,dspark,vision`; its tower stays resident (0.63 GB of weights and 1.31 GiB of buffers at the default `--vision-max-merged`; [options](cli.md)) | off |
+| `--vision` | enable media input and load Vision GPU allocations. Inkling 2: images (no video) from an artifact converted with `--components text,dspark,vision`; its tower stays resident (0.63 GB of weights and 1.31 GiB of buffers at the default `--vision-max-merged`; [options](cli.md)) | off |
 | `--vision-offload auto\|on\|off` | keep the vision tower in pinned system RAM and borrow Device memory only while encoding; `on` requires `--vision`. `auto` is on for artifacts with offloaded experts, Qwen3.8-Flash-Next and Qwen3.5-122B-A10B (the expert cache lends the encode memory), and off for the other Qwen3.5 artifacts; for Inkling 2 `auto` is off and `on` streams its tower from pinned RAM through ~0.1 GiB of Device slots per image ([CLI](cli.md)) | `auto` |
 | `--vision-max-merged N` | merged vision tokens per image or video, `64..32768`. Inkling 2: one token per 40-pixel cell, a larger image downscaled to whole cells that fit | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode (Qwen3.5-family and Inkling 2 artifacts; Qwen3.8-Flash-Next refuses it except under `--lossless`, whose rounds already run without graphs) | graphs on |
@@ -2262,19 +2400,18 @@ are refused; source vision objects may be retained by conversion but are not tex
 | `--prefix-cache-save-mins N` | with `--prefix-cache-file`: also save the Host tier there every `N` minutes while serving, counted from the end of the previous save, and only when it changed since the last save or load; `N` is 1 to 525,600 (a year). The save runs at the first point between execution units once due, also while requests run: they wait while it is written (the log reports the size, the save time and how long requests waited). It writes `PATH.tmp`, flushes it to the drive and only then replaces `PATH`, so a crash or power loss leaves the previous file or the new one, never a torn one; stopping the server during a periodic save abandons it before the shutdown save. Each save rewrites the whole file (up to `--host-context-mib`, several GB), so a short interval writes a lot to the drive and wears an SSD faster: at 7.5 GB every 5 minutes that is up to ~2 TB a day, every 30 minutes ~360 GB. | off: saved only when the server stops |
 | `--no-thinking` | disable thinking by default | thinking on |
 | `--preserve-thinking` | preserve closed-turn assistant reasoning by default (Qwen templates; Inkling 2 refuses it) | off |
-| `--tolerant-tool-calls` | recover complete tool calls cut by a malformed wrapper, a trailing suffix or the output budget instead of demoting them to text, and (with `--end-in-thinking allow`) complete calls stranded in thinking the model never closed. Qwen tool calls; Inkling 2 refuses it | off |
+| `--tolerant-tool-calls on\|off` | `on`: recover complete tool calls cut by a malformed wrapper, a trailing suffix or the output budget instead of demoting them to text, and (with `--end-in-thinking allow`) complete calls stranded in thinking the model never closed. Qwen tool calls; Inkling 2 refuses `on` | off; on for Qwen4-35B-A3B |
 | `--tool-parameter-names open\|declared` | on the constrained tool route, `declared` lets a call to a non-strict tool that declares parameters name only those (each once, in any order), and a value keeps a quoted `<parameter=NAME>` line its call cannot take as its text (see the constrained route). Inkling 2's constrained tool route has no such policy (its calls are JSON objects), and it refuses `declared` | `open` |
 | `--restore-reasoning` | give a Chat Completions assistant message sent back without reasoning the reasoning this server generated for it: a tool-call message by its call ids, an answer by its text and the conversation before it. Changes the prompt the model sees from the history the client sent (see Chat Completions) | off |
 | `--cors` | permissive browser CORS headers | off |
 | `--usage-chunk-choice` | give the streamed usage chunk a zero-delta choice, for strict client parsers that reject the OpenAI-conformant empty `choices` array | off |
 | `--claude-code-usage-compat` | Anthropic streaming only: report a provisional `0` as `message_start`'s `input_tokens` (its cache-read split stays exact, terminal usage unchanged), so a Claude Code version that keeps the start value when the terminal `message_delta` corrects it to `0` cannot count the prompt twice (see [Anthropic Messages](#anthropic-messages)) | off |
-| `--temperature F` | process-level temperature override (`0..10`) | unset |
+| `--temperature F` | process-level temperature override | unset |
 | `--top-p F` | process-level top-p override | unset |
-| `--top-k N` | process-level top-k override (any non-negative integer, clamped to the loaded model's ceiling like a request's: `64` for Gemma4, `20` for Qwen; zero, and `-1`, use the model's preset candidate width, normally `64` for Gemma4 and `20` for Qwen; on Inkling 2, zero with top-p 1 and min-p 0 is no limit: the whole vocabulary) | unset |
+| `--top-k N` | process-level top-k override (`0..20`; zero is no limit: the whole vocabulary on Inkling 2 with top-p 1 and min-p 0, the top-20 cap otherwise) | unset |
 | `--min-p F` | process-level min-p override | unset |
-| `--repetition-penalty F` | Gemma4 process-level multiplicative repetition-penalty override, finite `[0.01,100]`; other families accept only `1` | unset (registered default `1`, disabled) |
-| `--presence-penalty F` | generated-only process-level presence-penalty override (`-5..5`) | unset |
-| `--frequency-penalty F` | generated-only process-level frequency-penalty override (`-5..5`) | unset |
+| `--presence-penalty F` | process-level presence-penalty override | unset |
+| `--frequency-penalty F` | process-level frequency-penalty override | unset |
 | `--seed N` | fixed seed when a request omits one | fresh random seed per request |
 | `--greedy` | force exact argmax for all requests | off |
 
@@ -2289,48 +2426,17 @@ Engine selects sampling defaults from the loaded architecture and the request's 
 Qwen3.6-27B and Qwen3.8-27B use `1.0/0.95/20/0/0` for
 temperature/top-p/top-k/min-p/presence penalty in thinking mode and `0.7/0.80/20/0/1.5` in
 non-thinking mode; Qwen3.8-Flash-Next uses the same values. Qwen3.6-35B-A3B differs only in its
-thinking presence penalty, which is `1.5`. Frequency penalty is `0` and repetition penalty is `1`
-(disabled) for all registered presets. Gemma4 uses `1.0/0.95/64/0/0` in both thinking and non-thinking modes.
-Gemma's standalone measurement commands are in
-[HTTP tail and MTP campaigns](maintainer/gemma4-benchmarks.md#http-tail-and-mtp-campaigns).
+thinking presence penalty, which is `1.5`. Frequency penalty is `0` for all registered presets.
 An artifact that carries its checkpoint's recommended presets (the text resource `sampling.json`,
 [weight conversion](weight-conversion.md#resources-files-and-inspection)) uses them instead:
 Ornith-1.5-122B-NVFP4 uses its model card's general set, `1.0/0.95/20/0/1.5`, in both modes, and
 Ornith-1.5-122B-UNCENSORED-NVFP4 its card's `0.6/0.95/20/0/0`.
 Process flags override registered values, request fields override process flags, and `--greedy`
 finally forces temperature `0`. A request with an output constraint (JSON mode, JSON Schema, GBNF,
-regex or choice) does not take the registered repetition, presence or frequency penalties: it uses
-neutral values `1`, `0`, `0`. The constrained format repeats its quotes, separators and keys by
-construction, and a penalty on them made sampled answers pick legal neighbouring tokens that
-change the content (a JSON string opened by `",`, so the value starts with a comma).
-A penalty from a process flag or the request still applies, including a Gemma4 `sampling.json`
-repetition preset explicitly overridden this way.
-
-For Gemma4, Engine tracks distinct token IDs from the full rendered request prompt and committed
-generated history, without eviction when attention's sliding window moves. For each seen token,
-once regardless of its occurrence count, repetition penalty `r` divides a positive raw logit by
-`r` and multiplies a nonpositive raw logit by `r`. This runs before additive presence/frequency
-penalties, candidate filters and temperature. Presence and frequency penalties count generated
-tokens only; prompt occurrences do not contribute to those additive penalties. MTP remains
-supported, with repetition penalty applied to the target verified distribution.
-
-### Sampler ranges
-
-Every endpoint, process flag and direct Engine call shares one set of sampler ranges:
-
-| Field | Accepted | Outside the range |
-|---|---|---|
-| `temperature` | finite, `0..10` (`0` is exact argmax); Messages accepts the same range although Anthropic's own API stops at `1` | HTTP 400, `param: "temperature"` |
-| `top_k` | integer `>= -1`; the loaded model's ceiling is `64` (Gemma4) or `20` (Qwen); a larger value is **clamped to the ceiling** and the request succeeds; `0` and `-1` both mean the model's default candidate width (the process flags `--top-k` take `0` or more) | below `-1`: HTTP 400, `param: "top_k"` |
-| `top_p`, `min_p` | finite, `0..1` | HTTP 400 |
-| `presence_penalty`, `frequency_penalty` | finite, `-5..5` | HTTP 400 |
-| `repetition_penalty` (Chat; alias `repeat_penalty`) | Gemma4: finite `[0.01,100]`, `1` disabled; other families: only `1`; conflicting alias values refused | HTTP 400; unsupported nonneutral family: `repetition_penalty_not_supported` |
-
-The multiplicative bound is independent of additive `[-5,5]`: reciprocal endpoints `0.01` and
-`100` cap scaling at 100x in either direction. Values below `1` encourage repetition. Omitted Chat
-fields inherit the process override or selected preset (subject to the output-constraint rule above).
-
-A clamped `top_k` is not reported in the response; the request log's resolved sampler (`request_start`) carries the value actually used. No other sampler (DRY, Adaptive-P, n-sigma, dynamic temperature, XTC, mirostat) is implemented, and such fields are not read.
+regex or choice) does not take the registered presence and frequency penalties: the constrained
+format repeats its quotes, separators and keys by construction, and a penalty on them made sampled
+answers pick legal neighbouring tokens that change the content (a JSON string opened by `",`, so
+the value starts with a comma). A penalty from a process flag or the request still applies.
 
 For `C=--max-concurrency`, total Device StateImage capacity is `C+H`, where `H` is
 `--device-snapshot-slots` (0 with `--no-prefix-reuse`). The Host budget is startup-fixed context
@@ -2496,6 +2602,7 @@ curl http://127.0.0.1:8080/metrics
 | `infernix_spec_decode_{rounds,draft_tokens,accepted_tokens,fallback_steps}_total` | Live native speculative work, including MTP and DFlash/DFlash2 |
 | `infernix_expert_cache_frames`, `infernix_expert_cache_{routed,hits,promotions,landed,cpu_served}_total` | The VRAM expert cache of an offloaded-expert model (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B): frames backed now (one expert each), routed (layer, expert) uses, those served from a frame, experts copied into frames by the policy or adopted from staged misses, and misses computed by the CPU expert team; absent for other models |
 | `infernix_{preemptions,snapshot_restores,replay_restores}_total` | Pressure pauses and recovery routes; a snapshot restore resumed from a cache snapshot at the paused frontier, a replay restore recomputed history (a request paused before its first prefill chunk counts as neither) |
+| `infernix_ablation_gate_probes_total`, `infernix_ablation_gate_cuts_total` | `--dynamic-ablation on`: finished requests whose gate was read, and those of them it sent to the sidecar's cut ([Dynamic ablation](ablate.md#dynamic-ablation)) |
 | `infernix_{root,prefix}_selections_total` | Initial bindings from the root and from a prefix-cache snapshot |
 | `infernix_device_kv_{used,capacity}_pages`, `infernix_device_state_{used,capacity}_slots` | Physical Main KV and StateImage occupancy; cached blocks and snapshots also occupy these pools |
 | `infernix_prefix_cache_{blocks,device_blocks,evictable_blocks,snapshots}` | Prefix-cache tree blocks (Device or Host), those resident in Device KV, the Device ones no request holds, and state snapshots; zero without the cache |
@@ -2514,6 +2621,7 @@ curl http://127.0.0.1:8080/metrics
 | `infernix_tool_call_notation_total` | Inkling 2 tool calls read from the XML notation the model drifts into (a text block of `<invoke name=...>` calls; [Inkling 2 Mini](inkling2-mini.md#constrained-output-and-tool-calls)) |
 | `infernix_time_to_first_token_seconds` | Histogram updated once at the first committed token, including preparation, queueing and binding |
 | `infernix_request_duration_seconds`, `infernix_request_queue_seconds` | Histograms for settled generation outcomes, including cancellation; exceptional failures have separate counts |
+| `infernix_output_pause_max_seconds` | Histogram of each settled generation request's longest pause between two successive output commits after its first token (the request log's `timings_seconds.output_pause_max`): the stall a long prompt or a preemption puts into another conversation's stream. Requests that committed their output at once are not observed |
 
 Histograms expose `_bucket`, `_sum` and `_count`. Metrics have bounded labels; they do not retain
 request IDs or request text. Rates are calculated by the consumer, for example:
@@ -2546,17 +2654,20 @@ would make the series cardinality unbounded.
 | Field | Meaning |
 |---|---|
 | `schema` | `infernix.telemetry/1`; additive-only within v1 |
-| `engine` | model id, architecture, weight and KV formats, speculative backend, context and concurrency limits |
+| `engine` | model id, architecture, weight and KV formats, speculative backend, context and concurrency limits, and `ablation`: `null` without an ablation sidecar, `"always"` when `--ablate` cuts every request, `"dynamic"` under `--dynamic-ablation on` ([Dynamic ablation](ablate.md#dynamic-ablation)) |
 | `live` | engine phase (`idle`, `reading`, `generating`), request counts by phase, the interval prefill/decode rates, and `active`, the generation requests in flight. A rate is `null` until the throughput reporter has produced one. `progress_owner` is the Engine request id holding the service turn, the request every unit waits on while it cannot run (`null` when none holds it), and `no_progress_s` how long the Engine has held requests without completing any unit (0 while it progresses; "How failures end" under [Endpoints](#endpoints)) |
 | `totals` | monotonic counters since startup, plus terminal request counts |
-| `requests` | the last 128 settled generation requests (completed, cancelled, failed), oldest first; requests rejected before generation appear only in `totals.rejected` |
+| `requests` | the last 128 settled generation requests (completed, cancelled, failed), oldest first; requests rejected before generation appear only in `totals.rejected`. Each row has `id`, `time`, `label`, `protocol`, `finish`, `duration_s`, `prompt_tokens`, `reused` (from the prefix cache), `prefilled_tokens` (the prompt tokens the model computed, the cache's apart: for a request the ablation gate cut, its stock pass's and its cut pass's together; Replay's recomputation apart), `output_tokens`, `decode_tokens` (the output tokens decode produced: those past each generation's first, which its prefill produced; a response that continued after a server-side tool has one generation per round), `ttft_ms`, `prompt_ms`, `decode_ms`, `prefill_tok_s` (`prefilled_tokens` over `prompt_ms`), `decode_tok_s` (`decode_tokens` over `decode_ms`), `pause_max_ms` and `tpot_ms` (the request log's `timings_seconds.output_pause_max` and `per_output_token` in milliseconds, `null` alike), `hit_rate`, the drafters' `drafts_offered`, `drafts_accepted`, `ngram_drafts` and `ngram_accepted`, the VRAM expert cache's `expert_lookups` and `expert_hits`, `ablated` (it ran with the sidecar's cut: every request when `engine.ablation` is `"always"`, those the gate cut when `"dynamic"`; a request cancelled while it ran reports what it ran, as its counts do; false for a failed request and for a cancelled one whose row has no counts) and `ablation_gate` (the gate's decision as the request log's `request_done` records it, or `null`) |
 | `memory` | what the server holds now on the GPU (`device`), in RAM (`host`) and, with an SSD tier, on the SSD (`ssd`, otherwise `null`), by part; below |
 | `session_stats` | the console statistics panel's figures as numbers, also without a terminal: `completed`, `failed`, `cancelled`, `rejected`, the model `drafter` (`null` until one drafted), `ngram_enabled`, `recent_window` (10), and two rows, `session` (every completed request) and `recent` (the last ten). Each row has `requests`, mean `ttft_s`, `prompt_tokens`, `cached_tokens` and `cache_hit_rate`, `prefill_tokens`, `prefill_s` and `prefill_tok_s`, `decode_tokens`, `decode_s`, `decode_tok_s` (aggregate) and `batch`, the model drafter's `drafted`, `accepted`, `acceptance` and `accepted_per_round`, the n-gram drafter's `ngram_drafted`, `ngram_accepted`, `ngram_acceptance` and `ngram_rounds`, the archive's `archive_drafted`, `archive_accepted` and `archive_acceptance`, and the VRAM expert cache's `expert_lookups`, `expert_hits` and `expert_hit_rate`; a ratio or rate is `null` while its denominator is zero. The [launcher](launcher.md)'s dashboard shows them |
 
 Each request row carries its id, completion time in Unix seconds, `label` (the request's
 `X-Infernix-Request-Label`, or `null` without one), protocol, finish reason, token counts, cache
 reuse, TTFT/prompt/decode milliseconds, total seconds, speculative draft and accept counts, and the
-Qwen3.8-Flash-Next expert-cache lookups. Inkling 2's `prompt_ms` is its prompt calls' time on the
+Qwen3.8-Flash-Next expert-cache lookups. A prompt call that prefills several requests together (`--prefill-groups on`)
+counts in full in each one's `prompt_ms` (each waited that long), so the session rows' `prefill_s` counts that call
+once for each request in it and their `prefill_tok_s` is the requests' rate, not the GPU's; decode time is shared out
+by rows (`decode_ms` is a request's share of its rounds). Inkling 2's `prompt_ms` is its prompt calls' time on the
 GPU (timing events around each call), so a prompt that prefills beside decoding requests is not
 credited only with its last chunk's wait; a restore from the prefix cache before the calls is not in
 it (the time to first token is), so its prefill rate is the rate of the computed tokens. Time sums the engine does not accumulate (`prompt_ms` and
@@ -2722,7 +2833,7 @@ they do not infer request behavior from process-global counter deltas.
 | `server_start` | artifact path, architecture, public name, actual formats and prefill signature; resolved Engine and context-cache capacities, prompt-attention kernel and n-gram drafting options, thinking/non-thinking sampler defaults plus process overrides, thinking-history and thinking-budget defaults, Device arenas, the optional non-additive Vision layout inside the unified workspace, unified Host context capacity and occupancy, KV sizing ledger, CUDA Graph allowance, CUDA/GPU environment, redacted argv, and the `--config` file's path and redacted options (`null` without one) |
 | `request_start` | protocol, `label`, resolved sampler and seed, requested reasoning effort, actual initial thinking mode and optional budget, Responses semantic-change flag, output budget, stream/message/tool shape, and on Chat Completions `reasoning_missing` and `reasoning_restored` (`{"tool_call": N, "answer": N}`, as `infernix_chat_reasoning_*_total` counts them; `null` on the other protocols) |
 | `request_rejected` | parsed request shape, `label`, requested reasoning effort, media-item count, `phase: "prepare"`, and the exact HTTP status/type/code/parameter/message for a synchronous preparation rejection |
-| `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, `prefix_miss`, tool-call parse diagnostics, preemption/recovery counters, thinking-budget application counters, unrounded request-stage seconds, per-request Engine Host exposure, and complete speculative-decoding counters including n-gram and draft-archive counters |
+| `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, `prefix_miss`, tool-call parse diagnostics, preemption/recovery counters, thinking-budget application counters, unrounded request-stage seconds, per-request Engine Host exposure, complete speculative-decoding counters including n-gram and draft-archive counters, and `ablation_gate` (`--dynamic-ablation on`: `{"score", "threshold", "cut", "cut_prefill_tokens", "stock_prefill_tokens", "turn"}`, `cut_prefill_tokens` the positions the cut pass prefilled, `stock_prefill_tokens` those the stock pass prefilled past the reused prefix before the gate cut the request (0 for a stock request and for one an earlier turn of its conversation cut at admission), and `turn` the first user turn that reached the threshold (null when none is known); `null` without the option, for a prompt the gate does not read, or for a request that ended before its probe) |
 | `request_scheduling` | request identity, pause/restore/recovery transitions, Engine observation time and cumulative global/request work counters |
 | `request_error` | the resolved request configuration and the generation, cancellation, or pre-outcome transport terminal message |
 | `throughput` | interval token/decode/context-cache pressure counter deltas, authoritative worker Host-work deltas, current scheduler/resource gauges including Device KV growth leases, decode-round batch statistics, hybrid prefix-cache gauges and counters when that cache is in use, and `gpu` (NVML, `null` without it): the device's SM and memory clocks, temperature, power and clock-event reasons at the interval's end, its energy, average power, joules per decode token (intervals without prefill) and the fractions of it the power and thermal policies held the clocks down; a figure the driver does not report is `null` |
@@ -2734,7 +2845,8 @@ unspecified. `enable_thinking` records whether the response starts in thinking m
 contexts (prompt and output) of its last 16 requests (with or without the request log: the
 `req#N done` record names a miss's kind too). A request that
 computes at least 4,096 prompt tokens is compared with them, and the context sharing the longest
-prefix with its prompt (`common_prefix_tokens`) decides:
+prefix with its prompt (`common_prefix_tokens`) decides. A shared prefix ends at the first image or
+video whose content differs: its placeholder tokens are the same whatever the picture.
 
 - `kind: "diverged"`: the prompt departs from that context inside it, and they share at least half
   the prompt. The client changed history there (it dropped earlier reasoning, say). `earlier` and
@@ -2769,11 +2881,11 @@ On the unconstrained route a parameter named more than once in one call keeps it
 JSON object syntax, and counts once in `duplicate_parameters_repaired` for each repeat instead of
 demoting the call to text (a constrained call cannot repeat a name).
 Fallback reasons are `none`, `malformed_structure`, `invalid_tool_name`, `undeclared_tool`,
-`trailing_content`, and `truncated_tail`. `truncated_tail` occurs only with `--tolerant-tool-calls`:
+`trailing_content`, and `truncated_tail`. `truncated_tail` occurs only with `--tolerant-tool-calls on`:
 with a nonzero `structured_call_count` the recovered calls were returned structurally (a discarded
-suffix or a call cut at the region end, a cut value without any part of its closer), and with none
-the region was returned as text.
-`tolerant_recovered` is true when `--tolerant-tool-calls` turned output the strict parser rejects
+suffix or a call cut at the region end, a cut value without any part of its closer, or a cut inside
+the tag after a complete value), and with none the region was returned as text.
+`tolerant_recovered` is true when `--tolerant-tool-calls on` turned output the strict parser rejects
 into structured calls: a recovered `truncated_tail`, a kept call whose opener (a dropped `<` or
 keyword, a missing `>` after the name) was repaired or whose name is not a declared tool, or a value
 whose closer was skipped or lost its `>`.
@@ -2785,7 +2897,14 @@ or `null` for unconstrained requests. Preparation failures and execution errors 
 rejection/error records rather than successful constraint outcomes.
 
 `request_done.timings_seconds` contains `prepare`, `ttft`, `vision`, `prefill`, `decode`, and `total`
-as full-precision JSON numbers. Its `speculative` object contains `backend`, `draft_window`, `rounds`,
+as full-precision JSON numbers, and two figures of what the client saw after its first token:
+`output_pause_max`, the longest wall time between two successive output commits (a speculative round
+commits several tokens at once, so the gap runs commit to commit; a preemption's pause counts; a
+response that continued after a server-side tool takes its longest generation's), and
+`per_output_token`, the wall time from the first output token to the last over the output tokens
+minus one (for a response that continued after a server-side tool, its generations' times over
+their intervals, each generation's tokens minus one: the tool rounds count in neither). Each is `null` when the request committed its output at once (fewer than two commits, or
+fewer than two tokens). Its `speculative` object contains `backend`, `draft_window`, `rounds`,
 `drafted_tokens`, `accepted_tokens`, `fallback_steps`, `accepted_per_position`, and
 `rounds_by_draft_length`: with MTP on Qwen3.5-family models, entry k-1 counts the all-neural rounds
 that ran draft length k (all at `--draft-tokens` unless the `adaptive-mtp` fast path chooses the
@@ -2841,8 +2960,11 @@ be added to `workspace.capacity_bytes`. The field is `null` when Vision is disab
 `draft_screen_bytes` and `adapter_bytes` are the Device memory beside the weights' arena: the DFlash2
 drafter's proposal-head screen and a LoRA adapter's factors (`--lora`) or an ablation sidecar's direction
 (`--ablate`; `0` without either), and
-`server_start.artifact.lora_adapter` names the adapter as the startup log does (`null` without one), and
-`server_start.artifact.ablate_sidecar` the ablation sidecar (`--ablate`; `null` without one).
+`server_start.artifact.lora_adapter` names the adapter as the startup log does (`null` without one),
+`server_start.artifact.loop_adapter` the loop adapter (`--loop-adapter`: its directory, passes, layers and ranks;
+`null` without one), and
+`server_start.artifact.ablate_sidecar` the ablation sidecar (`--ablate`; `null` without one), and
+`server_start.artifact.dynamic_ablation` whether its gate decides per request (`--dynamic-ablation on`).
 `cuda_graph_allowance_bytes` is the CUDA Graph memory
 the KV sizing reserved, and `cuda_graph_measured_bytes` the Device memory graph preparation
 actually took at startup (`0` without CUDA Graphs); the startup log warns when the second exceeds
@@ -2851,12 +2973,6 @@ frames' fixed 128 MiB reserve, and graphs past it take memory back from the elas
 the graphs find no Device memory at all, a Qwen3.5-family engine with
 `--kv-capacity auto` warns and starts once more with 1 GiB more headroom (a smaller KV capacity);
 an explicit `--kv-capacity` fails startup instead.
-On Gemma4 the CUDA Graph allowance is 64 MiB (about 2.25 MiB per prepared graph). When the sliding-window ring is FP8
-(`--gemma4-sliding-kv fp8`, with or without `--gemma4-key-only-kv`) the reservation, and so the automatic KV capacity,
-also leaves 32 MiB for the ring's kernels, which take about 2 MiB of Device memory at their first launch, whatever
-the chunk. With CUDA Graphs that launch falls inside graph preparation and the 32 MiB is part of
-`cuda_graph_allowance_bytes` (96 MiB in all); with `--no-cuda-graph` the first request takes it, and the 32 MiB is
-reserved without being reported as a CUDA Graph allowance (`cuda_graph_allowance_bytes` is `0`).
 
 `server_start.engine.original_int8_prefill_kernel`, `prefill_split_workspace_mib`,
 `original_nvfp4_prefill_kernel` and `fast_paths` record `--use-original-int8-prefill-kernel`,
@@ -3061,37 +3177,23 @@ Compatible prefixes are reused for both text and multimodal histories unless the
 positions, encoded-media digest, grid, and consumer spans. Media wholly inside a matched prefix
 skips Vision execution, while new suffix media is encoded normally. The pretty completion record
 shows `cache N (P%, path)` using readable path labels; JSONL retains the exact
-`prefix_cache_hit_tokens` and `prefix_reuse_path` fields (`root`, `hybrid_endpoint`,
-`hybrid_snapshot`, or `lane_resident`: Gemma 4 continued the state its lane still held from the
-previous request, copying nothing). When more of the prompt was held as cached KV blocks than could be reused,
+`prefix_cache_hit_tokens` and `prefix_reuse_path` fields (`root`, `hybrid_endpoint` or
+`hybrid_snapshot`). When more of the prompt was held as cached KV blocks than could be reused,
 because no state snapshot was left to resume from at their end (it was evicted, or a restart did
 not restore it), the record adds `; M in cached blocks, no state to resume`, and JSONL's
 `prefix_cache_block_tokens` gives that longest cached block prefix M for every request. Reuse
 requires matching KV, recurrent state, hidden state, selected-backend state and exact prefix
 identity.
 
-Gemma 4's sliding-window rings are sized by the prefill chunk. At chunks of 128 and 512 each sliding layer keeps
-`pages_for(chunk + 1023)` pages (18 and 24). From a chunk of 1,024 each layer keeps 24 pages (1,536 rows) and one
-staging ring of the full size (`pages_for(chunk + 1023)`: 32 pages at 1,024, 48 at 2,048) is shared by all layers,
-which saves 368 MiB (BF16 ring) or 185 MiB (FP8 ring) at chunk 1,024 and 1,152 MiB or 580.5 MiB at chunk 2,048 on the
-31B. A prompt call of more than 513 tokens runs on the staging ring (the window rows are copied in from the layer's
-ring, the call attends there, and the rows the ring keeps are copied back, bytes unchanged, FP8 codes and scales
-included), so its arithmetic and its output equal the full-size ring's; decode, MTP rounds and short prompt tails run
-on the layer's ring directly. The live-resume reach (`lane_resident`) is the ring's rows less 1,023: 513 rows at a
-chunk of 1,024 or more, 513 at chunk 512 and 129 at chunk 128. A divergence farther than that from the lane's
-frontier restores a Host snapshot instead.
-
 The prefix cache retains content-addressed KV blocks and sparse state snapshots; its admission, tap
 placement, Host tier and eviction are defined in the
 [hybrid prefix cache spec](maintainer/hybrid-prefix-cache-spec.md). Completed conversation endpoints
 serve direct continuations, and snapshots at the generation opener and at structural boundaries
-let a later prompt that normalizes or replaces a response recompute only the changed suffix. A
-reply sent back as history is encoded apart from the generation opener before it (the opener this
-request ends with, at the start of every past assistant turn that begins with it), as it was when
-generated: a reply whose reasoning is empty keeps the opener's "\n" and its own "\n" as two ids
-instead of the one "\n\n" a single encoding of the text gives, so its endpoint serves the next turn
-(candidates ZH-03). Only those ids change, never the text; a conversation that switches thinking
-on or off splits only where the opener still matches.
+let a later prompt that normalizes or replaces a response recompute only the changed suffix. The
+rendered history is encoded in one pass, as the reference tokenizer encodes it: a reply whose reasoning
+is empty, or whose reasoning the client did not send back, renders `<think>\n\n</think>` with the one
+"\n\n" id, although a model that skips its thinking generates two. Such a reply's endpoint cannot serve
+the next turn, which recomputes from an earlier snapshot; a reply with reasoning renders as generated.
 
 Changing `preserve_thinking` or reasoning effort changes the rendered prompt where applicable;
 already cached exact prefixes remain usable. An appended mid-conversation system message is an
@@ -3120,6 +3222,10 @@ between requests, and snapshots of a lane's state at taps), with these differenc
   from that state, or rebuilds what the cache gave up with the prompt route over its prompt and decode-route calls
   of up to 16 positions over its reply: the bits those positions were first computed with. So a paused request's
   output is bit for bit the same on every route. Queue holds keep a paused request's resume point cached last.
+- **A conversation keeps its newest state**: a request's first snapshot supersedes the one it resumed from, so when
+  the Host tier is full it gives up that older state first and the conversation's next turn resumes where this one
+  ended (an agentic run of ten conversations on a 6 GiB Host tier: turns resuming short of the previous prompt 45 → 5
+  of 180, 2026-12-02).
 - **Requests that share a new prefix prefill it once**, as on the Qwen families (in-flight coalescing): a request
   whose prompt shares more with a request still prefilling than the cache holds waits for that request's snapshot
   where the two diverge, and a request bound below the end of cached blocks another prompt left (one document,

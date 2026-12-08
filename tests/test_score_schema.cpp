@@ -74,6 +74,11 @@ void test_parse() {
     check(!parse_score_request(e).hidden_states, "hidden_states defaults to off");
     e["hidden_states"] = true;
     check(parse_score_request(e).hidden_states, "hidden_states asked for");
+    check(!parse_score_request(e).hidden_states_at_last_user_end, "hidden_states_position defaults to the prompt's end");
+    e["hidden_states_position"] = "prompt_end";
+    check(!parse_score_request(e).hidden_states_at_last_user_end, "hidden_states_position prompt_end");
+    e["hidden_states_position"] = "last_user_end";
+    check(parse_score_request(e).hidden_states_at_last_user_end, "hidden_states_position last_user_end");
 }
 
 void test_refusals() {
@@ -103,6 +108,19 @@ void test_refusals() {
     body["enable_thinking"] = false;
     check(api_code(body) == "template_option_without_template",
           "a template option without the template is refused");
+    // Tools are the chat template's: parsed as a chat request's, refused without the template.
+    const Json tool = Json{{"type", "function"},
+                           {"function", Json{{"name", "read_file"},
+                                             {"description", "reads a file"},
+                                             {"parameters", Json{{"type", "object"}, {"properties", Json::object()}}}}}};
+    Json with_tools       = templated();
+    with_tools["tools"]   = Json::array({tool});
+    const ScoreRequest t = parse_score_request(with_tools);
+    check(t.chat.tools.size() == 1 && t.chat.tools.front().name == "read_file", "tools reach the chat request");
+    with_tools["apply_chat_template"] = false;
+    with_tools.erase("enable_thinking");
+    check(api_code(with_tools) == "tools_need_template" || api_code(with_tools) == "messages_need_template",
+          "tools without the template are refused");
 
     body          = raw();
     body["top_k"] = infernix::kMaximumScoreTopTokens + 1;
@@ -128,6 +146,19 @@ void test_refusals() {
     body["hidden_states"] = "last";
     check(api_code(body) == "invalid_hidden_states" && api_param(body) == "hidden_states",
           "hidden_states takes a boolean");
+
+    body                           = templated();
+    body["hidden_states"]          = true;
+    body["hidden_states_position"] = "first";
+    check(api_code(body) == "invalid_hidden_states_position" && api_param(body) == "hidden_states_position",
+          "hidden_states_position takes prompt_end or last_user_end");
+    body                           = templated();
+    body["hidden_states_position"] = "last_user_end";
+    check(api_code(body) == "invalid_hidden_states_position", "last_user_end needs hidden_states");
+    body                           = raw();
+    body["hidden_states"]          = true;
+    body["hidden_states_position"] = "last_user_end";
+    check(api_code(body) == "invalid_hidden_states_position", "last_user_end needs a templated prompt");
 
     body             = templated();
     body["messages"] = Json::array({Json{
@@ -180,6 +211,19 @@ void test_response() {
     const Json templated_body     = make_score_response("qwen", outcome);
     check(templated_body["chat_template_applied"] == true && templated_body["enable_thinking"] == false,
           "a templated score states its thinking switch");
+    // --dynamic-ablation: ablation_gate only with a decision.
+    check(!templated_body.contains("ablation_gate"), "no ablation_gate without a gate decision");
+    outcome.ablation_gate = infernix::AblationGateDecision{.score = 1.5, .threshold = 2.0, .cut = false};
+    const Json gate       = make_score_response("qwen", outcome)["ablation_gate"];
+    check(gate["score"] == 1.5 && gate["threshold"] == 2.0 && gate["cut"] == false && gate["turn"].is_null(),
+          "the gate decision's fields");
+    outcome.ablation_gate->cut                  = true;
+    outcome.ablation_gate->turn                 = 3;
+    outcome.ablation_gate->cut_prefill_tokens   = 99;
+    outcome.ablation_gate->stock_prefill_tokens = 40;
+    const Json cut = make_score_response("qwen", outcome)["ablation_gate"];
+    check(cut["turn"] == 3 && cut["cut_prefill_tokens"] == 99 && cut["stock_prefill_tokens"] == 40,
+          "the turn that cut the request, and both passes' positions");
 }
 
 } // namespace

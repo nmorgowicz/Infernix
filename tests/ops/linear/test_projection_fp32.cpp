@@ -163,6 +163,30 @@ void quantized_case(infernix::QType qtype, std::int32_t n, std::int32_t k, std::
                   std::string(q4 ? "q4" : "q8") + " column invariance N=" + std::to_string(n) + " T=" + std::to_string(t));
         }
     }
+    if (n >= 131072) { // informational: a vocabulary head's call time at decode widths (its weights exceed L2; not a check)
+        auto* dx = device(wide_bits);
+        float* dout = nullptr;
+        cudaMalloc(&dout, sizeof(float) * n * 16);
+        cudaEvent_t begin, end;
+        cudaEventCreate(&begin);
+        cudaEventCreate(&end);
+        for (const std::int32_t t : {1, 8, 16}) {
+            Tensor x(dx, DType::BF16, {k, t}), out(dout, DType::FP32, {n, t});
+            infernix::ops::projection_fp32(x, weight, out, nullptr);
+            cudaEventRecord(begin);
+            for (int i = 0; i < 20; ++i) { infernix::ops::projection_fp32(x, weight, out, nullptr); }
+            cudaEventRecord(end);
+            cudaEventSynchronize(end);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, begin, end);
+            std::cout << (q4 ? "q4" : "q8") << " head N=" << n << " K=" << k << " T=" << t << ": " << ms / 20 * 1000
+                      << " us per call\n";
+        }
+        cudaEventDestroy(begin);
+        cudaEventDestroy(end);
+        cudaFree(dx);
+        cudaFree(dout);
+    }
     cudaFree(payload);
 }
 
@@ -192,10 +216,11 @@ void bf16_case(const std::vector<std::int32_t>& rows, std::int32_t k, std::uint3
     std::vector<std::uint16_t> wide_bits;
     std::vector<float> wide_values;
     random_activations(k, 17, seed + 7, wide_bits, wide_values);
-    std::vector<float> single;
-    // Decode widths (every T up to 8) take the one-row-per-warp mapping, wider calls the four-row
-    // one; a column's bits must not depend on either.
-    for (const std::int32_t t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 17}) {
+    // Decode and verification widths (every T up to 16: one or two eight-column groups) take the
+    // one-row-per-warp mapping, wider calls the four-row one; a column's bits must not depend on
+    // either. Every column of every width equals that column of the 17-column call bit for bit.
+    std::vector<float> widest;
+    for (const std::int32_t t : {17, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16}) {
         auto* dx    = device(std::vector<std::uint16_t>(wide_bits.begin(), wide_bits.begin() + static_cast<std::ptrdiff_t>(k) * t));
         float* dout = nullptr;
         cudaMalloc(&dout, sizeof(float) * n * t);
@@ -207,10 +232,10 @@ void bf16_case(const std::vector<std::int32_t>& rows, std::int32_t k, std::uint3
         const std::vector<float> values(wide_values.begin(), wide_values.begin() + static_cast<std::ptrdiff_t>(k) * t);
         verify("bf16 N=" + label + " K=" + std::to_string(k) + " T=" + std::to_string(t),
                host, w, values, n, k, t, {});
-        if (t == 1) {
-            single = host;
+        if (t == 17) {
+            widest = host;
         } else {
-            check(std::memcmp(single.data(), host.data(), sizeof(float) * n) == 0,
+            check(std::memcmp(widest.data(), host.data(), sizeof(float) * n * t) == 0,
                   "bf16 column invariance N=" + std::to_string(n) + " T=" + std::to_string(t));
         }
         cudaFree(dx);
@@ -451,7 +476,8 @@ INFERNIX_OP_TEST(projection_fp32) {
         return 77;
     }
     try {
-        bf16_case({512, 1}, 2560, 11); // router rows and the shared-expert gate, as Qwen4Exp concatenates them
+        bf16_case({512, 1}, 2560, 11); // router rows and the shared-expert gate, as Qwen4 concatenates them
+        bf16_case({256, 1}, 2048, 16); // Qwen4-35B-A3B's
         bf16_case({1000, 37}, 2560, 13);
         bf16_case({129}, 2560, 14);           // one segment
         bf16_case({7, 300, 1, 64}, 1024, 15); // four segments, one of a single row
@@ -468,6 +494,10 @@ INFERNIX_OP_TEST(projection_fp32) {
         bf16_tall_case(40000, 2560, 47);  // the tall mapping (a vocabulary head's width)
         quantized_case(infernix::QType::Q8_G32_FP16, 1000, 2560, 17, false);
         quantized_case(infernix::QType::Q8_G32_FP16, 248320, 2560, 19, true); // the 8-bit lm_head, sampled rows
+        // Qwen4-35B-A3B's 8-bit head (K 2,048): with INFERNIX_TMP_HEAD_MMA=1 its 1-16 column calls take the tensor-core
+        // route (the test runs once with and once without it); a partial last 16-row tile too.
+        quantized_case(infernix::QType::Q8_G32_FP16, 248320, 2048, 21, true);
+        quantized_case(infernix::QType::Q8_G32_FP16, 40007, 2048, 25, false);
         quantized_case(infernix::QType::Q4_G64_FP16, 1000, 2560, 23, false);
         quantized_case(infernix::QType::Q4_G64_FP16, 131072, 2560, 29, true); // the proposal head, sampled rows
     } catch (const std::exception& e) {
