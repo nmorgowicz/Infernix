@@ -160,7 +160,7 @@ struct DispatchScratch {
     struct A8Meta* middle_a8_meta = nullptr;
 };
 
-// --gemma4-moe-prefill: the wide-call routed-expert activation precision. A16 is the exact default;
+// --gemma4-moe-prefill: the wide-call routed-expert activation precision. A16 is the exact opt-out;
 // Int8G32/Int8G64 quantize the activation per 32/64 K values and run the grouped s8 tensor-core GEMM.
 enum class ExpertPrefill : std::uint8_t { A16, Int8G32, Int8G64 };
 

@@ -863,9 +863,10 @@ struct EngineOptions {
     // int8-g* select groupwise INT8 activations. Lossy opt-ins; other families/lossless refuse them.
     Gemma4Q5Prefill gemma4_q5_prefill = Gemma4Q5Prefill::A16;
     // Gemma4 26B-A4B routed experts (--gemma4-moe-prefill): the wide-call activation precision.
-    // a16 (default) is the exact grouped integer route; int8-g* quantize per 32/64 K values and run
+    // int8-g64 (default) quantizes per 64 K values and runs the grouped s8 tensor cores; a16 is the
+    // exact grouped integer route (the opt-out). int8-g* quantize per 32/64 K values and run
     // the grouped s8 tensor-core GEMM. Lossy activation-only opt-ins; weights stay exact.
-    Gemma4MoePrefill gemma4_moe_prefill = Gemma4MoePrefill::A16;
+    Gemma4MoePrefill gemma4_moe_prefill = Gemma4MoePrefill::Int8G64;
     // Gemma4 26B-A4B only, experimental (--gemma4-host-experts N): the lowest N experts of every routed
     // bank execute on the CPU host tier (the bank bytes remain read-only in the artifact) and the device
     // holds only the resident [N, 128) records. 0 is the resident route, unchanged.

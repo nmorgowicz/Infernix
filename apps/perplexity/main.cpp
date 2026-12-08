@@ -84,7 +84,7 @@ struct Options {
     bool gemma4_key_only_kv = false;
     infernix::KvCacheStorage gemma4_sliding_kv = infernix::KvCacheStorage::BFloat16;
     infernix::Gemma4Q5Prefill gemma4_q5_prefill = infernix::Gemma4Q5Prefill::A16;
-    infernix::Gemma4MoePrefill gemma4_moe_prefill = infernix::Gemma4MoePrefill::A16;
+    infernix::Gemma4MoePrefill gemma4_moe_prefill = infernix::Gemma4MoePrefill::Int8G64;
     std::uint32_t gemma4_host_experts = 0;
     std::uint32_t gemma4_offload_frames = 0;
     std::filesystem::path gemma4_prefill_cold;
@@ -125,8 +125,8 @@ std::string usage_text() {
            "        cache with one scale per row; needs --kv-dtype fp8)\n"
            "       [--gemma4-q5-prefill a16|fp8|int8-g32|int8-g64] (Gemma4 native Q5 trunk projections of 64+\n"
            "        columns; fp8 row-E4M3 bake, int8-g* exact codes with groupwise INT8 activations; lossy opt-ins)\n"
-           "       [--gemma4-moe-prefill a16|int8-g32|int8-g64] (Gemma4 26B routed experts at 64+ columns;\n"
-           "        a16 exact grouped integers, int8-g* INT8 activation on exact stored codes; lossy opt-in)\n"
+           "       [--gemma4-moe-prefill int8-g64|a16|int8-g32] (Gemma4 26B routed experts at 64+ columns;\n"
+           "        int8-g64 the default, a16 exact grouped integers = the opt-out; lossy activation only)\n"
            "       [--kv-window-dtype auto|bf16|bf16p|int8] (Inkling 2's sliding windows; default auto:\n"
            "        bf16 under --kv-dtype bf16, bf16p under bf16p, int8 under every other)\n"
            "       [--logits-dtype fp32|bf16] (the head's logits scoring reads; default fp32, bf16\n"
