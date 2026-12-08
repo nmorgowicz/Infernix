@@ -1557,6 +1557,24 @@ int main() {
     failures += check(to_request_options(request, sampling, semantics, sampling.allow_prefix_reuse)
                               .execution.sampling.temperature == 1.1F,
                       "request sampling override did not win over the server override");
+    // A Gemma 4 launcher profile starts infernix-serve with --top-k 64 (the frontend's kMaxTopK, which
+    // Engine clamps to). A request that leaves top_k to the server must be served, while a request's own
+    // value above the sampler's candidates is narrowed (upstream translate.h narrows_top_k).
+    {
+        ServeOptions wide = defaults;
+        wide.sampling_overrides.top_k = 64;
+        GenerationRequest bare;
+        bare.max_tokens = 1;
+        const auto bare_semantics = resolve_prompt_semantics(bare, wide);
+        failures += check(to_request_options(bare, wide, bare_semantics, true).execution.sampling.top_k == 64,
+                          "a server top-k wider than the sampler candidates refused the request");
+        GenerationRequest asks_wide;
+        asks_wide.max_tokens = 1;
+        asks_wide.sampling.top_k = 64;
+        failures += check(to_request_options(asks_wide, wide, bare_semantics, true).execution.sampling.top_k ==
+                              infernix::serve::kMaximumTopK,
+                          "a request top-k above the sampler candidates was not narrowed");
+    }
     failures += check(
         to_request_options(request, thinking_budget, semantics, thinking_budget.allow_prefix_reuse)
                 .execution.thinking.budget == 37,
