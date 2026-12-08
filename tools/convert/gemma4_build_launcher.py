@@ -456,8 +456,9 @@ def launcher_lines(
     check_serve_settings(profile)
     # The memory profile asks for shared GPU memory only after the resident starts (below) do not fit.
     staged = profile.allow_shared_memory and profile.mtp_fallback
+    cold = cmd_path(profile.gemma4_prefill_cold) if profile.gemma4_prefill_cold is not None else None
     groups = serve_groups(profile, mtp=mtp, vision=vision, chat_template=chat_template,
-                          shared_memory=profile.allow_shared_memory and not staged)
+                          shared_memory=profile.allow_shared_memory and not staged, prefill_cold=cold)
     kv = "FP8" if profile.kv_dtype == "fp8" else "BF16"
     qk = "FP8" if profile.gemma4_qk == "fp8" else "BF16"
     lines = [
@@ -570,14 +571,15 @@ def launcher_lines(
             lines.extend(_command_lines(server, artifact, groups))
             lines.append("exit /b %errorlevel%")
             lines.append(":no_mtp")
-            groups = serve_groups(profile, mtp=False, vision=vision, chat_template=chat_template)
+            groups = serve_groups(profile, mtp=False, vision=vision, chat_template=chat_template, prefill_cold=cold)
         lines.extend(_command_lines(server, artifact, groups, f" --plan {plan} >nul 2>nul"))
         lines.append("if errorlevel 1 goto :shared_memory")
         lines.extend(_command_lines(server, artifact, groups))
         lines.append("exit /b %errorlevel%")
         lines.append(":shared_memory")
         lines.append("echo WARNING: the model does not fit the free VRAM; starting with shared GPU memory (much slower). 1>&2")
-        groups = serve_groups(profile, mtp=False, vision=vision, chat_template=chat_template, shared_memory=True)
+        groups = serve_groups(profile, mtp=False, vision=vision, chat_template=chat_template, shared_memory=True,
+                              prefill_cold=cold)
     elif mtp and profile.mtp_fallback:
         plan = f'"%TEMP%\\infernix-memory-16gb-plan.json"'
         extra = "410 MiB" if profile.profile in DC26B_PROFILES else "464 MiB"
@@ -589,7 +591,7 @@ def launcher_lines(
         lines.append("exit /b %errorlevel%")
         lines.append(":no_mtp")
         lines.append("echo The MTP assistant does not fit in the free VRAM; starting without it. 1>&2")
-        groups = serve_groups(profile, mtp=False, vision=vision, chat_template=chat_template)
+        groups = serve_groups(profile, mtp=False, vision=vision, chat_template=chat_template, prefill_cold=cold)
     lines.extend(_command_lines(server, artifact, groups))
     lines.extend(["exit /b %errorlevel%", ""])
     return lines
