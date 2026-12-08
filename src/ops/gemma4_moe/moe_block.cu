@@ -41,12 +41,14 @@ __device__ __forceinline__ float sqrt_rn(float value) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Router: one CTA per REAL column (grid.x == columns; no fictitious columns at width one). The
-// router's ascending binary32 fold is a contract, so the norm fold, every dot product and the
-// softmax total are still folded by one thread in ascending order; the other threads stage
-// memory, compute element-wise results that do not reduce, and evaluate block-wide predicates.
-// Shared staging and 16-byte projection loads change data movement only: the element order and
-// every canon::fma_rn/add_rn/mul_rn/div_rn/exp_c call are the stock sequence.
+// Router: one CTA per (REAL column, expert group) in the logits kernel and one warp per column in
+// the selection kernel. The router's ascending binary32 fold is a contract, so the norm fold, every
+// dot product, the softmax total and the top-8 order are still folded by one thread in ascending
+// order; the other threads stage memory, compute element-wise results that do not reduce, and
+// evaluate block-wide predicates. Shared staging, 16-byte projection loads with a four-vector
+// prefetch pipeline and the expert-group split change data movement and which CTA folds which
+// experts only: the element order and every canon::fma_rn/add_rn/mul_rn/div_rn/exp_c call are the
+// stock sequence.
 
 __device__ __forceinline__ float fold8_bf16(uint4 word, const float* q, float accumulator) {
     // uint4 is four little-endian uint32 words: x holds h and h+1, then y, z, w. Folding in this
@@ -70,29 +72,57 @@ __device__ __forceinline__ float fold8_bf16(uint4 word, const float* q, float ac
     return accumulator;
 }
 
+// The same ascending eight-word fold with the value as both factors (the sum-of-squares contract).
+__device__ __forceinline__ float square_fold_bf16(std::uint16_t word, float accumulator) {
+    const float value = canon::bf16_to_f32(word);
+    return canon::fma_rn(value, value, accumulator);
+}
+
+__device__ __forceinline__ float fold8_square_bf16(uint4 word, float accumulator) {
+    accumulator = square_fold_bf16(static_cast<std::uint16_t>(word.x & 0xFFFFU), accumulator);
+    accumulator = square_fold_bf16(static_cast<std::uint16_t>(word.x >> 16), accumulator);
+    accumulator = square_fold_bf16(static_cast<std::uint16_t>(word.y & 0xFFFFU), accumulator);
+    accumulator = square_fold_bf16(static_cast<std::uint16_t>(word.y >> 16), accumulator);
+    accumulator = square_fold_bf16(static_cast<std::uint16_t>(word.z & 0xFFFFU), accumulator);
+    accumulator = square_fold_bf16(static_cast<std::uint16_t>(word.z >> 16), accumulator);
+    accumulator = square_fold_bf16(static_cast<std::uint16_t>(word.w & 0xFFFFU), accumulator);
+    accumulator = square_fold_bf16(static_cast<std::uint16_t>(word.w >> 16), accumulator);
+    return accumulator;
+}
+
+// One CTA per (real column, expert group). The group splits the column's expert dot products over
+// several CTAs, which the profile asked for: at width one the single CTA fetched the whole 721 KiB
+// projection on one SM (DRAM 1 %, SM active 0.6 % of the kernel, 153 us per layer, 37 % of decode).
+// Every fold stays the stock one-thread ascending sequence; the group only picks which experts this
+// CTA folds, and each per-column predicate is evaluated identically in every group of the column.
+constexpr int kRouterGroupExperts = 16;
+constexpr int kRouterSelectThreads = 32;
+
 __global__ __launch_bounds__(kBlockThreads) void router_kernel(
     const std::uint16_t* __restrict__ residual, const std::uint16_t* __restrict__ projection,
     const std::uint16_t* __restrict__ scale, const std::uint16_t* __restrict__ per_expert_scale,
     float eps, float inverse_sqrt_hidden, std::int32_t hidden, std::int32_t experts,
-    float* __restrict__ normalized, float* __restrict__ logits, std::uint32_t* __restrict__ ids,
-    float* __restrict__ weights, std::int32_t* __restrict__ error) {
+    float* __restrict__ normalized, float* __restrict__ logits, std::int32_t* __restrict__ error) {
     const int column = static_cast<int>(blockIdx.x);
+    const int group  = static_cast<int>(blockIdx.y);
     const int tid    = static_cast<int>(threadIdx.x);
+    // A single-CTA launch covers every expert (wide calls and banks narrower than one group); a
+    // grouped launch covers exactly this group's experts.
+    const int span = static_cast<int>(gridDim.y) > 1 ? kRouterGroupExperts : experts;
+    const int first_expert = group * span;
+    if (first_expert >= experts) { return; }
+    const int last_expert = first_expert + span < experts ? first_expert + span : experts;
     const std::uint16_t* r = residual + static_cast<std::size_t>(column) * hidden;
     float* q = normalized + static_cast<std::size_t>(column) * hidden;
     float* l = logits + static_cast<std::size_t>(column) * experts;
-    std::uint32_t* selected = ids + static_cast<std::size_t>(column) * kRouterTopK;
-    float* selected_weights = weights + static_cast<std::size_t>(column) * kRouterTopK;
 
-    // Dynamic shared: staged BF16 residual, staged FP32 q, and one probability per expert. The
-    // residual/q staging keeps the contract folds off the dependent global-load chain; the
-    // probabilities memoise exp_c(l[e] - max).
+    // Dynamic shared: staged BF16 residual and staged FP32 q. The staging keeps the contract folds
+    // off the dependent global-load chain.
     extern __shared__ __align__(16) unsigned char router_shared[];
     const std::size_t q_offset =
         (static_cast<std::size_t>(hidden) * sizeof(std::uint16_t) + 15) & ~std::size_t{15};
     std::uint16_t* staged = reinterpret_cast<std::uint16_t*>(router_shared);
     float* staged_q = reinterpret_cast<float*>(router_shared + q_offset);
-    float* probabilities = staged_q + static_cast<std::size_t>(hidden);
 
     __shared__ int column_bad;
     __shared__ float column_inverse;
@@ -111,23 +141,30 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
     }
     // A predicate OR is not an arithmetic fold: the initial-bad path is the stock fail-closed path.
     if (__syncthreads_or(local_bad) != 0) {
-        if (tid == 0) {
-            error[column] = 1;
-            for (std::int32_t s = 0; s < kRouterTopK; ++s) {
-                selected[s] = 0;
-                selected_weights[s] = 0.0F;
-            }
+        // Column-uniform: every group of this column sees the same residual, scale and per-expert
+        // scale, so group 0 owns the flag and the id/weight zeroing belongs to router_select_kernel,
+        // which reads this flag before it selects.
+        if (tid == 0 && group == 0) { error[column] = 1; }
+        if (group == 0) {
+            for (std::int32_t h = tid; h < hidden; h += kBlockThreads) { q[h] = 0.0F; }
         }
-        for (std::int32_t h = tid; h < hidden; h += kBlockThreads) { q[h] = 0.0F; }
-        for (std::int32_t e = tid; e < experts; e += kBlockThreads) { l[e] = 0.0F; }
+        for (std::int32_t e = first_expert + tid; e < last_expert; e += kBlockThreads) { l[e] = 0.0F; }
         return;
     }
     if (tid == 0) {
-        error[column] = 0;
+        // The ascending chain is the contract, so one thread keeps it; the eight-wide register
+        // prefetch only removes the dependent shared-load latency in front of each fma_rn.
         float sum_squares = 0.0F;
-        for (std::int32_t h = 0; h < hidden; ++h) {
-            const float value = canon::bf16_to_f32(staged[h]);
-            sum_squares = canon::fma_rn(value, value, sum_squares);
+        if (hidden % 8 == 0 && hidden >= 8) {
+            const uint4* vectors = reinterpret_cast<const uint4*>(staged);
+            const std::int32_t count = hidden / 8;
+            for (std::int32_t v = 0; v < count; ++v) {
+                sum_squares = fold8_square_bf16(vectors[v], sum_squares);
+            }
+        } else {
+            for (std::int32_t h = 0; h < hidden; ++h) {
+                sum_squares = square_fold_bf16(staged[h], sum_squares);
+            }
         }
         const float mean = canon::div_rn(sum_squares, static_cast<float>(hidden));
         const float denominator = sqrt_rn(canon::add_rn(mean, eps));
@@ -136,12 +173,8 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
             !f32_finite(inverse) || !(inverse > 0.0F)) {
             // Finite inputs can overflow the binary32 sum of squares. Fail closed, as stock does.
             column_bad = 1;
-            error[column] = 1;
+            if (group == 0) { error[column] = 1; }
             column_inverse = 0.0F;
-            for (std::int32_t s = 0; s < kRouterTopK; ++s) {
-                selected[s] = 0;
-                selected_weights[s] = 0.0F;
-            }
         } else {
             column_inverse = inverse;
             column_bad = 0;
@@ -149,8 +182,10 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
     }
     __syncthreads();
     if (column_bad != 0) {
-        for (std::int32_t h = tid; h < hidden; h += kBlockThreads) { q[h] = 0.0F; }
-        for (std::int32_t e = tid; e < experts; e += kBlockThreads) { l[e] = 0.0F; }
+        if (group == 0) {
+            for (std::int32_t h = tid; h < hidden; h += kBlockThreads) { q[h] = 0.0F; }
+        }
+        for (std::int32_t e = first_expert + tid; e < last_expert; e += kBlockThreads) { l[e] = 0.0F; }
         return;
     }
 
@@ -165,7 +200,7 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
         const float value = canon::bf16_to_f32(
             canon::f32_to_bf16_rn(canon::mul_rn(scaled, inverse_sqrt_hidden)));
         staged_q[h] = value;
-        q[h] = value;
+        if (group == 0) { q[h] = value; }
     }
     __syncthreads();
     int q_bad = 0;
@@ -174,35 +209,50 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
     }
     if (__syncthreads_or(q_bad) != 0) {
         // Stock leaves q at its computed values on this path and zeroes only logits/ids/weights.
-        if (tid == 0) {
-            error[column] = 1;
-            for (std::int32_t s = 0; s < kRouterTopK; ++s) {
-                selected[s] = 0;
-                selected_weights[s] = 0.0F;
-            }
-        }
-        for (std::int32_t e = tid; e < experts; e += kBlockThreads) { l[e] = 0.0F; }
+        if (tid == 0 && group == 0) { error[column] = 1; }
+        for (std::int32_t e = first_expert + tid; e < last_expert; e += kBlockThreads) { l[e] = 0.0F; }
         return;
     }
 
-    // Projection: one thread per expert, ascending h. 16-byte loads and a prefetch of the next 8
-    // BF16 words change only how the same values arrive; the fold is the stock fma_rn chain.
+    // Projection: one thread per expert, ascending h. 16-byte loads with a four-vector prefetch
+    // pipeline change only how the same values arrive; the fold is the stock fma_rn chain.
     const bool vector_aligned =
         (reinterpret_cast<std::uintptr_t>(projection) % 16U == 0U) && (hidden % 8 == 0);
-    for (std::int32_t e = tid; e < experts; e += kBlockThreads) {
+    for (std::int32_t e = first_expert + tid; e < last_expert; e += kBlockThreads) {
         const std::uint16_t* row = projection + static_cast<std::size_t>(e) * hidden;
         float accumulator = 0.0F;
         if (vector_aligned) {
+            const uint4* vectors = reinterpret_cast<const uint4*>(row);
+            const std::int32_t count = hidden / 8;
             std::int32_t h = 0;
-            if (hidden >= 8) {
-                uint4 current = __ldg(reinterpret_cast<const uint4*>(row));
-                h = 8;
-                for (; h + 8 <= hidden; h += 8) {
-                    const uint4 next = __ldg(reinterpret_cast<const uint4*>(row + h));
-                    accumulator = fold8_bf16(current, staged_q + (h - 8), accumulator);
-                    current = next;
+            std::int32_t v = 0;
+            if (count >= 8) {
+                uint4 buf0 = __ldg(vectors + 0);
+                uint4 buf1 = __ldg(vectors + 1);
+                uint4 buf2 = __ldg(vectors + 2);
+                uint4 buf3 = __ldg(vectors + 3);
+                for (; v + 8 <= count; v += 4) {
+                    const uint4 a = buf0;
+                    const uint4 b = buf1;
+                    const uint4 c = buf2;
+                    const uint4 d = buf3;
+                    buf0 = __ldg(vectors + v + 4);
+                    buf1 = __ldg(vectors + v + 5);
+                    buf2 = __ldg(vectors + v + 6);
+                    buf3 = __ldg(vectors + v + 7);
+                    accumulator = fold8_bf16(a, staged_q + (v + 0) * 8, accumulator);
+                    accumulator = fold8_bf16(b, staged_q + (v + 1) * 8, accumulator);
+                    accumulator = fold8_bf16(c, staged_q + (v + 2) * 8, accumulator);
+                    accumulator = fold8_bf16(d, staged_q + (v + 3) * 8, accumulator);
                 }
-                accumulator = fold8_bf16(current, staged_q + (h - 8), accumulator);
+                if (v < count) {
+                    accumulator = fold8_bf16(buf0, staged_q + (v + 0) * 8, accumulator);
+                    accumulator = fold8_bf16(buf1, staged_q + (v + 1) * 8, accumulator);
+                    accumulator = fold8_bf16(buf2, staged_q + (v + 2) * 8, accumulator);
+                    accumulator = fold8_bf16(buf3, staged_q + (v + 3) * 8, accumulator);
+                    v += 4;
+                }
+                h = v * 8;
             }
             for (; h < hidden; ++h) {
                 accumulator = canon::fma_rn(canon::bf16_to_f32(row[h]), staged_q[h], accumulator);
@@ -215,56 +265,102 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
         // The pinned HF projection is a BF16 nn.Linear: its output tensor is BF16.
         l[e] = canon::bf16_to_f32(canon::f32_to_bf16_rn(accumulator));
     }
-    __syncthreads();
-    if (tid != 0) { return; }
+    if (tid == 0 && group == 0) { error[column] = 0; }
+    return;
+}
+// ---------------------------------------------------------------------------------------------
+// Router selection: one warp per column, run after the logits kernel. The 128 dependent projection
+// folds of a column are what the expert groups spread over CTAs; the selection tail is a fixed
+// 128-expert fold that no longer has to share a CTA with them. The maximum, the softmax total, the
+// top-8 order and every weight fold are the stock one-thread ascending sequences; only the
+// element-wise term evaluation and the per-term division are spread over the warp, which cannot
+// change a single bit because those expressions do not reduce.
+__device__ __forceinline__ void router_zero_selection(std::uint32_t* selected,
+                                                      float* selected_weights) {
+    for (std::int32_t s = 0; s < kRouterTopK; ++s) {
+        selected[s] = 0;
+        selected_weights[s] = 0.0F;
+    }
+}
 
-    for (std::int32_t e = 0; e < experts; ++e) {
-        if (!f32_finite(l[e])) {
+__global__ __launch_bounds__(kRouterSelectThreads) void router_select_kernel(
+    const std::uint16_t* __restrict__ per_expert_scale, std::int32_t experts,
+    const float* __restrict__ logits, std::uint32_t* __restrict__ ids,
+    float* __restrict__ weights, std::int32_t* __restrict__ error) {
+    const int column = static_cast<int>(blockIdx.x);
+    const int tid    = static_cast<int>(threadIdx.x);
+    const float* l = logits + static_cast<std::size_t>(column) * experts;
+    std::uint32_t* selected = ids + static_cast<std::size_t>(column) * kRouterTopK;
+    float* selected_weights = weights + static_cast<std::size_t>(column) * kRouterTopK;
+
+    extern __shared__ __align__(16) unsigned char select_shared[];
+    float* probabilities = reinterpret_cast<float*>(select_shared);
+    __shared__ float column_maximum;
+    __shared__ float column_total;
+
+    // Any fail-closed verdict the logits kernel reached is already stored; honour it here so the
+    // id/weight outputs stay zero exactly as the fused router left them.
+    if (error[column] != 0) {
+        if (tid == 0) { router_zero_selection(selected, selected_weights); }
+        return;
+    }
+    int local_bad = 0;
+    for (std::int32_t e = tid; e < experts; e += kRouterSelectThreads) {
+        if (!f32_finite(l[e])) { local_bad = 1; }
+    }
+    if (__syncthreads_or(local_bad) != 0) {
+        if (tid == 0) {
             error[column] = 1;
-            for (std::int32_t s = 0; s < kRouterTopK; ++s) {
-                selected[s] = 0;
-                selected_weights[s] = 0.0F;
-            }
-            return;
-        }
-    }
-
-    float maximum = -INFINITY;
-    for (std::int32_t e = 0; e < experts; ++e) {
-        maximum = l[e] > maximum ? l[e] : maximum;
-    }
-    // Reference fold: term = exp_c(l[e] - max), accumulated in ascending e, then each term is
-    // divided by that total. Memoising the term is the same expression evaluated once.
-    float total = 0.0F;
-    for (std::int32_t e = 0; e < experts; ++e) {
-        const float term = canon::exp_c(canon::add_rn(l[e], -maximum));
-        probabilities[e] = term;
-        total = canon::add_rn(total, term);
-    }
-    if (!f32_finite(total) || !(total > 0.0F)) {
-        error[column] = 1;
-        for (std::int32_t s = 0; s < kRouterTopK; ++s) {
-            selected[s] = 0;
-            selected_weights[s] = 0.0F;
+            router_zero_selection(selected, selected_weights);
         }
         return;
     }
-    for (std::int32_t e = 0; e < experts; ++e) {
+    if (tid == 0) {
+        float maximum = -INFINITY;
+        for (std::int32_t e = 0; e < experts; ++e) {
+            maximum = l[e] > maximum ? l[e] : maximum;
+        }
+        column_maximum = maximum;
+    }
+    __syncthreads();
+    const float maximum = column_maximum;
+    // Reference fold: term = exp_c(l[e] - max), accumulated in ascending e, then each term is
+    // divided by that total. Memoising the term is the same expression evaluated once.
+    for (std::int32_t e = tid; e < experts; e += kRouterSelectThreads) {
+        probabilities[e] = canon::exp_c(canon::add_rn(l[e], -maximum));
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0F;
+        for (std::int32_t e = 0; e < experts; ++e) {
+            total = canon::add_rn(total, probabilities[e]);
+        }
+        column_total = total;
+    }
+    __syncthreads();
+    const float total = column_total;
+    if (!f32_finite(total) || !(total > 0.0F)) {
+        if (tid == 0) {
+            error[column] = 1;
+            router_zero_selection(selected, selected_weights);
+        }
+        return;
+    }
+    for (std::int32_t e = tid; e < experts; e += kRouterSelectThreads) {
         probabilities[e] = canon::div_rn(probabilities[e], total);
     }
+    __syncthreads();
+    if (tid != 0) { return; }
 
     // Stable top-8 in slot-major order with the stock strict '>' rule (lower id wins an exact tie).
+    // Retiring a chosen term to -INFINITY is the stock "already chosen" skip: every probability is
+    // non-negative, so a retired slot can never win the strict '>' again, and no candidate moves.
     std::uint32_t chosen[kRouterTopK];
     float chosen_probability[kRouterTopK];
     for (std::int32_t slot = 0; slot < kRouterTopK; ++slot) {
         std::int32_t best = -1;
         float best_probability = -INFINITY;
         for (std::int32_t e = 0; e < experts; ++e) {
-            bool used = false;
-            for (std::int32_t previous = 0; previous < slot; ++previous) {
-                used = used || chosen[previous] == static_cast<std::uint32_t>(e);
-            }
-            if (used) { continue; }
             const float probability = probabilities[e];
             if (probability > best_probability) {
                 best_probability = probability;
@@ -273,14 +369,12 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
         }
         if (best < 0) {
             error[column] = 1;
-            for (std::int32_t s = 0; s < kRouterTopK; ++s) {
-                selected[s] = 0;
-                selected_weights[s] = 0.0F;
-            }
+            router_zero_selection(selected, selected_weights);
             return;
         }
         chosen[slot] = static_cast<std::uint32_t>(best);
         chosen_probability[slot] = best_probability;
+        probabilities[best] = -INFINITY;
     }
 
     float selected_total = 0.0F;
@@ -289,10 +383,7 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
     }
     if (!f32_finite(selected_total) || !(selected_total > 0.0F)) {
         error[column] = 1;
-        for (std::int32_t s = 0; s < kRouterTopK; ++s) {
-            selected[s] = 0;
-            selected_weights[s] = 0.0F;
-        }
+        router_zero_selection(selected, selected_weights);
         return;
     }
     for (std::int32_t slot = 0; slot < kRouterTopK; ++slot) {
@@ -301,10 +392,7 @@ __global__ __launch_bounds__(kBlockThreads) void router_kernel(
             normalized_weight, canon::bf16_to_f32(per_expert_scale[chosen[slot]]));
         if (!f32_finite(combined)) {
             error[column] = 1;
-            for (std::int32_t s = 0; s < kRouterTopK; ++s) {
-                selected[s] = 0;
-                selected_weights[s] = 0.0F;
-            }
+            router_zero_selection(selected, selected_weights);
             return;
         }
         selected_weights[slot] = combined;
@@ -447,17 +535,29 @@ void router_launch(const RouterWeights& weights, const std::uint16_t* residual,
     const std::size_t residual_words = static_cast<std::size_t>(weights.hidden);
     const std::size_t q_offset =
         (residual_words * sizeof(std::uint16_t) + 15) & ~std::size_t{15};
-    const std::size_t shared_bytes = q_offset + residual_words * sizeof(float) +
-                                     static_cast<std::size_t>(weights.experts) * sizeof(float);
+    const std::size_t shared_bytes = q_offset + residual_words * sizeof(float);
     if (shared_bytes > 48 * 1024) {
         CUDA_CHECK(cudaFuncSetAttribute(router_kernel,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         static_cast<int>(shared_bytes)));
     }
-    router_kernel<<<static_cast<unsigned>(columns), kBlockThreads, shared_bytes, stream>>>(
+    // Narrow calls (decode, MTP draft/verify) get the expert groups: one CTA per 16 experts keeps
+    // the 721 KiB projection off a single SM. Wide calls already fill the device one CTA per real
+    // column, and there the groups would only replicate the staging read eight times.
+    const int group_experts = kRouterGroupExperts;
+    const bool split = weights.experts > group_experts && columns <= 8;
+    const int groups = split ? (weights.experts + group_experts - 1) / group_experts : 1;
+    const dim3 router_grid(static_cast<unsigned>(columns), static_cast<unsigned>(groups));
+    router_kernel<<<router_grid, kBlockThreads, shared_bytes, stream>>>(
         residual, weights.projection, weights.scale, weights.per_expert_scale, eps,
         inverse_sqrt_hidden, weights.hidden, weights.experts, scratch.normalized, scratch.logits,
-        scratch.ids, scratch.weights, scratch.error);
+        scratch.error);
+    CUDA_CHECK(cudaGetLastError());
+    const std::size_t select_shared =
+        static_cast<std::size_t>(weights.experts) * sizeof(float);
+    router_select_kernel<<<static_cast<unsigned>(columns), kRouterSelectThreads, select_shared,
+                           stream>>>(weights.per_expert_scale, weights.experts, scratch.logits,
+                                     scratch.ids, scratch.weights, scratch.error);
     CUDA_CHECK(cudaGetLastError());
 }
 
