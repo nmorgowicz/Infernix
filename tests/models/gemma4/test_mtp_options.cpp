@@ -75,14 +75,23 @@ int run() {
         for (const bool automatic : {false, true}) {
             auto options = mtp_options();
             options.artifact_path = "unused.infernix";
+            options.max_context = 131072; // validate_engine_options requires a nonzero context
+            options.purpose = infernix::EnginePurpose::Generation; // automatic context sizes a generation server
+            options.gemma4_sliding_kv = infernix::KvCacheStorage::BFloat16; // a Qwen request carries no Gemma KV
+            options.kv_capacity = infernix::KvCapacityPolicy::automatic(); // automatic context sizes the KV itself
             options.max_context_auto = automatic;
             options.gemma4_key_only_kv = !automatic;
             bool refused = false;
+            std::string reason;
             try { infernix::runtime::validate_engine_options(options, architecture); }
-            catch (const std::invalid_argument&) { refused = true; }
+            catch (const std::invalid_argument& error) { refused = true; reason = error.what(); }
             // Qwen4-35B-A3B with resident experts accepts automatic context (upstream), Qwen3.5 dense too.
             const bool expected = !automatic || (architecture != infernix::models::Architecture::Qwen3_5 &&
                                                  architecture != infernix::models::Architecture::Qwen4);
+            if (refused != expected) {
+                std::cerr << "automatic=" << automatic << " expected_refused=" << expected << " reason=" << reason
+                          << '\n';
+            }
             failures += check(refused == expected, "automatic Qwen context or Gemma-only key storage was misclassified");
         }
     }

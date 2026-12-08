@@ -72,8 +72,14 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
         if (options.gemma4_q5_prefill != Gemma4Q5Prefill::A16) {
             throw std::invalid_argument("--gemma4-q5-prefill fp8|int8-g32|int8-g64 is supported only for Gemma4");
         }
-        if (options.gemma4_moe_prefill != Gemma4MoePrefill::A16) {
-            throw std::invalid_argument("--gemma4-moe-prefill int8-g32|int8-g64 is supported only for Gemma4");
+        // Int8G64 is the 26B-A4B routed-expert prefill's default (apps/cli, apps/perplexity and the
+        // launcher profiles carry it; the launcher omits the flag because it equals it), so every
+        // non-Gemma start inherits that value without asking for it. LoadOptions forces A16 for a
+        // non-Gemma architecture anyway; only a deliberate non-default value is refused here.
+        if (options.gemma4_moe_prefill != Gemma4MoePrefill::A16 &&
+            options.gemma4_moe_prefill != Gemma4MoePrefill::Int8G64) {
+            throw std::invalid_argument("--gemma4-moe-prefill int8-g32 is supported only for Gemma4 (int8-g64 is the "
+                                        "26B-A4B default and is ignored on another architecture)");
         }
         if (options.allow_shared_memory) {
             throw std::invalid_argument("--allow-shared-memory is supported only for Gemma4");
