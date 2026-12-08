@@ -135,6 +135,14 @@ void combine_launch(const std::uint16_t* outputs, std::uint64_t stride, const fl
 //
 // The activation encode, gate/up projection, middle encode, down projection and the caller's
 // combine are separate kernel launches; the whole path allocates and copies nothing.
+
+// The activation scale and integer code sum of one (column/pair, logical group): the code sum lets the
+// unsigned-code tensor-core dot be corrected back to the signed-code sum exactly (w = w_u - sign).
+struct A8Meta {
+    float scale = 0.0F;
+    std::int32_t sum = 0;
+};
+
 struct DispatchScratch {
     std::int32_t* x_encoded       = nullptr; // [columns][hidden]
     std::int32_t* x_exponent      = nullptr; // [columns]
@@ -142,7 +150,19 @@ struct DispatchScratch {
     std::int32_t* middle_exponent = nullptr; // [columns][slots]
     std::uint16_t* middle         = nullptr; // [columns][slots][intermediate]
     std::uint16_t* expert_outputs = nullptr; // [columns][slots][hidden]
+    // --gemma4-moe-prefill (wide calls only): INT8 activations on exact stored codes. `*_a8_codes` is
+    // [columns or pairs][k] signed bytes, `*_a8_meta` is one A8Meta per logical group. They alias the
+    // x_encoded/middle_encoded regions (both are 4x the bytes the A16 encoding needs), so a workspace
+    // that only ran A16 is unchanged.
+    std::int8_t* x_a8_codes       = nullptr;
+    struct A8Meta* x_a8_meta      = nullptr;
+    std::int8_t* middle_a8_codes  = nullptr;
+    struct A8Meta* middle_a8_meta = nullptr;
 };
+
+// --gemma4-moe-prefill: the wide-call routed-expert activation precision. A16 is the exact default;
+// Int8G32/Int8G64 quantize the activation per 32/64 K values and run the grouped s8 tensor-core GEMM.
+enum class ExpertPrefill : std::uint8_t { A16, Int8G32, Int8G64 };
 
 // The streamed prefill layer bank, read only beside a `frame_table`: `slots[id]` is the record index
 // in `expert0` (`record_stride` apart) that holds expert `id`, or negative. An id first resolves
@@ -238,5 +258,25 @@ void dispatch_grouped_launch(const Expert& expert0, std::uint64_t record_stride,
                              GateFunction gate, Traversal traversal, cudaStream_t stream,
                              const std::int32_t* frame_table = nullptr,
                              const StreamedBank* bank = nullptr);
+
+// Route-grouped wide-call dispatch with INT8 activations (--gemma4-moe-prefill int8-g32|int8-g64).
+// The weights are the stored signed 4/5-bit codes exactly (held as unsigned u8 and corrected by the
+// per-group activation code sum, so the integer dot is exact); only the activation is lossy: one
+// INT8 code per value with an FP32 scale per `group` values of K, and one BF16 rounding at the end.
+// The bucket selection, destination layout, padding groups, canonical NaN and invalid-id handling are
+// the grouped A16 route's; `prefill` picks the activation group (32 or 64) and must equal the bank's
+// gate/up group size (down is quantized at its own group size). Requires the A8 scratch pointers.
+// Whether `mode`'s activation group matches this bank and both roles are a supported code width
+// (4/5-bit, group 32 or 64). A false result means the caller keeps the exact A16 route.
+[[nodiscard]] bool expert_a8_supported(const Expert& expert0, ExpertPrefill mode) noexcept;
+
+void dispatch_grouped_a8_launch(const Expert& expert0, std::uint64_t record_stride,
+                                std::uint32_t experts, const std::uint32_t* ids,
+                                std::int32_t* column_error, const std::uint16_t* expert_input,
+                                std::int32_t columns, std::int32_t slots,
+                                const DispatchScratch& scratch, const GroupScratch& group,
+                                GateFunction gate, ExpertPrefill prefill, cudaStream_t stream,
+                                const std::int32_t* frame_table = nullptr,
+                                const StreamedBank* bank = nullptr);
 
 } // namespace infernix::ops::gemma4_moe

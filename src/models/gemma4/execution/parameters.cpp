@@ -22,6 +22,15 @@
 namespace infernix::models::gemma4::execution {
 namespace {
 
+ops::gemma4_moe::ExpertPrefill expert_prefill(Gemma4MoePrefill mode) {
+    switch (mode) {
+    case Gemma4MoePrefill::A16: return ops::gemma4_moe::ExpertPrefill::A16;
+    case Gemma4MoePrefill::Int8G32: return ops::gemma4_moe::ExpertPrefill::Int8G32;
+    case Gemma4MoePrefill::Int8G64: return ops::gemma4_moe::ExpertPrefill::Int8G64;
+    }
+    return ops::gemma4_moe::ExpertPrefill::A16;
+}
+
 int dimension(std::uint64_t value) {
     if (value > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
         throw std::invalid_argument("Gemma4 parameters: dimension exceeds native tensor range");
@@ -402,6 +411,7 @@ ParameterGeometry Parameters::geometry(const Model& source) {
             moe.block.dense_intermediate = static_cast<std::uint64_t>(layer.intermediate);
             moe.block.eps = layer.rms_eps;
             moe.block.layer_scalar = stored_moe.layer_scalar_bf16;
+            moe.block.expert_prefill = expert_prefill(source.options().gemma4_moe_prefill);
             layer.moe = moe;
         }
         for (const Weight* projection : {&layer.qkv, &layer.o_proj, &layer.gate_up, &layer.down}) {

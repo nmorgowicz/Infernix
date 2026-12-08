@@ -159,6 +159,12 @@ void validate_gemma4_options(const EngineOptions& options) {
     case Gemma4Q5Prefill::Int8G64: break;
     default: throw std::invalid_argument("invalid Gemma4 Q5 prefill mode");
     }
+    switch (options.gemma4_moe_prefill) {
+    case Gemma4MoePrefill::A16:
+    case Gemma4MoePrefill::Int8G32:
+    case Gemma4MoePrefill::Int8G64: break;
+    default: throw std::invalid_argument("invalid Gemma4 MoE prefill mode");
+    }
     if (!options.lora_path.empty() || !options.ablate_sidecar_path.empty()) {
         throw std::invalid_argument("Gemma4 does not support runtime --lora or --ablate sidecars");
     }
@@ -517,6 +523,9 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
         gemma4_qk_name(options.gemma4_qk) +
         (options.gemma4_q5_prefill != Gemma4Q5Prefill::A16
              ? std::string("/q5=") + gemma4_q5_prefill_name(options.gemma4_q5_prefill)
+             : std::string()) +
+        (options.gemma4_moe_prefill != Gemma4MoePrefill::A16
+             ? std::string("/moe=") + gemma4_moe_prefill_name(options.gemma4_moe_prefill)
              : std::string()) +
         "/cold/chunk=" + std::to_string(options.prefill_chunk);
     std::set<std::string> formats;

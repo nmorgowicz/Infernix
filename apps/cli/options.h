@@ -44,6 +44,7 @@ struct Options {
     bool gemma4_key_only_kv = false;
     KvCacheStorage gemma4_sliding_kv = KvCacheStorage::BFloat16; // Gemma4 only: the sliding rings' format
     Gemma4Q5Prefill gemma4_q5_prefill = Gemma4Q5Prefill::A16; // Gemma4 native Q5: artifact policy or FP8/INT8 prefill
+    Gemma4MoePrefill gemma4_moe_prefill = Gemma4MoePrefill::A16; // Gemma4 26B routed experts: A16 or INT8 activation prefill
     std::uint32_t gemma4_host_experts = 0; // experimental 26B-A4B CPU host tier; 0 = resident route
     std::uint32_t gemma4_offload_frames = 0; // experimental 26B-A4B dynamic frame tier; 0 = off
     std::filesystem::path gemma4_prefill_cold; // experimental 26B-A4B prefill layer bank; empty = off

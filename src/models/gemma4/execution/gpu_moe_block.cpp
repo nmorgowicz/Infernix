@@ -257,6 +257,16 @@ void BlockWorkspace::prepare(const Gemma4ExpertBankGeometry& geometry,
     dispatch_scratch_.middle_exponent = i32(middle_exponent_);
     dispatch_scratch_.middle          = bf16(middle_);
     dispatch_scratch_.expert_outputs  = bf16(expert_outputs_);
+    // The INT8 activation planes alias the 4x-larger A16 encode regions: codes first, then one
+    // A8Meta per 32 K values (the coarsest group either route can ask for). Total 1.25x the region.
+    auto* x_region = reinterpret_cast<std::uint8_t*>(i32(x_encoded_));
+    dispatch_scratch_.x_a8_codes = reinterpret_cast<std::int8_t*>(x_region);
+    dispatch_scratch_.x_a8_meta  = reinterpret_cast<gpuops::A8Meta*>(
+        x_region + static_cast<std::size_t>(c) * hidden_);
+    auto* middle_region = reinterpret_cast<std::uint8_t*>(i32(middle_encoded_));
+    dispatch_scratch_.middle_a8_codes = reinterpret_cast<std::int8_t*>(middle_region);
+    dispatch_scratch_.middle_a8_meta  = reinterpret_cast<gpuops::A8Meta*>(
+        middle_region + static_cast<std::size_t>(c * slots) * intermediate_);
 
     group_scratch_.offsets = i32(group_offsets_);
     group_scratch_.pairs   = i32(group_pairs_);
@@ -431,11 +441,20 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
         const gpuops::Expert expert0 = device_expert(geometry, device_bank, 0);
         if (columns >= kGroupedDispatchMinColumns &&
             geometry.experts <= gpuops::kGroupedDispatchMaxExperts) {
-            gpuops::dispatch_grouped_launch(
-                expert0, geometry.record_stride, static_cast<std::uint32_t>(geometry.experts),
-                workspace.router_scratch_.ids, workspace.router_scratch_.error,
-                workspace.expert_input_view(), columns, slots, workspace.dispatch_scratch_,
-                workspace.group_scratch_, expert_gate, traversal, stream);
+            if (weights.expert_prefill != gpuops::ExpertPrefill::A16 &&
+                gpuops::expert_a8_supported(expert0, weights.expert_prefill)) {
+                gpuops::dispatch_grouped_a8_launch(
+                    expert0, geometry.record_stride, static_cast<std::uint32_t>(geometry.experts),
+                    workspace.router_scratch_.ids, workspace.router_scratch_.error,
+                    workspace.expert_input_view(), columns, slots, workspace.dispatch_scratch_,
+                    workspace.group_scratch_, expert_gate, weights.expert_prefill, stream);
+            } else {
+                gpuops::dispatch_grouped_launch(
+                    expert0, geometry.record_stride, static_cast<std::uint32_t>(geometry.experts),
+                    workspace.router_scratch_.ids, workspace.router_scratch_.error,
+                    workspace.expert_input_view(), columns, slots, workspace.dispatch_scratch_,
+                    workspace.group_scratch_, expert_gate, traversal, stream);
+            }
         } else {
             gpuops::dispatch_launch(expert0, geometry.record_stride,
                                     static_cast<std::uint32_t>(geometry.experts),
@@ -464,12 +483,22 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
             const gpuops::StreamedBank bank{&bank0, plan.bank->slots(plan.layer)};
             if (columns >= kGroupedDispatchMinColumns &&
                 geometry.experts <= gpuops::kGroupedDispatchMaxExperts) {
-                gpuops::dispatch_grouped_launch(
-                    expert0, plan.frame_pitch, plan.experts,
-                    workspace.router_scratch_.ids, workspace.router_scratch_.error,
-                    workspace.expert_input_view(), columns, slots, workspace.dispatch_scratch_,
-                    workspace.group_scratch_, expert_gate, traversal, stream, plan.frame_table,
-                    &bank);
+                if (weights.expert_prefill != gpuops::ExpertPrefill::A16 &&
+                    gpuops::expert_a8_supported(expert0, weights.expert_prefill)) {
+                    gpuops::dispatch_grouped_a8_launch(
+                        expert0, plan.frame_pitch, plan.experts,
+                        workspace.router_scratch_.ids, workspace.router_scratch_.error,
+                        workspace.expert_input_view(), columns, slots, workspace.dispatch_scratch_,
+                        workspace.group_scratch_, expert_gate, weights.expert_prefill, stream,
+                        plan.frame_table, &bank);
+                } else {
+                    gpuops::dispatch_grouped_launch(
+                        expert0, plan.frame_pitch, plan.experts,
+                        workspace.router_scratch_.ids, workspace.router_scratch_.error,
+                        workspace.expert_input_view(), columns, slots, workspace.dispatch_scratch_,
+                        workspace.group_scratch_, expert_gate, traversal, stream, plan.frame_table,
+                        &bank);
+                }
             } else {
                 gpuops::dispatch_launch(
                     expert0, plan.frame_pitch, plan.experts,

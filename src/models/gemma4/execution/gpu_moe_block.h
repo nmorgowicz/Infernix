@@ -228,6 +228,10 @@ struct BlockWeights {
 
     ops::gemma4_moe::RouterWeights router{};
     std::uint64_t dense_intermediate = 0;
+    // --gemma4-moe-prefill: wide-call routed-expert activation precision. A16 (the default) is the
+    // exact grouped integer route; the INT8 modes quantize the activation and use the s8 tensor
+    // cores. A bank whose group size does not match the mode keeps the A16 route.
+    ops::gemma4_moe::ExpertPrefill expert_prefill = ops::gemma4_moe::ExpertPrefill::A16;
     float eps          = 0.0F;
     std::uint16_t layer_scalar = 0; // the checkpoint's BF16 [1] scalar word
     // Non-null with experts > 0 selects the static host tier: router ids/weights and the expert input

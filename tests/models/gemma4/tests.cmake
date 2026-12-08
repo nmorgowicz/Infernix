@@ -284,6 +284,21 @@ endif()
 set_tests_properties(infernix_gemma4_gpu_expert_test
   PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 900)
 
+# Op-level qualification of the wide-call INT8 activation expert route (--gemma4-moe-prefill
+# int8-g32|int8-g64): synthetic q4_g64/q4_g32/q5_g64 banks and a per-role q5/q4 mix, the exact
+# grouped A16 route as the reference within the activation-quantization tolerance, and the route
+# contract (zero activation bit-identical and zero, non-finite column and out-of-range id canonical
+# NaN). GPU only; skips (77) without a device.
+infernix_add_test(infernix_gemma4_gpu_expert_a8_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gpu_expert_a8.cpp"
+  LIBRARIES infernix_model_runtime infernix_artifact)
+infernix_op_oracle_options(infernix_gemma4_gpu_expert_a8_test)
+if(MSVC)
+  target_compile_options(infernix_gemma4_gpu_expert_a8_test PRIVATE /fp:precise)
+endif()
+set_tests_properties(infernix_gemma4_gpu_expert_a8_test
+  PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 900)
+
 # One device-routed 26B MoE block: GPU router ids consumed by device-ID expert dispatch, the dense
 # GeGLU branch, the five block norms, the ascending-slot combine and the final layer scalar, for
 # independent columns 1/2/4/8/16 (plus 17/32 tiny), the three registered bank formats, a near-tie

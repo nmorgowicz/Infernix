@@ -76,6 +76,28 @@ enum class Gemma4Q5Prefill : std::uint8_t { A16, Fp8, Int8G32, Int8G64 };
     return "a16";
 }
 
+// --gemma4-moe-prefill: the 26B-A4B routed experts' wide-call activation precision. a16 (default)
+// keeps the exact grouped integer route; int8-g32/int8-g64 quantize the activation per 32/64 K
+// values and run the grouped s8 tensor-core GEMM (lossy; the weights stay exact). Narrow
+// decode/MTP calls and a bank whose group size differs from the mode stay A16.
+enum class Gemma4MoePrefill : std::uint8_t { A16, Int8G32, Int8G64 };
+
+[[nodiscard]] inline Gemma4MoePrefill parse_gemma4_moe_prefill(std::string_view value) {
+    if (value == "a16") { return Gemma4MoePrefill::A16; }
+    if (value == "int8-g32") { return Gemma4MoePrefill::Int8G32; }
+    if (value == "int8-g64") { return Gemma4MoePrefill::Int8G64; }
+    throw std::invalid_argument("--gemma4-moe-prefill must be a16, int8-g32 or int8-g64");
+}
+
+[[nodiscard]] inline const char* gemma4_moe_prefill_name(Gemma4MoePrefill mode) {
+    switch (mode) {
+    case Gemma4MoePrefill::A16: return "a16";
+    case Gemma4MoePrefill::Int8G32: return "int8-g32";
+    case Gemma4MoePrefill::Int8G64: return "int8-g64";
+    }
+    return "a16";
+}
+
 inline void validate_gemma4_qk(ops::Gemma4QkMode mode, bool gemma4, KvCacheStorage storage) {
     if (mode != ops::Gemma4QkMode::BFloat16 && mode != ops::Gemma4QkMode::Fp8) {
         throw std::invalid_argument("invalid Gemma4 QK mode");
@@ -840,6 +862,10 @@ struct EngineOptions {
     // Gemma4 native Q5 trunk: default preserves artifact routing; fp8 enables the row-E4M3 bake,
     // int8-g* select groupwise INT8 activations. Lossy opt-ins; other families/lossless refuse them.
     Gemma4Q5Prefill gemma4_q5_prefill = Gemma4Q5Prefill::A16;
+    // Gemma4 26B-A4B routed experts (--gemma4-moe-prefill): the wide-call activation precision.
+    // a16 (default) is the exact grouped integer route; int8-g* quantize per 32/64 K values and run
+    // the grouped s8 tensor-core GEMM. Lossy activation-only opt-ins; weights stay exact.
+    Gemma4MoePrefill gemma4_moe_prefill = Gemma4MoePrefill::A16;
     // Gemma4 26B-A4B only, experimental (--gemma4-host-experts N): the lowest N experts of every routed
     // bank execute on the CPU host tier (the bank bytes remain read-only in the artifact) and the device
     // holds only the resident [N, 128) records. 0 is the resident route, unchanged.

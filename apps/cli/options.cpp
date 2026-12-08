@@ -115,6 +115,7 @@ constexpr std::array kCliOptions{
     CliOption{"--gemma4-key-only-kv", false},
     CliOption{"--gemma4-sliding-kv"},
     CliOption{"--gemma4-q5-prefill"},
+    CliOption{"--gemma4-moe-prefill"},
     CliOption{"--gemma4-host-experts"},
     CliOption{"--gemma4-offload-frames"},
     CliOption{"--gemma4-prefill-cold"},
@@ -324,6 +325,10 @@ std::string usage_text(const char* argv0) {
            "                           row-E4M3, int8-g* use groupwise INT8 activations (lossy opt-ins).\n"
            "                           Narrow decode/MTP verification stays A16; artifact unchanged.\n"
            "                           Narrow decode/MTP verification stays A16; artifact unchanged.\n"
+           "  --gemma4-moe-prefill M   a16 (default) | int8-g32 | int8-g64: 26B-A4B routed experts at\n"
+           "                           64+ columns; a16 is the exact grouped integer route, int8-g*\n"
+           "                           quantize the activation per 32/64 values of K and use the s8\n"
+           "                           tensor cores (lossy, weights exact). Narrow decode/MTP stays A16.\n"
            "  --gemma4-host-experts N  experimental 26B-A4B only: execute the lowest N experts of\n"
            "                           every routed bank on the CPU from the artifact's mapped bytes;\n"
            "                           the device keeps a compact bank of experts [N,128). Requires\n"
@@ -664,6 +669,8 @@ Options parse_options(int argc, char** argv) {
             options.gemma4_sliding_kv = parse_gemma4_sliding_kv(value(arg));
         } else if (arg == "--gemma4-q5-prefill") {
             options.gemma4_q5_prefill = parse_gemma4_q5_prefill(value(arg));
+        } else if (arg == "--gemma4-moe-prefill") {
+            options.gemma4_moe_prefill = parse_gemma4_moe_prefill(value(arg));
         } else if (arg == "--gemma4-host-experts") {
             const std::uint64_t count = parse_u64(value(arg), "gemma4-host-experts");
             if (count > std::numeric_limits<std::uint32_t>::max()) {

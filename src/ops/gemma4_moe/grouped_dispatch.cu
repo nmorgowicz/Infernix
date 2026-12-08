@@ -6,6 +6,7 @@
 #include "ops/gemma4_moe/rowsplit_a16_expert.h"
 
 #include "core/device.h"
+#include "ops/common/mma.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -16,6 +17,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace infernix::ops::gemma4_moe {
 namespace {
@@ -602,5 +604,586 @@ void dispatch_grouped_launch(const Expert& expert0, std::uint64_t record_stride,
     }
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Wide-call INT8 activation route (--gemma4-moe-prefill int8-g32|int8-g64)
+//
+// The activation is quantized once per (column or pair, logical group): INT8 codes with the scale
+// max|x| / 127 (two low mantissa bits cleared), the same convention the 31B native-Q5 INT8 prefill
+// uses. The weights are the stored signed codes exactly, loaded as their unsigned u8 representation
+// (0..15 for q4, 0..31 for q5) and corrected after the MMA with the group's activation code sum:
+//
+//   sum_j (w_u_j - offset) * q_j = MMA_u8s8(w_u, q) - offset * sum_j q_j
+//
+// so the integer dot is exact and only the activation's precision is lossy. Accumulation is one
+// int32 per logical group, folded in ascending group order with two binary32 multiplies (activation
+// scale, weight scale) and add_rn, then one bf16_rn at the end, mirroring the A16 contract's shape.
+//
+// The tensor-core tile is m16n8k32: M = 16 weight rows, N = 8 (column, slot) pairs, K = 32 values.
+// A CTA is four warps over 64 weight rows and 16 pairs; its grid is (row tiles, experts, pair split)
+// over the grouped route's expert buckets, so no host routing is needed. Each chunk stages its real
+// pair indices from the bucket list (group_pairs) and reads/writes through them, so the bucket order
+// is not observable and a column error yields the canonical NaN like the A16 route. Padding groups
+// are never read; a non-finite activation column carries NaN scales and therefore NaN outputs.
+
+namespace {
+
+constexpr int kA8Threads       = 128;
+constexpr int kA8RowsPerCta    = 64; // 4 warps x 16 rows
+constexpr int kA8PairsPerTile  = 16; // 2 m16n8 tiles
+constexpr int kA8PairSplit     = 4;
+constexpr int kA8QuantThreads  = 256;
+
+// Unsigned codes of four consecutive K values of one weight row, packed into the A-fragment byte
+// order [K0, K1, K2, K3]. The stored layout pairs K 2j and 2j+1 in byte j (low / high nibble).
+template <int Bits>
+__device__ __forceinline__ unsigned a8_weight_codes(const std::uint8_t* __restrict__ codes,
+                                                    const std::uint8_t* __restrict__ high,
+                                                    int byte_offset, int high_byte, int high_shift) {
+    const unsigned word = *reinterpret_cast<const unsigned short*>(codes + byte_offset);
+    const unsigned lo   = word & 0x00000F0Fu;             // bytes: K0, K2
+    const unsigned hi   = (word >> 4) & 0x00000F0Fu;      // bytes: K1, K3
+    // Selector nibbles low-to-high 0,4,1,5: lo.b0 (K0), hi.b0 (K1), lo.b1 (K2), hi.b1 (K3).
+    unsigned bytes      = __byte_perm(lo, hi, 0x5140);
+    if constexpr (Bits == 5) {
+        const unsigned hb     = static_cast<unsigned>(high[high_byte]) >> high_shift;
+        const unsigned spread = (hb & 1u) | ((hb & 2u) << 7) | ((hb & 4u) << 14) | ((hb & 8u) << 21);
+        bytes |= spread << 4;
+    }
+    // Two's-complement code v (4- or 5-bit) is (v ^ sign_bit) - sign_bit: XOR is byte-wise exact, and
+    // the unsigned value is corrected after the MMA by subtracting sign_bit * (activation code sum).
+    bytes ^= Bits == 5 ? 0x10101010u : 0x08080808u;
+    return bytes;
+}
+
+// The four A registers of one 16x32 tile at `ko` (the thread's K quarter): a0/a1 rows r/r+8 at
+// K 0-15, a2/a3 the same rows at K 16-31. Four consecutive K values are one register.
+template <int Bits>
+__device__ __forceinline__ void a8_load_a(const RowSplitMatrix& m, int row0, int row1, int ko,
+                                          unsigned (&frag)[4]) {
+    const std::size_t base0 = static_cast<std::size_t>(row0) * m.base_row_bytes;
+    const std::size_t base1 = static_cast<std::size_t>(row1) * m.base_row_bytes;
+    const std::uint8_t* high = m.high;
+    const std::size_t high0 = static_cast<std::size_t>(row0) * m.high_row_bytes;
+    const std::size_t high1 = static_cast<std::size_t>(row1) * m.high_row_bytes;
+    frag[0] = a8_weight_codes<Bits>(m.codes + base0, high == nullptr ? nullptr : high + high0,
+                                    ko / 2, ko / 8, ko & 7);
+    frag[1] = a8_weight_codes<Bits>(m.codes + base1, high == nullptr ? nullptr : high + high1,
+                                    ko / 2, ko / 8, ko & 7);
+    frag[2] = a8_weight_codes<Bits>(m.codes + base0, high == nullptr ? nullptr : high + high0,
+                                    (ko + 16) / 2, (ko + 16) / 8, (ko + 16) & 7);
+    frag[3] = a8_weight_codes<Bits>(m.codes + base1, high == nullptr ? nullptr : high + high1,
+                                    (ko + 16) / 2, (ko + 16) / 8, (ko + 16) & 7);
+}
+
+// One CTA-quantizer: `tokens` columns of `k` BF16 values -> INT8 codes [tokens][k] and one A8Meta
+// per group. Group lanes are adjacent threads of one warp (k is a multiple of G, and the loop stride
+// is a multiple of a warp), so the max/sum reductions are xor shuffles inside the group.
+template <int G>
+__global__ __launch_bounds__(kA8QuantThreads) void a8_quantize_kernel(
+    const std::uint16_t* __restrict__ values, std::int8_t* __restrict__ codes,
+    A8Meta* __restrict__ meta, std::int32_t k) {
+    constexpr int kLanes = G / 8;
+    static_assert(G % 32 == 0 && kLanes <= 32, "activation group");
+    const int token   = static_cast<int>(blockIdx.x);
+    const int groups  = k / G;
+    const int units    = k / 8;
+    extern __shared__ int a8_quant_shared[];
+    float* smax = reinterpret_cast<float*>(a8_quant_shared);
+    int* bad    = a8_quant_shared + groups;
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int g = tid; g < groups; g += static_cast<int>(blockDim.x)) { smax[g] = 0.0F; }
+    if (tid == 0) { *bad = 0; }
+    __syncthreads();
+
+    const std::uint16_t* column = values + static_cast<std::size_t>(token) * k;
+    for (int unit = tid; unit < units; unit += static_cast<int>(blockDim.x)) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(column + unit * 8);
+        const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        float ma = 0.0F;
+        bool broken = false;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float2 f = __bfloat1622float2(pairs[h]);
+            ma     = fmaxf(ma, fmaxf(fabsf(f.x), fabsf(f.y)));
+            broken = broken || !(fabsf(f.x) <= 3.402823466e38F) ||
+                     !(fabsf(f.y) <= 3.402823466e38F);
+        }
+        unsigned any_bad = broken ? 1U : 0U;
+        const unsigned active = __activemask();
+#pragma unroll
+        for (int offset = 1; offset < kLanes; offset <<= 1) {
+            ma      = fmaxf(ma, __shfl_xor_sync(active, ma, offset));
+            any_bad |= __shfl_xor_sync(active, any_bad, offset);
+        }
+        if ((unit % kLanes) == 0) {
+            const int group = unit / kLanes;
+            smax[group]      = ma;
+            if (any_bad != 0U) { atomicOr(bad, 1); }
+        }
+    }
+    __syncthreads();
+
+    const bool column_bad = *bad != 0;
+    A8Meta* row_meta       = meta + static_cast<std::size_t>(token) * groups;
+    std::int8_t* row_codes = codes + static_cast<std::size_t>(token) * k;
+    for (int unit = tid; unit < units; unit += static_cast<int>(blockDim.x)) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(column + unit * 8);
+        const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        float v[8];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float2 f = __bfloat1622float2(pairs[h]);
+            v[2 * h]       = f.x;
+            v[2 * h + 1]   = f.y;
+        }
+        const int group = unit / kLanes;
+        const float largest = smax[group];
+        float s = largest > 0.0F ? __fdiv_rn(largest, 127.0F) : 1.0F;
+        s = __uint_as_float(__float_as_uint(s) & 0xFFFFFFFCu);
+        if (column_bad) { s = __uint_as_float(0x7FC00000u); }
+        const float inv = __frcp_rn(s);
+        unsigned lo = 0U, hi = 0U;
+        int sum = 0;
+        if (!column_bad) {
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int e0 = static_cast<int>(fminf(fmaxf(rintf(v[2 * b] * inv), -127.0F), 127.0F));
+                const int e1 = static_cast<int>(fminf(fmaxf(rintf(v[2 * b + 1] * inv), -127.0F), 127.0F));
+                sum += e0 + e1;
+                // Natural K order (unlike the 31B kernel's [even|odd] chunk permutation): the B
+                // fragment loads read four consecutive K values of one column.
+                if (b < 2) {
+                    lo |= (static_cast<unsigned>(e0) & 0xFFu) << (16 * b);
+                    lo |= (static_cast<unsigned>(e1) & 0xFFu) << (16 * b + 8);
+                } else {
+                    hi |= (static_cast<unsigned>(e0) & 0xFFu) << (16 * (b - 2));
+                    hi |= (static_cast<unsigned>(e1) & 0xFFu) << (16 * (b - 2) + 8);
+                }
+            }
+        }
+        const unsigned active = __activemask();
+#pragma unroll
+        for (int offset = 1; offset < kLanes; offset <<= 1) {
+            sum += __shfl_xor_sync(active, sum, offset);
+        }
+        *reinterpret_cast<unsigned*>(row_codes + unit * 8)     = lo;
+        *reinterpret_cast<unsigned*>(row_codes + unit * 8 + 4) = hi;
+        if ((unit % kLanes) == 0) { row_meta[group] = A8Meta{s, sum}; }
+    }
+}
+
+// gate/up of one bucket chunk over 16 pairs: 4 warps x 16 rows, two m16n8 n-tiles, two matrices
+// sharing the activation fragments.
+template <int G, int Bits, GateFunction Gate>
+__global__ __launch_bounds__(kA8Threads) void grouped_a8_gate_up_kernel(
+    Expert expert0, Expert bank0, std::uint64_t record_stride,
+    const std::int8_t* __restrict__ act_codes, const A8Meta* __restrict__ act_meta,
+    std::uint16_t* __restrict__ middle, const std::int32_t* __restrict__ group_offsets,
+    const std::int32_t* __restrict__ group_pairs,
+    const std::int32_t* __restrict__ column_error, std::int32_t rows, std::int32_t k,
+    std::int32_t slots, const std::int32_t* __restrict__ frame_table,
+    const std::int32_t* __restrict__ bank_slots) {
+    constexpr int kSteps = G / 32;
+    constexpr int kOffset = Bits == 5 ? 16 : 8;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int id = lane >> 2, quarter = lane & 3;
+    const int row_base  = static_cast<int>(blockIdx.x) * kA8RowsPerCta + warp * 16;
+    const int expert_id = static_cast<int>(blockIdx.y);
+    const std::int32_t begin = group_offsets[expert_id];
+    const std::int32_t end   = group_offsets[expert_id + 1];
+    if (begin == end) { return; }
+    const BucketRecord bucket =
+        resolve_bucket(expert0, bank0, record_stride, frame_table, bank_slots,
+                       static_cast<std::uint32_t>(expert_id));
+    if (!bucket.valid) { return; }
+    const Expert& expert = bucket.expert;
+    const int groups = k / G;
+    const int chunks = (end - begin + kA8PairsPerTile - 1) / kA8PairsPerTile;
+    const int a_row0 = min(row_base + id, rows - 1);
+    const int a_row1 = min(row_base + id + 8, rows - 1);
+
+    // The bucket lists the routed pairs in scan order, so bucket position != pair index: stage the
+    // chunk's real pair indices once, then read the activation row and write the destination through
+    // them (the A16 route's mapping). `s_pair` is -1 past the bucket's end.
+    __shared__ int s_pair[kA8PairsPerTile];
+    __shared__ int s_error[kA8PairsPerTile];
+    for (int chunk = static_cast<int>(blockIdx.z); chunk < chunks; chunk += kA8PairSplit) {
+        const std::int32_t chunk_begin = begin + chunk * kA8PairsPerTile;
+        if (threadIdx.x < kA8PairsPerTile) {
+            const int index = static_cast<int>(threadIdx.x);
+            const std::int32_t bucket_pair = chunk_begin + index;
+            const int pair = bucket_pair < end ? group_pairs[bucket_pair] : -1;
+            s_pair[index]  = pair;
+            s_error[index] = pair >= 0 && column_error[pair / slots] != 0 ? 1 : 0;
+        }
+        __syncthreads();
+        const std::int8_t* b_codes[2];
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int pair = max(s_pair[nt * 8 + id], 0);
+            // The x quantizer writes one row per COLUMN; the (column, slot) pairs of a column share it.
+            b_codes[nt] = act_codes + static_cast<std::size_t>(pair / slots) * k;
+        }
+        float run_gate[2][4] = {};
+        float run_up[2][4]   = {};
+        for (int g = 0; g < groups; ++g) {
+            int dot_gate[2][4] = {};
+            int dot_up[2][4]   = {};
+#pragma unroll
+            for (int step = 0; step < kSteps; ++step) {
+                const int ko = (g * kSteps + step) * 32 + quarter * 4;
+                unsigned ag[4], au[4];
+                a8_load_a<Bits>(expert.gate, a_row0, a_row1, ko, ag);
+                a8_load_a<Bits>(expert.up, a_row0, a_row1, ko, au);
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const unsigned b0 =
+                        *reinterpret_cast<const unsigned*>(b_codes[nt] + ko);
+                    const unsigned b1 =
+                        *reinterpret_cast<const unsigned*>(b_codes[nt] + ko + 16);
+                    mma_u8s8_k32(dot_gate[nt][0], dot_gate[nt][1], dot_gate[nt][2],
+                                 dot_gate[nt][3], ag[0], ag[1], ag[2], ag[3], b0, b1);
+                    mma_u8s8_k32(dot_up[nt][0], dot_up[nt][1], dot_up[nt][2], dot_up[nt][3],
+                                 au[0], au[1], au[2], au[3], b0, b1);
+                }
+            }
+            for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int row = row_base + id + h * 8;
+                    if (row >= rows) { continue; }
+                    const std::uint16_t gate_scale_word = *reinterpret_cast<const std::uint16_t*>(
+                        expert.gate.scales + static_cast<std::size_t>(row) *
+                                                 expert.gate.scale_row_bytes +
+                        static_cast<std::size_t>(g) * 2);
+                    const std::uint16_t up_scale_word = *reinterpret_cast<const std::uint16_t*>(
+                        expert.up.scales + static_cast<std::size_t>(row) *
+                                               expert.up.scale_row_bytes +
+                        static_cast<std::size_t>(g) * 2);
+                    const float gate_scale = __half2float(__ushort_as_half(gate_scale_word));
+                    const float up_scale   = __half2float(__ushort_as_half(up_scale_word));
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        const int pair = s_pair[nt * 8 + 2 * quarter + c];
+                        if (pair < 0) { continue; }
+                        const A8Meta meta =
+                            act_meta[static_cast<std::size_t>(pair / slots) * groups + g];
+                        const int gate_int = dot_gate[nt][2 * h + c] - kOffset * meta.sum;
+                        const int up_int   = dot_up[nt][2 * h + c] - kOffset * meta.sum;
+                        const float gate_value = canon::mul_rn(
+                            canon::mul_rn(__int2float_rn(gate_int), meta.scale), gate_scale);
+                        const float up_value = canon::mul_rn(
+                            canon::mul_rn(__int2float_rn(up_int), meta.scale), up_scale);
+                        run_gate[nt][2 * h + c] =
+                            canon::add_rn(run_gate[nt][2 * h + c], gate_value);
+                        run_up[nt][2 * h + c] = canon::add_rn(run_up[nt][2 * h + c], up_value);
+                    }
+                }
+            }
+        }
+        for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = row_base + id + h * 8;
+                if (row >= rows) { continue; }
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    const int slot = nt * 8 + 2 * quarter + c;
+                    const int pair = s_pair[slot];
+                    if (pair < 0) { continue; }
+                    middle[static_cast<std::size_t>(pair) * rows + row] =
+                        s_error[slot] != 0
+                            ? 0x7FC0U
+                            : canon::gate_mul_bf16<Gate>(
+                                  canon::f32_to_bf16_rn(run_gate[nt][2 * h + c]),
+                                  canon::f32_to_bf16_rn(run_up[nt][2 * h + c]));
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// down of one bucket chunk: the same tile, one matrix.
+template <int G, int Bits>
+__global__ __launch_bounds__(kA8Threads) void grouped_a8_down_kernel(
+    Expert expert0, Expert bank0, std::uint64_t record_stride,
+    const std::int8_t* __restrict__ act_codes, const A8Meta* __restrict__ act_meta,
+    std::uint16_t* __restrict__ outputs, const std::int32_t* __restrict__ group_offsets,
+    const std::int32_t* __restrict__ group_pairs,
+    const std::int32_t* __restrict__ column_error, std::int32_t rows, std::int32_t k,
+    std::int32_t slots, const std::int32_t* __restrict__ frame_table,
+    const std::int32_t* __restrict__ bank_slots) {
+    constexpr int kSteps = G / 32;
+    constexpr int kOffset = Bits == 5 ? 16 : 8;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int id = lane >> 2, quarter = lane & 3;
+    const int row_base  = static_cast<int>(blockIdx.x) * kA8RowsPerCta + warp * 16;
+    const int expert_id = static_cast<int>(blockIdx.y);
+    const std::int32_t begin = group_offsets[expert_id];
+    const std::int32_t end   = group_offsets[expert_id + 1];
+    if (begin == end) { return; }
+    const BucketRecord bucket =
+        resolve_bucket(expert0, bank0, record_stride, frame_table, bank_slots,
+                       static_cast<std::uint32_t>(expert_id));
+    if (!bucket.valid) { return; }
+    const Expert& expert = bucket.expert;
+    const int groups = k / G;
+    const int chunks = (end - begin + kA8PairsPerTile - 1) / kA8PairsPerTile;
+    const int a_row0 = min(row_base + id, rows - 1);
+    const int a_row1 = min(row_base + id + 8, rows - 1);
+    __shared__ int s_pair[kA8PairsPerTile];
+    __shared__ int s_error[kA8PairsPerTile];
+    for (int chunk = static_cast<int>(blockIdx.z); chunk < chunks; chunk += kA8PairSplit) {
+        const std::int32_t chunk_begin = begin + chunk * kA8PairsPerTile;
+        if (threadIdx.x < kA8PairsPerTile) {
+            const int index = static_cast<int>(threadIdx.x);
+            const std::int32_t bucket_pair = chunk_begin + index;
+            const int pair = bucket_pair < end ? group_pairs[bucket_pair] : -1;
+            s_pair[index]  = pair;
+            s_error[index] = pair >= 0 && column_error[pair / slots] != 0 ? 1 : 0;
+        }
+        __syncthreads();
+        const std::int8_t* b_codes[2];
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int pair = max(s_pair[nt * 8 + id], 0);
+            b_codes[nt] = act_codes + static_cast<std::size_t>(pair) * k;
+        }
+        float run[2][4] = {};
+        for (int g = 0; g < groups; ++g) {
+            int dot[2][4] = {};
+#pragma unroll
+            for (int step = 0; step < kSteps; ++step) {
+                const int ko = (g * kSteps + step) * 32 + quarter * 4;
+                unsigned ad[4];
+                a8_load_a<Bits>(expert.down, a_row0, a_row1, ko, ad);
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const unsigned b0 =
+                        *reinterpret_cast<const unsigned*>(b_codes[nt] + ko);
+                    const unsigned b1 =
+                        *reinterpret_cast<const unsigned*>(b_codes[nt] + ko + 16);
+                    mma_u8s8_k32(dot[nt][0], dot[nt][1], dot[nt][2], dot[nt][3],
+                                 ad[0], ad[1], ad[2], ad[3], b0, b1);
+                }
+            }
+            for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int row = row_base + id + h * 8;
+                    if (row >= rows) { continue; }
+                    const std::uint16_t scale_word = *reinterpret_cast<const std::uint16_t*>(
+                        expert.down.scales + static_cast<std::size_t>(row) *
+                                                 expert.down.scale_row_bytes +
+                        static_cast<std::size_t>(g) * 2);
+                    const float weight_scale = __half2float(__ushort_as_half(scale_word));
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        const int pair = s_pair[nt * 8 + 2 * quarter + c];
+                        if (pair < 0) { continue; }
+                        const A8Meta meta = act_meta[static_cast<std::size_t>(pair) * groups + g];
+                        const int value_int = dot[nt][2 * h + c] - kOffset * meta.sum;
+                        const float value = canon::mul_rn(
+                            canon::mul_rn(__int2float_rn(value_int), meta.scale), weight_scale);
+                        run[nt][2 * h + c] = canon::add_rn(run[nt][2 * h + c], value);
+                    }
+                }
+            }
+        }
+        for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = row_base + id + h * 8;
+                if (row >= rows) { continue; }
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    const int slot = nt * 8 + 2 * quarter + c;
+                    const int pair = s_pair[slot];
+                    if (pair < 0) { continue; }
+                    outputs[static_cast<std::size_t>(pair) * rows + row] =
+                        s_error[slot] != 0 ? 0x7FC0U
+                                           : canon::f32_to_bf16_rn(run[nt][2 * h + c]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <int G>
+void a8_quantize_launch(const std::uint16_t* values, std::int8_t* codes, A8Meta* meta,
+                        std::int32_t tokens, std::int32_t k, cudaStream_t stream) {
+    const int groups = k / G;
+    a8_quantize_kernel<G><<<static_cast<unsigned>(tokens), kA8QuantThreads,
+                            static_cast<std::size_t>(groups + 1) * sizeof(int), stream>>>(
+        values, codes, meta, k);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <int G, int Bits, GateFunction Gate>
+void a8_pair_launch(const Expert& expert0, const Expert& bank0, std::uint64_t record_stride,
+                    std::uint32_t experts, const std::uint32_t* ids, std::int32_t* column_error,
+                    const std::uint16_t* expert_input, std::int32_t columns, std::int32_t slots,
+                    const DispatchScratch& scratch, const GroupScratch& group, cudaStream_t stream,
+                    const std::int32_t* frame_table, const std::int32_t* bank_slots) {
+    a8_quantize_launch<G>(expert_input, scratch.x_a8_codes, scratch.x_a8_meta, columns,
+                          expert0.gate.k, stream);
+    grouped_route_kernel<<<1, kGroupedThreads, static_cast<std::size_t>(experts) * sizeof(int),
+                           stream>>>(ids, column_error, experts, columns, slots, group.offsets,
+                                     group.pairs, frame_table, bank_slots);
+    CUDA_CHECK(cudaGetLastError());
+    const unsigned pairs = static_cast<unsigned>(columns * slots);
+    grouped_invalid_kernel<<<pairs, kGroupedThreads, 0, stream>>>(
+        ids, experts, expert0.gate.rows, expert0.down.rows, scratch.middle, scratch.expert_outputs,
+        frame_table, bank_slots);
+    CUDA_CHECK(cudaGetLastError());
+
+    const unsigned gate_blocks = static_cast<unsigned>((expert0.gate.rows + kA8RowsPerCta - 1) /
+                                                       kA8RowsPerCta);
+    grouped_a8_gate_up_kernel<G, Bits, Gate>
+        <<<dim3(gate_blocks, experts, kA8PairSplit), kA8Threads, 0, stream>>>(
+            expert0, bank0, record_stride, scratch.x_a8_codes, scratch.x_a8_meta, scratch.middle,
+            group.offsets, group.pairs, column_error, expert0.gate.rows, expert0.gate.k, slots,
+            frame_table, bank_slots);
+    CUDA_CHECK(cudaGetLastError());
+
+    // The middle carries one activation per pair; quantize at the down matrix's own group size.
+    const auto middle_quantize = [&]<int DG>() {
+        a8_quantize_launch<DG>(scratch.middle, scratch.middle_a8_codes, scratch.middle_a8_meta,
+                               columns * slots, expert0.down.k, stream);
+    };
+    if (expert0.down.group_size == 32) {
+        middle_quantize.template operator()<32>();
+    } else {
+        middle_quantize.template operator()<64>();
+    }
+    const unsigned down_blocks = static_cast<unsigned>((expert0.down.rows + kA8RowsPerCta - 1) /
+                                                       kA8RowsPerCta);
+    const auto down_launch = [&]<int DG, int DBits>() {
+        grouped_a8_down_kernel<DG, DBits>
+            <<<dim3(down_blocks, experts, kA8PairSplit), kA8Threads, 0, stream>>>(
+                expert0, bank0, record_stride, scratch.middle_a8_codes, scratch.middle_a8_meta,
+                scratch.expert_outputs, group.offsets, group.pairs, column_error, expert0.down.rows,
+                expert0.down.k, slots, frame_table, bank_slots);
+        CUDA_CHECK(cudaGetLastError());
+    };
+    if (expert0.down.group_size == 32 && expert0.down.bits == 4) {
+        down_launch.template operator()<32, 4>();
+    } else if (expert0.down.group_size == 32) {
+        down_launch.template operator()<32, 5>();
+    } else if (expert0.down.bits == 4) {
+        down_launch.template operator()<64, 4>();
+    } else {
+        down_launch.template operator()<64, 5>();
+    }
+}
+
+template <GateFunction Gate>
+void a8_gate_launch(const Expert& expert0, const Expert& bank0, std::uint64_t record_stride,
+                    std::uint32_t experts, const std::uint32_t* ids, std::int32_t* column_error,
+                    const std::uint16_t* expert_input, std::int32_t columns, std::int32_t slots,
+                    const DispatchScratch& scratch, const GroupScratch& group, cudaStream_t stream,
+                    const std::int32_t* frame_table, const std::int32_t* bank_slots) {
+    const auto gate_format = std::pair<std::int32_t, std::int32_t>{expert0.gate.group_size,
+                                                                   expert0.gate.bits};
+    if (gate_format == std::pair<std::int32_t, std::int32_t>{32, 4}) {
+        a8_pair_launch<32, 4, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
+                                    expert_input, columns, slots, scratch, group, stream,
+                                    frame_table, bank_slots);
+    } else if (gate_format == std::pair<std::int32_t, std::int32_t>{32, 5}) {
+        a8_pair_launch<32, 5, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
+                                    expert_input, columns, slots, scratch, group, stream,
+                                    frame_table, bank_slots);
+    } else if (gate_format == std::pair<std::int32_t, std::int32_t>{64, 4}) {
+        a8_pair_launch<64, 4, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
+                                    expert_input, columns, slots, scratch, group, stream,
+                                    frame_table, bank_slots);
+    } else if (gate_format == std::pair<std::int32_t, std::int32_t>{64, 5}) {
+        a8_pair_launch<64, 5, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
+                                    expert_input, columns, slots, scratch, group, stream,
+                                    frame_table, bank_slots);
+    } else if (gate_format == std::pair<std::int32_t, std::int32_t>{128, 4}) {
+        a8_pair_launch<128, 4, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
+                                     expert_input, columns, slots, scratch, group, stream,
+                                     frame_table, bank_slots);
+    } else if (gate_format == std::pair<std::int32_t, std::int32_t>{256, 4}) {
+        a8_pair_launch<256, 4, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
+                                     expert_input, columns, slots, scratch, group, stream,
+                                     frame_table, bank_slots);
+    } else {
+        reject("A8 expert prefill does not support this gate/up format");
+    }
+}
+
+} // namespace
+
+bool expert_a8_supported(const Expert& expert0, ExpertPrefill mode) noexcept {
+    if (mode == ExpertPrefill::A16) { return true; }
+    const std::int32_t wanted = mode == ExpertPrefill::Int8G32 ? 32 : 64;
+    const auto role_ok = [](const RowSplitMatrix& m, std::int32_t group) {
+        return m.group_size == group && (m.bits == 4 || m.bits == 5) && m.k % group == 0 &&
+               m.rows % 8 == 0 && m.base_row_bytes > 0 && m.scales != nullptr &&
+               (m.bits == 5 ? m.high != nullptr : true);
+    };
+    return role_ok(expert0.gate, wanted) && role_ok(expert0.up, wanted) &&
+           role_ok(expert0.down, expert0.down.group_size) &&
+           (expert0.down.group_size == 32 || expert0.down.group_size == 64);
+}
+
+void dispatch_grouped_a8_launch(const Expert& expert0, std::uint64_t record_stride,
+                                std::uint32_t experts, const std::uint32_t* ids,
+                                std::int32_t* column_error, const std::uint16_t* expert_input,
+                                std::int32_t columns, std::int32_t slots,
+                                const DispatchScratch& scratch, const GroupScratch& group,
+                                GateFunction gate, ExpertPrefill prefill, cudaStream_t stream,
+                                const std::int32_t* frame_table, const StreamedBank* bank) {
+    if (ids == nullptr || column_error == nullptr || expert_input == nullptr) {
+        reject("A8 grouped dispatch received a null device routing pointer");
+    }
+    if (scratch.x_a8_codes == nullptr || scratch.x_a8_meta == nullptr ||
+        scratch.middle_a8_codes == nullptr || scratch.middle_a8_meta == nullptr) {
+        reject("A8 grouped dispatch received a missing device scratch pointer");
+    }
+    require_group(expert0, record_stride, experts, columns, slots, group);
+    if (prefill == ExpertPrefill::A16) {
+        reject("A8 grouped dispatch requires an INT8 activation mode");
+    }
+    const std::int32_t wanted = prefill == ExpertPrefill::Int8G32 ? 32 : 64;
+    if (expert0.gate.group_size != wanted) {
+        reject("the A8 activation group does not match the bank's gate/up group size");
+    }
+    if (expert0.gate.bits != 4 && expert0.gate.bits != 5) {
+        reject("A8 grouped dispatch supports only 4- and 5-bit expert codes");
+    }
+    if (bank != nullptr) {
+        if (frame_table == nullptr || bank->expert0 == nullptr || bank->slots == nullptr) {
+            reject("a streamed bank needs its frame table, a record plan and a slot table");
+        }
+        require_geometry(*bank->expert0);
+    }
+    const Expert bank0 = bank != nullptr ? *bank->expert0 : expert0;
+    const std::int32_t* bank_slots = bank != nullptr ? bank->slots : nullptr;
+    switch (gate) {
+    case GateFunction::kGegluTanh:
+        a8_gate_launch<GateFunction::kGegluTanh>(expert0, bank0, record_stride, experts, ids,
+                                                 column_error, expert_input, columns, slots, scratch,
+                                                 group, stream, frame_table, bank_slots);
+        break;
+    case GateFunction::kGegluTanhTwoRound:
+        a8_gate_launch<GateFunction::kGegluTanhTwoRound>(
+            expert0, bank0, record_stride, experts, ids, column_error, expert_input, columns,
+            slots, scratch, group, stream, frame_table, bank_slots);
+        break;
+    case GateFunction::kSwiglu:
+        a8_gate_launch<GateFunction::kSwiglu>(expert0, bank0, record_stride, experts, ids,
+                                              column_error, expert_input, columns, slots, scratch,
+                                              group, stream, frame_table, bank_slots);
+        break;
+    }
+}
 
 } // namespace infernix::ops::gemma4_moe

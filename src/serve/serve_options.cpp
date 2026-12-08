@@ -109,6 +109,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--gemma4-key-only-kv", false},
     ServeOptionArity{"--gemma4-sliding-kv"},
     ServeOptionArity{"--gemma4-q5-prefill"},
+    ServeOptionArity{"--gemma4-moe-prefill"},
     ServeOptionArity{"--allow-shared-memory", false},
     ServeOptionArity{"--shared-memory-placement"},
     ServeOptionArity{"--kv-window-dtype"},
@@ -580,6 +581,11 @@ std::string serve_usage_text(const char* argv0) {
            "  --gemma4-sliding-kv M      bf16 (default) | fp8: Gemma4 sliding-window ring K/V\n"
            "                             format; fp8 stores FP8 K and V with one scale per row\n"
            "                             (about half the ring; approximate; needs --kv-dtype fp8)\n"
+           "  --gemma4-moe-prefill M     a16 (default) | int8-g32 | int8-g64: 26B-A4B routed\n"
+           "                             experts at 64+ columns; a16 is the exact grouped integer\n"
+           "                             route, int8-g* quantize the activation per 32/64 values of K\n"
+           "                             and use the s8 tensor cores (lossy, weights exact). Narrow\n"
+           "                             decode/MTP calls stay A16; needs a matching bank group.\n"
            "  --gemma4-q5-prefill M      a16 (default) | fp8 | int8-g32 | int8-g64: native Q5 trunk\n"
            "                             calls of 64+ columns; a16 preserves artifact policy; fp8 bakes\n"
            "                             row-E4M3, int8-g* use groupwise INT8 activations (lossy opt-ins).\n"
@@ -1340,6 +1346,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.gemma4_sliding_kv = parse_gemma4_sliding_kv(require_value("--gemma4-sliding-kv"));
         } else if (arg == "--gemma4-q5-prefill") {
             options.gemma4_q5_prefill = parse_gemma4_q5_prefill(require_value("--gemma4-q5-prefill"));
+        } else if (arg == "--gemma4-moe-prefill") {
+            options.gemma4_moe_prefill = parse_gemma4_moe_prefill(require_value("--gemma4-moe-prefill"));
         } else if (arg == "--allow-shared-memory") {
             options.allow_shared_memory = true;
         } else if (arg == "--shared-memory-placement") {

@@ -669,6 +669,12 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                       infernix::gemma4_qk_name(kv.qk_mode), infernix::gemma4_qk_scope(kv.qk_mode));
         logger_->info("Gemma Q5 prefill | {} | {}", infernix::gemma4_q5_prefill_name(engine.gemma4_q5_prefill),
                       gemma4_q5_prefill_scope(engine.gemma4_q5_prefill));
+        logger_->info("Gemma MoE prefill | {} | {}",
+                      infernix::gemma4_moe_prefill_name(engine.gemma4_moe_prefill),
+                      engine.gemma4_moe_prefill == Gemma4MoePrefill::A16
+                          ? "routed experts keep the exact grouped integer route"
+                          : "routed experts at 64+ columns run INT8 activations on exact stored codes "
+                            "(lossy activation only, opt-in); narrow decode/MTP calls stay A16");
         logger_->info("Gemma KV | requested {} | global {}{} ({}) | sliding {} ({})",
                       infernix::kv_cache_cli_name(kv.requested), infernix::kv_cache_cli_name(kv.global),
                       kv.global_key_only ? " key-only" : "", product::format_pretty_bytes(kv.global_payload_bytes),
