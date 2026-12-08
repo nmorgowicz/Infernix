@@ -2519,6 +2519,32 @@ def test_dc26b_tight_profiles_store_key_only_global_kv_and_revert_on_request():
         "1024", "2", 512, "mine")
 
 
+def test_dc26b_16gb_launcher_emits_the_expert_frame_offload_route():
+    """A 16 GB start needs the frame tier: cold profile + derived frames + eager route + embedding in RAM."""
+    profile = launcher.ServeProfile(profile="dc26b-16gb")
+    assert (profile.gemma4_offload_frames, profile.gemma4_embedding_host) == (1920, True)
+    assert profile.gemma4_prefill_cold == launcher.DC26B_COLD_PROFILE_DIR / "dc26b-cold-64.txt"
+    flags = serve_flags(profile)
+    assert flags[flags.index("--gemma4-offload-frames") + 1] == "1920"
+    assert flags[flags.index("--gemma4-prefill-cold") + 1].endswith("dc26b-cold-64.txt")
+    assert "--no-cuda-graph" in flags and "--embedding-host" in flags
+    # The shipped cold-56 profile asks for 2,160 frames and is derived, not written by hand.
+    cold56 = launcher.DC26B_COLD_PROFILE_DIR / "dc26b-cold-56.txt"
+    faster = launcher.ServeProfile(profile="dc26b-16gb", gemma4_prefill_cold=cold56)
+    assert faster.gemma4_offload_frames == 2160
+    assert serve_flags(faster)[serve_flags(faster).index("--gemma4-offload-frames") + 1] == "2160"
+    with pytest.raises(ValueError, match="does not match"):
+        launcher.ServeProfile(profile="dc26b-16gb", gemma4_offload_frames=1920, gemma4_prefill_cold=cold56)
+    # Only dc26b-16gb defaults the route; the resident 26B tiers stay byte-identical.
+    for name in ("dc26b-general", "dc26b-rp-quality", "dc26b-24gb"):
+        resident = launcher.ServeProfile(profile=name)
+        assert resident.gemma4_offload_frames is None and resident.gemma4_prefill_cold is None
+        assert resident.gemma4_embedding_host is False
+        text = "\n".join(launcher.launcher_lines("S", "A", resident, mtp=True, vision=False))
+        assert "--gemma4-offload-frames" not in text and "--embedding-host" not in text
+        assert "--no-cuda-graph" not in text
+
+
 def test_dc26b_profiles_are_detected_on_a_routed_artifact_and_refused_elsewhere():
     routed = launcher.ArtifactInfo(True, False, 262144, moe=True)
     assert launcher.artifact_profile(routed).profile == "dc26b-general"

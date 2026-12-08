@@ -141,7 +141,12 @@ All four use FP8 global KV, FP8 QK, chunk 512 and MTP d1; `dc26b-general`, `dc26
 the BF16 sliding ring (the FP8 ring saves only ~70-150 MiB on the 26B and no prompt speed at 131k), `dc26b-rp-quality`
 keeping 131,072 context (262,144 via `--context`); `dc26b-general` asks for 262,144; `dc26b-24gb` (262,144,
 ballast-emulated) and `dc26b-16gb` (auto-fitted context, the one tier that keeps the FP8 ring) store key-only global
-KV. Measured short KL general/RP/fresh: FP8 0.0034/0.0033/0.0033, key-only 0.0039/0.0032/0.0033, FP8 ring
+KV. `dc26b-16gb` additionally runs the dynamic expert-frame tier: it emits `--no-cuda-graph
+--gemma4-offload-frames <N> --gemma4-prefill-cold <profile>` from a route-count cold profile (shipped:
+`tools/convert/gemma4-cold-profiles/dc26b-cold-64.txt`, 1,920 frames; cold 56 → 2,160) plus
+`--embedding-host`, because the routed experts alone exceed a 16 GB card; `--gemma4-prefill-cold` and
+`--embedding-host` on the launcher CLI override the default. Measured short KL general/RP/fresh: FP8
+0.0034/0.0033/0.0033, key-only 0.0039/0.0032/0.0033, FP8 ring
 0.0096/0.0065/0.0066. Details:
 [gemma4-model.md](../docs/maintainer/gemma4-model.md#context-capacity-and-kv-options-fp8v30-artifacts-2026-12-07).
 See the [Q5 defaults and lower-VRAM ladder](../docs/weight-conversion.md#native-gptq5-group64-explicit-a16a8-permissions)

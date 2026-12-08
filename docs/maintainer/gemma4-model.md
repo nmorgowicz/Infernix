@@ -1012,6 +1012,13 @@ MTP drafts are allowed on this tier: the assistant's own layers are dense, and i
 call (width `drafts + 1`) is a narrow round the miss assist serves. `0` (the default) leaves the
 resident and static-prefix routes exactly as they were; no Qwen path or model artifact changes.
 
+`infernix-serve` accepts the same two flags (`--gemma4-offload-frames N --gemma4-prefill-cold FILE`,
+eager, with `--embedding-host` optional) as of the dc26b-16gb launcher fix, and the `dc26b-16gb`
+launcher profile emits them: the routed-expert weights alone exceed a 16 GB card, so the profile hosts
+the route-count cold experts and runs the rest from device frames. The cold profiles ship under
+`tools/convert/gemma4-cold-profiles/` (cold 64 → 1,920 frames, cold 56 → 2,160); the launcher derives
+the frame count from whichever profile `--gemma4-prefill-cold` names.
+
 * **Shared pieces used.** Only the record-neutral parts of the tier: frame pools, per-layer frame
   tables, the round route log, the LFRU/adaptive policy, `resize`/`GrowthLimit` admission and the
   promotion copy. `ExpertResidency` receives the bank bases and `record_stride`; every record is

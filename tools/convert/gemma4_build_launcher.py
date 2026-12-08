@@ -12,8 +12,9 @@ existing mixed Q4/Q5 artifact with `--profile` omitted selects `q5-quality` but 
 A launcher generated for a Gemma 4 26B-A4B artifact with `--profile` omitted selects `dc26b-general` (operator
 decision 2026-12-07): 262,144 context, FP8 global KV and the BF16 sliding ring; `dc26b-rp-quality` keeps the 131,072
 roleplay default with the same ring; `dc26b-24gb` stores 262,144 with key-only global FP8 KV and the BF16 ring;
-`dc26b-16gb` keeps key-only global FP8 KV and the smaller FP8 ring and fits its context at startup. Every field can
-still be set explicitly.
+`dc26b-16gb` keeps key-only global FP8 KV and the smaller FP8 ring, auto-fits its context, and runs the dynamic
+expert-frame tier (`--gemma4-offload-frames --gemma4-prefill-cold`, eager with `--no-cuda-graph`) with the token
+embedding in pinned host RAM. Every field can still be set explicitly.
 This module imports nothing from the other `gemma4_build*` modules.
 """
 
@@ -66,6 +67,15 @@ DC26B_PROFILES = ("dc26b-general", "dc26b-rp-quality", "dc26b-24gb", "dc26b-16gb
 # 0.0072 at 65k roleplay) for space; explicit --gemma4-sliding-kv fp8 restores it on the other tiers.
 DC26B_FP8_RING_PROFILES = ("dc26b-16gb",)
 DC26B_MAX_CONTEXT = 262144
+# The 16 GB route: the 26B-A4B routed experts do not fit a 16 GB card, so dc26b-16gb runs the dynamic
+# expert-frame tier (--gemma4-offload-frames N --gemma4-prefill-cold FILE, required to be eager with
+# --no-cuda-graph) and keeps the token embedding in pinned host RAM (--embedding-host). The cold profile
+# lists each routed layer's least-routed experts (generated from the pinned general+roleplay route-count
+# passes; the files ship beside this module, and any profile with the engine's documented format works).
+# frames = routed layers * (experts - cold experts), e.g. 1,920 for cold 64 and 2,160 for cold 56.
+DC26B_COLD_PROFILE_DIR = Path(__file__).resolve().parent / "gemma4-cold-profiles"
+DC26B_DEFAULT_COLD_PROFILE = DC26B_COLD_PROFILE_DIR / "dc26b-cold-64.txt"
+DC26B_EXPERTS = 128
 # C-M2 (preset q4q5-cm2; docs/plans/20261130-gemma4-cm2-launcher-profile.md): opt-in profiles of the mixed Q4/Q5 artifact,
 # never selected by detection. cm2-32gb (class C) pins the BF16 sliding ring like q5-quality: on this tier it costs no
 # capacity at 32 GB (131,072 by plan through 2.1 GiB desktop overhead) and the FP8 ring's KL cost grows with context
@@ -160,6 +170,12 @@ class ServeProfile:
     gemma4_key_only_kv: bool | None = None
     gemma4_sliding_kv: str | None = None
     gemma4_q5_prefill: str | None = None
+    # The 26B-A4B dynamic expert-frame tier (dc26b-16gb defaults it on): --occupy device frames and the
+    # route-count cold profile, plus the embedding in pinned host RAM. `gemma4_offload_frames` is
+    # derived from the cold profile when omitted.
+    gemma4_offload_frames: int | None = None
+    gemma4_prefill_cold: Path | None = None
+    gemma4_embedding_host: bool | None = None
     mtp_fallback: bool | None = None  # memory-16gb: start without MTP when only that fits
     allow_shared_memory: bool = False  # --allow-shared-memory: start with the shortfall in shared GPU memory (slow)
 
@@ -195,6 +211,9 @@ class ServeProfile:
             # cm2-24gb: the measured 65k lever (see the profile comment); every other profile stays off unless named.
             # The 26B 24/16 GB tiers default it on (the 262k/auto-capacity decision); --no-gemma4-key-only-kv reverts.
             "gemma4_key_only_kv": True if small or class_b or dc26b_tight else False,
+            # The 16 GB tier runs the expert-frame offload route and keeps the token embedding in pinned
+            # host RAM; every other profile stays resident unless the caller names the flags.
+            "gemma4_embedding_host": self.profile == "dc26b-16gb",
             # The roleplay tiers cap model-origin thinking unless the request (or an explicit --default-
             # thinking-budget) says otherwise; every other profile keeps "no flag, the answer room decides".
             "default_thinking_budget": ROLEPLAY_DEFAULT_THINKING_BUDGET if self.profile in CM2_PROFILES else None,
@@ -207,6 +226,17 @@ class ServeProfile:
         for name, value in defaults.items():
             if getattr(self, name) is None:
                 object.__setattr__(self, name, value)
+        if self.profile == "dc26b-16gb" and self.gemma4_prefill_cold is None:
+            object.__setattr__(self, "gemma4_prefill_cold", DC26B_DEFAULT_COLD_PROFILE)
+        if self.gemma4_prefill_cold is not None:
+            layers, cold = cold_profile_shape(Path(self.gemma4_prefill_cold))
+            expected = layers * (DC26B_EXPERTS - cold)
+            if self.gemma4_offload_frames is None:
+                object.__setattr__(self, "gemma4_offload_frames", expected)
+            elif self.gemma4_offload_frames != expected:
+                raise ValueError(
+                    f"--gemma4-offload-frames {self.gemma4_offload_frames} does not match {self.gemma4_prefill_cold} "
+                    f"({layers} layers * ({DC26B_EXPERTS} - {cold} cold) = {expected})")
         if small:
             if requested_key_only is False:
                 raise ValueError("--profile memory-16gb requires --gemma4-key-only-kv: its qualified 16 GB layout "
@@ -240,6 +270,41 @@ def cmd_path(value: Path) -> str:
 
 def default_alias(context: int) -> str:
     return f"{round(context / 1000)}k"
+
+
+def cold_profile_shape(path: Path) -> tuple[int, int]:
+    """(routed layers, cold experts per layer) of a `gemma4-prefill-cold 1` profile; refuses a malformed file.
+
+    The engine requires every layer to list the same count and the frame count to equal
+    `layers * (128 - cold)`, so the launcher derives the latter from the profile it is given.
+    """
+    layers, cold, header = 0, None, False
+    for number, raw in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), start=1):
+        text = raw.split("#", 1)[0].strip()
+        if not text:
+            continue
+        if not header:
+            if text.split() != ["gemma4-prefill-cold", "1"]:
+                raise ValueError(f"{path}:{number}: expected the 'gemma4-prefill-cold 1' header")
+            header = True
+            continue
+        words = text.split()
+        if words[0] != "layer" or len(words) < 3:
+            raise ValueError(f"{path}:{number}: expected 'layer <index> <count> <expert>...'")
+        try:
+            count = int(words[2])
+        except ValueError as error:
+            raise ValueError(f"{path}:{number}: bad cold count {words[2]!r}") from error
+        if not 1 <= count < DC26B_EXPERTS:
+            raise ValueError(f"{path}:{number}: the cold count must be 1..{DC26B_EXPERTS - 1}")
+        if len(words) != 3 + count:
+            raise ValueError(f"{path}:{number}: the count does not match the listed expert ids")
+        if cold is not None and count != cold:
+            raise ValueError(f"{path}:{number}: every layer must hold the same number of cold experts")
+        cold, layers = count, layers + 1
+    if not header or cold is None:
+        raise ValueError(f"{path}: the profile names no routed layer")
+    return layers, cold
 
 
 def check_serve_settings(profile: ServeProfile) -> None:
@@ -296,18 +361,25 @@ def check_serve_settings(profile: ServeProfile) -> None:
         raise ValueError("--thinking-budget-message must be non-empty text without quotes, '%' or line breaks")
     if profile.reasoning_loop is not None and profile.reasoning_loop not in REASONING_LOOPS:
         raise ValueError(f"--reasoning-loop must be one of {REASONING_LOOPS} (omit it for off)")
+    if profile.gemma4_prefill_cold is not None and profile.gemma4_offload_frames is None:
+        raise ValueError("--gemma4-prefill-cold needs --gemma4-offload-frames (the engine refuses a cold profile alone)")
+    if profile.gemma4_offload_frames is not None and profile.gemma4_offload_frames < 1:
+        raise ValueError("--gemma4-offload-frames must be positive; omit it to stay resident")
 
 
 def serve_groups(
-    profile: ServeProfile, *, mtp: bool, vision: bool, chat_template: str | None = None, shared_memory: bool = False
+    profile: ServeProfile, *, mtp: bool, vision: bool, chat_template: str | None = None, shared_memory: bool = False,
+    prefill_cold: str | None = None,
 ) -> list[list[str]]:
     """The `infernix-serve` flags (after the artifact path), grouped one launcher line each.
 
-    `chat_template` is the template path as it must appear in the command (a `cmd_path` string for CMD lines);
-    it defaults to `profile.chat_template`.
+    `chat_template` and `prefill_cold` are the paths as they must appear in the command (a `cmd_path` string
+    for CMD lines); they default to `profile.chat_template` and `profile.gemma4_prefill_cold`.
     """
     if chat_template is None and profile.chat_template is not None:
         chat_template = str(profile.chat_template)
+    if prefill_cold is None and profile.gemma4_prefill_cold is not None:
+        prefill_cold = str(profile.gemma4_prefill_cold)
     groups = [
         ["--host", profile.host, "--port", str(profile.port), "--model-id", profile.model_id]
         + (["--any-model-name"] if profile.model_match == "any" else []),
@@ -320,8 +392,15 @@ def serve_groups(
         + (["--gemma4-qk", "fp8"] if profile.gemma4_qk == "fp8" else []),
         ["--max-concurrency", "1", "--prefill-chunk", profile.prefill_chunk, "--logits-dtype", profile.logits_dtype]
         + (["--top-k", str(profile.top_k)] if profile.top_k is not None else [])
-        + (["--chat-template", chat_template] if chat_template else []),
+        + (["--chat-template", chat_template] if chat_template else [])
+        + (["--embedding-host"] if profile.gemma4_embedding_host else []),
     ]
+    if profile.gemma4_offload_frames is not None:
+        # The frame tier hands its router ids/inputs back to the CPU each block, which a CUDA graph cannot
+        # capture: the engine requires the eager route, and frames = layers * (experts - cold experts) when
+        # a prefill cold profile is present.
+        groups.append(["--no-cuda-graph", "--gemma4-offload-frames", str(profile.gemma4_offload_frames)]
+                      + (["--gemma4-prefill-cold", prefill_cold] if prefill_cold else []))
     thinking = (
         (["--default-thinking-budget", str(profile.default_thinking_budget)]
          if profile.default_thinking_budget is not None else [])
@@ -454,11 +533,15 @@ def launcher_lines(
                      "short). Chunk 512, headroom 64 MiB. --no-gemma4-key-only-kv restores ordinary global FP8 K/V.")
     elif profile.profile == "dc26b-16gb":
         lines.append("rem dc26b-16gb (class A; measured only on a ballast-emulated 16 GB card, never a physical one): "
-                     "context is auto-fitted at startup because the 262,144 ceiling does not fit there (measured 16 GB "
-                     "rows are 32k cold 56 and 65k cold 64 with chunk 512, MTP d1 and BF16 KV). Key-only FP8 KV is the "
-                     "operator default (measured on the 24/32 GB classes; it frees 1,915 MiB of global KV at 131k by "
-                     "arithmetic); --no-gemma4-key-only-kv restores ordinary K/V. An MTP-free retry makes context when "
-                     "only that fits.")
+                     "the routed experts do not fit, so this profile runs the dynamic expert-frame tier "
+                     "(--gemma4-offload-frames --gemma4-prefill-cold, eager with --no-cuda-graph) with the token "
+                     "embedding in pinned host RAM. The cold profile is the route-count-derived list of each layer's "
+                     "least-routed experts; frames = 30 * (128 - cold). The shipped dc26b-cold-64.txt (cold 64, "
+                     "frames 1,920) is the default and reaches 65,536 tokens; --gemma4-prefill-cold with cold 56 "
+                     "(frames 2,160) keeps more experts on the GPU for a 32k deployment. Key-only FP8 global KV and "
+                     "the FP8 ring are the operator defaults; --no-gemma4-key-only-kv restores ordinary K/V, "
+                     "--gemma4-sliding-kv bf16 the BF16 ring. MTP d1 runs on this tier; when the plan says only the "
+                     "MTP-free start fits, the launcher retries without it.")
     elif profile.profile == "cm2-24gb":
         lines.append("rem cm2-24gb (class B; measured only on a ballast-emulated 24 GB card, never a physical one): chunk 512, "
                      "headroom 64 MiB, FP8 ring, key-only global KV on by default. Emulated starts with ordinary FP8 KV and "
@@ -588,6 +671,8 @@ def write_launcher(
     profile = profile or artifact_profile(info)
     if profile.chat_template is not None and not profile.chat_template.is_file():
         raise ValueError(f"--chat-template file not found: {profile.chat_template}")
+    if profile.gemma4_prefill_cold is not None and not Path(profile.gemma4_prefill_cold).is_file():
+        raise ValueError(f"--gemma4-prefill-cold file not found: {profile.gemma4_prefill_cold}")
     if profile.context != "auto" and profile.context > info.max_context:
         raise ValueError(f"--context {profile.context} exceeds the artifact's position limit {info.max_context}")
     lines = launcher_lines(

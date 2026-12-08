@@ -92,6 +92,9 @@ struct ServeOptions {
     bool a8_activations            = false; // EngineOptions::a8_activations
     bool q8_weights                = false; // EngineOptions::q8_weights
     bool embedding_host            = false; // EngineOptions::embedding_host
+    // --gemma4-offload-frames N / --gemma4-prefill-cold FILE: the 26B-A4B dynamic expert-frame tier.
+    std::uint32_t gemma4_offload_frames = 0; // EngineOptions::gemma4_offload_frames; 0 = off
+    std::filesystem::path gemma4_prefill_cold; // EngineOptions::gemma4_prefill_cold; empty = none
     std::uint32_t max_concurrency      = 1;
     // --decision-lanes: lanes beside max_concurrency that only /v1/decide questions take
     // (EngineOptions::decision_lanes; the Engine runs max_concurrency + decision_lanes lanes).

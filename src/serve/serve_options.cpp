@@ -110,6 +110,8 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--gemma4-sliding-kv"},
     ServeOptionArity{"--gemma4-q5-prefill"},
     ServeOptionArity{"--gemma4-moe-prefill"},
+    ServeOptionArity{"--gemma4-offload-frames"},
+    ServeOptionArity{"--gemma4-prefill-cold"},
     ServeOptionArity{"--allow-shared-memory", false},
     ServeOptionArity{"--shared-memory-placement"},
     ServeOptionArity{"--kv-window-dtype"},
@@ -590,6 +592,16 @@ std::string serve_usage_text(const char* argv0) {
            "                             calls of 64+ columns; a16 preserves artifact policy; fp8 bakes\n"
            "                             row-E4M3, int8-g* use groupwise INT8 activations (lossy opt-ins).\n"
            "                             Narrow decode/MTP verification stays A16; artifact unchanged.\n"
+           "  --gemma4-offload-frames N  experimental 26B-A4B only: N device expert frames in the\n"
+           "                             shared ExpertResidency tier; framed experts run on the GPU,\n"
+           "                             the rest on the CPU host tier from the mapped artifact.\n"
+           "                             Requires --no-cuda-graph; at least one frame per routed layer.\n"
+           "                             0 (default) is off\n"
+           "  --gemma4-prefill-cold F    experimental 26B-A4B only, with --gemma4-offload-frames: the\n"
+           "                             prompt turn copies each layer's non-resident experts as one\n"
+           "                             double-buffered device bank and runs them on the GPU. F lists\n"
+           "                             each layer's cold experts ('gemma4-prefill-cold 1' header, then\n"
+           "                             'layer <i> <count> <expert>...'); the rest seed the decode frames\n"
            "  --allow-shared-memory      Gemma4 only: when weights plus runtime do not fit the free\n"
            "                             VRAM start anyway, the shortfall in shared GPU memory\n"
            "                             (system RAM over PCIe: much slower; default off = refuse)\n"
@@ -1348,6 +1360,11 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.gemma4_q5_prefill = parse_gemma4_q5_prefill(require_value("--gemma4-q5-prefill"));
         } else if (arg == "--gemma4-moe-prefill") {
             options.gemma4_moe_prefill = parse_gemma4_moe_prefill(require_value("--gemma4-moe-prefill"));
+        } else if (arg == "--gemma4-offload-frames") {
+            options.gemma4_offload_frames = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--gemma4-offload-frames"), "gemma4-offload-frames"));
+        } else if (arg == "--gemma4-prefill-cold") {
+            options.gemma4_prefill_cold = require_value("--gemma4-prefill-cold");
         } else if (arg == "--allow-shared-memory") {
             options.allow_shared_memory = true;
         } else if (arg == "--shared-memory-placement") {

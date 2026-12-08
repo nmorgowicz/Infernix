@@ -287,6 +287,17 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
         "--reasoning-loop conclude) commits before the thought close (default: no flag, the built-in notice)")
     add("--reasoning-loop", choices=launcher_tools.REASONING_LOOPS, help="end (stop) or close (conclude) a thought "
         "that keeps repeating whole passages (default: no flag, off)")
+    add("--gemma4-offload-frames", type=int, default=None,
+        help="26B-A4B dynamic expert-frame tier (dc26b-16gb default): N device expert frames, the rest served from "
+        "the mapped artifact's host tier. Requires --no-cuda-graph and 30..3,810 frames; with --gemma4-prefill-cold "
+        "N must equal 30 * (128 - cold experts). Omit for the resident route")
+    add("--gemma4-prefill-cold", type=Path, default=None,
+        help="26B-A4B cold-expert profile for --gemma4-offload-frames: a 'gemma4-prefill-cold 1' file naming each "
+        "routed layer's least-routed experts (dc26b-16gb defaults to the shipped dc26b-cold-64.txt; the frames are "
+        "derived from the file when --gemma4-offload-frames is omitted)")
+    add("--embedding-host", action=argparse.BooleanOptionalAction, default=None,
+        help="keep the token embedding in pinned host RAM, zero-copy (Gemma 4 and Qwen3.5-family; dc26b-16gb "
+        "defaults it on). Saves 1.375 GiB on the 26B; --no-embedding-host restores the device-resident embedding")
     add("--cuda-bin", type=Path, help="directory the launcher puts on PATH (if the DLLs are not beside the exe)")
 
 
@@ -305,6 +316,9 @@ def serve_kwargs(args: argparse.Namespace, *, default_profile: str | None = "def
         "gemma4_key_only_kv": args.gemma4_key_only_kv, "allow_shared_memory": args.allow_shared_memory,
         "gemma4_sliding_kv": args.gemma4_sliding_kv,
         "gemma4_q5_prefill": args.gemma4_q5_prefill,
+        "gemma4_offload_frames": args.gemma4_offload_frames,
+        "gemma4_prefill_cold": args.gemma4_prefill_cold.resolve() if args.gemma4_prefill_cold else None,
+        "gemma4_embedding_host": args.embedding_host,
     }
 
 

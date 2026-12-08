@@ -38,6 +38,8 @@ constexpr std::array kRules = {
     Rule{"--gemma4-sliding-kv", kGemma},
     Rule{"--gemma4-q5-prefill", kGemma},
     Rule{"--gemma4-moe-prefill", kGemma},
+    Rule{"--gemma4-offload-frames", kGemma},
+    Rule{"--gemma4-prefill-cold", kGemma},
     Rule{"--allow-shared-memory", kGemma},
     Rule{"--shared-memory-placement", kGemma},
     // Routed experts held off the GPU.
