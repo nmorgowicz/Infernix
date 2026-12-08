@@ -366,6 +366,23 @@ reference bit for bit, while `tests/models/gemma4/test_norm_candidate.cu` covers
 hidden 2816 for BF16/FP32. No default, preset or quantization setting changes; the tooling
 integration packet records the combined build against accepted A and the norm-only candidate.
 
+**Staged block RMSNorm: overlapped fold (2026-12-08).** The staged block RMSNorm's sum of squares
+is a dependent ascending `fma_rn` chain, so it cannot be split across threads or CTAs without
+re-associating the sum and changing the rounding; this change moves latency instead. On a narrow
+call (`gridDim.x <= 8`: decode, MTP draft and verify) warps 1..7 stage the column into shared
+memory while warp 0's lane 0 folds the same values read from global memory with eight 16-byte words
+in flight, and one `__syncthreads` where there were two releases an output phase that reads the
+staged values plus `gain` and writes its result 16 bytes at a time. Wide calls (prefill, one CTA per
+bucket column), the FP32 route and any column that is not 16-byte aligned on every pointer or whose
+`hidden` is not a whole number of words keep the stock staged order: at width the stage is cheap and
+the fold's own global read only adds traffic. Element order, every `fma_rn`, `mul_rn`, `div_rn`,
+`__fsqrt_rn` and the BF16 rounding are the stock sequence in both branches, so this is a
+data-movement change only. `tests/models/gemma4/test_norm_candidate.cu` reports 0 mismatches over
+the ten BF16/FP32 fixtures at columns 1 and 128, `infernix_gemma4_gpu_expert_test` and
+`infernix_gemma4_gpu_moe_block_test` pass, and the 129- and 33-token greedy ids are unchanged on q5
+`f5-cu` (2k, 32k), q4 `f64-cu` and `f5-d` with MTP off and MTP d1 over two repeats per arm. Decode
+TG rises 4.1-6.9 % (mean 5.8 %) on those cells and prefill is unchanged.
+
 **Production dense reuse.** The dense branch has two routes over the same BF16 tensors and the same HF
 boundaries. `kRegistered` calls `ops::linear` on the registered BF16 problems `[2112,2816]` (gate and up) and
 `[2816,2112]` (down) and `ops::geglu(..., GegluVariant::kCanonical)`; the problems select the runtime-shape
