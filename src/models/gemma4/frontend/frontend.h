@@ -51,6 +51,9 @@ public:
         const ToolChoice& tool_choice = {}) const;
     void warm_constraints() const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
+    // The output positions a thinking budget needs past itself (PromptSummary::thinking_close_tokens): the budget
+    // message, which ends with the close, and one model token after it.
+    [[nodiscard]] std::uint32_t thinking_close_tokens() const noexcept;
     [[nodiscard]] const ModelSamplingDefaults& sampling_defaults() const noexcept;
     [[nodiscard]] ChatTemplateRoleSupport chat_template_role_support() const noexcept;
     // A required tool choice opens the call in the prompt (`<|tool_call>call:NAME`), so Engine::submit

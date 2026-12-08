@@ -394,9 +394,11 @@ void OutputSession::discard_preview() noexcept {
     staged_terminal_ = false;
     preview_pending_ = false;
 }
-std::uint64_t OutputSession::grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words) {
+runtime::MaskFill OutputSession::grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
+                                               std::span<const std::uint32_t*> held) {
     if (!constrained()) { throw std::logic_error("mask requested for unconstrained Gemma output"); }
-    return setup_.grammar->masks(drafts, words);
+    const text::GrammarSession::Masks masks = setup_.grammar->masks(drafts, words, held);
+    return {.dead = masks.dead, .written = masks.written};
 }
 bool OutputSession::constraint_pending() const noexcept {
     return constrained() && setup_.grammar->pending();

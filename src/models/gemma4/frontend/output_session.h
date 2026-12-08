@@ -92,7 +92,8 @@ public:
     void observe_constraint(bool timings, double prepare) noexcept;
     void constraint_uploaded(std::size_t bytes) noexcept;
     [[nodiscard]] std::optional<ConstraintObservation> constraint_observation() const;
-    [[nodiscard]] std::uint64_t grammar_masks(std::span<const TokenId>, std::span<std::uint32_t>);
+    [[nodiscard]] runtime::MaskFill grammar_masks(std::span<const TokenId>, std::span<std::uint32_t>,
+                                                  std::span<const std::uint32_t*> held);
     [[nodiscard]] bool constraint_pending() const noexcept;
     [[nodiscard]] std::exception_ptr constraint_failure() const noexcept;
     // Calls move out once, at the end of the turn.

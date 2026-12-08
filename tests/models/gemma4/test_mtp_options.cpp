@@ -71,7 +71,7 @@ int run() {
         failures += refuses(options, "automatic context allowed pageable past-budget startup");
     }
     for (const auto architecture : {infernix::models::Architecture::Qwen3_5,
-                                    infernix::models::Architecture::Qwen4Exp}) {
+                                    infernix::models::Architecture::Qwen4}) {
         for (const bool automatic : {false, true}) {
             auto options = mtp_options();
             options.artifact_path = "unused.infernix";
@@ -80,12 +80,14 @@ int run() {
             bool refused = false;
             try { infernix::runtime::validate_engine_options(options, architecture); }
             catch (const std::invalid_argument&) { refused = true; }
-            const bool expected = !automatic || architecture != infernix::models::Architecture::Qwen3_5;
+            // Qwen4-35B-A3B with resident experts accepts automatic context (upstream), Qwen3.5 dense too.
+            const bool expected = !automatic || (architecture != infernix::models::Architecture::Qwen3_5 &&
+                                                 architecture != infernix::models::Architecture::Qwen4);
             failures += check(refused == expected, "automatic Qwen context or Gemma-only key storage was misclassified");
         }
     }
     for (const auto architecture : {infernix::models::Architecture::Qwen3_5,
-                                    infernix::models::Architecture::Qwen4Exp}) {
+                                    infernix::models::Architecture::Qwen4}) {
         auto options = mtp_options();
         options.artifact_path = "unused.infernix";
         options.allow_shared_memory = true;

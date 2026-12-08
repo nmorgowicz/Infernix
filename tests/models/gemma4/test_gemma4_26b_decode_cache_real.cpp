@@ -147,13 +147,13 @@ struct Forced final : rt::TokenMaskProvider {
     TokenId token = 0;
 
     [[nodiscard]] bool constrained(std::size_t row) const noexcept override { return row == 0; }
-    [[nodiscard]] std::uint64_t fill(std::size_t, std::span<const TokenId>,
-                                    std::span<std::uint32_t> words) override {
+    [[nodiscard]] rt::MaskFill fill(std::size_t, std::span<const TokenId>, std::span<std::uint32_t> words,
+                                     std::span<const std::uint32_t*>) override {
         std::fill(words.begin(), words.end(), 0U);
         const auto index = static_cast<std::size_t>(token);
-        if (index / 32 >= words.size()) { return 1; } // the forced token is outside the mask
+        if (index / 32 >= words.size()) { return {.dead = 1}; } // the forced token is outside the mask
         words[index / 32] |= (1U << (index % 32));
-        return 0;
+        return {};
     }
     void uploaded(std::size_t, std::size_t) noexcept override {}
 };

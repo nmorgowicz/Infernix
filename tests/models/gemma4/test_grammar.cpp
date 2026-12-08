@@ -54,7 +54,7 @@ bool allows(const std::vector<std::uint32_t>& mask, TokenId token, std::size_t r
 }
 std::vector<std::uint32_t> masks(g4::OutputSession& session, std::span<const TokenId> drafts = {}) {
     std::vector<std::uint32_t> result((drafts.size() + 1) * kWords);
-    (void)session.grammar_masks(drafts, result);
+    (void)session.grammar_masks(drafts, result, {});
     require(!session.constraint_failure(), "constraint compile failed");
     return result;
 }

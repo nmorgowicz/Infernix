@@ -1659,9 +1659,9 @@ int main() {
                                 "--default-max-tokens", "16384", "--max-thinking-budget", "4096"});
         const auto cm2_no_ceiling = parse({"infernix-serve", "model.ninfer",
                                            "--default-thinking-budget", "8192", "--default-max-tokens", "16384"});
-        failures += check(settle_thinking_budget(cm2, std::nullopt, 16384) == 4096U &&
-                              settle_thinking_budget(cm2_no_ceiling, std::nullopt, 16384) == 8192U &&
-                              settle_thinking_budget(cm2, 8192U, 16384) == 4096U,
+        failures += check(settle_thinking_budget(cm2, std::nullopt, 16384, kClose) == 4096U &&
+                              settle_thinking_budget(cm2_no_ceiling, std::nullopt, 16384, kClose) == 8192U &&
+                              settle_thinking_budget(cm2, 8192U, 16384, kClose) == 4096U,
                           "the cm2 profile's 8,192 default did not compose with --max-thinking-budget");
         // Without an answer room (turned off, or an output limit below its threshold), and where a ceiling or the
         // default lands within the close of the limit, the budget comes down to the last one that closes, never up; a

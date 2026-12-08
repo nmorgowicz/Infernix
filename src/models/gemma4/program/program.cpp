@@ -1833,7 +1833,9 @@ struct ProgramImpl {
             sampling_host.reasoning_ends[0] = ban.ends[0]; sampling_host.reasoning_ends[1] = ban.ends[1];
             sampling_host.reasoning_withheld = ban.withheld;
             if (masks->constrained(0)) {
-                if (masks->fill(0, {}, host_mask) != 0) { failure = runtime::PendingRowFailure::ConstraintDeadEnd; }
+                if (masks->fill(0, {}, host_mask, {}).dead != 0) {
+                    failure = runtime::PendingRowFailure::ConstraintDeadEnd;
+                }
                 upload_pinned(mask.data, host_mask.data(), mask.bytes(), stream);
                 masks->uploaded(0, mask.bytes());
                 sampling_host.mask = {static_cast<const std::uint32_t*>(mask.data), static_cast<int>(host_mask.size())};

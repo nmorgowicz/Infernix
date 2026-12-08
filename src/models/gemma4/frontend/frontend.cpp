@@ -704,6 +704,9 @@ void Frontend::apply_tool_choice(PreparedPrompt& prompt, const ToolChoice& choic
 }
 void Frontend::warm_constraints() const { (void)impl_->grammars(); }
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->stop; }
+std::uint32_t Frontend::thinking_close_tokens() const noexcept {
+    return static_cast<std::uint32_t>(impl_->thinking_control->size() + 1U);
+}
 const ModelSamplingDefaults& Frontend::sampling_defaults() const noexcept { return impl_->sampling; }
 ChatTemplateRoleSupport Frontend::chat_template_role_support() const noexcept { return impl_->roles; }
 
