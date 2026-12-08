@@ -594,10 +594,13 @@ int d512_segment_count(std::int32_t tokens, std::int32_t q_heads, std::int32_t p
         }
         return count;
     }();
-    // Row count for the wave model, capped at the reference width so the count does not
-    // track the chunk (a wider chunk would otherwise pick a different key partition and
-    // change the generated ids at the last bit; see kSplitReferenceRows).
-    const std::int64_t model_rows = std::min<std::int64_t>(tokens, kSplitReferenceRows);
+    // Row count for the wave model: the constant reference width, so the count depends only on the
+    // device and the head count, never on how many rows this call happens to carry. A prompt's final
+    // partial chunk is shorter than the chunk and its row tiles still align to the same absolute
+    // 64-row boundaries, so every absolute row is partitioned exactly as it is inside a full chunk;
+    // capping at min(tokens, reference) instead made a partial chunk pick its own partition and
+    // change the last bits (ChunkTail).
+    const std::int64_t model_rows = kSplitReferenceRows;
     const std::int64_t ctas       = ((model_rows + kRows - 1) / kRows) * q_heads;
     std::int64_t segments = 1;
     std::int64_t waves    = (ctas + sm_count - 1) / sm_count;

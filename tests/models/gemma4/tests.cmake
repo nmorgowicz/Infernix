@@ -423,3 +423,10 @@ infernix_add_test(infernix_gemma4_26b_multiturn_real_test
   LIBRARIES infernix_engine infernix_model_runtime)
 set_tests_properties(infernix_gemma4_26b_multiturn_real_test
   PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 900)
+
+# ChunkTail: the final partial prefill chunk at other chunk widths.
+infernix_add_test(infernix_gemma4_chunk_tail_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma4_chunk_tail_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+set_tests_properties(infernix_gemma4_chunk_tail_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
