@@ -419,8 +419,10 @@ int coupled_draws_case(int k, int batch, bool softcap, bool whole, std::mt19937&
         Tensor tp(d_pos.p, DType::I32, {batch});
         DeviceBuffer scratch(std::max<std::size_t>(ops::sampling_workspace_capacity_bytes(kVocab, batch, batch), 1));
         WorkspaceArena workspace(DeviceSpan{scratch.p, scratch.bytes});
+        // upstream's sample() takes top_k_capacity before full_vocabulary_rows; passing a bare `true` here
+        // selected capacity 1 and threw, so name both (this call, like every Inkling 2 call, is full-vocab).
         ops::sample(tl, to, kVocab, static_cast<const ops::SamplingConfig*>(d_cfg.p), tp, ops::kSamplePurposeDecode,
-                    workspace, nullptr, true); // as Inkling 2's every call declares
+                    workspace, nullptr, ops::kSamplingFastTopK, true);
         cuda_synchronize();
         plain_tokens[static_cast<std::size_t>(i)] = from_device<std::int32_t>(d_out, static_cast<std::size_t>(batch));
     }

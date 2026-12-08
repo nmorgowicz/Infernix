@@ -84,7 +84,11 @@ infernix::SamplingOverrides resolve_sampling_overrides(const SamplingParams& req
     if (sampling.top_p && (*sampling.top_p < 0.0F || *sampling.top_p > 1.0F)) {
         invalid_sampling("top_p must be in [0,1]", "top_p");
     }
-    if (sampling.top_k && (*sampling.top_k < 0 || *sampling.top_k > kMaximumTopK)) {
+    // A request's top_k was narrowed to the sampler's candidates above. A server default may name the
+    // model's own wider ceiling (the Gemma 4 launcher profile starts infernix-serve with --top-k 64,
+    // frontend kMaxTopK) and Engine clamps it there; checking it against kMaximumTopK would refuse every
+    // request that leaves top_k to the server.
+    if (sampling.top_k && *sampling.top_k < 0) {
         invalid_sampling("top_k must be nonnegative, or -1 for no limit", "top_k");
     }
     if (sampling.min_p && (*sampling.min_p < 0.0F || *sampling.min_p > 1.0F)) {

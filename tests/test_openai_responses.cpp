@@ -151,17 +151,26 @@ int test_basic_request_and_resolution() {
         parse_openai_responses_create_request(body, limits());
 
     int failures = 0;
-    for (const int top_k : {0, 20, 21, 64, 65, 100, 500}) {
+    // Upstream serves at most kMaximumTopK sampler candidates: values a client sets as a matter of course
+    // (40, 50, 64) are narrowed with a notice, not refused (translate.h narrows_top_k).
+    for (const int top_k : {0, 20}) {
         GenerationRequest generation;
         generation.sampling.top_k = top_k;
         failures += check(to_request_options(generation, {}, {}, true).execution.sampling.top_k == top_k,
-                          "request translation must forward a non-negative top_k for Engine to clamp");
+                          "request translation must keep a top_k within the sampler's candidates");
+    }
+    for (const int top_k : {21, 64, 65, 100, 500}) {
+        GenerationRequest generation;
+        generation.sampling.top_k = top_k;
+        failures += check(to_request_options(generation, {}, {}, true).execution.sampling.top_k ==
+                              infernix::serve::kMaximumTopK,
+                          "request translation must narrow a top_k above the sampler's candidates");
     }
     {
         GenerationRequest generation;
         generation.sampling.top_k = -1;
-        failures += check(to_request_options(generation, {}, {}, true).execution.sampling.top_k == -1,
-                          "request translation must forward top_k -1 (disabled) for Engine to resolve as 0");
+        failures += check(to_request_options(generation, {}, {}, true).execution.sampling.top_k == 0,
+                          "request translation must resolve top_k -1 (no limit) to the Engine's 0");
         generation.sampling.top_k = -2;
         failures += check(api_error([&] {
                               (void)to_request_options(generation, {}, {}, true);

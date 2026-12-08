@@ -106,17 +106,19 @@ int test_model_aliases() {
                   {"messages", Json::array({Json{{"role", "user"}, {"content", "hello"}}})},
                   {"top_k", 64}, {"max_tokens", 1}};
         const auto chat = client.Post("/v1/chat/completions", body.dump(), "application/json");
+        // Upstream's serve sampler narrows a request's top_k to kMaximumTopK with a notice
+        // (translate.h narrows_top_k) and resolves -1 to the Engine's 0.
         failures += check(chat && chat->status == 200 &&
-                              Json::parse(chat->body).at("model") == "131k" && backend.top_k == 64,
-                          "Chat must accept top-k 64 and report the served alias, not the requested name");
+                              Json::parse(chat->body).at("model") == "131k" && backend.top_k == 20,
+                          "Chat must narrow top-k 64 to the sampler's candidates and report the served alias");
         body["top_k"] = 100;
         const auto wide = client.Post("/v1/chat/completions", body.dump(), "application/json");
-        failures += check(wide && wide->status == 200 && backend.top_k == 100,
-                          "Chat must accept a top-k above the engine ceiling and leave the clamp to Engine");
+        failures += check(wide && wide->status == 200 && backend.top_k == 20,
+                          "Chat must narrow a top-k above the sampler's candidates, not refuse it");
         body["top_k"] = -1;
         const auto disabled = client.Post("/v1/chat/completions", body.dump(), "application/json");
-        failures += check(disabled && disabled->status == 200 && backend.top_k == -1,
-                          "Chat must accept top-k -1 (disabled) and leave its meaning to Engine");
+        failures += check(disabled && disabled->status == 200 && backend.top_k == 0,
+                          "Chat must resolve top-k -1 (no limit) to the Engine's 0");
         body["top_k"] = -2;
         const auto negative = client.Post("/v1/chat/completions", body.dump(), "application/json");
         failures += check(negative && negative->status == 400, "Chat must refuse a top-k below -1");
