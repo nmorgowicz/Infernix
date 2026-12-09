@@ -715,7 +715,7 @@ VISION_TOWERS = ("bf16", "q8", "fp8")
 
 
 def _vision_matrix_kind(name: str) -> str:
-    """`q8`, `fp8` or `direct` for one vision parameter id."""
+    """`q8` or `fp8` for one vision matrix parameter id (the only class that cannot be Q8 is `mlp/down`)."""
     if name.endswith("/mlp/down"):
         return "fp8"
     return "q8"
