@@ -403,3 +403,16 @@ def test_26b_provenance_defaults_are_unchanged():
     assert finetune.source == "ReadyArt/Dark-Craving-26B-A4B-v3.0"
     assert finetune.revision == "01437b663090df07d296547031497dbda4f290d1"
     assert finetune.license == "personal use only"
+
+
+def test_26b_vision_flags_parse_and_name_the_tower(tmp_path):
+    from tools.convert import gemma4_26b
+
+    args = gemma4_26b.parse_args([str(tmp_path / "ckpt"), str(tmp_path / "out.ninfer"),
+                                  "--no-mtp", "--with-vision", "--vision-tower", "fp8"])
+    assert args.with_vision and args.vision_tower == "fp8"
+    assert gemma4_26b.artifact_name(
+        False, "bf16", "bf16", "q4_g64_fp16", vision_tower="fp8").endswith("+ vision (fp8)")
+    default = gemma4_26b.parse_args([str(tmp_path / "ckpt"), str(tmp_path / "out.ninfer")])
+    assert not default.with_vision and default.vision_tower == "q8"
+    assert "vision" not in gemma4_26b.artifact_name(False, "bf16", "bf16", "q4_g64_fp16")
