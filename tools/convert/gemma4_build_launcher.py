@@ -58,8 +58,11 @@ SERVE_PROFILES = ("default", "memory-16gb", "q5-quality", "q5-long-context", "cm
 # (measured 0.0039 / 0.0032 / 0.0033, never worse than ordinary FP8; --no-gemma4-key-only-kv restores ordinary
 # K/V). The general tier asks for the artifact's 262,144-token ceiling (all five measured KV arms reached it on the
 # 32 GB card); roleplay keeps 131,072 with 262,144 as the --context opt-in; 16 GB auto-fits context because the
-# ceiling cannot fit there (24 GB reaches 262,144 with key-only, measured emulated). Chunk 512 and MTP d1 are the
-# 26B's own measured serving plan (chunk 2048 changes generated ids; d1 is the only measured draft depth).
+# ceiling cannot fit there (24 GB reaches 262,144 with key-only, measured emulated). MTP d1 is the only measured
+# draft depth on the 26B. Chunk 2048 is the adopted 32 GB plan (operator 2026-12-09): the Dec-3 chunk-2048 id
+# divergence was the partial-chunk tail bug fixed in 5c6d02b3, and greedy ids are now identical to chunk 512
+# (docs/plans/20261209-dc26b-chunk-fit-vision.md); the 24 and 16 GB tiers keep 512, where the larger chunk buys
+# prompt speed at a VRAM cost those classes cannot spare yet.
 # These profiles are opt-in on a 26B artifact and refused on other artifacts; the 26B route has no build preset.
 DC26B_PROFILES = ("dc26b-general", "dc26b-rp-quality", "dc26b-24gb", "dc26b-16gb")
 # The one 26B tier that keeps the FP8 ring (operator decision 2026-12-07 follow-up): the ring saves only ~70-150 MiB
@@ -198,9 +201,10 @@ class ServeProfile:
             # MTP depth 2 is the adopted 31B default (2026-12-01 candidate-local Gate 1 re-run); the 16 GB
             # layout is qualified and validated for d1 only, and d1 is the only depth measured on the 26B.
             "draft_tokens": "1" if small or dc26b else DEFAULT_DRAFT_TOKENS,
-            # Chunk 512 is the 26B fidelity-safe plan (chunk 2048 changes generated ids there).
-            "prefill_chunk": "512" if dc26b else "128" if small else "512" if class_b else "2048" if q5
-            else DEFAULT_PREFILL_CHUNK,
+            # Chunk 2048 on the 32 GB 26B tiers (adopted 2026-12-09: id-identical to 512 after the partial-chunk tail
+            # fix); the 24/16 GB tiers keep 512 until their own fit grid says otherwise.
+            "prefill_chunk": "2048" if dc26b and not dc26b_tight else "512" if dc26b else "128" if small
+            else "512" if class_b else "2048" if q5 else DEFAULT_PREFILL_CHUNK,
             "vram_headroom_mib": SMALL_VRAM_HEADROOM_MIB if small or dc26b_tight else
             CLASS_B_VRAM_HEADROOM_MIB if class_b else DEFAULT_VRAM_HEADROOM_MIB,
             "gemma4_sliding_kv": "bf16" if self.profile in FIDELITY_PROFILES
@@ -518,9 +522,10 @@ def launcher_lines(
                      "starts: 98,688 tokens BF16 ring, 101,632-104,128 FP8 ring). --gemma4-sliding-kv fp8 restores "
                      "the smaller ring.")
     if profile.profile == "dc26b-general":
-        lines.append("rem dc26b-general: --max-context 262144, the artifact's max_position_embeddings. Measured on a "
-                     "32 GB card with MTP d1 and chunk 512: every KV arm (BF16, FP8, key-only, FP8 ring, FP8 QK) reached "
-                     "262,144; FP8 global KV peaked 20,638 MiB with 10.1 GiB slack. The BF16 ring is the default (about "
+        lines.append("rem dc26b-general: --max-context 262144, the artifact's max_position_embeddings, at the adopted "
+                     "chunk 2048 (operator 2026-12-09; greedy ids identical to chunk 512 after the partial-chunk tail fix). "
+                     "Measured on a 32 GB card with MTP d1 and chunk 512: every KV arm (BF16, FP8, key-only, FP8 ring, FP8 QK) "
+                     "reached 262,144; FP8 global KV peaked 20,638 MiB with 10.1 GiB slack. The BF16 ring is the default (about "
                      "70-150 MiB over the FP8 ring) and also reached 262,144. On a class where that reservation "
                      "cannot fit, select dc26b-24gb/dc26b-16gb or pass --context auto for auto capacity.")
     elif profile.profile == "dc26b-rp-quality":

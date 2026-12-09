@@ -2452,16 +2452,22 @@ def test_cm2_build_defaults_to_the_class_c_profile_and_refuses_other_pairings(en
 
 
 def test_dc26b_general_profile_asks_for_the_model_ceiling_with_the_bf16_ring():
+    """Operator 2026-12-09: the 32 GB tiers adopt chunk 2048 (id-identical to 512 after the partial-chunk tail fix)."""
     profile = launcher.ServeProfile(profile="dc26b-general")
     assert (profile.context, profile.kv_dtype, profile.gemma4_sliding_kv, profile.gemma4_key_only_kv) == (
         262144, "fp8", "bf16", False)
     assert (profile.prefill_chunk, profile.draft_tokens, profile.vram_headroom_mib, profile.alias) == (
-        "512", "1", 1024, "gemma4-26b")
+        "2048", "1", 1024, "gemma4-26b")
     flags = serve_flags(profile)
     assert flags[flags.index("--max-context") + 1] == "262144"
+    assert flags[flags.index("--prefill-chunk") + 1] == "2048"
     assert flags[flags.index("--kv-capacity") + 1] == "auto" and "--gemma4-key-only-kv" not in flags
     assert flags[flags.index("--kv-dtype") + 1] == "fp8"
     assert flags[flags.index("--gemma4-sliding-kv") + 1] == "bf16"
+    # The roleplay tier is a 32 GB tier too: same adopted chunk, both at its default and at the 262k opt-in.
+    for context in (131072, 262144):
+        roleplay = launcher.ServeProfile(profile="dc26b-rp-quality", context=context)
+        assert roleplay.prefill_chunk == "2048"
 
 
 def test_dc26b_rp_quality_profile_pins_the_bf16_ring_and_keeps_the_roleplay_context():
@@ -2562,17 +2568,18 @@ def test_dc26b_launcher_cmd_names_the_26b_artifact_and_its_flags(tmp_path):
     server.write_bytes(b"x")
     info = launcher.ArtifactInfo(mtp=True, vision=False, max_context=262144, moe=True)
     expected = {
-        "dc26b-general": (262144, "bf16", False),
-        "dc26b-rp-quality": (131072, "bf16", False),
-        "dc26b-24gb": (262144, "bf16", True),
-        "dc26b-16gb": ("auto", "fp8", True),
+        "dc26b-general": (262144, "bf16", False, "2048"),
+        "dc26b-rp-quality": (131072, "bf16", False, "2048"),
+        "dc26b-24gb": (262144, "bf16", True, "512"),
+        "dc26b-16gb": ("auto", "fp8", True, "512"),
     }
-    for name, (context, ring, key_only) in expected.items():
+    for name, (context, ring, key_only, chunk) in expected.items():
         out = tmp_path / f"{name}.cmd"
         launcher.write_launcher(out, artifact, server, launcher.ServeProfile(profile=name), info=info)
         parsed = build.parse_launcher(out)
         assert (parsed.context, parsed.kv_dtype, parsed.gemma4_sliding_kv, parsed.gemma4_key_only_kv) == (
             context, "fp8", ring, key_only)
+        assert parsed.prefill_chunk == chunk
         assert parsed.alias == "gemma4-26b" and parsed.draft_tokens == "1"
         text = out.read_text(encoding="utf-8")
         assert "Gemma 4 26B-A4B profile" in text and "Gemma 4 31B profile" not in text
