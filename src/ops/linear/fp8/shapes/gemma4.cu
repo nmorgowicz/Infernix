@@ -25,6 +25,16 @@ constexpr Fp8LinearShape dense_invariant() {
     shape.invariant      = fp8_dense::launch_invariant<Fp8Geometry<N, K>>;
     return shape;
 }
+
+// The same option on a dense shape whose one-column decode is the T=1 GEMV (the 31B's
+// [262144,5376] head): the GEMV's own accumulation for 2..8 columns, so plain decode's bits do not
+// move and a verify column reproduces them (fp8_dense::launch_gemv_multi).
+template <int N, int K>
+constexpr Fp8LinearShape dense_gemv_invariant() {
+    Fp8LinearShape shape = fp8_dense::shape<N, K>();
+    shape.invariant      = fp8_dense::launch_gemv_multi<Fp8Geometry<N, K>>;
+    return shape;
+}
 } // namespace
 
 const Fp8LinearShape kFp8N16384K5376  = trunk<16384, 5376>();
@@ -33,7 +43,7 @@ const Fp8LinearShape kFp8N43008K5376  = trunk<43008, 5376>();
 const Fp8LinearShape kFp8N5376K8192   = trunk<5376, 8192>();
 const Fp8LinearShape kFp8N5376K16384  = trunk<5376, 16384>();
 const Fp8LinearShape kFp8N5376K21504  = trunk<5376, 21504>();
-const Fp8LinearShape kFp8N262144K5376 = dense_invariant<262144, 5376>();
+const Fp8LinearShape kFp8N262144K5376 = dense_gemv_invariant<262144, 5376>();
 const Fp8LinearShape kFp8N262144K1024 = fp8_dense::shape<262144, 1024>();
 const Fp8LinearShape kFp8N1024K10752  = fp8_dense::shape<1024, 10752>();
 const Fp8LinearShape kFp8N5376K1024   = fp8_dense::shape<5376, 1024>();

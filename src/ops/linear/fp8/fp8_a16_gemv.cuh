@@ -101,6 +101,97 @@ __device__ __forceinline__ void accumulate_rows(const Fp8CodePack<Values> (&code
     }
 }
 
+// A16ColumnInvariant for a dense row-scaled shape whose one-column decode is this GEMV: the GEMV's
+// arithmetic for 2..8 columns in one launch. Each column repeats the one-column schedule exactly (the
+// same lane->K map and 8 values a lane a phase, the same four interleaved FP32 chains, the same
+// `linear_finish_row` and 32-lane shfl-down tree, the same single row-scale multiply), because the
+// token index only enters the activation address: a weight word is decoded once per (row, pair) and
+// applied to every column, so extra columns cost activations and FMAs, not weight traffic. The
+// static K is the registered shape's, so the phase count unrolls as in the one-column instance.
+template <class Schedule, int Columns, class Scale = __nv_bfloat16>
+__global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
+    fp8_a16_gemv_multi_kernel(const __nv_bfloat16* __restrict__ x,
+                              const std::uint8_t* __restrict__ weight_codes,
+                              const Scale* __restrict__ row_scales, LinearBf16Output output, int rows,
+                              int tokens) {
+    static_assert(Columns > 0 && Columns <= 8);
+    constexpr int K                 = Schedule::kStaticK;
+    constexpr int kValuesPerPhase   = kWarpSize * Schedule::kValuesPerLane;
+    constexpr int kRows             = Schedule::kRowsPerWarp;
+    constexpr int kChains           = Schedule::kAccumulatorChains;
+    static_assert(K > 0 && K % kValuesPerPhase == 0);
+    constexpr int kPhases = K / kValuesPerPhase;
+
+    const int lane      = static_cast<int>(threadIdx.x) & (kWarpSize - 1);
+    const int warp      = static_cast<int>(threadIdx.x) / kWarpSize;
+    const int row_begin = static_cast<int>(blockIdx.x) * (Schedule::kWarpsPerCta * kRows) + warp * kRows;
+    const auto* activation_base = reinterpret_cast<const std::uint32_t*>(x);
+    float accumulators[kRows][Columns][kChains] = {};
+    pdl::enter_streaming();
+
+#pragma unroll Schedule::kPhaseUnroll
+    for (int phase = 0; phase < kPhases; ++phase) {
+        const int value_begin = phase * kValuesPerPhase + lane * Schedule::kValuesPerLane;
+        Fp8CodePack<Schedule::kValuesPerLane> row_codes[kRows];
+#pragma unroll
+        for (int local_row = 0; local_row < kRows; ++local_row) {
+            const auto* source =
+                weight_codes + static_cast<std::int64_t>(row_begin + local_row) * K + value_begin;
+            if constexpr (Schedule::kCodeCache == Fp8CodeCache::Default &&
+                          Schedule::kValuesPerLane <= 16)
+                row_codes[local_row] = load_vec<Fp8CodePack<Schedule::kValuesPerLane>>(source);
+            else
+                row_codes[local_row] =
+                    load_fp8_codes<Schedule::kCodeCache, Schedule::kValuesPerLane>(source);
+        }
+#pragma unroll
+        for (int pair = 0; pair < Schedule::kValuesPerLane / 2; ++pair) {
+            float2 values[Columns];
+#pragma unroll
+            for (int column = 0; column < Columns; ++column) {
+                if (column < tokens) {
+                    values[column] = bf16x2_bits_to_float2(
+                        activation_base[static_cast<std::int64_t>(column) * (K / 2) + value_begin / 2 + pair]);
+                } else {
+                    values[column] = float2{0.0f, 0.0f};
+                }
+            }
+#pragma unroll
+            for (int local_row = 0; local_row < kRows; ++local_row) {
+                const std::uint32_t word   = row_codes[local_row].words[pair >> 1];
+                const std::uint16_t packed = static_cast<std::uint16_t>(word >> ((pair & 1) * 16));
+                const float2 weight        = decode_fp8_e4m3x2(packed);
+                constexpr int kChainMask   = kChains - 1;
+                const int chain            = (2 * pair) & kChainMask;
+#pragma unroll
+                for (int column = 0; column < Columns; ++column) {
+                    accumulators[local_row][column][chain] =
+                        fmaf(weight.x, values[column].x, accumulators[local_row][column][chain]);
+                    accumulators[local_row][column][chain + 1] =
+                        fmaf(weight.y, values[column].y, accumulators[local_row][column][chain + 1]);
+                }
+            }
+        }
+    }
+    pdl::trigger_dependents();
+
+#pragma unroll
+    for (int local_row = 0; local_row < kRows; ++local_row) {
+        const int row = row_begin + local_row;
+#pragma unroll
+        for (int column = 0; column < Columns; ++column) {
+            if (column >= tokens) { continue; }
+            float total = 0.0f;
+#pragma unroll
+            for (int chain = 0; chain < kChains; ++chain) { total += accumulators[local_row][column][chain]; }
+            total = warp_reduce_sum(total);
+            if (lane == 0) {
+                output.store(row, column, total * fp8_widen(__ldg(row_scales + row)));
+            }
+        }
+    }
+}
+
 template <class Schedule, class Output, class Epilogue, class RowPolicy, class Scale = __nv_bfloat16>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_gemv_kernel(

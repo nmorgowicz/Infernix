@@ -47,6 +47,27 @@ void launch_gemv(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_
         LinearIdentityEpilogue{}, stream);
 }
 
+// A16ColumnInvariant on a shape whose one-column decode is launch_gemv: one column takes that
+// kernel unchanged, so plain decode's bits do not move; two to eight columns take the same
+// arithmetic in one launch (fp8_a16_gemv_multi_kernel).
+template <class Geometry>
+void launch_gemv_multi(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    const int tokens = x.ne[1];
+    if (tokens == 1) { return launch_gemv<Geometry>(x, weight, out, stream); }
+    using Schedule = Fp8ScheduleInstance<Gemv, Geometry::kInputRows>;
+    const Fp8A16Operands operands = fp8_a16_operands(x, weight);
+    const LinearBf16Output output{static_cast<__nv_bfloat16*>(out.data), Geometry::kOutputRows};
+    const auto launch = [&]<int Columns>() {
+        if (tokens > Columns) { return false; }
+        launch_fp8_a16_gemv_multi<Columns, Schedule>(operands, output, stream);
+        return true;
+    };
+    if (launch.template operator()<2>()) { return; }
+    if (launch.template operator()<4>()) { return; }
+    if (launch.template operator()<8>()) { return; }
+    throw std::invalid_argument("fp8 dense: the column-invariant GEMV takes at most eight columns");
+}
+
 template <class Geometry, int TileTokens, int KWarps = kKSplitWarps<Geometry>,
           int MinBlocksPerSm = 1>
 void launch_ksplit(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {

@@ -230,37 +230,50 @@ __global__ void __launch_bounds__(kQ4T1Warps * 32)
             packed[r]     = __ldcs(reinterpret_cast<const uint4*>(codes) + index);
             scale_bits[r] = __ldcs(scale_words + scale_index);
         }
-        for (int token = 0; token < tokens; ++token) {
-            const auto* activation = reinterpret_cast<const uint4*>(
-                x + static_cast<long long>(token) * K + static_cast<long long>(group) * 32);
-            uint4 act[4];
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const std::uint32_t words[4] = {packed[r].x, packed[r].y, packed[r].z, packed[r].w};
+            float even[kMaxTokens];
+            float odd[kMaxTokens];
 #pragma unroll
-            for (int v = 0; v < 4; ++v) { act[v] = __ldg(activation + v); }
+            for (int token = 0; token < kMaxTokens; ++token) {
+                even[token] = 0.0f;
+                odd[token]  = 0.0f;
+            }
 #pragma unroll
-            for (int r = 0; r < kRowsPerWarp; ++r) {
-                const std::uint32_t words[4] = {packed[r].x, packed[r].y, packed[r].z, packed[r].w};
-                float even = 0.0f;
-                float odd  = 0.0f;
+            for (int w = 0; w < 4; ++w) {
+                // The weight word does not depend on the column: decode it once and reuse it for
+                // every column in this call. The order of each column's `fmaf` chain is unchanged.
+                float value[8];
+                q4g32_decode_group(words[w], value);
 #pragma unroll
-                for (int w = 0; w < 4; ++w) {
-                    float value[8];
-                    q4g32_decode_group(words[w], value);
-                    const std::uint32_t pairs[4] = {act[w].x, act[w].y, act[w].z, act[w].w};
+                for (int token = 0; token < kMaxTokens; ++token) {
+                    if (token >= tokens) { continue; }
+                    const uint4 a = __ldg(reinterpret_cast<const uint4*>(
+                                               x + static_cast<long long>(token) * K +
+                                               static_cast<long long>(group) * 32) +
+                                           w);
+                    const std::uint32_t pairs[4] = {a.x, a.y, a.z, a.w};
 #pragma unroll
                     for (int p = 0; p < 4; ++p) {
-                        const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pairs[p]));
-                        even           = fmaf(value[2 * p], a.x, even);
-                        odd            = fmaf(value[2 * p + 1], a.y, odd);
+                        const float2 av = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pairs[p]));
+                        even[token]     = fmaf(value[2 * p], av.x, even[token]);
+                        odd[token]      = fmaf(value[2 * p + 1], av.y, odd[token]);
                     }
                 }
-                const float scale = __half2float(__ushort_as_half(scale_bits[r]));
-                acc[r][token]     = fmaf(even + odd, scale, acc[r][token]);
+            }
+            const float scale = __half2float(__ushort_as_half(scale_bits[r]));
+#pragma unroll
+            for (int token = 0; token < kMaxTokens; ++token) {
+                if (token >= tokens) { continue; }
+                acc[r][token] = fmaf(even[token] + odd[token], scale, acc[r][token]);
             }
         }
     }
 #pragma unroll
     for (int r = 0; r < kRowsPerWarp; ++r) {
-        for (int token = 0; token < tokens; ++token) {
+#pragma unroll
+        for (int token = 0; token < kMaxTokens; ++token) {
+            if (token >= tokens) { continue; }
             float sum = acc[r][token];
 #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1) { sum += __shfl_xor_sync(0xffffffffu, sum, offset); }
@@ -295,10 +308,19 @@ bool launch_q4g32_t1_multi(const Q4LinearOperands& operands, __nv_bfloat16* out,
 template <int K, int kScaleMode>
 bool launch_q4g32_t1_multi_rows(const Q4LinearOperands& operands, __nv_bfloat16* out, cudaStream_t stream,
                                 int tokens) {
-    // The row split of launch_q4g32_t1_rows: eight rows per warp on the wide outputs, two on the
-    // 5,376-row ones. It does not change a column's accumulation, only the assignment to warps.
-    if (operands.rows >= 8192 && launch_q4g32_t1_multi<K, 8, kScaleMode>(operands, out, stream, tokens)) {
-        return true;
+    // The row split of launch_q4g32_t1_rows does not change a column's accumulation, only the
+    // warp->row assignment. Eight rows a warp is t1's bandwidth choice on the wide outputs; the wide
+    // token classes narrow it so the (row, column) accumulators and the row's prefetched weight words
+    // stay in registers (an eight-column call is 8x the accumulators).
+    if (operands.rows >= 8192) {
+        if (tokens <= 2 && launch_q4g32_t1_multi<K, 8, kScaleMode>(operands, out, stream, tokens)) { return true; }
+        if (tokens > 2 && tokens <= 4 &&
+            launch_q4g32_t1_multi<K, 4, kScaleMode>(operands, out, stream, tokens)) {
+            return true;
+        }
+        if (tokens > 4 && launch_q4g32_t1_multi<K, 2, kScaleMode>(operands, out, stream, tokens)) {
+            return true;
+        }
     }
     return launch_q4g32_t1_multi<K, 2, kScaleMode>(operands, out, stream, tokens);
 }

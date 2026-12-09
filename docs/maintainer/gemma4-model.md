@@ -740,19 +740,24 @@ layers flipped near-tie greedy argmaxes - so greedy MTP did not reproduce plain 
 width-invariant decode/verification route: `fp8_dense::launch_invariant` runs the eight-column K-split
 schedule at every width for the five 26B text shapes that register it (`[8192,2816]`, `[9216,2816]`,
 `[2816,4096]`, `[2816,8192]`, `[262144,2816]`; the drafter registers nothing), the 31B's six Q4 trunk
-projections take `q4g32_gemv_t1_multi` (the one-column GEMV's arithmetic for up to eight columns) and
-its FP8 head `[262144,5376]` takes the same invariant A16 route as the 26B head, and a narrow
+projections take `q4g32_gemv_t1_multi` (the one-column GEMV's arithmetic for up to eight columns, with
+each group's weight word decoded once per row and reused for every column), its FP8 head
+`[262144,5376]` takes `fp8_dense::launch_gemv_multi` (the same construction over the one-column GEMV
+that head already ran, so plain decode's bits do not move and the verify columns reproduce them), its
+six Q5 trunk projections (`[16384,5376]`, `[18432,5376]`, `[43008,5376]`, `[5376,8192]`,
+`[5376,16384]`, `[5376,21504]`) take the shipped exact route at one to four columns and that route
+once per column at five to eight (the sliced 5..8-column MMA reduces K with tensor cores and does not
+keep the one-column order), and a narrow
 attention call (at most eight columns) passes the one-column chunk count as its plan. Every other
 width, format and policy keeps the artifact's route, so prompt prefill is untouched. `mtp`, the
 default, resolves to `on` only when the artifact carries an MTP component and the text hidden size is
-2,816 (the 26B-A4B) or 5,376 (the 31B dense), keyed on the artifact rather than on this run's
+2,816 (the 26B-A4B; the 31B's 5,376 route is built but stays opt-in until its speed gate passes),
+keyed on the artifact rather than on this run's
 `--spec`, so a plain decode and a verify forward of the same file take one route; non-Gemma loads and
-other hidden sizes stay `off`, and the shape registry inside the projection is the final gate. The
-31B's Q5 trunk half is column-invariant already (`q5_shapes.h` keeps one per-lane K map at every
-token count), so it keeps its route. It is exact - the weights, KV codecs and logits dtype
-are unchanged; on the 31B decode's bits do not move at all, on the 26B they move once onto the
-K-split route. `off` reproduces the width-dispatched bits. Gates, cost and the decision:
-tooling `docs/plans/20261209-dc26b-mtp-width-invariance.md`.
+other hidden sizes stay `off`, and the shape registry inside the projection is the final gate. It is
+exact - the weights, KV codecs and logits dtype are unchanged; on the 31B decode's bits do not move
+at all, on the 26B they move once onto the K-split route. `off` reproduces the width-dispatched bits.
+Gates, cost and the decision: tooling `docs/plans/20261209-dc26b-mtp-width-invariance.md`.
 
 No end-to-end d2 distribution
 equivalence is qualified by that algebra. The Google-source general-use battery also retained

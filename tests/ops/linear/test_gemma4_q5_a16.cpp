@@ -3,6 +3,10 @@
 #include "ops/linear/q5/q5_launch.h"
 #include "ops/op_tester.h"
 
+#include "core/arena.h"
+#include "core/device.h"
+#include "infernix/ops/linear.h"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -76,6 +80,68 @@ int run_gemma4_q5() {
         std::cerr << "Gemma4 native Q5: admitted an unregistered shape\n";
         ++failures;
     } catch (const std::invalid_argument&) {
+    }
+    return failures;
+}
+
+// --gemma4-decode-invariant: a verify column of the six trunk projections must compute what a
+// one-column decode computes. `linear_column_invariant_route` registers these shapes and
+// q5_dispatch takes 1..4 columns on the shipped exact route and 5..8 on that route once per
+// column (the 5..8-column sliced MMA does not keep its order). Every output word is compared.
+int q5_trunk_column_invariance() {
+    using namespace infernix;
+    int failures = 0;
+    constexpr int kColumns = 8;
+    for (const auto [n, k] : kShapes) {
+        auto host           = make_q5_g64_fp16_weight(n, k, 9101U + static_cast<std::uint32_t>(n));
+        std::uint32_t state = static_cast<std::uint32_t>(k) ^ static_cast<std::uint32_t>(n);
+        const auto next     = [&state] { return state = state * 1664525U + 1013904223U; };
+        // Checkpoint-like operands over 25 binades: the FP32 sums round, so any difference in
+        // reduction order shows.
+        std::vector<std::uint16_t> activation(static_cast<std::size_t>(k) * kColumns);
+        for (auto& bits : activation) {
+            const std::uint32_t r = next();
+            bits = static_cast<std::uint16_t>(((r >> 31) << 15) | ((107U + (r >> 8) % 25U) << 7) | (r & 0x7FU));
+        }
+        const std::size_t out_bytes = static_cast<std::size_t>(n) * kColumns * 2;
+        void *weight = nullptr, *x = nullptr, *y = nullptr;
+        cuda_check(cudaMalloc(&weight, host.payload.size()), "weight");
+        cuda_check(cudaMalloc(&x, activation.size() * 2), "activation");
+        cuda_check(cudaMalloc(&y, out_bytes), "output");
+        cuda_check(cudaMemcpy(weight, host.payload.data(), host.payload.size(), cudaMemcpyHostToDevice),
+                   "upload weight");
+        cuda_check(cudaMemcpy(x, activation.data(), activation.size() * 2, cudaMemcpyHostToDevice),
+                   "upload activation");
+        const Weight w = host.device_weight(weight);
+        DeviceArena workspace(256);
+        std::vector<std::uint16_t> alone(static_cast<std::size_t>(n) * kColumns);
+        for (int column = 0; column < kColumns; ++column) {
+            Tensor input(static_cast<std::uint16_t*>(x) + static_cast<std::size_t>(column) * k, DType::BF16,
+                         {k, 1});
+            Tensor output(y, DType::BF16, {n, 1});
+            ops::linear(input, w, output, ops::LinearPolicy::A16ColumnInvariant, workspace, nullptr);
+            cuda_check(cudaMemcpy(alone.data() + static_cast<std::size_t>(column) * n, y,
+                                  static_cast<std::size_t>(n) * 2, cudaMemcpyDeviceToHost),
+                       "read single column");
+        }
+        for (int t = 2; t <= kColumns; ++t) {
+            Tensor input(x, DType::BF16, {k, t});
+            Tensor output(y, DType::BF16, {n, t});
+            ops::linear(input, w, output, ops::LinearPolicy::A16ColumnInvariant, workspace, nullptr);
+            std::vector<std::uint16_t> together(static_cast<std::size_t>(n) * t);
+            cuda_check(cudaMemcpy(together.data(), y, together.size() * 2, cudaMemcpyDeviceToHost),
+                       "read columns");
+            std::size_t differing = 0;
+            for (std::size_t i = 0; i < together.size(); ++i) { differing += together[i] != alone[i]; }
+            if (differing != 0) {
+                std::cerr << "Gemma4 native Q5 [" << n << ',' << k << "] invariant T=" << t << ": "
+                          << differing << " outputs differ from the columns computed alone\n";
+                ++failures;
+            }
+        }
+        cudaFree(weight);
+        cudaFree(x);
+        cudaFree(y);
     }
     return failures;
 }
@@ -323,7 +389,7 @@ INFERNIX_OP_TEST(linear_gemma4_q5_a16) {
             time_q5_decode();
             return 0;
         }
-        const int failures = run_gemma4_q5();
+        const int failures = run_gemma4_q5() + q5_trunk_column_invariance();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " Gemma4 native Q5 A16 Linear\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

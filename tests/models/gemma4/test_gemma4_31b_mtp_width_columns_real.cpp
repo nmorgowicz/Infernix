@@ -15,11 +15,9 @@
 //
 // Layout: one 510-token synthetic window (fixed seed), prefill chunk 510, so position 510 is the
 // first column of the next call. `Program::causal_score` (incremental off) then runs:
-//   w1      ids[0,512):   position 510 alone                       (one-column call)
-//   w2      ids[0,513):   position 510 = column 0 of a 2-column call
+//   wN      ids[0,511+N): position 510 = column 0 of an N-column call, for every N in 1..8
 //   w2-alt  as w2 with a different ids[512]: column-1 dependence (cross-column contamination)
-//   w6      ids[0,517):   position 510 = column 0 of a 6-column call, ids[511] unchanged
-//   w7/w8   ids[0,518)/ids[0,519): columns 0 and 1 unchanged, width 7 against 8.
+//   w7/w8   columns 0 and 1 unchanged, width 7 against 8.
 // Every column is the same input token at the same position, so any stage difference at column 0
 // is a kernel/route difference, not a data difference. The stage observer is a test-only seam
 // (ScoreOptions::stage_observer); it forces an eager prefill and changes no arithmetic.
@@ -242,10 +240,14 @@ int main() {
         w2.push_back(static_cast<TokenId>((column1 * 13U + 5U) % 30000U + 1000U));
         Tokens w2_alt = w1;
         w2_alt.push_back(static_cast<TokenId>((column1 * 29U + 997U) % 30000U + 1000U));
-        Tokens w6 = w1;
-        for (std::uint32_t i = 0; i < 5; ++i) {
-            w6.push_back(static_cast<TokenId>((column1 * (31U + i) + 7U * i) % 30000U + 1000U));
-        }
+        Tokens w3 = w2;
+        w3.push_back(static_cast<TokenId>((column1 * 17U + 23U) % 30000U + 1000U));
+        Tokens w4 = w3;
+        w4.push_back(static_cast<TokenId>((column1 * 19U + 41U) % 30000U + 1000U));
+        Tokens w5 = w4;
+        w5.push_back(static_cast<TokenId>((column1 * 23U + 59U) % 30000U + 1000U));
+        Tokens w6 = w5;
+        w6.push_back(static_cast<TokenId>((column1 * 31U + 77U) % 30000U + 1000U));
         // Width 7 against width 8: both take the same FP8 route for every projection and the head
         // (launch_ksplit<8> masks the unused columns), so column 0 can differ only where the call's
         // width reaches something else -- the attention context split.
@@ -261,19 +263,28 @@ int main() {
         std::printf("  w2 %.1f ms\n", two.milliseconds);
         const Run two_alt = run_columns(*program, *rig.frontend, w2_alt, "w2-alt");
         std::printf("  w2-alt %.1f ms\n", two_alt.milliseconds);
+        const Run three = run_columns(*program, *rig.frontend, w3, "w3");
+        std::printf("  w3 %.1f ms\n", three.milliseconds);
+        const Run four = run_columns(*program, *rig.frontend, w4, "w4");
+        std::printf("  w4 %.1f ms\n", four.milliseconds);
+        const Run five = run_columns(*program, *rig.frontend, w5, "w5");
+        std::printf("  w5 %.1f ms\n", five.milliseconds);
         const Run six = run_columns(*program, *rig.frontend, w6, "w6");
         std::printf("  w6 %.1f ms\n", six.milliseconds);
         const Run seven = run_columns(*program, *rig.frontend, w7, "w7");
         std::printf("  w7 %.1f ms\n", seven.milliseconds);
         const Run eight = run_columns(*program, *rig.frontend, w8, "w8");
         std::printf("  w8 %.1f ms\n", eight.milliseconds);
-        for (const Run* run : {&one, &two, &two_alt, &six, &seven, &eight}) {
+        for (const Run* run : {&one, &two, &two_alt, &three, &four, &five, &six, &seven, &eight}) {
             if (run->logits.size() != vocabulary) {
                 throw std::runtime_error(run->label + ": unexpected logits size");
             }
         }
 
         report(one, two, true);
+        report(one, three, false);
+        report(one, four, false);
+        report(one, five, false);
         report(one, two_alt, false);
         report(two, two_alt, false);  // class (ii): column 0 must not move with column 1
         report(two, six, false);      // width dependence at fixed columns 0 and 1
@@ -302,7 +313,12 @@ int main() {
         require_identical(two, two_alt, "w2 vs w2-alt (cross-column contamination)");
         if (strict) {
             require_identical(one, two, "w1 vs w2, column 0");
+            require_identical(one, three, "w1 vs w3, column 0");
+            require_identical(one, four, "w1 vs w4, column 0");
+            require_identical(one, five, "w1 vs w5, column 0");
             require_identical(one, six, "w1 vs w6, column 0");
+            require_identical(one, seven, "w1 vs w7, column 0");
+            require_identical(one, eight, "w1 vs w8, column 0");
             require_identical(seven, eight, "w7 vs w8, column 0");
         }
         if (failures != 0) {
