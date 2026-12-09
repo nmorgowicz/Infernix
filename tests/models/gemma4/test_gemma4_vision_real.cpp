@@ -406,14 +406,14 @@ int main(int argc, char** argv) {
             std::printf("CASE %zu grid=%dx%d patches=%zu rows=%d\n", i, item.cols, item.rows,
                         patches_of(item), item.expected_rows);
             const std::int32_t rows_n = static_cast<std::int32_t>(patches_of(item) / 9);
+            bool rows_in_tolerance = true;
             if (item.expected_rows != 0) {
                 require(item.expected_rows == rows_n, "the expected row count differs from the grid");
                 const RowMetrics metrics = compare_rows(result.rows, item.expected, item.expected_rows,
                                                         item.expected_hidden);
                 std::printf("METRIC hf-rows cosine=%.7f nrmse=%.5f max_abs=%.6f\n", metrics.cosine,
                             metrics.nrmse, metrics.max_abs);
-                require(metrics.cosine >= min_cosine && metrics.nrmse <= max_nrmse,
-                        "the rows miss the HF tower's tolerance");
+                rows_in_tolerance = metrics.cosine >= min_cosine && metrics.nrmse <= max_nrmse;
             }
             require(result.layers.size() == item.taps.size(), "the tap count differs");
             for (std::size_t t = 0; t < result.taps.size(); ++t) {
@@ -432,6 +432,7 @@ int main(int argc, char** argv) {
                             metrics.cosine, metrics.nrmse);
                 require(metrics.cosine >= tap_cosine, "a layer tap misses the HF tower's tolerance");
             }
+            require(rows_in_tolerance, "the rows miss the HF tower's tolerance");
         }
         std::cout << "OK\n";
         return 0;

@@ -6,7 +6,6 @@
 #include "infernix/ops/gemma4_vision_attention.h"
 #include "infernix/ops/gemma4_vision_prep.h"
 #include "infernix/ops/linear.h"
-#include "infernix/ops/gemma4_vision_tokens_to_heads.h"
 #include "infernix/ops/residual_add.h"
 #include "infernix/ops/rmsnorm.h"
 #include "infernix/ops/vision_pos_embed.h"
@@ -385,15 +384,12 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
             ops::gemma4_vision_rmsnorm(v, config.rms_norm_eps, vn, stream);
             ops::gemma4_vision_axial_rope(rope.slice(1, 0, T), qn, kn, stream);
             // The attention output aliases the first H rows of the not-yet-written gate/up buffer.
-            Tensor attended_t = heads_view(attended_buffer.slice(1, 0, T), D, T, H);
-            Tensor attended_heads = view(base, plan.gate_up, DType::BF16, {H, T});
-            // The kernel writes token-major [T][H]; o_proj's A16 routes read head-major [H, T], so
-            // the plane moves across layouts before the projection.
-            ops::gemma4_vision_attention(qn, kn, vn, nullptr, attended_t, stream);
-            // The same bytes as the [T][H] token-major plane the kernel wrote (heads_view's
-            // strided [D, 16, T] aliases them); the op wants the plain contiguous [T, H] view.
-            Tensor attended_tm(attended_t.data, DType::BF16, {T, H});
-            ops::gemma4_vision_tokens_to_heads(attended_tm, attended_heads, stream);
+            // Tensor's convention is ne[0]-fastest, so the kernel's token-major bytes ARE the
+            // [H, T] tensor x(h,t) = x_bytes[t * H + h] the projection reads; the [D, 16, T] view
+            // of the same bytes is exactly the contiguous layout the attention kernel requires.
+            Tensor attended_heads = attended_buffer.slice(1, 0, T);
+            ops::gemma4_vision_attention(qn, kn, vn, nullptr,
+                                         attended_heads.view({D, kHeads, T}), stream);
             Tensor projected_t = projected.slice(1, 0, T);
             project(attended_heads, block.output, projected_t, arena_workspace, gemm, stream);
             ops::rmsnorm(projected_t, block.post_attention_norm, config.rms_norm_eps, false, norm_t, stream);
