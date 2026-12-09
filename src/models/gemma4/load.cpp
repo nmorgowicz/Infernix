@@ -97,7 +97,8 @@ public:
                 vision_projection &&
                 (format == QType::BF16 || format == QType::FP8_E4M3FN_ROW_BF16 ||
                  (format == QType::Q8_G32_FP16 && geometry.layout == QuantLayout::RowSplit));
-            if ((!native && !q5 && !ggml) || (vision_projection && !vision_native)) {
+            const bool accepted = vision_projection ? vision_native : (native || q5 || ggml);
+            if (!accepted) {
                 throw ArtifactError(name + ": stored format " + std::string(artifact::format_name(format)) +
                                     (vision_projection
                                          ? " is not a vision tower encoding (bf16, q8_g32_fp16 RowSplit, "
