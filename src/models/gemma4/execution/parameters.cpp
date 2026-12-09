@@ -299,18 +299,18 @@ ParameterGeometry Parameters::geometry(const Model& source) {
     const auto q5_routes = q5_prefill_routes(source.options().gemma4_q5_prefill);
     const auto q5_mode = source.options().gemma4_q5_prefill;
     // --gemma4-decode-invariant: on selects the width-invariant decode/verification routes; mtp (the
-    // engine default) selects them on a 26B-A4B text artifact that carries an MTP assistant (hidden
-    // 2,816, the five FP8 shapes), keyed on the artifact rather than on this run's --spec so a plain
-    // decode and the verify forward of the same file take one route. The 31B (hidden 5,376) resolves
-    // off: its Q4 trunk route is correct but costs 20-44 % of MTP TG (measured 2026-12-09, plan
-    // 20261209 §7.4), and its Q4/Q5-mixed artifact is not column-invariant at 5..8 columns yet; the
-    // 31B route stays available as the explicit --gemma4-decode-invariant on. Every other artifact
-    // keeps the width-dispatched routes; the shape registry inside project() is the final gate.
+    // engine default) selects them on an artifact that carries an MTP assistant (the 26B-A4B text
+    // model at hidden 2,816 and the 31B text model at hidden 5,376), keyed on the artifact rather
+    // than on this run's --spec so a plain decode and the verify forward of the same file take one
+    // route. The 31B route shares the tensor-core kernel (q4g32_tc8) between the one-column decode
+    // and every verify width (2026-12-09, plan 20261209 §7.9): MTP d1 TG at or above the off route
+    // and plain decode within run noise. Every other artifact keeps the width-dispatched routes;
+    // the shape registry inside project() is the final gate.
     const auto invariant_mode = source.options().gemma4_decode_invariant;
     const bool decode_invariant =
         invariant_mode == Gemma4DecodeInvariant::On ||
         (invariant_mode == Gemma4DecodeInvariant::Mtp && source.config().has_mtp_component &&
-         config.hidden_size == 2816);
+         (config.hidden_size == 2816 || config.hidden_size == 5376));
     for (std::size_t i = 0; i < weights.layers.size(); ++i) {
         const auto& stored = weights.layers[i];
         const auto kind = config.layer_types[i];

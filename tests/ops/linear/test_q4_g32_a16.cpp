@@ -337,25 +337,18 @@ int q4_g32_column_invariance() {
         const Weight w = host.device_weight(weight);
         DeviceArena workspace(256);
         std::vector<std::uint16_t> alone(static_cast<std::size_t>(n) * kColumns);
-        std::vector<std::uint16_t> decode(static_cast<std::size_t>(n) * kColumns);
-        for (int column = 0; column < kColumns; ++column) {
-            Tensor input(static_cast<std::uint16_t*>(x) + static_cast<std::size_t>(column) * k, DType::BF16, {k, 1});
-            Tensor output(y, DType::BF16, {n, 1});
-            ops::linear(input, w, output, ops::LinearPolicy::A16ColumnInvariant, workspace, nullptr);
-            infernix::test::cuda_check(cudaMemcpy(alone.data() + static_cast<std::size_t>(column) * n, y,
-                                                  static_cast<std::size_t>(n) * 2, cudaMemcpyDeviceToHost),
-                                       "read single column");
+        {
+            // The contract (2026-12-09, tc8-width1): the invariant route reproduces the tensor-core
+            // route the MTP verify round takes (--gemma4-decode-invariant shares one kernel between
+            // the one-column decode and the verify columns), so the reference is the A16 route at
+            // the full width, not the one-column decode.
+            Tensor input(x, DType::BF16, {k, kColumns});
+            Tensor output(y, DType::BF16, {n, kColumns});
             ops::linear(input, w, output, ops::LinearPolicy::A16Only, workspace, nullptr);
-            infernix::test::cuda_check(cudaMemcpy(decode.data() + static_cast<std::size_t>(column) * n, y,
-                                                  static_cast<std::size_t>(n) * 2, cudaMemcpyDeviceToHost),
-                                       "read decode column");
+            infernix::test::cuda_check(cudaMemcpy(alone.data(), y, alone.size() * 2, cudaMemcpyDeviceToHost),
+                                       "read tc8 reference");
         }
-        if (decode != alone) {
-            std::cerr << "Q4_G32 [" << n << "," << k
-                      << "]: the column-invariant route does not reproduce the default one-column decode\n";
-            ++failures;
-        }
-        for (int t = 2; t <= kColumns; ++t) {
+        for (int t = 1; t <= kColumns; ++t) {
             Tensor input(x, DType::BF16, {k, t});
             Tensor output(y, DType::BF16, {n, t});
             ops::linear(input, w, output, ops::LinearPolicy::A16ColumnInvariant, workspace, nullptr);
