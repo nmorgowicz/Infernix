@@ -303,6 +303,7 @@ int q4_g32_ready_codes() {
 // (--gemma4-decode-invariant), which runs the one-column GEMV's arithmetic at every width. The
 // default T=1 call must be that route's bits too: the invariant decode does not move decode's bits.
 int q4_g32_column_invariance() {
+    using namespace infernix;
     struct Shape {
         int n;
         int k;
