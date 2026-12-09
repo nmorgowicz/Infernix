@@ -336,7 +336,9 @@ int main(int argc, char** argv) {
         std::vector<Case> items;
         {
             artifact::Reader reader(artifact);
-            auto plan = g4::plan_load(reader, vision_options());
+            models::LoadOptions options;
+            options.vision = true;
+            auto plan = g4::plan_load(reader, options);
             require(plan.config().vision.has_value(), artifact + ": the artifact has no vision component");
             const g4::VisionConfig& config = *plan.config().vision;
             for (const std::string& path : cases) {

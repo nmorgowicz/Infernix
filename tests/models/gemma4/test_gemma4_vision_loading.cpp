@@ -1,6 +1,7 @@
 // The vision component's binding and sizing on a synthetic artifact (design §7 V2, host only): the
 // converter's tensor ids and groups bind only under LoadOptions::vision, the config's arithmetic is
 // enforced, and the workspace plan covers an 1120-token image without a device.
+#include "artifact/binder.h"
 #include "artifact/fixture.h"
 #include "artifact/reader.h"
 #include "models/gemma4/execution/vision_tower.h"
@@ -164,22 +165,29 @@ void binds(const bool q8) {
     require(ex::vision_patches_for_soft_tokens(config, 1120) == 10080, "1120 patches differ");
     require(ex::vision_patches_for_soft_tokens(config, 280) == 2520, "280 patches differ");
     // Two images, one at the 1120 cap: the plan sizes the largest image and sums the rows.
+    struct Owned {
+        std::vector<std::uint16_t> patches;
+        std::vector<std::int32_t> positions;
+        std::int32_t cols = 0, rows = 0;
+        [[nodiscard]] ex::VisionInput input() const { return {patches, positions, cols, rows}; }
+    };
     const auto make = [&](std::int32_t cols, std::int32_t rows_) {
-        ex::VisionInput input;
-        input.cols = cols;
-        input.rows = rows_;
-        input.patches.resize(static_cast<std::size_t>(cols) * rows_ * kPatch);
-        input.positions.resize(static_cast<std::size_t>(cols) * rows_ * 2);
+        Owned owned;
+        owned.cols = cols;
+        owned.rows = rows_;
+        owned.patches.assign(static_cast<std::size_t>(cols) * rows_ * kPatch, 0);
+        owned.positions.resize(static_cast<std::size_t>(cols) * rows_ * 2);
         for (std::int32_t py = 0; py < rows_; ++py) {
             for (std::int32_t px = 0; px < cols; ++px) {
                 const std::size_t index = static_cast<std::size_t>(py) * cols + px;
-                input.positions[2 * index]     = px;
-                input.positions[2 * index + 1] = py;
+                owned.positions[2 * index]     = px;
+                owned.positions[2 * index + 1] = py;
             }
         }
-        return input;
+        return owned;
     };
-    const std::vector<ex::VisionInput> items{make(336, 30), make(84, 30)};
+    const Owned first = make(336, 30), second = make(84, 30);
+    const std::vector<ex::VisionInput> items{first.input(), second.input()};
     const ex::VisionWorkspace workspace = ex::plan_vision_workspace(config, geometry, items);
     require(workspace.max_patches == 10080 && workspace.total_soft_tokens == 1120 + 280,
             "the workspace plan's patch or row counts differ");
