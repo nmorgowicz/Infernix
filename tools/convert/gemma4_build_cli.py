@@ -261,7 +261,9 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
         help="opt in to starting when the model does not fit the free VRAM: the shortfall runs in shared GPU memory "
         "(system RAM over PCIe, much slower; default off = the server refuses). memory-16gb tries resident starts first")
     add("--prefill-chunk",
-        help="prefill chunk: Q5 default 2048; memory-16gb 128; the 26B profiles 512; general default auto (the server "
+        help="prefill chunk: Q5 default 2048; memory-16gb 128; the 26B profiles 2048 at or below 131,072 tokens "
+        "(dc26b-16gb 2048 at every context, with cold 72 above that line) and 512 above it on dc26b-24gb; "
+        "general default auto (the server "
         "picks the largest of 2048/1024/512/256/128 that fits full context after weights load), or a multiple of 128 "
         "up to 16384")
     add("--draft-tokens", default=None,
@@ -293,8 +295,9 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
         "N must equal 30 * (128 - cold experts). Omit for the resident route")
     add("--gemma4-prefill-cold", type=Path, default=None,
         help="26B-A4B cold-expert profile for --gemma4-offload-frames: a 'gemma4-prefill-cold 1' file naming each "
-        "routed layer's least-routed experts (dc26b-16gb defaults to the shipped dc26b-cold-64.txt; the frames are "
-        "derived from the file when --gemma4-offload-frames is omitted)")
+        "routed layer's least-routed experts (dc26b-16gb defaults to the shipped dc26b-cold-64.txt at or below "
+        "131,072 tokens and dc26b-cold-72.txt above; the frames are derived from the file when "
+        "--gemma4-offload-frames is omitted)")
     add("--embedding-host", action=argparse.BooleanOptionalAction, default=None,
         help="keep the token embedding in pinned host RAM, zero-copy (Gemma 4 and Qwen3.5-family; dc26b-16gb "
         "defaults it on). Saves 1.375 GiB on the 26B; --no-embedding-host restores the device-resident embedding")

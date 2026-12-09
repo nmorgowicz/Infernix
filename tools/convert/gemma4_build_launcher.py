@@ -14,9 +14,11 @@ decision 2026-12-07): 262,144 context, FP8 global KV and the BF16 sliding ring; 
 roleplay default with the same ring; `dc26b-24gb` stores 262,144 with key-only global FP8 KV and the BF16 ring;
 `dc26b-16gb` keeps key-only global FP8 KV and the smaller FP8 ring, auto-fits its context, and runs the dynamic
 expert-frame tier (`--gemma4-offload-frames --gemma4-prefill-cold`, eager with `--no-cuda-graph`) with the token
-embedding in pinned host RAM. Chunk 2048 is the adopted 26B plan (operator 2026-12-09); the 24 and 16 GB tiers take
-it at or below 131,072 tokens and keep 512 above, where 262,144 leaves 636 / 352 MiB free. Every field can still be
-set explicitly.
+embedding in pinned host RAM. Chunk 2048 is the adopted 26B plan (operator 2026-12-09); the 24 GB tier takes it at
+or below 131,072 tokens and keeps 512 above, where 262,144 leaves 636 MiB free. The 16 GB tier keeps 2048 at every
+context and above 131,072 pairs it with the cold-72 expert list (frames 1,680), which returns the 715 MiB chunk 2048
+costs there for about 3 percent TG (docs/plans/20261209-dc26b-offload-vs-chunk.md, ledger DC22). Every field can
+still be set explicitly.
 This module imports nothing from the other `gemma4_build*` modules.
 """
 
@@ -63,11 +65,14 @@ SERVE_PROFILES = ("default", "memory-16gb", "q5-quality", "q5-long-context", "cm
 # ceiling cannot fit there (24 GB reaches 262,144 with key-only, measured emulated). MTP d1 is the only measured
 # draft depth on the 26B. Chunk 2048 is the adopted 32 GB plan (operator 2026-12-09): the Dec-3 chunk-2048 id
 # divergence was the partial-chunk tail bug fixed in 5c6d02b3, and greedy ids are now identical to chunk 512
-# (docs/plans/20261209-dc26b-chunk-fit-vision.md); the 24 and 16 GB tiers take it at or below 131,072 tokens and
-# keep 512 above that, where 262,144 leaves only 636 / 352 MiB free at chunk 2048 (operator 2026-12-09).
+# (docs/plans/20261209-dc26b-chunk-fit-vision.md); the 24 GB tier takes it at or below 131,072 tokens and keeps 512
+# above that, where 262,144 leaves only 636 MiB free at chunk 2048 (operator 2026-12-09). The 16 GB tier takes chunk
+# 2048 at every context: above 131,072 it pairs it with the 72-expert cold list, which buys the 715 MiB chunk 2048
+# costs there back for -3 % TG (docs/plans/20261209-dc26b-offload-vs-chunk.md, ledger DC22, operator 2026-12-09).
 # These profiles are opt-in on a 26B artifact and refused on other artifacts; the 26B route has no build preset.
 DC26B_PROFILES = ("dc26b-general", "dc26b-rp-quality", "dc26b-24gb", "dc26b-16gb")
-# The 24/16 GB tiers take chunk 2048 at or below DC26B_CHUNK_2048_MAX_CONTEXT and 512 above it.
+# The 24 GB tier takes chunk 2048 at or below DC26B_CHUNK_2048_MAX_CONTEXT and 512 above it; the 16 GB tier takes
+# 2048 at every context and pairs it with DC26B_COLD72_PROFILE above the line (ledger DC22).
 DC26B_TIGHT_PROFILES = ("dc26b-24gb", "dc26b-16gb")
 DC26B_CHUNK_2048_MAX_CONTEXT = 131072
 # The one 26B tier that keeps the FP8 ring (operator decision 2026-12-07 follow-up): the ring saves only ~70-150 MiB
@@ -80,9 +85,12 @@ DC26B_MAX_CONTEXT = 262144
 # --no-cuda-graph) and keeps the token embedding in pinned host RAM (--embedding-host). The cold profile
 # lists each routed layer's least-routed experts (generated from the pinned general+roleplay route-count
 # passes; the files ship beside this module, and any profile with the engine's documented format works).
-# frames = routed layers * (experts - cold experts), e.g. 1,920 for cold 64 and 2,160 for cold 56.
+# frames = routed layers * (experts - cold experts), e.g. 1,920 for cold 64, 2,160 for cold 56, 1,680 for cold 72.
 DC26B_COLD_PROFILE_DIR = Path(__file__).resolve().parent / "gemma4-cold-profiles"
 DC26B_DEFAULT_COLD_PROFILE = DC26B_COLD_PROFILE_DIR / "dc26b-cold-64.txt"
+# The 16 GB long-context cold list (ledger DC22, operator 2026-12-09): chunk 2048 at 262,144 costs 715 MiB, and one
+# 8-expert cold step returns 713 MiB for -3 % TG, so the two together match today's chunk 512 + cold 64 free VRAM.
+DC26B_COLD72_PROFILE = DC26B_COLD_PROFILE_DIR / "dc26b-cold-72.txt"
 DC26B_EXPERTS = 128
 # C-M2 (preset q4q5-cm2; docs/plans/20261130-gemma4-cm2-launcher-profile.md): opt-in profiles of the mixed Q4/Q5 artifact,
 # never selected by detection. cm2-32gb (class C) pins the BF16 sliding ring like q5-quality: on this tier it costs no
@@ -151,15 +159,32 @@ def dc26b_prefill_chunk(profile: str, context: int | str) -> str:
     """The 26B prefill chunk for a profile at the context it asks for (operator 2026-12-09).
 
     Chunk 2048 is id-identical to 512 after the partial-chunk tail fix and buys +17-89 % prompt throughput, so the
-    32 GB tiers take it at every context. The 24 and 16 GB tiers take it at or below 131,072 tokens and keep 512
-    above, where 262,144 leaves 636 / 352 MiB free at 2048 (16 GB TG goes erratic). `auto` counts as the measured
-    startup fit: 131,072 on dc26b-16gb, while dc26b-24gb's auto can reach the key-only 262,144 ceiling.
+    32 GB tiers take it at every context. The 24 GB tier takes it at or below 131,072 tokens and keeps 512 above,
+    where 262,144 leaves 636 MiB free at 2048. The 16 GB tier takes it at every context: above 131,072 it also
+    moves 8 more experts per layer to host (`dc26b_16gb_cold`), which returns the 715 MiB 2048 costs there. `auto`
+    counts as the measured startup fit: 131,072 on dc26b-16gb, while dc26b-24gb's auto can reach the key-only
+    262,144 ceiling.
     """
+    if profile == "dc26b-16gb":
+        return "2048"
     if profile not in DC26B_TIGHT_PROFILES:
         return "2048"
     if context == "auto":
-        return "2048" if profile == "dc26b-16gb" else "512"
+        return "512"
     return "2048" if context <= DC26B_CHUNK_2048_MAX_CONTEXT else "512"
+
+
+def dc26b_16gb_cold(context: int | str) -> Path:
+    """The dc26b-16gb cold list for a context (ledger DC22, operator 2026-12-09).
+
+    Above 131,072 tokens the tier keeps chunk 2048, which costs 715 MiB at 262,144; the next 8-expert cold step
+    (cold 64 -> 72, frames 1,920 -> 1,680) returns 713 MiB for -3 % TG, so 2048 + cold 72 lands on the free VRAM
+    of the old 512 + cold 64 cell with +50 % prompt throughput and TTFT 154 -> 103 s. At or below the line cold 64
+    already holds 2048 (1,116 MiB free at 131,072), so nothing changes there.
+    """
+    if context == "auto" or context <= DC26B_CHUNK_2048_MAX_CONTEXT:
+        return DC26B_DEFAULT_COLD_PROFILE
+    return DC26B_COLD72_PROFILE
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,7 +279,7 @@ class ServeProfile:
             if getattr(self, name) is None:
                 object.__setattr__(self, name, value)
         if self.profile == "dc26b-16gb" and self.gemma4_prefill_cold is None:
-            object.__setattr__(self, "gemma4_prefill_cold", DC26B_DEFAULT_COLD_PROFILE)
+            object.__setattr__(self, "gemma4_prefill_cold", dc26b_16gb_cold(context))
         if self.gemma4_prefill_cold is not None:
             layers, cold = cold_profile_shape(Path(self.gemma4_prefill_cold))
             expected = layers * (DC26B_EXPERTS - cold)
@@ -578,8 +603,17 @@ def launcher_lines(
                      "least-routed experts; frames = 30 * (128 - cold). The shipped dc26b-cold-64.txt (cold 64, "
                      "frames 1,920) is the default and reaches 65,536 tokens; --gemma4-prefill-cold with cold 56 "
                      "(frames 2,160) keeps more experts on the GPU for a 32k deployment. Chunk " +
-                     profile.prefill_chunk + " here: 2048 at or below 131,072 tokens, 512 above it (262,144 leaves "
-                     "352 MiB free at 2048 and TG goes erratic, operator 2026-12-09). Key-only FP8 global KV and "
+                     profile.prefill_chunk + " here: " + (
+                         "2048 at every context, with cold 72 above 131,072 tokens: the shipped dc26b-cold-72.txt "
+                         "(frames 1,680) is the same generator's next rung, and at 262,144 it returns the whole "
+                         "715 MiB chunk 2048 costs (1,058 MiB free after load) for about 3 percent less decode "
+                         "throughput than cold 64, so this cell holds the old chunk 512 + cold 64 free VRAM at +50 "
+                         "percent prompt throughput and TTFT 154 -> 103 s "
+                         "(docs/plans/20261209-dc26b-offload-vs-chunk.md, ledger DC22, operator 2026-12-09)."
+                         if Path(profile.gemma4_prefill_cold) == DC26B_COLD72_PROFILE else
+                         "2048 at or below 131,072 tokens, 512 above it (262,144 leaves 352 MiB free at 2048 and "
+                         "TG goes erratic, operator 2026-12-09).") +
+                     " Key-only FP8 global KV and "
                      "the FP8 ring are the operator defaults; --no-gemma4-key-only-kv restores ordinary K/V, "
                      "--gemma4-sliding-kv bf16 the BF16 ring. MTP d1 runs on this tier; when the plan says only the "
                      "MTP-free start fits, the launcher retries without it.")

@@ -2529,22 +2529,29 @@ def test_dc26b_tight_profiles_store_key_only_global_kv_and_revert_on_request():
 
 
 def test_dc26b_tight_tiers_take_chunk_2048_at_or_below_131k():
-    """Operator 2026-12-09: chunk 2048 everywhere; 512 only where 262k context needs it on the 24/16 GB tiers."""
-    for name in launcher.DC26B_TIGHT_PROFILES:
-        for context in (131072, 65536, 32768):
-            profile = launcher.ServeProfile(profile=name, context=context)
-            assert profile.prefill_chunk == "2048", (name, context)
-            assert serve_flags(profile)[serve_flags(profile).index("--prefill-chunk") + 1] == "2048"
-        for context in (131073, 262144):
-            profile = launcher.ServeProfile(profile=name, context=context)
-            assert profile.prefill_chunk == "512", (name, context)
-            assert serve_flags(profile)[serve_flags(profile).index("--prefill-chunk") + 1] == "512"
-        # An explicit --prefill-chunk wins on both sides of the line.
-        assert launcher.ServeProfile(profile=name, context=131072, prefill_chunk="512").prefill_chunk == "512"
-        assert launcher.ServeProfile(profile=name, context=262144, prefill_chunk="2048").prefill_chunk == "2048"
-        text = "\n".join(launcher.launcher_lines("S", "A", launcher.ServeProfile(profile=name, context=262144),
-                                                 mtp=True, vision=False))
-        assert "Chunk 512 here: 2048 at or below 131,072 tokens" in text
+    """Operator 2026-12-09: chunk 2048 everywhere; 512 only where 262k context needs it on the 24 GB tier, and the
+    16 GB tier keeps 2048 above the line by moving to cold 72 (ledger DC22)."""
+    name = "dc26b-24gb"
+    for context in (131072, 65536, 32768):
+        profile = launcher.ServeProfile(profile=name, context=context)
+        assert profile.prefill_chunk == "2048", (name, context)
+        assert serve_flags(profile)[serve_flags(profile).index("--prefill-chunk") + 1] == "2048"
+    for context in (131073, 262144):
+        profile = launcher.ServeProfile(profile=name, context=context)
+        assert profile.prefill_chunk == "512", (name, context)
+        assert serve_flags(profile)[serve_flags(profile).index("--prefill-chunk") + 1] == "512"
+    # An explicit --prefill-chunk wins on both sides of the line.
+    assert launcher.ServeProfile(profile=name, context=131072, prefill_chunk="512").prefill_chunk == "512"
+    assert launcher.ServeProfile(profile=name, context=262144, prefill_chunk="2048").prefill_chunk == "2048"
+    text = "\n".join(launcher.launcher_lines("S", "A", launcher.ServeProfile(profile=name, context=262144),
+                                             mtp=True, vision=False))
+    assert "Chunk 512 here: 2048 at or below 131,072 tokens" in text
+    # The 16 GB tier keeps 2048 at every context; above 131,072 the cold list moves instead.
+    for context in (32768, 131072, 131073, 262144, "auto"):
+        profile = launcher.ServeProfile(profile="dc26b-16gb", context=context)
+        assert profile.prefill_chunk == "2048", context
+        assert serve_flags(profile)[serve_flags(profile).index("--prefill-chunk") + 1] == "2048"
+    assert launcher.ServeProfile(profile="dc26b-16gb", context=131072, prefill_chunk="512").prefill_chunk == "512"
     # The 32 GB tiers keep 2048 at every context (262,144 measured with 5.9 GiB free at 2048).
     for name in ("dc26b-general", "dc26b-rp-quality"):
         for context in (32768, 131072, 262144, "auto"):
@@ -2598,6 +2605,40 @@ def test_dc26b_16gb_launcher_emits_the_expert_frame_offload_route():
         text = "\n".join(launcher.launcher_lines("S", "A", resident, mtp=True, vision=False))
         assert "--gemma4-offload-frames" not in text and "--embedding-host" not in text
         assert "--no-cuda-graph" not in text
+
+
+def test_dc26b_16gb_long_context_keeps_chunk_2048_by_moving_to_cold_72():
+    """Operator 2026-12-09 (ledger DC22): above 131,072 tokens the 16 GB tier runs chunk 2048 with cold 72, which
+    returns the 715 MiB chunk 2048 costs there; at or below the line it stays chunk 2048 with cold 64."""
+    for context in (32768, 131072, "auto"):
+        profile = launcher.ServeProfile(profile="dc26b-16gb", context=context)
+        assert profile.gemma4_prefill_cold == launcher.DC26B_DEFAULT_COLD_PROFILE, context
+        assert profile.gemma4_offload_frames == 1920 and profile.prefill_chunk == "2048"
+    for context in (131073, 262144):
+        profile = launcher.ServeProfile(profile="dc26b-16gb", context=context)
+        assert profile.gemma4_prefill_cold == launcher.DC26B_COLD72_PROFILE, context
+        assert (profile.gemma4_offload_frames, profile.prefill_chunk) == (1680, "2048")
+        flags = serve_flags(profile)
+        assert flags[flags.index("--gemma4-prefill-cold") + 1].endswith("dc26b-cold-72.txt")
+        assert flags[flags.index("--gemma4-offload-frames") + 1] == "1680"
+        assert flags[flags.index("--prefill-chunk") + 1] == "2048"
+        text = "\n".join(launcher.launcher_lines("S", "A", profile, mtp=True, vision=False))
+        assert "dc26b-cold-72.txt (frames 1,680)" in text and "ledger DC22" in text
+    # The shipped list is the generator's cold-72 rung, not hand-written: 30 layers, 72 experts each.
+    assert launcher.cold_profile_shape(launcher.DC26B_COLD72_PROFILE) == (30, 72)
+    assert launcher.dc26b_16gb_cold(131072) == launcher.DC26B_DEFAULT_COLD_PROFILE
+    assert launcher.dc26b_16gb_cold(131073) == launcher.DC26B_COLD72_PROFILE
+    # An explicit cold list wins on both sides of the line; its frames still have to match.
+    explicit = launcher.ServeProfile(profile="dc26b-16gb", context=262144,
+                                     gemma4_prefill_cold=launcher.DC26B_DEFAULT_COLD_PROFILE)
+    assert explicit.gemma4_offload_frames == 1920
+    assert serve_flags(explicit)[serve_flags(explicit).index("--gemma4-prefill-cold") + 1].endswith("dc26b-cold-64.txt")
+    with pytest.raises(ValueError, match="does not match"):
+        launcher.ServeProfile(profile="dc26b-16gb", context=262144, gemma4_offload_frames=1920)
+    # Every resident 26B tier keeps its cold route off at 262,144.
+    for name in ("dc26b-general", "dc26b-rp-quality", "dc26b-24gb"):
+        resident = launcher.ServeProfile(profile=name, context=262144)
+        assert resident.gemma4_prefill_cold is None and resident.gemma4_offload_frames is None
 
 
 def test_dc26b_profiles_are_detected_on_a_routed_artifact_and_refused_elsewhere():
