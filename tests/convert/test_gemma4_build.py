@@ -235,7 +235,7 @@ def w(cfg: build.BuildConfig, *parts: str) -> str:
 
 def convert_expected(cfg: build.BuildConfig, *recipe: str, mtp: bool = True, text_only: bool = True) -> list[str]:
     argv = [PY, "-m", "tools.convert.gemma4_q4", "convert", "--model", str(cfg.model), "--weights", "q4_g32", *recipe]
-    argv += ["--text-only"] if text_only else []
+    argv += ["--text-only"] if text_only else ["--vision-tower", cfg.vision_tower]
     argv += ["--mtp-assistant", str(cfg.assistant)] if mtp else ["--no-mtp"]
     return argv + ["--name", cfg.name, "--out", str(cfg.artifact)]
 
@@ -1604,7 +1604,6 @@ def test_forum_16gb_presets_build_the_measured_16gb_profile_by_default(env, pres
 
 @pytest.mark.parametrize("extra, message", [
     (["--preset", "best-small"], "iq3-xxs, forum-iq3-16gb"),
-    (["--with-vision"], "text-only"),
     (["--prefill-chunk", "auto"], "--prefill-chunk"),
     (["--prefill-chunk", "1024"], "--prefill-chunk"),
     (["--context", "8192"], "at least 9216"),
@@ -1617,6 +1616,15 @@ def test_memory_profile_refuses_outside_qualified_settings(env, extra, message):
     args = cli.build_parser().parse_args(env.argv("iq3-xxs", "--profile", "memory-16gb", *extra))
     with pytest.raises(ValueError, match=message):
         cli.resolve_config(args)
+
+
+def test_memory_profile_accepts_vision_with_the_offload_route(env):
+    # The 1.15 GB BF16 tower is what used to refuse --with-vision here; the Q8 tower plus --vision-offload
+    # answers the fit question at start (design 4.3), so the builder no longer refuses the flag.
+    args = cli.build_parser().parse_args(env.argv("iq3-xxs", "--profile", "memory-16gb", "--with-vision",
+                                                  "--vision-tower", "bf16"))
+    config, _, _ = cli.resolve_config(args)
+    assert config.with_vision and config.vision_tower == "bf16"
 
 
 def test_memory_profile_generated_launcher_roundtrip(tmp_path, monkeypatch):

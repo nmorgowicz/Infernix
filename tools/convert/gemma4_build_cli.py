@@ -341,7 +341,11 @@ def build_parser() -> argparse.ArgumentParser:
     add("--work-dir", type=Path, help="scratch and resume state (default: <out-dir>/work-<name>); put it on a "
         "big fast drive; deleted after success unless --keep-work")
     add("--name", help="artifact name, used for the file names (default: <model dir>-<preset>)")
-    add("--with-vision", action="store_true", help="keep the vision tower (default: text only, as measured)")
+    add("--with-vision", action="store_true", help="keep the vision tower (default: text only). It is opt-in at "
+        "serve time; the artifact only declares the capability")
+    add("--vision-tower", choices=("bf16", "q8", "fp8"), default="q8",
+        help="tower encoding with --with-vision: q8 (default: Q8_G32 RowSplit, FP8 per-row for mlp/down, BF16 "
+        "norms and position table; ~0.58 GiB), bf16 (~1.07 GiB, the parity reference) or fp8 (~0.56 GiB)")
     add("--calibration-text", type=Path, help="your own public UTF-8 calibration text, disjoint from anything you "
         "evaluate on (default: download the pinned public English corpus)")
     add("--assistant-encoding", choices=("fp8", "q4-g32", "q4-g256"), default=None,
@@ -474,8 +478,6 @@ def resolve_config(args: argparse.Namespace) -> tuple[BuildConfig, ServeSettings
     if args.profile == "memory-16gb" and args.preset not in MEMORY_16GB_PRESETS:
         raise ValueError("--profile memory-16gb builds --preset iq3-xxs, forum-iq3-16gb or "
                          "forum-iq3-16gb-quality only")
-    if args.profile == "memory-16gb" and args.with_vision:
-        raise ValueError("--profile memory-16gb is text-only; omit --with-vision")
     if args.preset is None:
         raise ValueError("--preset is required (see --list-presets)")
     if args.preset in UNAVAILABLE_PRESETS:
@@ -546,6 +548,7 @@ def resolve_config(args: argparse.Namespace) -> tuple[BuildConfig, ServeSettings
     cfg = BuildConfig(
         preset=preset, model=model, assistant=args.assistant.resolve() if args.assistant else None,
         with_vision=args.with_vision, out_dir=out_dir, work_dir=work_dir, name=name, gptq_python=gptq_python,
+        vision_tower=args.vision_tower,
         gptq_max_cpu_gb=args.gptq_max_cpu_gb,
         calibration_text=args.calibration_text.resolve() if args.calibration_text else None,
         score=args.score, perplexity_exe=launcher_tools.sibling_binary(server, launcher_tools.PERPLEXITY_NAME)

@@ -391,6 +391,7 @@ class BuildConfig:
     llama_cpp: Path | None = None  # method "gguf": directory with llama-quantize and llama-imatrix
     llama_cpp_source: Path | None = None  # method "gguf": llama.cpp source tree (convert_hf_to_gguf.py)
     assistant_encoding: str = "fp8"  # presets with assistant_encodings: the assistant's stored encoding
+    vision_tower: str = "q8"  # --with-vision: the tower's stored encoding (bf16, q8 or fp8)
     rp_raw: Path | None = None  # roleplay-imatrix presets: raw forum parquet directory (roleplay_heldout fetch)
     rp_against: tuple[Path, ...] = ()  # roleplay-imatrix presets: evaluation texts the corpus must be disjoint from
     feedback_tooling: Path | None = None  # iq3-xxs-feedback: llama-local-tooling checkout with the X5 research tool
@@ -1039,6 +1040,8 @@ def convert_argv(cfg: BuildConfig, out: Path, *, scoring: bool, checkpoint: Path
     argv += q4_convert_flags(cfg, checkpoint)
     if scoring or not cfg.with_vision:
         argv.append("--text-only")
+    else:
+        argv += ["--vision-tower", cfg.vision_tower]
     if not scoring and cfg.assistant is not None:
         argv += ["--mtp-assistant", str(cfg.assistant)]
         if cfg.preset.assistant_encodings:
@@ -1779,6 +1782,7 @@ def build_identity(cfg: BuildConfig) -> dict:
         "assistant": str(cfg.assistant.resolve()) if cfg.assistant is not None else None,
         "assistant_files": assistant,
         "with_vision": cfg.with_vision,
+        **({"vision_tower": cfg.vision_tower} if cfg.with_vision else {}),
         "name": cfg.name,
         "out_dir": str(cfg.out_dir.resolve()),
         "calibration": calibration,
