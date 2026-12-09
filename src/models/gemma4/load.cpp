@@ -71,10 +71,12 @@ public:
     // A stored matrix [rows, K] (a projection, the vocabulary table or a head): device-resident, one of
     // kMatrixFormats, whole rows, and a complete stored parent where its layout needs one. Text-layer
     // projections also admit Q5 group64 RowSplit with A16Only/AllowA8 Uses, or kGgmlFormats in ggml_rows_v1.
+    // A vision projection admits exactly the three tower encodings of design §4.4 (BF16, q8_g32_fp16 in
+    // RowSplit, fp8_e4m3fn_row_bf16) and only A16Only Uses.
     // `inputs` are the Uses the artifact declares for it (activation policy, no auxiliaries).
     WeightId matrix(std::string name, Shape shape, std::vector<std::string> inputs = {},
                     bool grouped = false, bool text_projection = false,
-                    Residency residency = Residency::Device) {
+                    Residency residency = Residency::Device, bool vision_projection = false) {
         if (shape.size() != 2) { throw ArtifactError(name + ": a matrix parameter is two-dimensional"); }
         PendingWeight pending;
         pending.reference = binder.parameter(name, shape, residency);
@@ -91,11 +93,20 @@ public:
             const bool ggml      = text_projection && geometry.layout == QuantLayout::GgmlRows &&
                               std::find(std::begin(kGgmlFormats), std::end(kGgmlFormats), format) !=
                                   std::end(kGgmlFormats);
-            if (!native && !q5 && !ggml) {
+            const bool vision_native =
+                vision_projection &&
+                (format == QType::BF16 || format == QType::FP8_E4M3FN_ROW_BF16 ||
+                 (format == QType::Q8_G32_FP16 && geometry.layout == QuantLayout::RowSplit));
+            if ((!native && !q5 && !ggml) || (vision_projection && !vision_native)) {
                 throw ArtifactError(name + ": stored format " + std::string(artifact::format_name(format)) +
-                                    " is not supported (Gemma4 binds " + allowed_formats() +
-                                    (text_projection ? "; text-layer projections also q5_g64_fp16 in RowSplit "
-                                                       "(A16Only/AllowA8) or GGUF blocks in ggml_rows_v1)" : ")"));
+                                    (vision_projection
+                                         ? " is not a vision tower encoding (bf16, q8_g32_fp16 RowSplit, "
+                                           "fp8_e4m3fn_row_bf16)"
+                                         : " is not supported (Gemma4 binds " + allowed_formats() +
+                                               (text_projection
+                                                    ? "; text-layer projections also q5_g64_fp16 in RowSplit "
+                                                      "(A16Only/AllowA8) or GGUF blocks in ggml_rows_v1)"
+                                                    : ")")));
             }
             if (part.begin % shape[1] != 0 || part.end % shape[1] != 0) {
                 throw ArtifactError(name + ": a matrix binds whole rows of its stored parent");
@@ -112,6 +123,9 @@ public:
             if (native_q5 && *use.activation_policy != artifact::ActivationPolicy::A16Only &&
                 *use.activation_policy != artifact::ActivationPolicy::AllowA8) {
                 throw ArtifactError(name + "@" + input + ": native Q5 projections require A16Only or AllowA8");
+            }
+            if (vision_projection && *use.activation_policy != artifact::ActivationPolicy::A16Only) {
+                throw ArtifactError(name + "@" + input + ": vision projections must be A16Only");
             }
             pending.uses.push_back({input, linear_policy(*use.activation_policy)});
         }
@@ -349,6 +363,59 @@ TextWeights bind_text(Bindings& b, const TextConfig& c, bool embedding_host) {
     return out;
 }
 
+// The vision tower's parameters (tools/convert/gemma4.py _add_vision): q/k/v are one stored parent's
+// row ranges and so are gate/up. Every projection is A16Only and one of the three tower encodings.
+VisionWeights bind_vision(Bindings& b, const VisionConfig& c) {
+    const std::uint64_t h = c.hidden_size, q = c.query_width(), inter = c.intermediate_size,
+                        pixels = c.patch_pixels, hidden_text = c.text_hidden_size;
+    if (q != h) { throw ArtifactError("vision attention must be MHA (query rows equal hidden_size)"); }
+    VisionWeights out;
+    out.patch_projection = b.matrix("vision/patch_projection", {h, pixels}, {"vision/patch_input"}, false,
+                                    false, Residency::Device, true);
+    out.position_table = b.direct("vision/position_table",
+                                  {2, c.position_embedding_size, h}, QType::BF16);
+    out.std_bias       = b.direct("vision/std_bias", {h}, QType::BF16);
+    out.std_scale      = b.direct("vision/std_scale", {h}, QType::BF16);
+    out.embedding_projection =
+        b.matrix("vision/embedding_projection", {hidden_text, h}, {"vision/pooled_norm"}, false, false,
+                 Residency::Device, true);
+    for (const WeightId id : {out.patch_projection, out.embedding_projection}) { b.require_a16(id); }
+    out.layers.reserve(c.num_hidden_layers);
+    for (std::uint32_t i = 0; i < c.num_hidden_layers; ++i) {
+        const std::string p = "vision/layers/" + std::to_string(i) + "/";
+        VisionLayerWeights layer;
+        layer.query  = b.matrix(p + "attention/query", {q, h}, {p + "mixer_input"}, true, false,
+                                Residency::Device, true);
+        layer.key    = b.matrix(p + "attention/key", {q, h}, {p + "mixer_input"}, true, false,
+                                Residency::Device, true);
+        layer.value  = b.matrix(p + "attention/value", {q, h}, {p + "mixer_input"}, true, false,
+                                Residency::Device, true);
+        b.group({layer.query, layer.key, layer.value});
+        layer.output = b.matrix(p + "attention/output", {h, q}, {p + "attention_output"}, false, false,
+                                Residency::Device, true);
+        layer.query_norm = b.direct(p + "attention/query_norm", {c.head_dim}, QType::BF16);
+        layer.key_norm   = b.direct(p + "attention/key_norm", {c.head_dim}, QType::BF16);
+        layer.gate = b.matrix(p + "mlp/gate", {inter, h}, {p + "ffn_input"}, true, false,
+                              Residency::Device, true);
+        layer.up   = b.matrix(p + "mlp/up", {inter, h}, {p + "ffn_input"}, true, false,
+                            Residency::Device, true);
+        b.group({layer.gate, layer.up});
+        layer.down = b.matrix(p + "mlp/down", {h, inter}, {p + "mlp/product"}, false, false,
+                              Residency::Device, true);
+        layer.input_norm            = b.direct(p + "input_norm", {h}, QType::BF16);
+        layer.post_attention_norm   = b.direct(p + "post_attention_norm", {h}, QType::BF16);
+        layer.pre_feedforward_norm  = b.direct(p + "pre_feedforward_norm", {h}, QType::BF16);
+        layer.post_feedforward_norm = b.direct(p + "post_feedforward_norm", {h}, QType::BF16);
+        layer.layer_scalar          = b.scalar(p + "layer_scalar", layer.layer_scalar_value);
+        for (const WeightId id :
+             {layer.query, layer.key, layer.value, layer.output, layer.gate, layer.up, layer.down}) {
+            b.require_a16(id);
+        }
+        out.layers.push_back(std::move(layer));
+    }
+    return out;
+}
+
 // The MTP assistant's weights (tools/convert/gemma4.py _add_assistant). Its attention is
 // query-only (the K/V are the target's) and every Use is A16Only.
 MtpWeights bind_mtp(Bindings& b, const AssistantConfig& c) {
@@ -481,6 +548,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     Bindings bindings(binder, options.gemma4_host_experts != 0 || options.gemma4_offload_frames != 0);
     out->weights.text = bind_text(bindings, out->config.text, options.embedding_host);
     if (out->config.mtp) { out->weights.mtp = bind_mtp(bindings, *out->config.mtp); }
+    if (out->config.vision) { out->weights.vision = bind_vision(bindings, *out->config.vision); }
     out->pending         = std::move(bindings.weights);
     out->materialization = std::move(binder).finish();
     out->info.name       = reader.directory().metadata.value(

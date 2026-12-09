@@ -119,6 +119,34 @@ struct AssistantConfig {
     }
 };
 
+// The vision tower (component `vision`, model_type gemma4_vision; tools/convert/gemma4.py
+// vision_config). Its mathematics is fixed: bias-free RMSNorm sandwich, unscaled 16-head
+// attention over head_dim 72, 2-D axial RoPE over 36/36 channels, 3x3 mean pool, standardize,
+// weightless norm and one projection into the text hidden size. Pad patches never reach an
+// exact-size payload, so every field here describes the real patch grid.
+struct VisionConfig {
+    std::uint32_t hidden_size             = 0;
+    std::uint32_t text_hidden_size        = 0;
+    std::uint32_t intermediate_size       = 0;
+    std::uint32_t num_hidden_layers       = 0;
+    std::uint32_t num_attention_heads     = 0;
+    std::uint32_t num_key_value_heads     = 0;
+    std::uint32_t head_dim                = 0;
+    std::uint32_t patch_size              = 0;
+    std::uint32_t patch_pixels            = 0; // 3 * patch_size^2, the patch-row width
+    std::uint32_t pooling_kernel_size     = 0;
+    std::uint32_t position_embedding_size = 0; // rows per axis of the [2, N, hidden] table
+    std::uint32_t default_output_length   = 0; // the checkpoint's soft-token budget (280)
+    float rms_norm_eps                    = 0;
+    float rope_theta                      = 0;
+
+    [[nodiscard]] std::uint32_t query_width() const noexcept { return num_attention_heads * head_dim; }
+    // Patches per soft token (9 at the checkpoint's 3x3 pool).
+    [[nodiscard]] std::uint32_t patches_per_token() const noexcept {
+        return pooling_kernel_size * pooling_kernel_size;
+    }
+};
+
 struct Config {
     TextConfig text;
     // The artifact carries an `mtp` component, whether or not this run selects it. The
@@ -128,6 +156,8 @@ struct Config {
     bool has_mtp_component = false;
     // Present when the load selects the MTP assistant (LoadOptions::mtp()).
     std::optional<AssistantConfig> mtp;
+    // Present when the load selects vision (LoadOptions::vision).
+    std::optional<VisionConfig> vision;
 };
 
 // Strict parse of the artifact's `text` component and, with LoadOptions::mtp(), its `mtp` component.

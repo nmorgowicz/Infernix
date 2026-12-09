@@ -1,3 +1,9 @@
+# The vision tower (design §7 V2): its prepared weight views, workspace plan and 27-layer forward.
+target_sources(infernix_model_runtime PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/execution/vision_weights.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/execution/vision_tower.cpp"
+)
+
 target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/execution/draft_forward.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/parameters.cpp"
