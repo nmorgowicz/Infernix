@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+import json
 from copy import deepcopy
 from dataclasses import dataclass, field
 from math import prod
@@ -324,8 +325,6 @@ def graft_artifacts(
     }
     temporary = Path(str(report_path) + ".tmp")
     try:
-        import json
-
         with temporary.open("x", encoding="utf-8") as stream:
             json.dump(report, stream, ensure_ascii=False, allow_nan=False, indent=2)
             stream.write("\n")
@@ -364,8 +363,6 @@ def main(argv: list[str] | None = None) -> int:
         source = stack.enter_context(Artifact(args.into))
         grafts = [Graft.read(stack.enter_context(Artifact(path)), component) for component, path in pairs]
         report = graft_artifacts(source, grafts, args.out)
-    import json
-
     print(json.dumps({key: report[key] for key in ("output", "artifact_id", "components", "objects",
                                                   "payload_bytes")}, indent=2))
     return 0
