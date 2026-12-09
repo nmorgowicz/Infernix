@@ -230,7 +230,8 @@ int main() {
             // Q4 is not a tower encoding.
             test::gemma4_fixture::ModelFixture fixture(false);
             add_vision(fixture, false);
-            fixture.tensor("vision/patch_projection", {kHidden, kPatch}, QType::Q4_G64_FP16);
+            fixture.tensor("vision/patch_projection", {kHidden, kPatch}, QType::Q4_G64_FP16,
+                           QuantLayout::RowSplit);
             fixture.file.write();
             artifact::Reader reader(fixture.file.entry);
             rejects([&] { (void)g4::plan_load(reader, vision_options()); },
