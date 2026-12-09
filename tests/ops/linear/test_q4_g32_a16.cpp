@@ -296,6 +296,86 @@ int q4_g32_ready_codes() {
     return failures;
 }
 
+// Speculative verification relies on this for one row: an output column is bit-identical whether it
+// is computed alone or beside other columns. The 31B's six trunk projections are stored q4_g32 and
+// dispatch by width under the default policy (q4_g32_route.h: q4g32_gemv_t1 at T=1, q4g32_tc8 at
+// T=2..8), so they assert the property on their registered column-invariant route
+// (--gemma4-decode-invariant), which runs the one-column GEMV's arithmetic at every width. The
+// default T=1 call must be that route's bits too: the invariant decode does not move decode's bits.
+int q4_g32_column_invariance() {
+    struct Shape {
+        int n;
+        int k;
+    };
+    int failures = 0;
+    for (const auto& shape :
+         {Shape{16384, 5376}, Shape{18432, 5376}, Shape{43008, 5376}, Shape{5376, 8192}, Shape{5376, 16384},
+          Shape{5376, 21504}}) {
+        const int n       = shape.n;
+        const int k       = shape.k;
+        constexpr int kColumns = 8;
+        auto host          = make_q4_g32_fp16_weight(n, k, 1301U + static_cast<std::uint32_t>(n));
+        std::uint32_t state = static_cast<std::uint32_t>(k) ^ static_cast<std::uint32_t>(n);
+        const auto next     = [&state] { return state = state * 1664525U + 1013904223U; };
+        // Checkpoint-like operands: activations over 25 binades, so the FP32 sums round and any
+        // difference in accumulation order changes bits.
+        std::vector<std::uint16_t> activation(static_cast<std::size_t>(k) * kColumns);
+        for (auto& bits : activation) {
+            const std::uint32_t r = next();
+            bits = static_cast<std::uint16_t>(((r >> 31) << 15) | ((107U + (r >> 8) % 25U) << 7) | (r & 0x7FU));
+        }
+        const std::size_t out_bytes = static_cast<std::size_t>(n) * kColumns * 2;
+        void *weight = nullptr, *x = nullptr, *y = nullptr;
+        infernix::test::cuda_check(cudaMalloc(&weight, host.payload.size()), "weight");
+        infernix::test::cuda_check(cudaMalloc(&x, activation.size() * 2), "activation");
+        infernix::test::cuda_check(cudaMalloc(&y, out_bytes), "output");
+        infernix::test::cuda_check(cudaMemcpy(weight, host.payload.data(), host.payload.size(), cudaMemcpyHostToDevice),
+                                   "upload weight");
+        infernix::test::cuda_check(cudaMemcpy(x, activation.data(), activation.size() * 2, cudaMemcpyHostToDevice),
+                                   "upload activation");
+        const Weight w = host.device_weight(weight);
+        DeviceArena workspace(256);
+        std::vector<std::uint16_t> alone(static_cast<std::size_t>(n) * kColumns);
+        std::vector<std::uint16_t> decode(static_cast<std::size_t>(n) * kColumns);
+        for (int column = 0; column < kColumns; ++column) {
+            Tensor input(static_cast<std::uint16_t*>(x) + static_cast<std::size_t>(column) * k, DType::BF16, {k, 1});
+            Tensor output(y, DType::BF16, {n, 1});
+            ops::linear(input, w, output, ops::LinearPolicy::A16ColumnInvariant, workspace, nullptr);
+            infernix::test::cuda_check(cudaMemcpy(alone.data() + static_cast<std::size_t>(column) * n, y,
+                                                  static_cast<std::size_t>(n) * 2, cudaMemcpyDeviceToHost),
+                                       "read single column");
+            ops::linear(input, w, output, ops::LinearPolicy::A16Only, workspace, nullptr);
+            infernix::test::cuda_check(cudaMemcpy(decode.data() + static_cast<std::size_t>(column) * n, y,
+                                                  static_cast<std::size_t>(n) * 2, cudaMemcpyDeviceToHost),
+                                       "read decode column");
+        }
+        if (decode != alone) {
+            std::cerr << "Q4_G32 [" << n << "," << k
+                      << "]: the column-invariant route does not reproduce the default one-column decode\n";
+            ++failures;
+        }
+        for (int t = 2; t <= kColumns; ++t) {
+            Tensor input(x, DType::BF16, {k, t});
+            Tensor output(y, DType::BF16, {n, t});
+            ops::linear(input, w, output, ops::LinearPolicy::A16ColumnInvariant, workspace, nullptr);
+            std::vector<std::uint16_t> together(static_cast<std::size_t>(n) * t);
+            infernix::test::cuda_check(cudaMemcpy(together.data(), y, together.size() * 2, cudaMemcpyDeviceToHost),
+                                       "read columns");
+            std::size_t differing = 0;
+            for (std::size_t i = 0; i < together.size(); ++i) differing += together[i] != alone[i];
+            if (differing != 0) {
+                std::cerr << "Q4_G32 [" << n << "," << k << "] invariant T=" << t << ": " << differing
+                          << " outputs differ from the columns computed alone\n";
+                ++failures;
+            }
+        }
+        cudaFree(weight);
+        cudaFree(x);
+        cudaFree(y);
+    }
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(linear_q4_g32_a16) {
@@ -304,7 +384,7 @@ INFERNIX_OP_TEST(linear_q4_g32_a16) {
             std::cout << "SKIP: no usable CUDA device\n";
             return 77;
         }
-        const int failures = q4_g32_a16() + q4_g32_baked_a8() + q4_g32_ready_codes();
+        const int failures = q4_g32_a16() + q4_g32_baked_a8() + q4_g32_ready_codes() + q4_g32_column_invariance();
         if (failures != 0) {
             std::cerr << "Q4_G32 test: " << failures << " failures\n";
             return 1;

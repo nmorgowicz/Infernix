@@ -99,13 +99,14 @@ enum class Gemma4MoePrefill : std::uint8_t { A16, Int8G32, Int8G64 };
 }
 
 // --gemma4-decode-invariant: whether the Gemma 4 decode and MTP-verification calls (at most eight
-// columns) compute a column exactly as a one-column decode of the same prefix does. An FP8 A16
-// dense projection takes its registered column-invariant route and a narrow attention call keeps
-// the one-column context split, so a K-column verification of a greedy round reproduces plain
-// decode's bits instead of differing in the last ulps (which flips near-tie argmaxes over 30
-// layers). off preserves the width-dispatched routes; on selects the invariant ones; mtp (default)
-// selects them on a 26B-A4B text artifact that carries an MTP assistant (the shapes that
-// register the route), for plain decode as well as MTP rounds. Opt-in arithmetic: it changes decode's bits from the artifact's default
+// columns) compute a column exactly as a one-column decode of the same prefix does. A projection
+// takes its registered column-invariant route (the 26B's FP8 A16 shapes, the 31B's Q4 trunk and FP8
+// head) and a narrow attention call keeps the one-column context split, so a K-column verification
+// of a greedy round reproduces plain decode's bits instead of differing in the last ulps (which flips
+// near-tie argmaxes over 30-60 layers). off preserves the width-dispatched routes; on selects the
+// invariant ones; mtp (default) selects them on a Gemma 4 text artifact at hidden 2,816 (26B-A4B) or
+// 5,376 (31B) that carries an MTP assistant (the shapes that register the route), for plain decode as
+// well as MTP rounds. Opt-in arithmetic: it changes decode's bits from the artifact's default
 // routes, exactly once, and is exact (no lossy step).
 enum class Gemma4DecodeInvariant : std::uint8_t { Off, On, Mtp };
 
@@ -953,10 +954,10 @@ struct EngineOptions {
     // exact grouped integer route (the opt-out). int8-g* quantize per 32/64 K values and run
     // the grouped s8 tensor-core GEMM. Lossy activation-only opt-ins; weights stay exact.
     Gemma4MoePrefill gemma4_moe_prefill = Gemma4MoePrefill::Int8G64;
-    // Gemma4 26B-A4B (--gemma4-decode-invariant off|on|mtp): width-invariant decode and verification
-    // (the FP8 A16 projections and the attention context split). mtp (default) applies it on a
-    // 26B-A4B text artifact that carries an MTP assistant, plain decode included so both schedules
-    // of that artifact share one route; the 31B keeps its width-dispatched routes.
+    // Gemma4 (--gemma4-decode-invariant off|on|mtp): width-invariant decode and verification (the
+    // registered dense projection routes and the attention context split). mtp (default) applies it on
+    // a Gemma 4 text artifact at hidden 2,816 (26B-A4B) or 5,376 (31B) that carries an MTP assistant,
+    // plain decode included so both schedules of that artifact share one route.
     Gemma4DecodeInvariant gemma4_decode_invariant = Gemma4DecodeInvariant::Mtp;
     // Gemma4 26B-A4B only, experimental (--gemma4-host-experts N): the lowest N experts of every routed
     // bank execute on the CPU host tier (the bank bytes remain read-only in the artifact) and the device

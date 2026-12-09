@@ -318,7 +318,8 @@ void q5_widen_e4m3(const Weight& weight, Tensor& codes, Tensor& row_scales, cuda
  * activation quantization to NVFP4 at every positive T. The selected route depends only on the
  * registered problem, T and `routes`. A16ColumnInvariant makes each column's result independent of
  * the call's width and other columns, on every registered problem: a problem with a dedicated
- * column-invariant route (linear_column_invariant_route: FP8's text problems, Q8 [248320, 5120],
+ * column-invariant route (linear_column_invariant_route: FP8's text problems, the q4 fp16 family's
+ * six Gemma 4 31B trunk projections, Q8 [248320, 5120],
  * Q6 [248320, 5120], [248320, 2048] and [34816, 5120], bf16_p12, and every BF16 problem whose
  * one-column route is the skinny GEMV, which then serves every T in launches of up to 16 columns)
  * runs one A16 route for every T; any other runs its exact A16 route once per column (T = 1 each).

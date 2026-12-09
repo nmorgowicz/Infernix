@@ -91,8 +91,9 @@ struct LoadOptions {
     // Gemma4 26B-A4B (EngineOptions::gemma4_moe_prefill): the routed experts' wide-call activation precision.
     Gemma4MoePrefill gemma4_moe_prefill = Gemma4MoePrefill::Int8G64;
     // Gemma4 (EngineOptions::gemma4_decode_invariant): width-invariant decode and verification routes.
-    // mtp resolves at load to on for a 26B-A4B text artifact (hidden 2,816) that carries an MTP
-    // assistant, whether or not this run enables --spec, so plain decode and the verify round share it.
+    // mtp resolves at load to on for a Gemma 4 text artifact at hidden 2,816 (26B-A4B) or 5,376 (31B)
+    // that carries an MTP assistant, whether or not this run enables --spec, so plain decode and the
+    // verify round share it.
     Gemma4DecodeInvariant gemma4_decode_invariant = Gemma4DecodeInvariant::Mtp;
     // Gemma4 26B-A4B only (EngineOptions::gemma4_host_experts): experts [0, N) of every routed bank are
     // executed by the CPU host tier from the artifact's bank bytes (read-only mapping), and the device

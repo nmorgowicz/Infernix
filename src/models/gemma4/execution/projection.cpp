@@ -52,15 +52,13 @@ void require_ggml_policy(ops::LinearPolicy policy) {
     }
 }
 
-// --gemma4-decode-invariant: a narrow call of a row-scaled FP8 projection takes its registered
-// column-invariant A16 route (a column's bits no longer depend on the call's width). Every other
-// format, width and policy keeps the artifact's route.
+// --gemma4-decode-invariant: a narrow call of a projection whose [N,K] registers a column-invariant
+// A16 route takes that route (a column's bits no longer depend on the call's width): the 26B's FP8
+// text shapes and head, the 31B's Q4 trunk projections and its FP8 head. Every other format, width,
+// shape and policy keeps the artifact's route.
 ops::LinearPolicy decode_invariant_policy(const Weight& weight, ops::LinearPolicy policy, int tokens,
                                           bool column_invariant) {
     if (!column_invariant || tokens > kDecodeInvariantMaxColumns) { return policy; }
-    if (weight.qtype != QType::FP8_E4M3FN_ROW_BF16 && weight.qtype != QType::FP8_E4M3FN_ROW_F32) {
-        return policy;
-    }
     return ops::linear_column_invariant_route(weight.qtype, weight.n, weight.k)
                ? ops::LinearPolicy::A16ColumnInvariant
                : policy;

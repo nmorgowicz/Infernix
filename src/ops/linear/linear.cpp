@@ -172,6 +172,9 @@ bool linear_fp32_output(QType qtype) noexcept {
 bool linear_column_invariant_route(QType qtype, std::int32_t output_rows,
                                    std::int32_t input_rows) noexcept {
     if (qtype == QType::Q4_G64_FP16) { return detail::q4_column_invariant_route(output_rows, input_rows); }
+    // The q4 fp16 family's trunk shapes (the 31B's six projections): the one-column GEMV's
+    // arithmetic at every width (q4_g32_column_invariant_route).
+    if (detail::is_q4_fp16_family(qtype)) { return detail::q4_g32_column_invariant_route(output_rows, input_rows); }
     if (qtype == QType::Q6_G64_FP16) { return detail::q6_column_invariant_route(output_rows, input_rows); }
     if (qtype == QType::Q8_G32_FP16) { return detail::q8_column_invariant_route(output_rows, input_rows); }
     if (is_fp8_row(qtype)) { return detail::fp8_linear_column_invariant_route(qtype, output_rows, input_rows); }
@@ -230,7 +233,8 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     case QType::Q4_G32_FP16:
     case QType::Q4_G128_FP16:
     case QType::Q4_G256_FP16:
-        if (policy == LinearPolicy::A16Only) { return 0; }
+        // A16 (the default and the column-invariant route) allocates none.
+        if (policy == LinearPolicy::A16Only || column_invariant(policy)) { return 0; }
         return detail::q4_g32_w4a8_workspace_bytes(output_rows, input_rows, max_tokens);
     case QType::Q5_G64_FP16:
         (void)detail::select_q5_launch(output_rows, input_rows, min_tokens, policy);

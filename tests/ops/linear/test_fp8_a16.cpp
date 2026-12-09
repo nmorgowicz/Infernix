@@ -210,7 +210,8 @@ int fp8_a16_column_invariance() {
                               Shape{9216, 2816, 8, ops::LinearPolicy::A16ColumnInvariant},
                               Shape{2816, 4096, 8, ops::LinearPolicy::A16ColumnInvariant},
                               Shape{2816, 8192, 8, ops::LinearPolicy::A16ColumnInvariant},
-                              Shape{262144, 2816, 8, ops::LinearPolicy::A16ColumnInvariant}}) {
+                              Shape{262144, 2816, 8, ops::LinearPolicy::A16ColumnInvariant},
+                              Shape{262144, 5376, 8, ops::LinearPolicy::A16ColumnInvariant}}) {
         const int n       = shape.n;
         const int k       = shape.k;
         const int columns = shape.columns;

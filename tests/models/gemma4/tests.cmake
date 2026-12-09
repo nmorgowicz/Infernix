@@ -422,6 +422,15 @@ infernix_add_test(infernix_gemma4_26b_mtp_width_columns_real_test
 set_tests_properties(infernix_gemma4_26b_mtp_width_columns_real_test
   PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 900)
 
+# The same column-invariance gate for the 31B dense text model (Q4/Q5 trunk, FP8 head, D256 sliding
+# and D512 global attention). Diagnostic by default; INFERNIX_GEMMA4_DECODE_INVARIANT=on asserts
+# bit-identity of column 0 across widths 1/2/6/7/8 (the --gemma4-decode-invariant gate).
+infernix_add_test(infernix_gemma4_31b_mtp_width_columns_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma4_31b_mtp_width_columns_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+set_tests_properties(infernix_gemma4_31b_mtp_width_columns_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 900)
+
 # Actual generated multi-turn 26B chat through the public Program/Engine path and the real artifact chat
 # template/tokenizer (INFERNIX_GEMMA4_ARTIFACT and INFERNIX_GEMMA4_26B_MULTITURN_FIXTURES; skips 77
 # without either). Two predeclared three-turn fixtures (roleplay/prose, instruction/order follow-up),

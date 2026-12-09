@@ -299,16 +299,19 @@ ParameterGeometry Parameters::geometry(const Model& source) {
     const auto q5_routes = q5_prefill_routes(source.options().gemma4_q5_prefill);
     const auto q5_mode = source.options().gemma4_q5_prefill;
     // --gemma4-decode-invariant: on selects the width-invariant decode/verification routes; mtp (the
-    // engine default) selects them on a 26B-A4B text artifact that carries an MTP assistant (hidden
-    // 2,816), the only artifact whose projections and head register the route. It is keyed on the
-    // artifact, not on this run's --spec: a plain decode and the MTP verify forward of the same
-    // artifact must take the same route, or the verify row still differs from the decode row it has
-    // to reproduce. Without an MTP component (and on the 31B) the width-dispatched routes stay.
+    // engine default) selects them on a Gemma 4 text artifact that carries an MTP assistant, at the
+    // two hidden sizes whose decode/verification projections register a route: 2,816 (26B-A4B: five
+    // FP8 text shapes) and 5,376 (31B dense: the six Q4 trunk projections and the FP8 head; its Q5
+    // half is column-invariant already). It is keyed on the artifact, not on this run's --spec: a
+    // plain decode and the MTP verify forward of the same artifact must take the same route, or the
+    // verify row still differs from the decode row it has to reproduce. Without an MTP component (and
+    // on every other artifact) the width-dispatched routes stay; the shape registry inside project()
+    // is the final gate, so a hidden size that registers nothing keeps those routes.
     const auto invariant_mode = source.options().gemma4_decode_invariant;
     const bool decode_invariant =
         invariant_mode == Gemma4DecodeInvariant::On ||
         (invariant_mode == Gemma4DecodeInvariant::Mtp && source.config().has_mtp_component &&
-         config.hidden_size == 2816);
+         (config.hidden_size == 2816 || config.hidden_size == 5376));
     for (std::size_t i = 0; i < weights.layers.size(); ++i) {
         const auto& stored = weights.layers[i];
         const auto kind = config.layer_types[i];

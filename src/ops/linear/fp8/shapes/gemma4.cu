@@ -33,7 +33,7 @@ const Fp8LinearShape kFp8N43008K5376  = trunk<43008, 5376>();
 const Fp8LinearShape kFp8N5376K8192   = trunk<5376, 8192>();
 const Fp8LinearShape kFp8N5376K16384  = trunk<5376, 16384>();
 const Fp8LinearShape kFp8N5376K21504  = trunk<5376, 21504>();
-const Fp8LinearShape kFp8N262144K5376 = fp8_dense::shape<262144, 5376>();
+const Fp8LinearShape kFp8N262144K5376 = dense_invariant<262144, 5376>();
 const Fp8LinearShape kFp8N262144K1024 = fp8_dense::shape<262144, 1024>();
 const Fp8LinearShape kFp8N1024K10752  = fp8_dense::shape<1024, 10752>();
 const Fp8LinearShape kFp8N5376K1024   = fp8_dense::shape<5376, 1024>();
@@ -47,7 +47,10 @@ const Fp8LinearShape kFp8N4096K1024   = fp8_dense::shape<4096, 1024>();
 const Fp8LinearShape kFp8N1024K4096   = fp8_dense::shape<1024, 4096>();
 // 26B-A4B text attention and head: the fused sliding q/k/v, the fused global q/k, the
 // attention outputs and the vocabulary head. These five register the decode/verification
-// column-invariant route (--gemma4-decode-invariant); the 31B shapes and the drafter do not.
+// column-invariant route (--gemma4-decode-invariant); the drafter does not. The 31B registers its
+// vocabulary head above (kFp8N262144K5376) and its Q4 trunk projections (q4_g32_column_invariant_route:
+// the 31B trunk is stored Q4/Q5, so its q4 half needs the route and its q5 half is already
+// column-invariant, q5_shapes.h).
 const Fp8LinearShape kFp8N8192K2816   = dense_invariant<8192, 2816>();
 const Fp8LinearShape kFp8N9216K2816   = dense_invariant<9216, 2816>();
 const Fp8LinearShape kFp8N2816K4096   = dense_invariant<2816, 4096>();

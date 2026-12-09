@@ -195,6 +195,126 @@ __global__ void __launch_bounds__(kQ4T1Warps * 32)
     }
 }
 
+// A16ColumnInvariant (--gemma4-decode-invariant): q4g32_gemv_t1's one-column arithmetic for up to
+// eight columns in one launch, so a verify column's bits are decode's. Each column repeats t1's
+// per-lane phase map (lane owns the group at group == lane mod 32), its even/odd FP32 split over the
+// group's four 8-weight words, the single per-group `fmaf(even + odd, scale, ...)` and the warp's
+// fixed 32-lane shfl tree; `tokens` only bounds the loops. One accumulator per (row, token) column,
+// so a column's arithmetic is a function of its own input and the weight alone. kMaxTokens sizes the
+// register array for the width class (2, 4 or 8) instead of always costing eight accumulators a row,
+// which keeps a one-to-four-column verify pass at decode's register footprint.
+template <int K, int kRowsPerWarp, int kScaleMode, int kMaxTokens>
+__global__ void __launch_bounds__(kQ4T1Warps * 32)
+    q4g32_gemv_t1_multi(const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
+                        const std::uint8_t* __restrict__ scales, __nv_bfloat16* __restrict__ out,
+                        int rows, int tokens) {
+    constexpr int kGroups      = K / 32;
+    constexpr int kScaleGroups = K >> (5 + kScaleMode);
+    constexpr int kPhases      = (kGroups + 31) / 32;
+    static_assert(K % q4_scale_span(kScaleMode) == 0);
+    const int lane        = static_cast<int>(threadIdx.x) & 31;
+    const int warp        = static_cast<int>(threadIdx.x) >> 5;
+    const int row_base    = (static_cast<int>(blockIdx.x) * kQ4T1Warps + warp) * kRowsPerWarp;
+    const auto* scale_words = reinterpret_cast<const unsigned short*>(scales);
+    float acc[kRowsPerWarp][kMaxTokens] = {};
+#pragma unroll
+    for (int phase = 0; phase < kPhases; ++phase) {
+        const int group = phase * 32 + lane;
+        if (kGroups % 32 != 0 && phase == kPhases - 1 && group >= kGroups) { break; }
+        uint4 packed[kRowsPerWarp];
+        unsigned short scale_bits[kRowsPerWarp];
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            const long long index = static_cast<long long>(row_base + r) * kGroups + group;
+            const long long scale_index = static_cast<long long>(row_base + r) * kScaleGroups + (group >> kScaleMode);
+            packed[r]     = __ldcs(reinterpret_cast<const uint4*>(codes) + index);
+            scale_bits[r] = __ldcs(scale_words + scale_index);
+        }
+        for (int token = 0; token < tokens; ++token) {
+            const auto* activation = reinterpret_cast<const uint4*>(
+                x + static_cast<long long>(token) * K + static_cast<long long>(group) * 32);
+            uint4 act[4];
+#pragma unroll
+            for (int v = 0; v < 4; ++v) { act[v] = __ldg(activation + v); }
+#pragma unroll
+            for (int r = 0; r < kRowsPerWarp; ++r) {
+                const std::uint32_t words[4] = {packed[r].x, packed[r].y, packed[r].z, packed[r].w};
+                float even = 0.0f;
+                float odd  = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    float value[8];
+                    q4g32_decode_group(words[w], value);
+                    const std::uint32_t pairs[4] = {act[w].x, act[w].y, act[w].z, act[w].w};
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pairs[p]));
+                        even           = fmaf(value[2 * p], a.x, even);
+                        odd            = fmaf(value[2 * p + 1], a.y, odd);
+                    }
+                }
+                const float scale = __half2float(__ushort_as_half(scale_bits[r]));
+                acc[r][token]     = fmaf(even + odd, scale, acc[r][token]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        for (int token = 0; token < tokens; ++token) {
+            float sum = acc[r][token];
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) { sum += __shfl_xor_sync(0xffffffffu, sum, offset); }
+            if (lane == 0) { out[row_base + r + static_cast<long long>(token) * rows] = __float2bfloat16(sum); }
+        }
+    }
+}
+
+template <int K, int kRowsPerWarp, int kScaleMode, int kMaxTokens>
+bool launch_q4g32_t1_multi_n(const Q4LinearOperands& operands, __nv_bfloat16* out, cudaStream_t stream,
+                             int tokens) {
+    constexpr int kRows = kQ4T1Warps * kRowsPerWarp;
+    if (operands.rows % kRows != 0) { return false; }
+    q4g32_gemv_t1_multi<K, kRowsPerWarp, kScaleMode, kMaxTokens>
+        <<<operands.rows / kRows, kQ4T1Warps * 32, 0, stream>>>(
+            operands.x, operands.codes, operands.scales, out, operands.rows, tokens);
+    return true;
+}
+
+template <int K, int kRowsPerWarp, int kScaleMode>
+bool launch_q4g32_t1_multi(const Q4LinearOperands& operands, __nv_bfloat16* out, cudaStream_t stream,
+                           int tokens) {
+    if (tokens <= 2) {
+        return launch_q4g32_t1_multi_n<K, kRowsPerWarp, kScaleMode, 2>(operands, out, stream, tokens);
+    }
+    if (tokens <= 4) {
+        return launch_q4g32_t1_multi_n<K, kRowsPerWarp, kScaleMode, 4>(operands, out, stream, tokens);
+    }
+    return launch_q4g32_t1_multi_n<K, kRowsPerWarp, kScaleMode, 8>(operands, out, stream, tokens);
+}
+
+template <int K, int kScaleMode>
+bool launch_q4g32_t1_multi_rows(const Q4LinearOperands& operands, __nv_bfloat16* out, cudaStream_t stream,
+                                int tokens) {
+    // The row split of launch_q4g32_t1_rows: eight rows per warp on the wide outputs, two on the
+    // 5,376-row ones. It does not change a column's accumulation, only the assignment to warps.
+    if (operands.rows >= 8192 && launch_q4g32_t1_multi<K, 8, kScaleMode>(operands, out, stream, tokens)) {
+        return true;
+    }
+    return launch_q4g32_t1_multi<K, 2, kScaleMode>(operands, out, stream, tokens);
+}
+
+template <int kScaleMode>
+bool launch_q4g32_t1_multi_mode(const Q4LinearOperands& operands, __nv_bfloat16* out, cudaStream_t stream,
+                                int tokens) {
+    switch (operands.k) {
+    case 5376: return launch_q4g32_t1_multi_rows<5376, kScaleMode>(operands, out, stream, tokens);
+    case 8192: return launch_q4g32_t1_multi_rows<8192, kScaleMode>(operands, out, stream, tokens);
+    case 16384: return launch_q4g32_t1_multi_rows<16384, kScaleMode>(operands, out, stream, tokens);
+    case 21504: return launch_q4g32_t1_multi_rows<21504, kScaleMode>(operands, out, stream, tokens);
+    default: return false;
+    }
+}
+
 template <int K, int kScaleMode>
 bool launch_q4g32_t1_rows(const Q4LinearOperands& operands, __nv_bfloat16* out, cudaStream_t stream) {
     const auto launch = [&]<int kRowsPerWarp>() {
@@ -281,6 +401,10 @@ void launch_q4g32_gemv_tokens(const Q4LinearOperands& operands, __nv_bfloat16* o
 
 } // namespace
 
+// --gemma4-decode-invariant: the six Gemma 4 31B trunk projections (q4_trunk_shape) have a
+// column-invariant A16 route, q4g32_gemv_t1_multi (the one-column GEMV's arithmetic at every width).
+bool q4_g32_column_invariant_route(std::int32_t n, std::int32_t k) noexcept { return q4_trunk_shape(n, k); }
+
 void q4_g32_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                      WorkspaceArena* workspace, cudaStream_t stream) {
     const Q4LinearOperands operands = q4_linear_operands(x, weight);
@@ -292,12 +416,38 @@ void q4_g32_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearP
         throw std::invalid_argument(
             "q4 fp16 dispatch requires a q4_g32/g128/g256 weight with K divisible by its scale span");
     }
+    auto* output = static_cast<__nv_bfloat16*>(out.data);
+    // A16ColumnInvariant (--gemma4-decode-invariant): one t1-arithmetic launch per eight-column
+    // slice, at every width, so a verify column computes what a one-column decode computes.
+    if (column_invariant(policy)) {
+        if (!q4_g32_column_invariant_route(operands.rows, operands.k)) {
+            throw std::invalid_argument("q4_g32: no column-invariant route for this problem");
+        }
+        auto* output = static_cast<__nv_bfloat16*>(out.data);
+        for (int offset = 0; offset < operands.tokens; offset += 8) {
+            Q4LinearOperands slice = operands;
+            slice.x                = operands.x + static_cast<long long>(offset) * operands.k;
+            slice.tokens           = std::min(8, operands.tokens - offset);
+            __nv_bfloat16* slice_out = output + static_cast<long long>(offset) * operands.rows;
+            // A one-column slice is the existing one-column GEMV (same arithmetic, its own instance);
+            // two to eight columns take the multi-column kernel of that width class.
+            const bool launched =
+                slice.tokens == 1
+                    ? (mode == 0   ? launch_q4g32_t1_mode<0>(slice, slice_out, stream)
+                       : mode == 2 ? launch_q4g32_t1_mode<2>(slice, slice_out, stream)
+                                   : launch_q4g32_t1_mode<3>(slice, slice_out, stream))
+                    : (mode == 0   ? launch_q4g32_t1_multi_mode<0>(slice, slice_out, stream, slice.tokens)
+                       : mode == 2 ? launch_q4g32_t1_multi_mode<2>(slice, slice_out, stream, slice.tokens)
+                                   : launch_q4g32_t1_multi_mode<3>(slice, slice_out, stream, slice.tokens));
+            if (!launched) { throw std::invalid_argument("q4_g32: no column-invariant route for this problem"); }
+        }
+        return;
+    }
     // Weights from DRAM (cold-L2 bench, INFERNIX_Q4_COLD): T=1 on the unrolled GEMV is
     // 1.45-1.53 TB/s on the six trunk shapes and the head. T=2..8 uses the K-split
     // tensor-core kernel when the shape divides its 16-row, 256-K tile; T=7 is
     // 1.25-1.42 TB/s. With A8 allowed, the Gemma trunk shapes take W4A8 from 9 tokens
     // (q4_g32_route.h); the 8-token passes then serve other shapes and A16-only calls.
-    auto* output = static_cast<__nv_bfloat16*>(out.data);
     const int tokens = operands.tokens;
     const Q4Route route = q4_g32_route(operands.rows, operands.k, tokens, policy, q4_exact_prefill());
     switch (route) {
