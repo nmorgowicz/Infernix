@@ -1,9 +1,12 @@
 #include "models/gemma4/execution/vision_tower.h"
 
+#include "models/gemma4/execution/vision_offload.h"
+
 #include "infernix/ops/geglu.h"
 #include "infernix/ops/gemma4_vision_attention.h"
 #include "infernix/ops/gemma4_vision_prep.h"
 #include "infernix/ops/linear.h"
+#include "infernix/ops/gemma4_vision_tokens_to_heads.h"
 #include "infernix/ops/residual_add.h"
 #include "infernix/ops/rmsnorm.h"
 #include "infernix/ops/vision_pos_embed.h"
@@ -240,9 +243,14 @@ VisionWorkspace plan_vision_workspace(const VisionConfig& config, const VisionTo
 }
 
 void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
-                   const VisionParameters& parameters, std::span<const VisionInput> items,
+                   const VisionParameters& parameters_in, std::span<const VisionInput> items,
                    Tensor& output, const VisionWorkspace& plan, DeviceSpan arena,
-                   ops::Fp8RowCublasContext& gemm, cudaStream_t stream, std::span<Tensor> layer_taps) {
+                   ops::Fp8RowCublasContext& gemm, cudaStream_t stream,
+                   std::span<Tensor> layer_taps, VisionOffloadedTower* offload) {
+    // An offloaded encode reads the staging window (§5); the resident parameters stay the extent
+    // and byte source. Byte copies only, so the two routes compute the same bits.
+    const VisionParameters& parameters =
+        offload != nullptr ? offload->window_parameters() : parameters_in;
     (void)execution;
     require(!items.empty(), "an encode needs at least one image");
     require(arena.data != nullptr && arena.bytes >= plan.bytes, "the workspace is smaller than its plan");
@@ -340,7 +348,11 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
         Tensor k = heads_view(head_plane(1), D, T, H);
         Tensor v = heads_view(head_plane(2), D, T, H);
 
+        // Each image is one pass over the slots: the uploads of its first layers re-queue here
+        // (the slots hold the previous pass's tail until these replace them).
+        if (offload != nullptr) { offload->begin(stream); }
         for (std::size_t layer = 0; layer < parameters.layers.size(); ++layer) {
+            if (offload != nullptr) { offload->arrive(layer, stream); }
             const VisionBlockParameters& block = parameters.layers[layer];
             Tensor norm_t      = norm.slice(1, 0, T);
             Tensor attention_t = attention.slice(1, 0, T);
@@ -373,10 +385,14 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
             ops::gemma4_vision_rmsnorm(v, config.rms_norm_eps, vn, stream);
             ops::gemma4_vision_axial_rope(rope.slice(1, 0, T), qn, kn, stream);
             // The attention output aliases the first H rows of the not-yet-written gate/up buffer.
-            Tensor attended = heads_view(attended_buffer.slice(1, 0, T), D, T, H);
-            ops::gemma4_vision_attention(qn, kn, vn, nullptr, attended, stream);
+            Tensor attended_t = heads_view(attended_buffer.slice(1, 0, T), D, T, H);
+            Tensor attended_heads = view(base, plan.gate_up, DType::BF16, {H, T});
+            // The kernel writes token-major [T][H]; o_proj's A16 routes read head-major [H, T], so
+            // the plane moves across layouts before the projection.
+            ops::gemma4_vision_attention(qn, kn, vn, nullptr, attended_t, stream);
+            ops::gemma4_vision_tokens_to_heads(attended_t, attended_heads, stream);
             Tensor projected_t = projected.slice(1, 0, T);
-            project(attended, block.output, projected_t, arena_workspace, gemm, stream);
+            project(attended_heads, block.output, projected_t, arena_workspace, gemm, stream);
             ops::rmsnorm(projected_t, block.post_attention_norm, config.rms_norm_eps, false, norm_t, stream);
             ops::residual_add(norm_t, x_item, stream);
             // MLP: pre-FF norm, fused gate/up, the HF gelu boundary, down, post-FF norm.
@@ -400,6 +416,7 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
                                              cudaGetErrorString(status));
                 }
             }
+            if (offload != nullptr) { offload->retire(layer, stream); }
         }
         // Pool (mean of each 3x3 bin, sqrt(hidden) upscale) and the standardize pair in one Op.
         Tensor pooled_t = pooled.slice(1, pooled_base, tokens);
@@ -409,6 +426,7 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
         pooled_base += tokens;
     }
     // The projector: weightless RMSNorm then Linear(1152 -> text_hidden), every image's rows at once.
+    if (offload != nullptr) { offload->finish(stream); }
     ops::gemma4_vision_rmsnorm(pooled, config.rms_norm_eps, pooled_norm, stream);
     project(pooled_norm, parameters.embedding_projection, output, arena_workspace, gemm, stream);
 }

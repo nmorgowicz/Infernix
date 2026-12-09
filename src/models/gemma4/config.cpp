@@ -371,6 +371,9 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         Config out;
         out.text = text(directory.component("text").config);
         out.has_mtp_component = directory.components.contains("mtp");
+        if (options.vision_offload && !options.vision) {
+            throw ArtifactError("--vision-offload needs --vision");
+        }
         if (options.vision) {
             if (!directory.components.contains("vision")) {
                 throw ArtifactError("the artifact has no vision component");
@@ -378,9 +381,6 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             const auto& component = directory.component("vision");
             if (component.target && *component.target != "text") {
                 throw ArtifactError("the vision component must target the text component");
-            }
-            if (options.vision_offload) {
-                throw ArtifactError("Gemma 4 vision is device-resident; --vision-offload is not implemented");
             }
             out.vision = vision_config(component.config, out.text);
         }

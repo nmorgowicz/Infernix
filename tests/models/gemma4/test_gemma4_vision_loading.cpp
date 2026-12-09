@@ -219,7 +219,12 @@ int main() {
             }
             auto offload = vision_options();
             offload.vision_offload = true;
-            rejects([&] { (void)g4::plan_load(reader, offload); }, "--vision-offload was accepted");
+            // The tower streams from pinned RAM (§5): accepted with vision, refused without it.
+            (void)g4::plan_load(reader, offload);
+            auto offload_plain = offload;
+            offload_plain.vision = false;
+            rejects([&] { (void)g4::plan_load(reader, offload_plain); },
+                    "--vision-offload was accepted without --vision");
         }
         {
             // A component the artifact does not carry.

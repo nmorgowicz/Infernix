@@ -23,6 +23,10 @@ namespace infernix::models::gemma4::execution {
 struct VisionLinear {
     Weight weight;
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
+    // The weight payload's device extent (its one parent region's bytes): the anchor an offload
+    // window rebases the Weight's device pointers against (§5).
+    const std::byte* storage      = nullptr;
+    std::size_t storage_bytes = 0;
 
     [[nodiscard]] int rows() const noexcept { return weight.n; }
     [[nodiscard]] int input_width() const noexcept { return weight.k; }

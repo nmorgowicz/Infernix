@@ -11,12 +11,14 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "infernix/ops/fp8_row_cublas.h"
+#include "models/gemma4/execution/vision_offload.h"
 #include "models/gemma4/execution/vision_tower.h"
 #include "models/gemma4/execution/vision_weights.h"
 #include "models/gemma4/load.h"
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -190,9 +192,11 @@ Loaded load(const std::string& path, DeviceContext& device) {
 }
 
 // Encodes one case and returns host rows [rows][text_hidden] plus the requested taps as host BF16.
+// With `offload`, the tower streams from its pinned block; `ms` receives the encode's wall time.
 std::vector<float> encode(DeviceContext& device, const Loaded& loaded, const Case& item,
                           const std::vector<std::uint32_t>& tap_layers,
-                          std::vector<std::vector<std::uint16_t>>* taps) {
+                          std::vector<std::vector<std::uint16_t>>* taps,
+                          ex::VisionOffloadedTower* offload = nullptr, double* ms = nullptr) {
     const g4::VisionConfig& config = *loaded.model->config().vision;
     const ex::VisionInput input{item.patches, item.positions, item.cols, item.rows};
     const ex::VisionWorkspace plan =
@@ -213,10 +217,14 @@ std::vector<float> encode(DeviceContext& device, const Loaded& loaded, const Cas
                                    {static_cast<std::int32_t>(config.hidden_size), plan.max_patches});
     }
     ops::Fp8RowCublasContext gemm(device.stream);
+    const auto started = std::chrono::steady_clock::now();
     ex::vision_encode(device.execution_view(), config, loaded.parameters,
                       std::span<const ex::VisionInput>(&input, 1), rows, plan,
-                      DeviceSpan{arena.p, arena.bytes}, gemm, device.stream, layer_taps);
+                      DeviceSpan{arena.p, arena.bytes}, gemm, device.stream, layer_taps, offload);
     device.synchronize();
+    if (ms != nullptr) {
+        *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    }
     std::vector<std::uint16_t> raw(static_cast<std::size_t>(rows.numel()));
     require(cudaMemcpy(raw.data(), rows.data, rows.bytes(), cudaMemcpyDeviceToHost) == cudaSuccess,
             "reading the rows failed");
@@ -253,10 +261,23 @@ struct Result {
 // Loads `artifact`, encodes every case once (taps included) and once more for determinism, then
 // releases the model. The two engines run one artifact at a time: the 26B file is 21 GB.
 std::vector<Result> encode_all(DeviceContext& device, const std::string& artifact,
-                               const std::vector<Case>& items) {
+                               const std::vector<Case>& items,
+                               VisionOffload offload_mode = VisionOffload::Off) {
     const Loaded loaded = load(artifact, device);
     const g4::VisionConfig& config = *loaded.model->config().vision;
     require(config.num_hidden_layers == loaded.parameters.layers.size(), "layer count differs");
+    // The offloaded tower (§5): pinned RAM, streamed per layer. `auto` resolves by the fit; the
+    // offloaded rows must be bit-identical to the resident ones.
+    std::unique_ptr<ex::VisionOffloadedTower> streamed;
+    if (offload_mode != VisionOffload::Off) {
+        if (offload_mode == VisionOffload::Auto && !ex::vision_tower_needs_offload(loaded.parameters, device)) {
+            std::printf("OFFLOAD auto: the tower fits the device; resident route only\n");
+        } else {
+            streamed = std::make_unique<ex::VisionOffloadedTower>(device, loaded.parameters);
+            std::printf("OFFLOAD on: tower_bytes=%.1f MiB\n",
+                        static_cast<double>(streamed->tower_bytes()) / (1024.0 * 1024.0));
+        }
+    }
     std::vector<Result> out;
     out.reserve(items.size());
     for (const Case& item : items) {
@@ -264,11 +285,21 @@ std::vector<Result> encode_all(DeviceContext& device, const std::string& artifac
         Result result;
         result.layers = layers;
         result.patches = patches_of(item);
-        const std::vector<float> rows = encode(device, loaded, item, layers, &result.taps);
+        double resident_ms = 0, streamed_ms = 0;
+        const std::vector<float> rows = encode(device, loaded, item, layers, &result.taps,
+                                               nullptr, &resident_ms);
         const std::vector<float> repeat = encode(device, loaded, item, layers, nullptr);
         require(std::memcmp(rows.data(), repeat.data(), rows.size() * sizeof(float)) == 0,
                 "the tower is not deterministic");
         result.rows = rows;
+        if (streamed != nullptr) {
+            const std::vector<float> streamed_rows = encode(device, loaded, item, layers, nullptr,
+                                                            streamed.get(), &streamed_ms);
+            require(std::memcmp(rows.data(), streamed_rows.data(), rows.size() * sizeof(float)) == 0,
+                    "the offloaded tower is not bit-identical to the resident one");
+            std::printf("METRIC offload patches=%zu resident_ms=%.2f offload_ms=%.2f\n",
+                        result.patches, resident_ms, streamed_ms);
+        }
         out.push_back(std::move(result));
     }
     return out;
@@ -281,6 +312,7 @@ int main(int argc, char** argv) {
         std::string artifact, bf16_artifact;
         std::vector<std::string> cases;
         double min_cosine = 0.9995, max_nrmse = 0.02, tap_cosine = 0.999;
+        VisionOffload offload_mode = VisionOffload::Off;
         std::int32_t synthetic_cols = 84, synthetic_rows = 30;
         for (int i = 1; i < argc; ++i) {
             const std::string arg(argv[i]);
@@ -300,6 +332,17 @@ int main(int argc, char** argv) {
                 max_nrmse = std::stod(value());
             } else if (arg == "--tap-cosine") {
                 tap_cosine = std::stod(value());
+            } else if (arg == "--offload") {
+                const std::string mode = value();
+                if (mode == "on") {
+                    offload_mode = VisionOffload::On;
+                } else if (mode == "auto") {
+                    offload_mode = VisionOffload::Auto;
+                } else if (mode == "off") {
+                    offload_mode = VisionOffload::Off;
+                } else {
+                    throw std::invalid_argument("--offload accepts on, auto or off");
+                }
             } else if (arg == "--synthetic") {
                 const std::string grid = value();
                 const auto x = grid.find('x');
@@ -309,7 +352,8 @@ int main(int argc, char** argv) {
             } else {
                 throw std::invalid_argument(
                     "usage: [--artifact PATH] [--bf16-artifact PATH] [--case PATH]... "
-                    "[--min-cosine F] [--max-nrmse F] [--tap-cosine F] [--synthetic COLSxROWS]");
+                    "[--min-cosine F] [--max-nrmse F] [--tap-cosine F] [--synthetic COLSxROWS] "
+                    "[--offload on|auto|off]");
             }
         }
         if (artifact.empty() && std::getenv("INFERNIX_GEMMA4_VISION_ARTIFACT") != nullptr) {
@@ -352,7 +396,7 @@ int main(int argc, char** argv) {
         }
 
         DeviceContext device(0);
-        const std::vector<Result> results = encode_all(device, artifact, items);
+        const std::vector<Result> results = encode_all(device, artifact, items, offload_mode);
         for (std::size_t i = 0; i < items.size(); ++i) {
             const Case& item = items[i];
             const Result& result = results[i];

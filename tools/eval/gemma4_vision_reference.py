@@ -138,7 +138,7 @@ def main() -> int:
         output = vision(pixel_values=patches.unsqueeze(0).to(device, dtype),
                         pixel_position_ids=positions.unsqueeze(0).to(device))
         # The pooler's boolean mask flattens [1, P, H] to [P, H]; the projector keeps that shape.
-        rows = embedder(output.last_hidden_state.to(dtype)).float()
+        rows = embedder(output.last_hidden_state.to(dtype)).float().cpu()
 
     out = args.out
     out.parent.mkdir(parents=True, exist_ok=True)

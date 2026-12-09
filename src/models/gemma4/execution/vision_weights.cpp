@@ -76,12 +76,21 @@ Tensor direct_tensor(const BoundWeight& bound, std::int32_t width) {
 VisionLinear prepare(const Model& model, std::initializer_list<WeightId> ids) {
     std::vector<ops::WeightInput> rows;
     rows.reserve(ids.size());
+    // One parent region per matrix (vision_weights requires exactly that form); its bytes are the
+    // device extent an offload window stages.
+    const auto& bound = model.weight(*ids.begin());
+    const auto region = contiguous_weight_region(bound.view);
+    constexpr std::uint64_t kWord = sizeof(std::uint16_t);
     for (const WeightId id : ids) {
-        const auto& bound = model.weight(id);
-        rows.push_back({bound.view, policy_of(bound)});
+        const auto& entry = model.weight(id);
+        rows.push_back({entry.view, policy_of(entry)});
     }
-    const auto prepared = ops::prepare_linear_weight(std::span<const ops::WeightInput>(rows));
-    return {prepared.weight, prepared.policy};
+    VisionLinear out;
+    out.weight        = ops::prepare_linear_weight(std::span<const ops::WeightInput>(rows)).weight;
+    out.policy        = policy_of(bound);
+    out.storage       = region.parent->device + region.begin * kWord;
+    out.storage_bytes = static_cast<std::size_t>((region.end - region.begin) * kWord);
+    return out;
 }
 
 Tensor direct_vector(const Model& model, WeightId id) {

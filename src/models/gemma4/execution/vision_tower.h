@@ -30,6 +30,8 @@
 
 namespace infernix::models::gemma4::execution {
 
+class VisionOffloadedTower;  // vision_offload.h: the pinned-RAM streamed tower (§5)
+
 // interface: owned by V3 (src/models/gemma4/frontend/image.h VisionImage). One image exactly as the
 // tower consumes it, with no padding:
 //   patches   BF16 [cols * rows][3 * patch_size^2], row i = (py * cols + px) in the processor's
@@ -98,6 +100,7 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
                    const VisionParameters& parameters, std::span<const VisionInput> items,
                    Tensor& output, const VisionWorkspace& plan, DeviceSpan arena,
                    ops::Fp8RowCublasContext& gemm, cudaStream_t stream,
-                   std::span<Tensor> layer_taps = {});
+                   std::span<Tensor> layer_taps = {},
+                   VisionOffloadedTower* offload = nullptr);
 
 } // namespace infernix::models::gemma4::execution
