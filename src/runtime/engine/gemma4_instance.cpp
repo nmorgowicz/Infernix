@@ -76,15 +76,38 @@ ProgramOptions program_options(const EngineOptions& options, std::uint64_t host_
 // under-report a resident tower by its 0.63 GB.
 std::uint64_t vision_component_device_bytes(const artifact::Directory& directory) {
     if (!directory.components.contains("vision")) { return 0; }
-    std::vector<bool> counted(directory.objects.size(), false);
-    std::uint64_t bytes = 0;
+    // A Part's range is in logical elements, not bytes (a quantized object packs them), so each object is charged
+    // by its stored bytes: whole when a binding views all of it, else the element share of it.
+    struct Viewed {
+        bool whole     = false;
+        std::uint64_t elements = 0;
+    };
+    std::vector<Viewed> viewed(directory.objects.size());
     for (const auto& [name, binding] : directory.bindings) {
         if (!name.starts_with("vision/")) { continue; }
         for (const auto& part : binding.parts) {
-            if (part.object.index >= counted.size() || counted[part.object.index]) { continue; }
-            counted[part.object.index] = true;
-            bytes += part.end > part.begin ? part.end - part.begin : 0;
+            if (part.object.index >= viewed.size()) { continue; }
+            Viewed& entry = viewed[part.object.index];
+            entry.whole   = entry.whole || binding.whole_object;
+            entry.elements += part.end > part.begin ? part.end - part.begin : 0;
         }
+    }
+    std::uint64_t bytes = 0;
+    for (std::size_t index = 0; index < viewed.size(); ++index) {
+        if (!viewed[index].whole && viewed[index].elements == 0) { continue; }
+        const artifact::Object& object = directory.object(artifact::ObjectHandle{index});
+        const std::uint64_t object_bytes = artifact::object_bytes(object);
+        if (viewed[index].whole) {
+            bytes += object_bytes;
+            continue;
+        }
+        const auto* tensor = std::get_if<artifact::TensorObject>(&object);
+        std::uint64_t elements = 0;
+        if (tensor != nullptr) {
+            elements = 1;
+            for (const std::uint64_t dimension : tensor->shape) { elements *= dimension; }
+        }
+        bytes += elements == 0 ? 0 : object_bytes * std::min(viewed[index].elements, elements) / elements;
     }
     return bytes;
 }
