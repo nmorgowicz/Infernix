@@ -907,9 +907,11 @@ reference is exactly 0 by construction; every row is measured. Key-only needs on
 
 `python -m tools.convert.gemma4_build launcher --artifact <26B .ninfer> --profile …` writes these; an omitted
 `--profile` on a 26B artifact selects `dc26b-general`, and MTP d1 is the measured draft depth. Chunk 2048 is the
-adopted 32 GB plan (2026-12-09: greedy ids identical to chunk 512 after the partial-chunk tail fix, and the 32k
+adopted 26B plan (2026-12-09: greedy ids identical to chunk 512 after the partial-chunk tail fix, and the 32k
 PP/TG pair plus the 24/16 GB fit grid live in
-`docs/plans/20261209-dc26b-chunk-fit-vision.md`); `dc26b-24gb` and `dc26b-16gb` keep chunk 512. Explicit flags
+`docs/plans/20261209-dc26b-chunk-fit-vision.md`); `dc26b-24gb` and `dc26b-16gb` take it at or below 131,072 tokens
+(`dc26b-16gb`'s `auto` resolves to 131,072 there) and keep 512 above, where 262,144 leaves 636 / 352 MiB free at
+2048 and 16 GB TG goes erratic. Explicit flags
 win; `--no-gemma4-key-only-kv` restores ordinary global K/V and `--gemma4-sliding-kv fp8` restores the smaller ring on
 the BF16 tiers (`--gemma4-sliding-kv bf16` on `dc26b-16gb`). The 16 GB profile asks for `--max-context auto`, so a
 card that cannot hold 262,144 starts at the largest context that fits instead of refusing.

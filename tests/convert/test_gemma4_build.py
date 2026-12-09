@@ -2498,15 +2498,18 @@ def test_dc26b_launcher_documents_the_bf16_ring_default_and_the_16gb_fp8_excepti
 
 def test_dc26b_tight_profiles_store_key_only_global_kv_and_revert_on_request():
     expected_ring = {"dc26b-24gb": "bf16", "dc26b-16gb": "fp8"}
+    # 262,144 is above the chunk-2048 line on the 24 GB tier; dc26b-16gb's auto fit is 131,072 (below it).
+    expected_chunk = {"dc26b-24gb": "512", "dc26b-16gb": "2048"}
     for name, context in (("dc26b-24gb", 262144), ("dc26b-16gb", "auto")):
         profile = launcher.ServeProfile(profile=name)
         assert (profile.context, profile.kv_dtype, profile.gemma4_sliding_kv, profile.gemma4_key_only_kv) == (
             context, "fp8", expected_ring[name], True)
-        assert (profile.prefill_chunk, profile.draft_tokens, profile.vram_headroom_mib) == ("512", "1", 64)
+        assert (profile.prefill_chunk, profile.draft_tokens, profile.vram_headroom_mib) == (
+            expected_chunk[name], "1", 64)
         flags = serve_flags(profile)
         assert "--gemma4-key-only-kv" in flags and flags[flags.index("--kv-dtype") + 1] == "fp8"
         assert flags[flags.index("--gemma4-sliding-kv") + 1] == expected_ring[name]
-        assert flags[flags.index("--prefill-chunk") + 1] == "512"
+        assert flags[flags.index("--prefill-chunk") + 1] == expected_chunk[name]
         reverted = launcher.ServeProfile(profile=name, gemma4_key_only_kv=False)
         assert not reverted.gemma4_key_only_kv and "--gemma4-key-only-kv" not in serve_flags(reverted)
     assert launcher.ServeProfile(profile="dc26b-16gb").mtp_fallback
@@ -2523,6 +2526,37 @@ def test_dc26b_tight_profiles_store_key_only_global_kv_and_revert_on_request():
     assert (explicit.context, explicit.gemma4_sliding_kv, explicit.gemma4_key_only_kv) == (65536, "fp8", True)
     assert (explicit.prefill_chunk, explicit.draft_tokens, explicit.vram_headroom_mib, explicit.alias) == (
         "1024", "2", 512, "mine")
+
+
+def test_dc26b_tight_tiers_take_chunk_2048_at_or_below_131k():
+    """Operator 2026-12-09: chunk 2048 everywhere; 512 only where 262k context needs it on the 24/16 GB tiers."""
+    for name in launcher.DC26B_TIGHT_PROFILES:
+        for context in (131072, 65536, 32768):
+            profile = launcher.ServeProfile(profile=name, context=context)
+            assert profile.prefill_chunk == "2048", (name, context)
+            assert serve_flags(profile)[serve_flags(profile).index("--prefill-chunk") + 1] == "2048"
+        for context in (131073, 262144):
+            profile = launcher.ServeProfile(profile=name, context=context)
+            assert profile.prefill_chunk == "512", (name, context)
+            assert serve_flags(profile)[serve_flags(profile).index("--prefill-chunk") + 1] == "512"
+        # An explicit --prefill-chunk wins on both sides of the line.
+        assert launcher.ServeProfile(profile=name, context=131072, prefill_chunk="512").prefill_chunk == "512"
+        assert launcher.ServeProfile(profile=name, context=262144, prefill_chunk="2048").prefill_chunk == "2048"
+        text = "\n".join(launcher.launcher_lines("S", "A", launcher.ServeProfile(profile=name, context=262144),
+                                                 mtp=True, vision=False))
+        assert "Chunk 512 here: 2048 at or below 131,072 tokens" in text
+    # The 32 GB tiers keep 2048 at every context (262,144 measured with 5.9 GiB free at 2048).
+    for name in ("dc26b-general", "dc26b-rp-quality"):
+        for context in (32768, 131072, 262144, "auto"):
+            assert launcher.ServeProfile(profile=name, context=context).prefill_chunk == "2048"
+    # 24 GB auto may reach its key-only 262,144 ceiling; 16 GB auto fit 131,072 on the measured class.
+    assert launcher.ServeProfile(profile="dc26b-24gb", context="auto").prefill_chunk == "512"
+    assert launcher.ServeProfile(profile="dc26b-16gb", context="auto").prefill_chunk == "2048"
+    # Every other tier is untouched by the rule.
+    assert launcher.ServeProfile().prefill_chunk == "auto"
+    assert launcher.ServeProfile(profile="cm2-24gb").prefill_chunk == "512"
+    assert launcher.ServeProfile(profile="cm2-32gb").prefill_chunk == "2048"
+    assert launcher.ServeProfile(profile="memory-16gb").prefill_chunk == "128"
 
 
 def test_dc26b_launcher_notes_the_width_invariant_decode_default():
@@ -2586,7 +2620,7 @@ def test_dc26b_launcher_cmd_names_the_26b_artifact_and_its_flags(tmp_path):
         "dc26b-general": (262144, "bf16", False, "2048"),
         "dc26b-rp-quality": (131072, "bf16", False, "2048"),
         "dc26b-24gb": (262144, "bf16", True, "512"),
-        "dc26b-16gb": ("auto", "fp8", True, "512"),
+        "dc26b-16gb": ("auto", "fp8", True, "2048"),
     }
     for name, (context, ring, key_only, chunk) in expected.items():
         out = tmp_path / f"{name}.cmd"
