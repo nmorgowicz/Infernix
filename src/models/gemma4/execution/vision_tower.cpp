@@ -388,8 +388,8 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
             // [H, T] tensor x(h,t) = x_bytes[t * H + h] the projection reads; the [D, 16, T] view
             // of the same bytes is exactly the contiguous layout the attention kernel requires.
             Tensor attended_heads = attended_buffer.slice(1, 0, T);
-            ops::gemma4_vision_attention(qn, kn, vn, nullptr,
-                                         attended_heads.view({D, kHeads, T}), stream);
+            Tensor attended_3d    = attended_heads.view({D, kHeads, T});
+            ops::gemma4_vision_attention(qn, kn, vn, nullptr, attended_3d, stream);
             Tensor projected_t = projected.slice(1, 0, T);
             project(attended_heads, block.output, projected_t, arena_workspace, gemm, stream);
             ops::rmsnorm(projected_t, block.post_attention_norm, config.rms_norm_eps, false, norm_t, stream);
