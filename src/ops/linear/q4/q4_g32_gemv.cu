@@ -32,6 +32,22 @@ __device__ __forceinline__ void q4g32_decode_group(std::uint32_t packed, float (
     Q4SimtDecodeAtom::decode_eight(packed, 0x3c00u, w);
 }
 
+// The same nibble-to-float values as decode_eight at scale 1, without the per-weight multiply by
+// 1.0 (exact, so the floats are identical); t1_multi calls it kRows times a phase and scales once
+// per (row, group) instead.
+__device__ __forceinline__ void q4g32_decode_group_unscaled(std::uint32_t packed, float (&w)[8]) {
+    const std::uint32_t word = packed ^ 0x88888888u;
+    const __half2 bias       = __half2half2(__ushort_as_half(0x6408)); // 1032.0
+#pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        const std::uint32_t bits = ((word >> (4 * pair)) & 0x000f000fu) | 0x64006400u;
+        const __half2 decoded    = __hsub2(half2_from_bits(bits), bias);
+        const float2 values      = __half22float2(decoded);
+        w[pair]                  = values.x;
+        w[pair + 4]              = values.y;
+    }
+}
+
 template <int kTokens, int kRowsPerWarp, int kWarps, int kScaleMode>
 __global__ void q4g32_gemv_fast(const __nv_bfloat16* __restrict__ x,
                                 const std::uint8_t* __restrict__ codes,
@@ -282,6 +298,120 @@ __global__ void __launch_bounds__(kQ4T1Warps * 32)
     }
 }
 
+// Shared-tile variant of the invariant multi-column GEMV. Same per-(row, column) arithmetic as
+// q4g32_gemv_t1 (lane owns the group, unscaled decode, even/odd FP32 chains, one scale fmaf per
+// group, fixed 32-lane shfl tree), but the activations are staged block-wide in shared memory the
+// way q4g32_gemv_fast stages them, which is what makes the plain T=2 route cheap. kRowsPerWarp=4
+// and kWarps=8 give 32 rows a block; every trunk shape divides that.
+constexpr int kQ4MultiWarps    = 8;
+constexpr int kQ4MultiRowsWarp = 4;
+
+template <int K, int kScaleMode, int kMaxTokens, int kRowsPerWarp>
+__global__ void __launch_bounds__(kQ4MultiWarps * 32)
+    q4g32_gemv_t1_multi_tile(const __nv_bfloat16* __restrict__ x,
+                             const std::uint8_t* __restrict__ codes,
+                             const std::uint8_t* __restrict__ scales,
+                             __nv_bfloat16* __restrict__ out, int rows, int tokens) {
+    constexpr int kGroups      = K / 32;
+    constexpr int kScaleGroups = K >> (5 + kScaleMode);
+    constexpr int kRows        = kQ4MultiWarps * kRowsPerWarp;
+    // The two-column class is only ever launched with tokens == 2 (dispatch above), so the
+    // column guards compile away exactly where they would cost the decode kernel most.
+    constexpr bool kGuard      = kMaxTokens > 2;
+    static_assert(K % q4_scale_span(kScaleMode) == 0);
+    const int lane     = static_cast<int>(threadIdx.x) & 31;
+    const int warp     = static_cast<int>(threadIdx.x) >> 5;
+    const int row_base = (static_cast<int>(blockIdx.x) * kRows) + warp * kRowsPerWarp;
+    const int groups   = kGroups;
+    const auto* scale_words = reinterpret_cast<const unsigned short*>(scales);
+    __shared__ __align__(16) __nv_bfloat16 tile[kMaxTokens][kQ4G32TileGroups * kQ4G32ActStride];
+
+    float acc[kRowsPerWarp][kMaxTokens] = {};
+    for (int group0 = 0; group0 < groups; group0 += kQ4G32TileGroups) {
+        const int live   = min(kQ4G32TileGroups, groups - group0);
+        const int tile_k = live * 32;
+        const int vecs   = tile_k >> 3;
+        for (int item = static_cast<int>(threadIdx.x); item < kMaxTokens * vecs; item += kQ4MultiWarps * 32) {
+            const int token = item / vecs;
+            const int elem  = (item - token * vecs) << 3;
+            if (kGuard && token >= tokens) { continue; }
+            const uint4 bits = *reinterpret_cast<const uint4*>(
+                x + static_cast<long long>(token) * K + group0 * 32 + elem);
+            __nv_bfloat16 unpacked[8];
+            *reinterpret_cast<uint4*>(unpacked) = bits;
+            const int owner = elem >> 5;
+            const int local = elem & 31;
+#pragma unroll
+            for (int pair = 0; pair < 4; ++pair) {
+                *reinterpret_cast<std::uint32_t*>(
+                    &tile[token][owner * kQ4G32ActStride + local + pair * 2]) =
+                    *reinterpret_cast<std::uint32_t*>(&unpacked[pair * 2]);
+            }
+        }
+        __syncthreads();
+        if (lane < live) {
+#pragma unroll
+            for (int r = 0; r < kRowsPerWarp; ++r) {
+                const int row = row_base + r;
+                if (row >= rows) { continue; }
+                const int group = group0 + lane;
+                const uint4 packed =
+                    __ldcs(reinterpret_cast<const uint4*>(codes) +
+                           (static_cast<long long>(row) * groups + group));
+                const std::uint16_t scale_bits = __ldcs(
+                    scale_words + static_cast<long long>(row) * kScaleGroups + (group >> kScaleMode));
+                const float scale = __half2float(__ushort_as_half(scale_bits));
+                float even[kMaxTokens];
+                float odd[kMaxTokens];
+#pragma unroll
+                for (int token = 0; token < kMaxTokens; ++token) {
+                    even[token] = 0.0f;
+                    odd[token]  = 0.0f;
+                }
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    float value[8];
+                    q4g32_decode_group_unscaled((&packed.x)[w], value);
+#pragma unroll
+                    for (int token = 0; token < kMaxTokens; ++token) {
+                        if (kGuard && token >= tokens) { continue; }
+#pragma unroll
+                        for (int p = 0; p < 4; ++p) {
+                            const float2 act = __bfloat1622float2(
+                                *reinterpret_cast<const __nv_bfloat162*>(
+                                    &tile[token][lane * kQ4G32ActStride + w * 8 + p * 2]));
+                            even[token] = fmaf(value[2 * p], act.x, even[token]);
+                            odd[token]  = fmaf(value[2 * p + 1], act.y, odd[token]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int token = 0; token < kMaxTokens; ++token) {
+                    if (kGuard && token >= tokens) { continue; }
+                    acc[r][token] = fmaf(even[token] + odd[token], scale, acc[r][token]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+        const int row = row_base + r;
+#pragma unroll
+        for (int token = 0; token < kMaxTokens; ++token) {
+            if (kGuard && token >= tokens) { continue; }
+            float sum = acc[r][token];
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+            }
+            if (lane == 0 && row < rows) {
+                out[row + static_cast<long long>(token) * rows] = __float2bfloat16(sum);
+            }
+        }
+    }
+}
+
 template <int K, int kRowsPerWarp, int kScaleMode, int kMaxTokens>
 bool launch_q4g32_t1_multi_n(const Q4LinearOperands& operands, __nv_bfloat16* out, cudaStream_t stream,
                              int tokens) {
@@ -305,9 +435,50 @@ bool launch_q4g32_t1_multi(const Q4LinearOperands& operands, __nv_bfloat16* out,
     return launch_q4g32_t1_multi_n<K, kRowsPerWarp, kScaleMode, 8>(operands, out, stream, tokens);
 }
 
+template <int K, int kScaleMode, int kMaxTokens, int kRowsPerWarp>
+bool launch_q4g32_t1_multi_tile_n(const Q4LinearOperands& operands, __nv_bfloat16* out,
+                                  cudaStream_t stream, int tokens) {
+    constexpr int kRows = kQ4MultiWarps * kRowsPerWarp;
+    if (operands.rows % kRows != 0) { return false; }
+    q4g32_gemv_t1_multi_tile<K, kScaleMode, kMaxTokens, kRowsPerWarp>
+        <<<operands.rows / kRows, kQ4MultiWarps * 32, 0, stream>>>(
+            operands.x, operands.codes, operands.scales, out, operands.rows, tokens);
+    return true;
+}
+
+template <int K, int kScaleMode>
+bool launch_q4g32_t1_multi_tile(const Q4LinearOperands& operands, __nv_bfloat16* out,
+                                cudaStream_t stream, int tokens) {
+    if (tokens <= 2) { return launch_q4g32_t1_multi_tile_n<K, kScaleMode, 2, 4>(operands, out, stream, tokens); }
+    if (tokens <= 4) { return launch_q4g32_t1_multi_tile_n<K, kScaleMode, 4, 4>(operands, out, stream, tokens); }
+    return launch_q4g32_t1_multi_tile_n<K, kScaleMode, 8, 4>(operands, out, stream, tokens);
+}
+
+// Narrow outputs take two rows a warp: at 5376 rows the four-row block leaves 168 blocks, which
+// under-fills the SMs.
+template <int K, int kScaleMode>
+bool launch_q4g32_t1_multi_tile_narrow(const Q4LinearOperands& operands, __nv_bfloat16* out,
+                                       cudaStream_t stream, int tokens) {
+    if (tokens <= 2) { return launch_q4g32_t1_multi_tile_n<K, kScaleMode, 2, 2>(operands, out, stream, tokens); }
+    if (tokens <= 4) { return launch_q4g32_t1_multi_tile_n<K, kScaleMode, 4, 2>(operands, out, stream, tokens); }
+    return launch_q4g32_t1_multi_tile_n<K, kScaleMode, 8, 2>(operands, out, stream, tokens);
+}
+
 template <int K, int kScaleMode>
 bool launch_q4g32_t1_multi_rows(const Q4LinearOperands& operands, __nv_bfloat16* out, cudaStream_t stream,
                                 int tokens) {
+    // Measured split (cold-cache, width 2): the shared-tile launch wins on the wide outputs
+    // (16384x5376 41.5 us vs 64; 43008x5376 99 vs 114). The 5376-row outputs take the tile at two
+    // rows a warp (336 blocks) versus the register-resident t1_multi's 23/48/66 us.
+    if (tokens <= 8) {
+        if (operands.rows >= 8192 && launch_q4g32_t1_multi_tile<K, kScaleMode>(operands, out, stream, tokens)) {
+            return true;
+        }
+        if (operands.rows < 8192 &&
+            launch_q4g32_t1_multi_tile_narrow<K, kScaleMode>(operands, out, stream, tokens)) {
+            return true;
+        }
+    }
     // The row split of launch_q4g32_t1_rows does not change a column's accumulation, only the
     // warp->row assignment. Eight rows a warp is t1's bandwidth choice on the wide outputs; the wide
     // token classes narrow it so the (row, column) accumulators and the row's prefetched weight words
