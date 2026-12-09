@@ -1091,6 +1091,16 @@ const VISION: FormSection = {
     },
     {
       kind: "number",
+      flag: "--vision-max-soft-tokens",
+      label: "Gemma image soft tokens",
+      help: "Gemma 4's soft tokens one image may take: 70, 140, 280, 560 or 1120 (default: the artifact's 280). A budget whose span does not fit the prefill chunk is refused at startup, so the 512-chunk 24/16 GB profiles stop at 280. A request may ask for less with the vision_max_soft_tokens field.",
+      usage: "Raise it to 1120 for documents, tables, screenshots and OCR on the chunk-2048 profiles: 4x the image tokens, about 482 MiB of KV per image on the 31B. Leave 280 for ordinary images.",
+      placeholder: "280 (artifact default)",
+      min: 70,
+      max: 1120,
+    },
+    {
+      kind: "number",
       flag: "--media-cache-mib",
       label: "Decoded media cache (MiB)",
       help: "Decoded images and video kept (default 1024 MiB; 0 disables) so a request that sends the same media again skips decoding it.",

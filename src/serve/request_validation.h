@@ -27,6 +27,9 @@ std::optional<int> optional_int(const RequestJson& object, const char* key);
 // Every generation route: `loop_passes`, the request's loop depth on a model with a loop adapter (1 .. 8 here; the
 // Engine refuses one above its --loop-passes). Absent or null leaves the server's depth.
 void parse_loop_passes(const RequestJson& body, GenerationRequest& request);
+// Every generation route: `vision_max_soft_tokens`, Gemma 4's per-prompt image budget (70/140/280/560/1120; the
+// server's --vision-max-soft-tokens clamps it). Absent or null leaves the server's budget.
+void parse_vision_max_soft_tokens(const RequestJson& body, GenerationRequest& request);
 std::optional<double> optional_number(const RequestJson& object, const char* key);
 bool optional_bool(const RequestJson& object, const char* key, bool fallback);
 enum class JsonFormatProtocol { Chat, Responses, Anthropic };

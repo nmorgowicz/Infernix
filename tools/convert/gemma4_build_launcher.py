@@ -22,7 +22,7 @@ This module imports nothing from the other `gemma4_build*` modules.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import glob
 import mmap
 import os
@@ -201,6 +201,12 @@ class ServeProfile:
     gemma4_embedding_host: bool | None = None
     mtp_fallback: bool | None = None  # memory-16gb: start without MTP when only that fits
     allow_shared_memory: bool = False  # --allow-shared-memory: start with the shortfall in shared GPU memory (slow)
+    # Vision is opt-in and off by default (design §0.2.3): the artifact may carry the tower, but a generated
+    # launcher emits --vision only when this is set. The image budget and the tower's residency are Gemma 4's
+    # (--vision-max-soft-tokens, --vision-offload); None/"auto" emit no flag.
+    vision: bool = False
+    vision_max_soft_tokens: int | None = None
+    vision_offload: str = "auto"
 
     def __post_init__(self) -> None:
         """Resolve only unspecified fields; CLI and Python callers share these defaults."""
@@ -367,8 +373,23 @@ def check_serve_settings(profile: ServeProfile) -> None:
         raise ValueError("--gemma4-qk fp8 needs --kv-dtype fp8 (the server rejects it with "
                          f"{profile.kv_dtype} KV); drop --gemma4-qk or use --kv-dtype fp8")
     chunk = profile.prefill_chunk
-    if chunk != "auto" and not (chunk.isdigit() and 128 <= int(chunk) <= 16384 and int(chunk) % 128 == 0):
+    if chunk != "auto" and not (str(chunk).isdigit() and 128 <= int(chunk) <= 16384 and int(chunk) % 128 == 0):
         raise ValueError(f"--prefill-chunk must be 'auto' or a multiple of 128 in 128..16384, got {chunk!r}")
+    if profile.vision_offload not in ("auto", "on", "off"):
+        raise ValueError("--vision-offload must be auto, on or off")
+    if profile.vision_offload != "auto" and not profile.vision:
+        raise ValueError("--vision-offload needs --vision")
+    if profile.vision_max_soft_tokens is not None:
+        budget = profile.vision_max_soft_tokens
+        if budget not in (70, 140, 280, 560, 1120):
+            raise ValueError("--vision-max-soft-tokens must be one of 70, 140, 280, 560 or 1120")
+        if not profile.vision:
+            raise ValueError("--vision-max-soft-tokens needs --vision")
+        # A picture must lie whole in one prefill chunk: the soft tokens plus boi/eoi (design §4.5). An
+        # automatic chunk is the server's to resolve; a start that lands on 512 refuses 560 and 1120 itself.
+        if chunk != "auto" and budget + 2 > int(chunk):
+            raise ValueError(f"--vision-max-soft-tokens {budget} does not fit --prefill-chunk {chunk} "
+                             "(the span is the budget plus boi/eoi); use 280 on a 512-chunk profile")
     if profile.draft_tokens != "auto" and profile.draft_tokens not in tuple(str(n) for n in range(1, 8)):
         raise ValueError(f"--draft-tokens must be 'auto' or 1..7, got {profile.draft_tokens!r}")
     if profile.logits_dtype not in LOGITS_DTYPES:
@@ -439,9 +460,15 @@ def serve_groups(
         groups.append(thinking)
     if mtp:
         groups.append(["--spec", "mtp", "--draft-tokens", profile.draft_tokens])
+    vision_flags = ["--vision"] if vision else []
+    if vision:
+        if profile.vision_offload != "auto":
+            vision_flags += ["--vision-offload", profile.vision_offload]
+        if profile.vision_max_soft_tokens is not None:
+            vision_flags += ["--vision-max-soft-tokens", str(profile.vision_max_soft_tokens)]
     groups.append(["--device-snapshot-slots", "0", "--host-context-mib", str(profile.host_context_mib)]
                   + (["--allow-shared-memory"] if shared_memory else [])
-                  + (["--vision"] if vision else []))
+                  + vision_flags)
     return groups
 
 
@@ -701,8 +728,13 @@ def write_launcher(
     cuda_bin: Path | None = None,
     info: ArtifactInfo | None = None,
     overwrite: bool = False,
+    vision: bool = False,
 ) -> ArtifactInfo:
-    """Write `out` (CRLF, refuses an existing file unless `overwrite`) and return what it detected."""
+    """Write `out` (CRLF, refuses an existing file unless `overwrite`) and return what it detected.
+
+    `vision` is the launcher's opt-in switch and defaults off (design §0.2.3): an artifact with the tower still
+    starts text-only unless the caller asks for --vision.
+    """
     if not server.is_file():
         raise ValueError(f"server binary not found: {server}")
     if not artifact.is_file():
@@ -717,12 +749,17 @@ def write_launcher(
         raise ValueError(f"--gemma4-prefill-cold file not found: {profile.gemma4_prefill_cold}")
     if profile.context != "auto" and profile.context > info.max_context:
         raise ValueError(f"--context {profile.context} exceeds the artifact's position limit {info.max_context}")
+    if vision and not info.vision:
+        raise ValueError(f"--vision needs an artifact with the vision component: {artifact} has none")
+    if vision and not profile.vision:
+        profile = replace(profile, vision=True)
+    check_serve_settings(profile)
     lines = launcher_lines(
         cmd_path(server),
         cmd_path(artifact),
         profile,
         mtp=info.mtp and not no_mtp,
-        vision=info.vision,
+        vision=vision,
         cuda_bin=cmd_path(cuda_bin) if cuda_bin else None,
         chat_template=cmd_path(profile.chat_template) if profile.chat_template else None,
         model_label="26B-A4B" if info.moe else "31B",

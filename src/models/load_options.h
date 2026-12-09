@@ -177,15 +177,23 @@ struct LoadOptions {
 }
 
 // --vision-offload auto: on for Qwen4, whose expert cache lends the encode window's device
-// memory (design §19.3.2); off for Qwen3.5, which borrows it from an evictable weight ladder.
-[[nodiscard]] constexpr bool resolve_vision_offload(VisionOffload mode, Architecture architecture) noexcept {
-    return mode == VisionOffload::On || (mode == VisionOffload::Auto && architecture == Architecture::Qwen4);
+// memory (design §19.3.2); off for Qwen3.5, which borrows it from an evictable weight ladder. Gemma 4's auto is
+// the upstream rule generalized (gemma4 vision design §5): overlay only when the resident plan does not fit, which
+// only the planner can tell, so it passes `vision_resident_fits`.
+[[nodiscard]] constexpr bool resolve_vision_offload(VisionOffload mode, Architecture architecture,
+                                                    bool vision_resident_fits = true) noexcept {
+    return mode == VisionOffload::On ||
+           (mode == VisionOffload::Auto &&
+            (architecture == Architecture::Qwen4 ||
+             (architecture == Architecture::Gemma4 && !vision_resident_fits)));
 }
 
-[[nodiscard]] inline LoadOptions load_options(const EngineOptions& options, Architecture architecture) {
+[[nodiscard]] inline LoadOptions load_options(const EngineOptions& options, Architecture architecture,
+                                             bool vision_resident_fits = true) {
     return {.purpose                  = options.purpose,
             .vision                   = options.enable_vision,
-            .vision_offload           = resolve_vision_offload(options.vision_offload, architecture),
+            .vision_offload           = resolve_vision_offload(options.vision_offload, architecture,
+                                                               vision_resident_fits),
             .vision_max_merged_tokens = options.vision_max_merged_tokens,
             .speculative              = options.speculative.backend,
             .proposal_head            = options.speculative.proposal_head,

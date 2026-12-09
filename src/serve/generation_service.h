@@ -309,6 +309,11 @@ public:
         return engine_->media_cache_summary();
     }
 
+    // The loaded frontend's image sizing (all zero without vision), for the startup log.
+    [[nodiscard]] infernix::VisionImageBudget vision_image_budget() const {
+        return engine_->vision_image_budget();
+    }
+
     [[nodiscard]] infernix::ModelSamplingDefaults sampling_defaults() const override {
         return engine_->sampling_defaults();
     }

@@ -169,6 +169,13 @@ ApiError request_error_to_api_error(const infernix::RequestError& exception,
         error.status = 400;
         error.code   = "invalid_media";
         break;
+    case infernix::RequestErrorKind::VisionNotImplemented:
+        // A build whose artifact and --vision carry the tower but whose LM side cannot consume image spans
+        // (Gemma 4 before slice V4) refuses the request instead of running it without its images.
+        error.status = 501;
+        error.type   = "server_error";
+        error.code   = "vision_not_implemented";
+        break;
     case infernix::RequestErrorKind::Overloaded:
         error.param.clear();
         error.status = 429;
@@ -484,6 +491,7 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     engine_options.enable_vision             = options.enable_vision;
     engine_options.vision_offload            = options.vision_offload;
     engine_options.vision_max_merged_tokens  = options.vision_max_merged_tokens;
+    engine_options.vision_max_soft_tokens    = options.vision_max_soft_tokens;
     engine_options.use_cuda_graph            = options.use_cuda_graph;
     engine_options.speculative              = options.speculative;
     engine_options.context_cache            = options.context_cache;

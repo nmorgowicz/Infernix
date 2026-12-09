@@ -645,7 +645,9 @@ Json Launcher::model_config_json(const std::string& config_id, const ScannedMode
             {"customized", named || args != defaults || alias != def_alias || !env.empty()},
             {"context_length", advertised_context(config_id, model, args)},
             {"context_auto", context_auto(args)},
-            {"vision", model.has_vision && has_flag(args, "--vision")},
+            // The artifact's capability, as the design's rev-3 launcher rule states: the component is the badge,
+            // --vision is the user's choice (the running instance's modalities report whether it is on).
+            {"vision", model.has_vision},
             {"updated_at", stored && stored->updated_at ? Json(*stored->updated_at) : Json(nullptr)}};
 }
 

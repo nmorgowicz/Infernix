@@ -126,13 +126,18 @@ struct Config {
     // decode and the verify forward of the same file must agree on the route; the run's --spec
     // only decides whether the assistant is loaded.
     bool has_mtp_component = false;
+    // The artifact carries a `vision` component. --vision needs it; without it the loader refuses rather than
+    // run a start whose images would have no tower.
+    bool has_vision_component = false;
+    // The vision component's declared image budget (default_output_length, 280 in V5's converter); 0 when the
+    // artifact has no vision component.
+    std::uint32_t vision_default_soft_tokens = 0;
     // Present when the load selects the MTP assistant (LoadOptions::mtp()).
     std::optional<AssistantConfig> mtp;
 };
 
 // Strict parse of the artifact's `text` component and, with LoadOptions::mtp(), its `mtp` component.
-// Options Gemma 4 does not implement (vision, the lossless route, other speculative backends, ...)
-// are refused here.
+// Options Gemma 4 does not implement (the lossless route, other speculative backends, ...) are refused here.
 [[nodiscard]] Config parse_config(const artifact::Directory& directory, const LoadOptions& options);
 
 } // namespace infernix::models::gemma4

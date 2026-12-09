@@ -358,6 +358,7 @@ infernix::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.loop_passes               = request.loop_passes;
     input.options.preserve_thinking         = semantics.preserve_thinking;
     input.options.chat_template_kwargs_json = semantics.chat_template_kwargs_json;
+    input.options.vision_max_soft_tokens    = request.vision_max_soft_tokens;
     input.options.add_vision_id             = false;
     input.options.open_tool_names           = request.open_tool_names;
     input.options.declared_parameter_names  = semantics.declared_parameter_names;

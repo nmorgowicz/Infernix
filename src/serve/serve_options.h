@@ -178,6 +178,9 @@ struct ServeOptions {
     bool enable_vision                     = false;
     VisionOffload vision_offload                    = VisionOffload::Auto;
     std::uint32_t vision_max_merged_tokens = 32768;
+    // Gemma 4 (--vision-max-soft-tokens): the image soft-token cap, one of 70/140/280/560/1120; 0 uses the
+    // artifact's default (280). A budget whose span does not fit the prefill chunk is refused at startup.
+    std::uint32_t vision_max_soft_tokens = 0;
     bool use_cuda_graph                    = true;
     bool allow_prefix_reuse                = true;
     std::optional<bool> enable_thinking;

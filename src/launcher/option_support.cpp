@@ -115,11 +115,16 @@ constexpr std::array kRules = {
     Rule{"--media-cache-mib", kQwen},
     Rule{"--media-live-mib", kQwen},
     Rule{"--media-preprocess-threads", kQwen},
+    // The image budget is Gemma 4's (--vision-max-soft-tokens); Qwen and Inkling 2 bound images with
+    // --vision-max-merged, which Gemma does not have.
+    Rule{"--vision-max-merged", kQwen | kInkling},
+    Rule{"--vision-max-soft-tokens", kGemma},
 };
 
 // Options that also need something of the artifact.
-constexpr std::array<std::string_view, 6> kNeedsVision = {"--vision",          "--vision-offload",  "--vision-max-merged",
-                                                          "--media-cache-mib", "--media-live-mib", "--media-preprocess-threads"};
+constexpr std::array<std::string_view, 7> kNeedsVision = {
+    "--vision",          "--vision-offload",           "--vision-max-merged", "--vision-max-soft-tokens",
+    "--media-cache-mib", "--media-live-mib", "--media-preprocess-threads"};
 
 bool contains_text(const std::string& text, std::string_view needle) { return text.find(needle) != std::string::npos; }
 
@@ -199,8 +204,9 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
         return kind != ModelKind::Gemma4 && model.has_proposal &&
                (kind != ModelKind::Inkling2 || model.has_dspark || model.has_draft_companion);
     }
-    if (std::find(kNeedsVision.begin(), kNeedsVision.end(), flag) != kNeedsVision.end() &&
-        (kind == ModelKind::Gemma4 || !model.has_vision)) {
+    // A vision option needs the artifact's component. Gemma 4's tower is opt-in like Qwen's and Inkling 2's, so
+    // the same gate applies; the artifact without the component refuses every one of them.
+    if (std::find(kNeedsVision.begin(), kNeedsVision.end(), flag) != kNeedsVision.end() && !model.has_vision) {
         return false;
     }
     const auto rule = std::find_if(kRules.begin(), kRules.end(), [&](const Rule& r) { return r.flag == flag; });

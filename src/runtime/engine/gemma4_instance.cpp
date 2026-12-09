@@ -7,6 +7,7 @@
 #include "core/startup.h"
 #include "core/vram_budget.h"
 #include "models/load_options.h"
+#include "models/gemma4/frontend/image.h"
 #include "models/gemma4/program/kv_layout.h"
 #include "runtime/engine/engine_plan.h"
 #include "runtime/engine/expert_memory.h"
@@ -68,6 +69,39 @@ ProgramOptions program_options(const EngineOptions& options, std::uint64_t host_
     out.diagnostics = options.diagnostic_observer;
     out.startup_observer = options.startup_observer;
     return out;
+}
+
+// The vision component's device weight bytes: every object its bindings view, counted once. Slice V2's loader binds
+// the tower itself; until then the plan charges these bytes here, so --plan and the launcher's fit panel do not
+// under-report a resident tower by its 0.63 GB.
+std::uint64_t vision_component_device_bytes(const artifact::Directory& directory) {
+    if (!directory.components.contains("vision")) { return 0; }
+    std::vector<bool> counted(directory.objects.size(), false);
+    std::uint64_t bytes = 0;
+    for (const auto& [name, binding] : directory.bindings) {
+        if (!name.starts_with("vision/")) { continue; }
+        for (const auto& part : binding.parts) {
+            if (part.object.index >= counted.size() || counted[part.object.index]) { continue; }
+            counted[part.object.index] = true;
+            bytes += part.end > part.begin ? part.end - part.begin : 0;
+        }
+    }
+    return bytes;
+}
+
+// The encoder's work buffers at the 280-token default (design §5: patch rows, x, gate/up, q/k/v, pooled and the
+// cuBLAS workspace, about 110 MB); the buffers scale with the image's patches, so the charge follows the budget.
+constexpr std::uint64_t kVisionEncodeWorkspaceAt280 = 110ULL << 20;
+
+std::uint64_t vision_encode_workspace_bytes(std::uint32_t soft_tokens) {
+    return kVisionEncodeWorkspaceAt280 * soft_tokens / models::gemma4::kVisionDefaultSoftTokens;
+}
+
+// The image budget a start runs: --vision-max-soft-tokens, else the artifact's declared default, else 280.
+std::uint32_t vision_soft_tokens(const EngineOptions& options, const models::gemma4::Config& config) {
+    if (options.vision_max_soft_tokens != 0) { return options.vision_max_soft_tokens; }
+    return config.vision_default_soft_tokens != 0 ? config.vision_default_soft_tokens
+                                                  : models::gemma4::kVisionDefaultSoftTokens;
 }
 
 ModelMetadata metadata(const models::gemma4::Model& model) {
@@ -215,8 +249,16 @@ void validate_gemma4_options(const EngineOptions& options) {
                                           [](std::uint32_t n) { return n != 0; })) {
         throw std::invalid_argument("Gemma4 MTP supports chain verification only; draft trees are unsupported");
     }
-    if (options.enable_vision || options.vision_offload == VisionOffload::On) {
-        throw std::invalid_argument("Gemma4 vision and audio input are not supported by the text route");
+    if (options.vision_offload == VisionOffload::On && !options.enable_vision) {
+        throw std::invalid_argument("Gemma4 --vision-offload on needs --vision");
+    }
+    if (options.vision_max_soft_tokens != 0) {
+        if (!options.enable_vision) {
+            throw std::invalid_argument("Gemma4 --vision-max-soft-tokens needs --vision");
+        }
+        if (!models::gemma4::supported_soft_tokens(options.vision_max_soft_tokens)) {
+            throw std::invalid_argument("Gemma4 --vision-max-soft-tokens must be one of 70, 140, 280, 560 or 1120");
+        }
     }
     if (options.rope_yarn_factor != 1.0F || options.a8_activations || options.q8_weights ||
         options.expert_a4_activations || options.expert_a16_activations || options.expert_csf ||
@@ -235,10 +277,18 @@ void validate_gemma4_options(const EngineOptions& options) {
 Gemma4Instance::Gemma4Instance(std::unique_ptr<models::gemma4::Model> source,
                                const EngineOptions& options, DeviceContext& device)
     : model(std::move(source)), parameters(*model, device.stream),
-      frontend(model->resources(), {.max_context = options.max_context,
-                                    .chat_template_path = options.chat_template_path,
-                                    .grammar_cache_bytes = options.grammar_cache_bytes,
-                                    .thinking_budget_message = options.thinking_budget_message}),
+      frontend(model->resources(),
+               {.max_context = options.max_context,
+                .chat_template_path = options.chat_template_path,
+                .grammar_cache_bytes = options.grammar_cache_bytes,
+                .thinking_budget_message = options.thinking_budget_message,
+                .vision = {.enabled = options.enable_vision,
+                           .max_soft_tokens = vision_soft_tokens(options, model->config()),
+                           .prefill_chunk = options.prefill_chunk,
+                           .media_cache_bytes = options.media_cache_bytes,
+                           // Slice V4 owns the LM-side image spans; until it lands a media request is refused by
+                           // name (VisionNotImplemented) instead of running the prompt as if the images were absent.
+                           .execution_ready = false}}),
       capacity(options.max_context) {}
 
 Gemma4Instance::~Gemma4Instance() = default;
@@ -275,8 +325,39 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
     };
 
     auto cold_plan = models::gemma4::plan_load(reader, load_options);
-    const std::uint64_t weight_bytes = cold_plan.device_bytes();
+    std::uint64_t weight_bytes = cold_plan.device_bytes();
     auto geometry = models::gemma4::plan_model(std::move(cold_plan));
+    // --vision: the tower (resident unless offloaded) and the encoder's workspace enter every memory check below.
+    const std::uint32_t image_budget = options.enable_vision ? vision_soft_tokens(options, geometry->config()) : 0;
+    const std::uint64_t vision_workspace = options.enable_vision ? vision_encode_workspace_bytes(image_budget) : 0;
+    std::uint64_t vision_weights = options.enable_vision ? vision_component_device_bytes(reader.directory()) : 0;
+    bool vision_resident = options.enable_vision && !load_options.vision_offload;
+    if (options.enable_vision && options.vision_offload == VisionOffload::Auto) {
+        // The upstream rule generalized (design §5): auto overlays only when the resident plan does not fit. The
+        // resident tower and the encode workspace are charged beside the weights; a plan that cannot keep the
+        // Program's minimum reservation beside them streams the tower from pinned RAM instead.
+        bool resident_fits = true;
+        try {
+            auto probe = program_options(options, 0);
+            probe.max_context = std::min(options.max_context, geometry->config().text.max_position_embeddings);
+            probe.prefill_chunk = options.prefill_chunk_auto ? 2048U : options.prefill_chunk;
+            const auto curve =
+                Program::plan_device(*geometry, probe, geometry->config().text.vocab_size).capacity_curve();
+            const auto available = planned_free_after_weights(
+                before.device_free, weight_bytes + vision_weights + vision_workspace);
+            resident_fits = available >= static_cast<std::size_t>(curve.minimum_device_reservation_bytes) + headroom;
+        } catch (const std::exception&) {
+            resident_fits = false;
+        }
+        if (!resident_fits) {
+            load_options = models::load_options(options, models::Architecture::Gemma4, false);
+            auto replanned = models::gemma4::plan_load(reader, load_options);
+            weight_bytes = replanned.device_bytes();
+            geometry = models::gemma4::plan_model(std::move(replanned));
+            vision_resident = false;
+        }
+    }
+    const std::uint64_t vision_charge = (vision_resident ? vision_weights : 0) + vision_workspace;
     const std::uint64_t prepared_weights =
         options.gemma4_host_experts != 0
             ? models::gemma4::execution::Parameters::geometry(*geometry).derived_device_bytes
@@ -328,6 +409,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
             plan_readings(*planned, device.props.name, before, host_memory_snapshot(), options);
             planned->vram.weights_bytes = weight_bytes + prepared_weights;
             planned->vram.prepared_weights_bytes = prepared_weights;
+            if (vision_charge != 0) { planned->vram.vision_bytes = vision_charge; }
             plan_refuse(*planned, refusal);
             return {};
         }
@@ -370,7 +452,8 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
         plan_readings(*planned, device.props.name, before, host_memory_snapshot(), options);
         planned->vram.weights_bytes = weight_bytes + prepared_weights;
         planned->vram.prepared_weights_bytes = prepared_weights;
-        const auto available = planned_free_after_weights(before.device_free, weight_bytes);
+        if (vision_charge != 0) { planned->vram.vision_bytes = vision_charge; }
+        const auto available = planned_free_after_weights(before.device_free, weight_bytes + vision_charge);
         try {
             require_auto_readings(before);
             const auto request_plan = resolve_options(*geometry, available);
@@ -399,7 +482,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
     // resident, but never freezes auto's ceiling: resolve again after the actual upload.
     const auto ceiling = options.max_context;
     const auto requested_chunk = options.prefill_chunk;
-    const auto available = planned_free_after_weights(before.device_free, weight_bytes);
+    const auto available = planned_free_after_weights(before.device_free, weight_bytes + vision_charge);
     const auto cold_request = resolve_options(*geometry, available);
     const auto fitted = resolve_kv_capacity(options.kv_capacity, cold_request.capacity_curve(),
                                             shared_room(cold_request.capacity_curve(), available), headroom);

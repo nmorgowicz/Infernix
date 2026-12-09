@@ -284,8 +284,9 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             options.purpose != EnginePurpose::CausalScoring) {
             throw ArtifactError("unknown loading purpose");
         }
-        if (options.vision) {
-            throw ArtifactError("vision is not supported");
+        const bool has_vision = directory.components.contains("vision");
+        if (options.vision && !has_vision) {
+            throw ArtifactError("--vision needs an artifact with the vision component");
         }
         if (options.speculative != SpeculativeBackend::None && !options.mtp()) {
             throw ArtifactError("speculative decoding uses the MTP assistant (--spec mtp)");
@@ -307,6 +308,14 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         Config out;
         out.text = text(directory.component("text").config);
         out.has_mtp_component = directory.components.contains("mtp");
+        out.has_vision_component = has_vision;
+        if (has_vision) {
+            const auto& vision = directory.component("vision").config;
+            if (vision.contains("default_output_length")) {
+                out.vision_default_soft_tokens =
+                    integer(vision.at("default_output_length"), "vision.default_output_length");
+            }
+        }
         if (options.gemma4_host_experts != 0 && options.gemma4_offload_frames != 0) {
             throw ArtifactError("--gemma4-host-experts and --gemma4-offload-frames are mutually exclusive");
         }

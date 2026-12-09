@@ -156,6 +156,7 @@ constexpr std::array kCliOptions{
     CliOption{"--vision", false},
     CliOption{"--vision-offload"},
     CliOption{"--vision-max-merged"},
+    CliOption{"--vision-max-soft-tokens"},
     CliOption{"--no-cuda-graph", false},
     CliOption{"--use-original-int8-prefill-kernel", false},
     CliOption{"--prefill-split-workspace-mib"},
@@ -570,6 +571,9 @@ std::string usage_text(const char* argv0) {
            "                           auto: on with offloaded experts, else off)\n"
            "  --vision-max-merged N    max merged vision tokens per item (default 32768);\n"
            "                           oversized media downscales at preprocessing\n"
+           "  --vision-max-soft-tokens N  Gemma 4 image soft-token budget: 70, 140, 280, 560 or\n"
+           "                           1120 (default: the artifact's 280); must fit the prefill\n"
+           "                           chunk\n"
            "\n"
            "LOGGING\n"
            "  --log-level L            trace|debug|info|warning|error|critical|off\n"
@@ -871,6 +875,12 @@ Options parse_options(int argc, char** argv) {
                 throw std::invalid_argument("--vision-max-merged must be in [64, 32768]");
             }
             options.vision_max_merged_tokens = merged;
+        } else if (arg == "--vision-max-soft-tokens") {
+            const std::uint32_t soft = parse_u32(value(arg), "vision-max-soft-tokens");
+            if (soft != 70 && soft != 140 && soft != 280 && soft != 560 && soft != 1120) {
+                throw std::invalid_argument("--vision-max-soft-tokens must be one of 70, 140, 280, 560 or 1120");
+            }
+            options.vision_max_soft_tokens = soft;
         } else if (arg == "--no-cuda-graph") {
             options.use_cuda_graph = false;
         } else if (arg == "--use-original-int8-prefill-kernel") {
@@ -970,6 +980,9 @@ Options parse_options(int argc, char** argv) {
     }
     if (options.prefill_chunk % 128 != 0) {
         throw std::invalid_argument("--prefill-chunk must be a multiple of 128");
+    }
+    if (options.vision_max_soft_tokens != 0 && !options.enable_vision) {
+        throw std::invalid_argument("--vision-max-soft-tokens needs --vision");
     }
     if (options.prefill_split_workspace_mib > kMaximumPrefillSplitWorkspaceMiB) {
         throw std::invalid_argument("--prefill-split-workspace-mib must be in [0,16384]");

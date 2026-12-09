@@ -85,6 +85,20 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
             throw std::invalid_argument("--allow-shared-memory is supported only for Gemma4");
         }
     }
+    // Gemma 4's image budget (--vision-max-soft-tokens); Qwen bounds images with --vision-max-merged instead, so
+    // carrying this one elsewhere would be an option nothing reads.
+    if (options.vision_max_soft_tokens != 0) {
+        if (architecture != models::Architecture::Gemma4) {
+            throw std::invalid_argument("--vision-max-soft-tokens is Gemma4's; Qwen's is --vision-max-merged");
+        }
+        const std::uint32_t budget = options.vision_max_soft_tokens;
+        if (budget != 70 && budget != 140 && budget != 280 && budget != 560 && budget != 1120) {
+            throw std::invalid_argument("--vision-max-soft-tokens must be one of 70, 140, 280, 560 or 1120");
+        }
+        if (!options.enable_vision) {
+            throw std::invalid_argument("--vision-max-soft-tokens needs --vision");
+        }
+    }
     // Qwen3.8-27B (dense Qwen3.5 family) and the Qwen4 family (Qwen3.8-Flash-Next, Qwen4-35B-A3B), whose loader
     // checks the rest (models/qwen4/loop.h).
     if (!options.loop_adapter_path.empty() &&

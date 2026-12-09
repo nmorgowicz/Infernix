@@ -63,7 +63,8 @@ struct Fixture {
 };
 
 g4::Frontend make_frontend(const Fixture& fixture, std::uint32_t max_soft_tokens = 280,
-                           std::uint32_t prefill_chunk = 0, bool vision = true) {
+                           std::uint32_t prefill_chunk = 0, bool vision = true,
+                           bool execution_ready = true) {
     g4::TextResources resources;
     resources.tokenizer_json = fixture.tokenizer_json;
     resources.tokenizer_config_json = fixture.tokenizer_config_json;
@@ -74,6 +75,7 @@ g4::Frontend make_frontend(const Fixture& fixture, std::uint32_t max_soft_tokens
     options.vision.enabled = vision;
     options.vision.max_soft_tokens = max_soft_tokens;
     options.vision.prefill_chunk = prefill_chunk;
+    options.vision.execution_ready = execution_ready;
     return g4::Frontend(resources, options);
 }
 
@@ -271,6 +273,35 @@ int main() {
         // 280 fits a 512-token chunk (the 24/16 GB tiers' allowed budget).
         g4::Frontend chunked = make_frontend(fixture, 280, 512);
         check(chunked.vision_image_budget().max_pixels == 280ULL * 48ULL * 48ULL, "280 fits chunk 512");
+
+        // A request's vision_max_soft_tokens (design §4.5): a smaller budget is honoured, a larger one is clamped
+        // to the profile cap, and a value outside the processor's set is refused.
+        {
+            infernix::PromptInput small = image_prompt(bytes);
+            small.options.vision_max_soft_tokens = 70;
+            const auto small_prompt = frontend.prepare(small);
+            check(small_prompt.media().images[0].soft_tokens <= 70, "the request's 70-token budget applies");
+            infernix::PromptInput large = image_prompt(bytes);
+            large.options.vision_max_soft_tokens = 1120;
+            const auto large_prompt = frontend.prepare(large);
+            check(large_prompt.media().images[0].soft_tokens <= 280,
+                  "a request budget above the profile cap is clamped");
+            infernix::PromptInput bad = image_prompt(bytes);
+            bad.options.vision_max_soft_tokens = 300;
+            expect_invalid_argument([&] { (void)frontend.prepare(bad); },
+                                    "vision_max_soft_tokens must be one of", "unsupported request budget");
+        }
+        // A build without the LM-side image execution refuses the request by name (slice V4 is not in this one).
+        g4::Frontend not_ready = make_frontend(fixture, 280, 0, true, false);
+        expect_invalid_argument([&] { (void)not_ready.prepare(image_prompt(bytes)); },
+                                "not implemented", "execution not implemented");
+        infernix::PromptInput text_only_prompt;
+        infernix::ChatMessage text_message;
+        text_message.role = infernix::ChatRole::User;
+        text_message.parts.push_back(text_part("Hello.\n"));
+        text_only_prompt.messages.push_back(std::move(text_message));
+        check(!not_ready.prepare(text_only_prompt).tokens().empty(),
+              "a text-only prompt still prepares without image execution");
 
         // No media: the prompt bytes and ids are those of the text-only gemma4 frontend, unchanged by --vision.
         text_only_prompt_bytes(fixtures.parent_path(), frontend);
