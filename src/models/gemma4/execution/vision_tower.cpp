@@ -390,7 +390,10 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
             // The kernel writes token-major [T][H]; o_proj's A16 routes read head-major [H, T], so
             // the plane moves across layouts before the projection.
             ops::gemma4_vision_attention(qn, kn, vn, nullptr, attended_t, stream);
-            ops::gemma4_vision_tokens_to_heads(attended_t, attended_heads, stream);
+            // The same bytes as the [T][H] token-major plane the kernel wrote (heads_view's
+            // strided [D, 16, T] aliases them); the op wants the plain contiguous [T, H] view.
+            Tensor attended_tm(attended_t.data, DType::BF16, {T, H});
+            ops::gemma4_vision_tokens_to_heads(attended_tm, attended_heads, stream);
             Tensor projected_t = projected.slice(1, 0, T);
             project(attended_heads, block.output, projected_t, arena_workspace, gemm, stream);
             ops::rmsnorm(projected_t, block.post_attention_norm, config.rms_norm_eps, false, norm_t, stream);
