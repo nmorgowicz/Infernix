@@ -7,6 +7,7 @@
 // tolerance, and a second artifact (INFERNIX_GEMMA4_VISION_BF16 / --bf16-artifact) reproduces them
 // within the §4.4 quantized-tower gate. Without a case, one synthetic image checks finiteness and
 // bit-identical repetition.
+#include "artifact/reader.h"
 #include "core/arena.h"
 #include "core/device.h"
 #include "infernix/ops/fp8_row_cublas.h"
@@ -49,6 +50,10 @@ struct Case {
     std::vector<float> expected;
     std::vector<std::pair<std::uint32_t, std::vector<std::uint16_t>>> taps;
 };
+
+std::size_t patches_of(const Case& item) {
+    return static_cast<std::size_t>(item.cols) * static_cast<std::size_t>(item.rows);
+}
 
 std::int32_t read_i32(std::ifstream& in) {
     std::int32_t value = 0;
@@ -174,7 +179,7 @@ struct Loaded {
 };
 
 Loaded load(const std::string& path, DeviceContext& device) {
-    g4::LoadOptions options;
+    models::LoadOptions options;
     options.vision = true;
     Loaded out;
     out.model = g4::load_model(path, options, device);
@@ -258,7 +263,7 @@ std::vector<Result> encode_all(DeviceContext& device, const std::string& artifac
         const std::vector<std::uint32_t> layers = tap_list(item, config);
         Result result;
         result.layers = layers;
-        result.patches = item.patch_count();
+        result.patches = patches_of(item);
         const std::vector<float> rows = encode(device, loaded, item, layers, &result.taps);
         const std::vector<float> repeat = encode(device, loaded, item, layers, nullptr);
         require(std::memcmp(rows.data(), repeat.data(), rows.size() * sizeof(float)) == 0,
@@ -353,8 +358,8 @@ int main(int argc, char** argv) {
             for (const float value : result.rows) { nonfinite += std::isfinite(value) ? 0 : 1; }
             require(nonfinite == 0, "the tower produced a non-finite row value");
             std::printf("CASE %zu grid=%dx%d patches=%zu rows=%d\n", i, item.cols, item.rows,
-                        item.patch_count(), item.expected_rows);
-            const std::int32_t rows_n = static_cast<std::int32_t>(item.patch_count() / 9);
+                        patches_of(item), item.expected_rows);
+            const std::int32_t rows_n = static_cast<std::int32_t>(patches_of(item) / 9);
             if (item.expected_rows != 0) {
                 require(item.expected_rows == rows_n, "the expected row count differs from the grid");
                 const RowMetrics metrics = compare_rows(result.rows, item.expected, item.expected_rows,

@@ -131,7 +131,7 @@ VisionParameters vision_parameters(const Model& model) {
         block.query_norm            = direct_vector(model, layer.query_norm);
         block.key_norm              = direct_vector(model, layer.key_norm);
         block.input_norm            = direct_vector(model, layer.input_norm);
-        block.post_attention_norm   = vector(model, layer.post_attention_norm);
+        block.post_attention_norm   = direct_vector(model, layer.post_attention_norm);
         block.pre_feedforward_norm  = direct_vector(model, layer.pre_feedforward_norm);
         block.post_feedforward_norm = direct_vector(model, layer.post_feedforward_norm);
         out.layers.push_back(std::move(block));

@@ -120,8 +120,8 @@ void rejects(const std::function<void()>& operation, const std::string& message)
     throw std::runtime_error(message);
 }
 
-g4::LoadOptions vision_options() {
-    g4::LoadOptions options;
+models::LoadOptions vision_options() {
+    models::LoadOptions options;
     options.vision = true;
     return options;
 }
@@ -202,7 +202,7 @@ int main() {
             add_vision(fixture);
             fixture.file.write();
             artifact::Reader reader(fixture.file.entry);
-            rejects([&] { (void)g4::plan_load(reader, g4::LoadOptions{}); }, "vision bound unrequested");
+            rejects([&] { (void)g4::plan_load(reader, models::LoadOptions{}); }, "vision bound unrequested");
             auto offload = vision_options();
             offload.vision_offload = true;
             rejects([&] { (void)g4::plan_load(reader, offload); }, "--vision-offload was accepted");

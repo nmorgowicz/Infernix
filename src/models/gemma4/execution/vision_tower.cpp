@@ -332,7 +332,7 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
                                   pos_weights.slice(1, 0, T), x_item, stream);
 
         const auto head_plane = [&](int index) {
-            return view(at(base, plan.heads) + static_cast<std::size_t>(index) * H * P * kWord,
+            return view(base, plan.heads + static_cast<std::size_t>(index) * H * P * kWord,
                         DType::BF16, {H, P})
                 .slice(1, 0, T);
         };
@@ -348,7 +348,8 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
             Tensor product_t   = product.slice(1, 0, T);
             // Attention: input norm, fused q/k/v, per-head norms, axial RoPE, unscaled attention.
             ops::rmsnorm(x_item, block.input_norm, config.rms_norm_eps, false, norm_t, stream);
-            project(norm_t, block.qkv, qkv.slice(1, 0, T), arena_workspace, gemm, stream);
+            Tensor qkv_t = qkv.slice(1, 0, T);
+            project(norm_t, block.qkv, qkv_t, arena_workspace, gemm, stream);
             // The V1 ops read contiguous [D, 16, T] planes; the fused projection writes [3H, T], so
             // each plane moves into its own row-major region (three pitched device copies).
             for (int plane = 0; plane < 3; ++plane) {
@@ -401,10 +402,10 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
             }
         }
         // Pool (mean of each 3x3 bin, sqrt(hidden) upscale) and the standardize pair in one Op.
+        Tensor pooled_t = pooled.slice(1, pooled_base, tokens);
         ops::gemma4_vision_pool(x_item, pool_offsets.slice(0, 0, tokens + 1),
                                 pool_members.slice(0, 0, T), parameters.std_bias,
-                                parameters.std_scale, gain, pooled.slice(1, pooled_base, tokens),
-                                stream);
+                                parameters.std_scale, gain, pooled_t, stream);
         pooled_base += tokens;
     }
     // The projector: weightless RMSNorm then Linear(1152 -> text_hidden), every image's rows at once.
