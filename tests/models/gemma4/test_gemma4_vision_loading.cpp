@@ -73,9 +73,12 @@ void q8_group(test::gemma4_fixture::ModelFixture& fixture, const std::string& pa
     }
 }
 
-void add_vision(test::gemma4_fixture::ModelFixture& fixture, bool q8 = true) {
+void add_vision(test::gemma4_fixture::ModelFixture& fixture, bool q8 = true,
+                QType patch_format = QType::BF16,
+                QuantLayout patch_layout = QuantLayout::Contiguous) {
     fixture.file.root["components"]["vision"] = {{"config", vision_config()}};
-    fixture.parameter("vision/patch_projection", {kHidden, kPatch}, "vision/patch_input");
+    fixture.parameter("vision/patch_projection", {kHidden, kPatch}, "vision/patch_input", patch_format,
+                      patch_layout);
     fixture.parameter("vision/position_table", {2, kPositions, kHidden});
     fixture.parameter("vision/std_bias", {kHidden});
     fixture.parameter("vision/std_scale", {kHidden});
@@ -229,9 +232,7 @@ int main() {
         {
             // Q4 is not a tower encoding.
             test::gemma4_fixture::ModelFixture fixture(false);
-            add_vision(fixture, false);
-            fixture.tensor("vision/patch_projection", {kHidden, kPatch}, QType::Q4_G64_FP16,
-                           QuantLayout::RowSplit);
+            add_vision(fixture, false, QType::Q4_G64_FP16, QuantLayout::RowSplit);
             fixture.file.write();
             artifact::Reader reader(fixture.file.entry);
             rejects([&] { (void)g4::plan_load(reader, vision_options()); },
