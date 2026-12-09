@@ -210,7 +210,10 @@ int main() {
             add_vision(fixture);
             fixture.file.write();
             artifact::Reader reader(fixture.file.entry);
-            rejects([&] { (void)g4::plan_load(reader, models::LoadOptions{}); }, "vision bound unrequested");
+            {
+                auto plain = g4::plan_load(reader, models::LoadOptions{});
+                require(!plain.weights().vision, "vision bound unrequested");
+            }
             auto offload = vision_options();
             offload.vision_offload = true;
             rejects([&] { (void)g4::plan_load(reader, offload); }, "--vision-offload was accepted");
