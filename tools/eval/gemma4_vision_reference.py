@@ -137,6 +137,7 @@ def main() -> int:
     with torch.no_grad():
         output = vision(pixel_values=patches.unsqueeze(0).to(device, dtype),
                         pixel_position_ids=positions.unsqueeze(0).to(device))
+        # The pooler's boolean mask flattens [1, P, H] to [P, H]; the projector keeps that shape.
         rows = embedder(output.last_hidden_state.to(dtype)).float()
 
     out = args.out
@@ -146,15 +147,15 @@ def main() -> int:
         handle.write(struct.pack("<IiiI", 1, patch_width, patch_height, real))
         handle.write(patches.view(torch.int16).numpy().view(np.uint16).tobytes())
         handle.write(positions.to(torch.int32).numpy().tobytes())
-        handle.write(struct.pack("<ii", rows.shape[1], rows.shape[2]))
-        handle.write(rows[0].contiguous().numpy().astype("<f4").tobytes())
+        handle.write(struct.pack("<ii", rows.shape[0], rows.shape[1]))
+        handle.write(rows.contiguous().numpy().astype("<f4").tobytes())
         handle.write(struct.pack("<I", len(taps)))
         for layer in sorted(taps):
             handle.write(struct.pack("<I", layer))
             handle.write(taps[layer].view(torch.int16).numpy().view(np.uint16).tobytes())
 
-    print(f"{out}: {patch_width}x{patch_height} patches={real} rows={rows.shape[1]} "
-          f"taps={sorted(taps)} last_row_norm={float(rows[0, -1].norm()):.4f}")
+    print(f"{out}: {patch_width}x{patch_height} patches={real} rows={rows.shape[0]} "
+          f"taps={sorted(taps)} last_row_norm={float(rows[-1].norm()):.4f}")
     return 0
 
 
