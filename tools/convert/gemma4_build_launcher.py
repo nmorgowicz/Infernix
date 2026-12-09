@@ -415,6 +415,24 @@ def check_serve_settings(profile: ServeProfile) -> None:
         raise ValueError("--gemma4-offload-frames must be positive; omit it to stay resident")
 
 
+def vision_offload_mode(profile: ServeProfile, vision: bool) -> str:
+    """The --vision-offload mode a generated CMD names for this profile.
+
+    Provisional (operator 2026-12-09, design §5/§7 V7): on the 24/16 GB 26B tiers the Q8 tower (~0.6 GiB) and its
+    encoder workspace (~0.15-0.5 GiB) do not fit the profile's free-VRAM floor, so vision-on starts with the tower
+    in pinned RAM and borrows device memory per encode (`--vision-offload auto`, Gemma's extension of upstream's
+    mechanism). The other profiles keep the caller's choice. V7's measured fit replaces these numbers; if it still
+    shows a shortfall on `dc26b-16gb`, the next cold level (80 instead of 72/64) is the step, not more expert
+    offload. The rule lives here alone so the measurement changes one function.
+    """
+    if vision and profile.profile in DC26B_TIGHT_PROFILES:
+        if profile.vision_offload == "off":
+            raise ValueError(f"--vision-offload off cannot start vision on {profile.profile}: its free-VRAM floor "
+                             "needs the tower in pinned RAM (auto)")
+        return profile.vision_offload if profile.vision_offload == "on" else "auto"
+    return profile.vision_offload
+
+
 def serve_groups(
     profile: ServeProfile, *, mtp: bool, vision: bool, chat_template: str | None = None, shared_memory: bool = False,
     prefill_cold: str | None = None,
@@ -462,8 +480,10 @@ def serve_groups(
         groups.append(["--spec", "mtp", "--draft-tokens", profile.draft_tokens])
     vision_flags = ["--vision"] if vision else []
     if vision:
-        if profile.vision_offload != "auto":
-            vision_flags += ["--vision-offload", profile.vision_offload]
+        offload = vision_offload_mode(profile, vision)
+        # Tight tiers name auto explicitly (the profile's floor depends on it); elsewhere auto is the server default.
+        if offload != "auto" or profile.profile in DC26B_TIGHT_PROFILES:
+            vision_flags += ["--vision-offload", offload]
         if profile.vision_max_soft_tokens is not None:
             vision_flags += ["--vision-max-soft-tokens", str(profile.vision_max_soft_tokens)]
     groups.append(["--device-snapshot-slots", "0", "--host-context-mib", str(profile.host_context_mib)]

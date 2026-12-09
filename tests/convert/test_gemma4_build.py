@@ -2538,6 +2538,27 @@ def test_dc26b_rp_quality_profile_pins_the_bf16_ring_and_keeps_the_roleplay_cont
     assert "--context 262144" in text and "BF16 sliding K/V ring" in text and "0.0096 general" in text
 
 
+def test_dc26b_tight_tiers_start_vision_with_the_tower_in_pinned_ram():
+    """Operator 2026-12-09 (provisional until V7 measures the fit): on 24/16 GB the Q8 tower (~0.6 GiB) and its
+    encoder workspace do not fit the free-VRAM floor, so a vision-on launcher names --vision-offload auto."""
+    for name in ("dc26b-24gb", "dc26b-16gb"):
+        profile = launcher.ServeProfile(profile=name, vision=True)
+        flags = launcher.serve_groups(profile, mtp=True, vision=True)
+        flat = [flag for group in flags for flag in group]
+        assert "--vision" in flat
+        assert flat[flat.index("--vision-offload") + 1] == "auto", f"{name} vision did not overlay"
+        assert launcher.vision_offload_mode(profile, True) == "auto"
+        # An explicit on is the same overlay route and is kept; off is refused rather than silently changed.
+        assert launcher.vision_offload_mode(launcher.ServeProfile(profile=name, vision=True, vision_offload="on"),
+                                            True) == "on"
+        with pytest.raises(ValueError, match="free-VRAM floor"):
+            launcher.vision_offload_mode(launcher.ServeProfile(profile=name, vision=True, vision_offload="off"), True)
+    # The 32 GB tiers keep the server default (no flag).
+    general = launcher.ServeProfile(profile="dc26b-general", vision=True)
+    flat = [flag for group in launcher.serve_groups(general, mtp=True, vision=True) for flag in group]
+    assert "--vision" in flat and "--vision-offload" not in flat
+
+
 def test_dc26b_launcher_documents_the_bf16_ring_default_and_the_16gb_fp8_exception():
     """Operator 2026-12-07 follow-up: the 26B ring is BF16 on every tier but 16 GB, where it is a space choice."""
     for name in ("dc26b-general", "dc26b-24gb"):
