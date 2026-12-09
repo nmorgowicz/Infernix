@@ -225,10 +225,15 @@ infernix_add_test(infernix_gemma4_vision_frontend_test
           "${PROJECT_SOURCE_DIR}/src/models/gemma4/frontend/tool_parser.cpp"
           "${PROJECT_SOURCE_DIR}/src/core/content_hash.cpp"
           "${PROJECT_SOURCE_DIR}/src/runtime/prefix_cache/block_hash.cpp"
+          # CancellationView::requested (PreparationControl's checkpoint); pure types.h code.
+          "${PROJECT_SOURCE_DIR}/src/runtime/engine/public_types.cpp"
   LIBRARIES infernix_text infernix_grammar infernix_xgrammar infernix_jinja infernix_media_decode
             infernix::json)
 target_include_directories(infernix_gemma4_vision_frontend_test PRIVATE
-  ${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp)
+  ${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp
+  # output_session.cpp includes runtime/contract/execution.h, whose DeviceMemoryExhausted lives beside
+  # cuda_runtime.h in core/device.h. The test compiles that header only; no CUDA code is built or linked.
+  ${CUDAToolkit_INCLUDE_DIRS})
 target_include_directories(infernix_gemma4_vision_frontend_test SYSTEM PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson)
 target_compile_definitions(infernix_gemma4_vision_frontend_test PRIVATE

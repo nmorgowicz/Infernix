@@ -13,6 +13,8 @@
 #include "models/gemma4/frontend/image.h"
 #include "models/gemma4/frontend/tokenizer.h"
 
+#include <nlohmann/json.hpp>
+
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -30,6 +32,7 @@ namespace {
 
 namespace g4 = infernix::models::gemma4;
 namespace fs = std::filesystem;
+using Json = nlohmann::ordered_json;
 
 int failures = 0;
 
@@ -110,6 +113,64 @@ void expect_invalid_argument(const std::function<void()>& body, const std::strin
         check(std::string(error.what()).find(needle) != std::string::npos,
               label + " message: " + error.what());
     }
+}
+
+infernix::ChatRole role_of(const std::string& name) {
+    if (name == "system") { return infernix::ChatRole::System; }
+    if (name == "developer") { return infernix::ChatRole::Developer; }
+    if (name == "user") { return infernix::ChatRole::User; }
+    if (name == "assistant") { return infernix::ChatRole::Assistant; }
+    if (name == "tool") { return infernix::ChatRole::Tool; }
+    throw std::runtime_error("unknown role " + name);
+}
+
+// The committed HF chat fixtures (tests/models/gemma4/fixtures/chat_fixtures20.json) as a PromptInput.
+infernix::PromptInput fixture_prompt(const Json& item) {
+    infernix::PromptInput input;
+    for (const Json& source : item.at("messages")) {
+        infernix::ChatMessage message;
+        message.role = role_of(source.at("role").get<std::string>());
+        infernix::MessagePart part;
+        part.kind = infernix::MessagePartKind::Text;
+        part.text = source.value("content", std::string());
+        message.parts.push_back(std::move(part));
+        message.reasoning_content = source.value("reasoning_content", std::string());
+        message.tool_call_id = source.value("tool_call_id", std::string());
+        for (const Json& entry : source.value("tool_calls", Json::array())) {
+            message.tool_calls.push_back({entry.value("id", std::string()),
+                                          entry.at("function").at("name").get<std::string>(),
+                                          entry.at("function").at("arguments").dump()});
+        }
+        input.messages.push_back(std::move(message));
+    }
+    for (const Json& tool : item.value("tools", Json::array())) {
+        input.options.tool_jsons.push_back(tool.dump());
+    }
+    input.options.enable_thinking = item.value("enable_thinking", false);
+    if (item.value("continue_final", false)) {
+        input.options.continuation = infernix::PromptContinuationMode::ContinueFinalAssistant;
+    }
+    return input;
+}
+
+// Text-only prompts must keep the token sequence of the text-only (gemma4) frontend: a message without a media
+// part still renders as a plain string through the chat template, so its ids are exactly the committed HF
+// fixture ids (the same ones test_frontend_fixtures.cpp asserts against the text-only path). Stated the other
+// way: enabling --vision adds no token and no rendering change when the prompt carries no media.
+void text_only_prompt_bytes(const fs::path& fixtures, const g4::Frontend& frontend) {
+    const Json chats = Json::parse(read_file(fixtures / "chat_fixtures20.json"));
+    int mismatches = 0;
+    for (const Json& item : chats) {
+        const std::string name = item.at("name").get<std::string>();
+        const auto want = item.at("ids").get<std::vector<infernix::TokenId>>();
+        const auto prompt = frontend.prepare(fixture_prompt(item));
+        if (prompt.tokens() != want) {
+            if (++mismatches <= 5) { std::cerr << "FAIL text-only " << name << " ids differ\n"; }
+        }
+        check(!prompt.summary().has_media && prompt.media().empty(), "text-only " + name + " has no media");
+    }
+    check(mismatches == 0, "text-only prompts keep the committed token ids (" + std::to_string(chats.size()) +
+                               " conversations)");
 }
 
 } // namespace
@@ -210,6 +271,9 @@ int main() {
         // 280 fits a 512-token chunk (the 24/16 GB tiers' allowed budget).
         g4::Frontend chunked = make_frontend(fixture, 280, 512);
         check(chunked.vision_image_budget().max_pixels == 280ULL * 48ULL * 48ULL, "280 fits chunk 512");
+
+        // No media: the prompt bytes and ids are those of the text-only gemma4 frontend, unchanged by --vision.
+        text_only_prompt_bytes(fixtures.parent_path(), frontend);
     } catch (const std::exception& error) {
         std::cerr << "FAIL exception: " << error.what() << '\n';
         return 1;

@@ -2,7 +2,7 @@
 
 #include "models/gemma4/frontend/output_session.h"
 #include "models/gemma4/frontend/prompt.h"
-#include "models/gemma4/model.h"
+#include "models/gemma4/frontend/text_resources.h"
 #include <filesystem>
 #include <memory>
 #include <span>
