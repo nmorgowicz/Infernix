@@ -1,6 +1,9 @@
 #include "infernix/ops/gemma4_vision_tokens_to_heads.h"
 #include "ops/launcher/gemma4_vision_tokens_to_heads.h"
 
+#include <stdexcept>
+#include <string>
+
 namespace infernix::ops {
 namespace {
 
