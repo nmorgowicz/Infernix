@@ -616,6 +616,8 @@ std::string format_server_start_json(
              {"gemma4_qk", infernix::gemma4_qk_name(engine_options.gemma4_qk)},
              {"gemma4_q5_prefill", infernix::gemma4_q5_prefill_name(engine_options.gemma4_q5_prefill)},
              {"gemma4_moe_prefill", infernix::gemma4_moe_prefill_name(engine_options.gemma4_moe_prefill)},
+             {"gemma4_decode_invariant",
+              infernix::gemma4_decode_invariant_name(engine_options.gemma4_decode_invariant)},
              {"kv_window_cache", product::kv_window_dtype_name(engine_options.kv_window_cache)},
              {"logits_dtype", product::logits_dtype_name(engine_options.logits_dtype)},
              {"vision", engine_options.enable_vision},

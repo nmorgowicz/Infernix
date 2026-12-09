@@ -52,6 +52,20 @@ void require_ggml_policy(ops::LinearPolicy policy) {
     }
 }
 
+// --gemma4-decode-invariant: a narrow call of a row-scaled FP8 projection takes its registered
+// column-invariant A16 route (a column's bits no longer depend on the call's width). Every other
+// format, width and policy keeps the artifact's route.
+ops::LinearPolicy decode_invariant_policy(const Weight& weight, ops::LinearPolicy policy, int tokens,
+                                          bool column_invariant) {
+    if (!column_invariant || tokens > kDecodeInvariantMaxColumns) { return policy; }
+    if (weight.qtype != QType::FP8_E4M3FN_ROW_BF16 && weight.qtype != QType::FP8_E4M3FN_ROW_F32) {
+        return policy;
+    }
+    return ops::linear_column_invariant_route(weight.qtype, weight.n, weight.k)
+               ? ops::LinearPolicy::A16ColumnInvariant
+               : policy;
+}
+
 // The FP8_E4M3FN_ROW_BF16 descriptor of `rows` x `k` codes at `payload` with the row multipliers at the
 // format's scale plane offset (the layout fp8_row_geometry checks).
 Weight fp8_row_weight(void* payload, int rows, int k) {
@@ -83,7 +97,8 @@ Weight fp8_row_weight(void* payload, int rows, int k) {
 
 void project(const Tensor& x, const Weight& weight, ops::LinearPolicy policy, Tensor& out,
              ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
-             ops::LinearRoutes q5_routes) {
+             ops::LinearRoutes q5_routes, bool column_invariant) {
+    policy = decode_invariant_policy(weight, policy, x.ne[1], column_invariant);
     if (out.dtype == DType::BF16 && ops::linear_q5_int8_prefill_selected(weight, x.ne[1], q5_routes)) {
         // The explicit opt-in: exact stored codes x INT8 activations, whatever the Use's policy says.
         ops::linear(x, weight, out, policy, workspace, stream, q5_routes);
@@ -110,11 +125,13 @@ void project(const Tensor& x, const Weight& weight, ops::LinearPolicy policy, Te
 
 void project(const Tensor& x, const Weight& weight, const GgmlProjection& ggml, ops::LinearPolicy policy,
              Tensor& out, ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
-             ops::LinearRoutes q5_routes) {
+             ops::LinearRoutes q5_routes, bool column_invariant) {
     if (!ggml.active()) {
-        project(x, weight, policy, out, gemm, workspace, stream, q5_routes);
+        project(x, weight, policy, out, gemm, workspace, stream, q5_routes, column_invariant);
         return;
     }
+    // GGUF blocks have no registered FP8 column-invariant route: the width-dispatched routes stay.
+    (void)column_invariant;
     require_ggml_policy(policy);
     if (x.ne[1] >= kGgmlDenseMinTokens && out.dtype == DType::BF16 && ops::allows_a8(policy)) {
         // Prefill, AllowA8: E4M3 rows with BF16 row multipliers (q4's bake contract), then the FP8 A8 GEMM.

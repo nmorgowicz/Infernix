@@ -115,6 +115,19 @@ const CONTEXT: FormSection = {
       more: true,
     },
     {
+      kind: "select",
+      flag: "--gemma4-decode-invariant",
+      label: "Gemma 4 decode/verify invariance",
+      help: "Decode and MTP-verification calls of at most 8 columns run the column-invariant FP8 A16 route and the one-column attention split, so a greedy verify round reproduces plain decode's ids. mtp (the engine default) applies it on a 26B-A4B text artifact that carries an MTP assistant, plain decode included; the 31B keeps its width-dispatched routes. Exact (no lossy step), but it changes decode's bits from the width-dispatched default.",
+      options: [
+        { value: "off", label: "Off (width-dispatched)" },
+        { value: "on", label: "On" },
+        { value: "mtp", label: "MTP only (default)" },
+      ],
+      unsetLabel: "mtp (default)",
+      more: true,
+    },
+    {
       kind: "number",
       flag: "--gemma4-offload-frames",
       label: "Gemma 4 26B expert frames",

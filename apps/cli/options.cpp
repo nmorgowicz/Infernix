@@ -123,6 +123,7 @@ constexpr std::array kCliOptions{
     CliOption{"--gemma4-sliding-kv"},
     CliOption{"--gemma4-q5-prefill"},
     CliOption{"--gemma4-moe-prefill"},
+    CliOption{"--gemma4-decode-invariant"},
     CliOption{"--gemma4-host-experts"},
     CliOption{"--gemma4-offload-frames"},
     CliOption{"--gemma4-prefill-cold"},
@@ -340,6 +341,12 @@ std::string usage_text(const char* argv0) {
            "                           64+ columns; a16 is the exact grouped integer route (opt-out), int8-g*\n"
            "                           quantize the activation per 32/64 values of K and use the s8\n"
            "                           tensor cores (lossy, weights exact). Narrow decode/MTP stays A16.\n"
+           "  --gemma4-decode-invariant M  off | on | mtp (default): Gemma4 decode and MTP-verification\n"
+           "                           calls of at most 8 columns run the column-invariant FP8 A16 route\n"
+           "                           and the one-column attention split, so a verify round reproduces\n"
+           "                           plain decode's bits. mtp applies it on a 26B-A4B text artifact\n"
+           "                           that carries an MTP assistant (plain decode included); off is the\n"
+           "                           width-dispatched route.\n"
            "  --gemma4-host-experts N  experimental 26B-A4B only: execute the lowest N experts of\n"
            "                           every routed bank on the CPU from the artifact's mapped bytes;\n"
            "                           the device keeps a compact bank of experts [N,128). Requires\n"
@@ -720,6 +727,8 @@ Options parse_options(int argc, char** argv) {
             options.gemma4_q5_prefill = parse_gemma4_q5_prefill(value(arg));
         } else if (arg == "--gemma4-moe-prefill") {
             options.gemma4_moe_prefill = parse_gemma4_moe_prefill(value(arg));
+        } else if (arg == "--gemma4-decode-invariant") {
+            options.gemma4_decode_invariant = parse_gemma4_decode_invariant(value(arg));
         } else if (arg == "--gemma4-host-experts") {
             const std::uint64_t count = parse_u64(value(arg), "gemma4-host-experts");
             if (count > std::numeric_limits<std::uint32_t>::max()) {

@@ -50,6 +50,11 @@ struct Gemma4LayerWeights {
     // --gemma4-q5-prefill (q5_prefill_routes): the route flag of this layer's native Q5 projections at 64 or more
     // columns; Exact is the stored-code A16 default.
     ops::LinearRoutes q5_routes = ops::LinearRoutes::Exact;
+    // --gemma4-decode-invariant: this layer's row-scaled FP8 projections of at most
+    // kDecodeInvariantMaxColumns columns take their registered column-invariant A16 route, and its
+    // narrow attention calls pin the one-column context split, so a K-column verification computes
+    // a column exactly as a one-column decode does.
+    bool decode_invariant = false;
     GgmlProjection qkv_ggml;
     GgmlProjection o_ggml;
     GgmlProjection gate_up_ggml;
@@ -142,10 +147,13 @@ void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& tok
                    const gpu::OffloadPlan* offload = nullptr);
 
 // Final norm, A16-only output head and logit softcap for hidden [hidden,C] into logits [vocab,C].
-// hidden is not modified. The Gemma FP8 vocabulary projection writes BF16 logits.
+// hidden is not modified. The Gemma FP8 vocabulary projection writes BF16 logits. decode_invariant
+// puts a call of at most kDecodeInvariantMaxColumns columns on the head's registered column-invariant
+// route, as the layer projections do (--gemma4-decode-invariant).
 void gemma4_logits(const Tensor& hidden, Tensor& logits, const void* final_norm,
                    const Weight& output_head, float softcap, float rms_eps,
-                   ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream);
+                   ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
+                   bool decode_invariant = false);
 
 // Embed, run every layer, final norm, output head, then logit softcap.
 // hidden and logits are caller storage, [hidden,T] and [vocab,T].

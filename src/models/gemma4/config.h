@@ -121,6 +121,11 @@ struct AssistantConfig {
 
 struct Config {
     TextConfig text;
+    // The artifact carries an `mtp` component, whether or not this run selects it. The
+    // --gemma4-decode-invariant `mtp` default keys on the artifact (see LoadOptions), so a plain
+    // decode and the verify forward of the same file must agree on the route; the run's --spec
+    // only decides whether the assistant is loaded.
+    bool has_mtp_component = false;
     // Present when the load selects the MTP assistant (LoadOptions::mtp()).
     std::optional<AssistantConfig> mtp;
 };

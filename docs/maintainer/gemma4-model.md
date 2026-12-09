@@ -728,7 +728,28 @@ licensed tokens. At nonzero temperature infernix uses **one-hot proposal rejecti
 on rejection sample the target support excluding d, and draw a bonus row on all-accepted.
 For a fixed selecting target law this one-hot rejection construction preserves that law;
 it does **not** establish the same law as plain decode when row arithmetic/reduction
-schedules change with verify width, nor the same seeded text. No end-to-end d2 distribution
+schedules change with verify width, nor the same seeded text.
+
+**Decode/verification column invariance (2026-12-09).** A verify row is `K+1` columns wide while plain
+decode runs one, and two of the 26B text route's kernels dispatched on that width: the FP8 A16 dense
+projection (`fp8_dense::launch_a16`: a one-column GEMV below two columns, the eight-warp K split above)
+and the attention context split (`gemma4_attention_chunks`/`gemma4_decode_d512_chunks` count the call's
+columns). Both changed only the FP32 summation order, at 1-4 BF16 ulps of the logits, which over 30
+layers flipped near-tie greedy argmaxes - so greedy MTP did not reproduce plain decode's ids on the
+26B-A4B, and the acceptance sweep saw it. `--gemma4-decode-invariant off|on|mtp` now selects a
+width-invariant decode/verification route: `fp8_dense::launch_invariant` runs the eight-column K-split
+schedule at every width for the five 26B text shapes that register it (`[8192,2816]`, `[9216,2816]`,
+`[2816,4096]`, `[2816,8192]`, `[262144,2816]`; the 31B shapes and the drafter register nothing), and a
+narrow attention call (at most eight columns) passes the one-column chunk count as its plan. Every
+other width, format and policy keeps the artifact's route, so prompt prefill is untouched. `mtp`, the
+default, resolves to `on` only when the artifact carries an MTP component and the text hidden size is
+2,816 (the 26B-A4B), keyed on the artifact rather than on this run's `--spec`, so a plain decode and
+a verify forward of the same file take one route; the 31B and non-Gemma loads stay `off`. It is exact -
+the weights, KV codecs and logits dtype
+are unchanged, and decode's bits move once, both schedules onto the same route. `off` reproduces the
+width-dispatched bits. Gates, cost and the decision: tooling `docs/plans/20261209-dc26b-mtp-width-invariance.md`.
+
+No end-to-end d2 distribution
 equivalence is qualified by that algebra. The Google-source general-use battery also retained
 greedy off/d2 text differences; these do not isolate a cause or prove RP quality loss.
 Sampling order also matters: penalties precede top-k; temperature precedes top-p/min-p

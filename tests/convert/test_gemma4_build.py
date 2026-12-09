@@ -2525,6 +2525,21 @@ def test_dc26b_tight_profiles_store_key_only_global_kv_and_revert_on_request():
         "1024", "2", 512, "mine")
 
 
+def test_dc26b_launcher_notes_the_width_invariant_decode_default():
+    """Operator 2026-12-09: mtp is the engine default for a 26B-A4B text artifact, so the launcher emits no flag."""
+    for name in launcher.DC26B_PROFILES:
+        settings = launcher.ServeProfile(profile=name)
+        text = "\n".join(launcher.launcher_lines("S", "A", settings, mtp=True, vision=False))
+        assert "Width-invariant decode and verification" in text
+        assert "--gemma4-decode-invariant off restores" in text
+        assert "--gemma4-decode-invariant" not in serve_flags(settings)
+    # The 31B and every other profile keep the width-dispatched default and document nothing.
+    for settings in (launcher.ServeProfile(), launcher.ServeProfile(profile="q5-quality")):
+        text = "\n".join(launcher.launcher_lines("S", "A", settings, mtp=True, vision=False))
+        assert "Width-invariant decode" not in text
+        assert "--gemma4-decode-invariant" not in serve_flags(settings)
+
+
 def test_dc26b_16gb_launcher_emits_the_expert_frame_offload_route():
     """A 16 GB start needs the frame tier: cold profile + derived frames + eager route + embedding in RAM."""
     profile = launcher.ServeProfile(profile="dc26b-16gb")

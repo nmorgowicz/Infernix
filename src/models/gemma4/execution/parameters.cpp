@@ -298,6 +298,17 @@ ParameterGeometry Parameters::geometry(const Model& source) {
     out.layers.reserve(weights.layers.size());
     const auto q5_routes = q5_prefill_routes(source.options().gemma4_q5_prefill);
     const auto q5_mode = source.options().gemma4_q5_prefill;
+    // --gemma4-decode-invariant: on selects the width-invariant decode/verification routes; mtp (the
+    // engine default) selects them on a 26B-A4B text artifact that carries an MTP assistant (hidden
+    // 2,816), the only artifact whose projections and head register the route. It is keyed on the
+    // artifact, not on this run's --spec: a plain decode and the MTP verify forward of the same
+    // artifact must take the same route, or the verify row still differs from the decode row it has
+    // to reproduce. Without an MTP component (and on the 31B) the width-dispatched routes stay.
+    const auto invariant_mode = source.options().gemma4_decode_invariant;
+    const bool decode_invariant =
+        invariant_mode == Gemma4DecodeInvariant::On ||
+        (invariant_mode == Gemma4DecodeInvariant::Mtp && source.config().has_mtp_component &&
+         config.hidden_size == 2816);
     for (std::size_t i = 0; i < weights.layers.size(); ++i) {
         const auto& stored = weights.layers[i];
         const auto kind = config.layer_types[i];
@@ -315,6 +326,7 @@ ParameterGeometry Parameters::geometry(const Model& source) {
         layer.rms_eps = config.rms_norm_eps;
         layer.global_layer = kind == LayerKind::Global;
         layer.q5_routes = q5_routes;
+        layer.decode_invariant = decode_invariant;
         PreparedProjection qkv;
         WeightId q_norm, k_norm, output;
         if (layer.global_layer) {

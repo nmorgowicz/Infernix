@@ -90,6 +90,10 @@ struct LoadOptions {
     Gemma4Q5Prefill gemma4_q5_prefill = Gemma4Q5Prefill::A16;
     // Gemma4 26B-A4B (EngineOptions::gemma4_moe_prefill): the routed experts' wide-call activation precision.
     Gemma4MoePrefill gemma4_moe_prefill = Gemma4MoePrefill::Int8G64;
+    // Gemma4 (EngineOptions::gemma4_decode_invariant): width-invariant decode and verification routes.
+    // mtp resolves at load to on for a 26B-A4B text artifact (hidden 2,816) that carries an MTP
+    // assistant, whether or not this run enables --spec, so plain decode and the verify round share it.
+    Gemma4DecodeInvariant gemma4_decode_invariant = Gemma4DecodeInvariant::Mtp;
     // Gemma4 26B-A4B only (EngineOptions::gemma4_host_experts): experts [0, N) of every routed bank are
     // executed by the CPU host tier from the artifact's bank bytes (read-only mapping), and the device
     // keeps only the resident [N, 128) records in a compact bank. 0 is the resident route, unchanged.
@@ -225,6 +229,8 @@ struct LoadOptions {
             .gemma4_q5_prefill = architecture == Architecture::Gemma4 ? options.gemma4_q5_prefill : Gemma4Q5Prefill::A16,
             .gemma4_moe_prefill =
                 architecture == Architecture::Gemma4 ? options.gemma4_moe_prefill : Gemma4MoePrefill::A16,
+            .gemma4_decode_invariant =
+                architecture == Architecture::Gemma4 ? options.gemma4_decode_invariant : Gemma4DecodeInvariant::Off,
             .gemma4_host_experts = architecture == Architecture::Gemma4 ? options.gemma4_host_experts : 0,
             .gemma4_offload_frames = architecture == Architecture::Gemma4 ? options.gemma4_offload_frames : 0,
             .gemma4_prefill_cold =

@@ -88,8 +88,9 @@ struct Rig {
     std::unique_ptr<g4::execution::Parameters> parameters;
     std::unique_ptr<g4::Frontend> frontend;
 
-    Rig(const char* artifact, std::uint32_t max_context)
-        : model(g4::load_model(artifact, {}, device)),
+    Rig(const char* artifact, std::uint32_t max_context,
+        infernix::models::LoadOptions load = infernix::models::LoadOptions{})
+        : model(g4::load_model(artifact, load, device)),
           parameters(std::make_unique<g4::execution::Parameters>(*model, device.stream)),
           frontend(std::make_unique<g4::Frontend>(model->resources(), g4::FrontendOptions{.max_context = max_context})) {}
 

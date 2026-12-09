@@ -30,18 +30,35 @@ std::size_t aligned(std::size_t bytes) {
 
 } // namespace
 
+int gemma4_attention_invariant_chunks(std::int32_t head_dim, std::int32_t q_heads,
+                                      std::int32_t kv_heads) {
+    if (head_dim != 256 && head_dim != 512) {
+        throw std::invalid_argument("gemma4_attention: unsupported head dimension");
+    }
+    if (q_heads <= 0 || kv_heads <= 0 || q_heads % kv_heads != 0) {
+        throw std::invalid_argument("gemma4_attention: unsupported query/KV head counts");
+    }
+    return detail::gemma4_attention_simt_chunks(1, q_heads, kv_heads, head_dim, 0);
+}
+
 std::size_t gemma4_attention_workspace_capacity_bytes(std::int32_t head_dim, std::int32_t q_heads,
-                                                      std::int32_t kv_heads, std::int32_t tokens) {
+                                                      std::int32_t kv_heads, std::int32_t tokens,
+                                                      int plan_chunks) {
     std::size_t widest = 0;
     if (head_dim <= 0 || q_heads <= 0 || kv_heads <= 0 || tokens <= 0) { return widest; }
     for (std::int32_t count = 1; count <= tokens; ++count) {
         int parts = 1;
         if (count < detail::kGemma4AttentionMmaMinTokens) {
-            parts = detail::gemma4_attention_chunks(count, kv_heads);
-            // Bound both decode kernels so the workspace never depends on the switch.
-            if (head_dim == 512 && q_heads % kv_heads == 0 &&
-                q_heads / kv_heads <= detail::kGemma4DecodeD512MaxGroup) {
-                parts = std::max(parts, detail::gemma4_decode_d512_chunks(count, kv_heads));
+            if (plan_chunks > 0 && count <= kGemma4InvariantMaxColumns) {
+                // The pinned width-independent plan every narrow call of this program uses.
+                parts = plan_chunks;
+            } else {
+                parts = detail::gemma4_attention_chunks(count, kv_heads);
+                // Bound both decode kernels so the workspace never depends on the switch.
+                if (head_dim == 512 && q_heads % kv_heads == 0 &&
+                    q_heads / kv_heads <= detail::kGemma4DecodeD512MaxGroup) {
+                    parts = std::max(parts, detail::gemma4_decode_d512_chunks(count, kv_heads));
+                }
             }
         } else if (head_dim == 512) {
             // Unclamped bound covers every context length a graph bucket can reach. The
@@ -61,7 +78,8 @@ std::size_t gemma4_attention_workspace_capacity_bytes(std::int32_t head_dim, std
 
 void gemma4_attention(const Tensor& q, const Gemma4CacheView& cache,
                       const Tensor& positions, int window, float scale,
-                      Tensor& out, WorkspaceArena& workspace, cudaStream_t stream) {
+                      Tensor& out, WorkspaceArena& workspace, cudaStream_t stream,
+                      int plan_chunks) {
     require_bf16(q, "q");
     detail::validate_gemma4_cache(cache, q.ne[0], window == 0, "gemma4_attention");
     const Tensor& k_pages = *cache.k_pages;
@@ -116,8 +134,11 @@ void gemma4_attention(const Tensor& q, const Gemma4CacheView& cache,
                 workspace.alloc(DType::FP32, {2, segments, q_heads, tokens}).data);
         }
     } else if (tokens < detail::kGemma4AttentionMmaMinTokens) {
+        // The pinned plan (--gemma4-decode-invariant) is the one-column plan; the launcher drops it
+        // for wider calls, and the arena is not charged for those.
+        const int pinned = tokens <= kGemma4InvariantMaxColumns ? plan_chunks : 0;
         const int chunks =
-            detail::gemma4_attention_simt_chunks(tokens, q_heads, kv_heads, head_dim);
+            detail::gemma4_attention_simt_chunks(tokens, q_heads, kv_heads, head_dim, pinned);
         if (chunks > 1) {
             partial = static_cast<float*>(
                 workspace.alloc(DType::FP32, {head_dim, chunks, q_heads, tokens}).data);
@@ -126,7 +147,8 @@ void gemma4_attention(const Tensor& q, const Gemma4CacheView& cache,
         }
     }
     detail::gemma4_attention_launch(q, cache, positions, window, scale, out,
-                                    partial, stats, stream);
+                                    partial, stats, stream,
+                                    tokens <= kGemma4InvariantMaxColumns ? plan_chunks : 0);
 }
 
 } // namespace infernix::ops

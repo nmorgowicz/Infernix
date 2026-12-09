@@ -83,7 +83,11 @@ std::size_t gemma4_layer_workspace_bytes(const Gemma4LayerWeights& weights, int 
                                                     tokens, weights.q5_routes),
                                    down_scratch,
                                    ops::gemma4_attention_workspace_capacity_bytes(
-                                       weights.head_dim, weights.q_heads, weights.kv_heads, tokens)});
+                                       weights.head_dim, weights.q_heads, weights.kv_heads, tokens,
+                                       weights.decode_invariant
+                                           ? ops::gemma4_attention_invariant_chunks(
+                                                 weights.head_dim, weights.q_heads, weights.kv_heads)
+                                           : 0)});
     return add_bytes(add_bytes(multiply_bytes(elements, static_cast<std::size_t>(tokens) * 2), scratch),
                      kAllocations * kAlignment);
 }
@@ -136,7 +140,7 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
     auto qn = workspace.alloc(DType::BF16, {q_rows, tokens});
 
     project(hidden_n, weights.qkv, weights.qkv_ggml, weights.qkv_policy, qkv, gemm, workspace, stream,
-            weights.q5_routes);
+            weights.q5_routes, weights.decode_invariant);
     emit("qkv_projection", qkv);
     Tensor qn_heads(qn.data, DType::BF16, {dim, weights.q_heads, tokens});
     // A prompt call too wide for the persistent ring runs on the staging ring: window rows in, the call's
@@ -160,11 +164,17 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
     auto attn = workspace.alloc(DType::BF16, {q_rows, tokens});
     auto projected = workspace.alloc(DType::BF16, {hidden, tokens});
     Tensor attn_heads(attn.data, DType::BF16, {dim, weights.q_heads, tokens});
+    // --gemma4-decode-invariant: a decode/verification call keeps the one-column context split, so
+    // its columns are bit-identical to a one-column decode; a prompt call passes 0 and dispatches.
+    const int plan_chunks =
+        weights.decode_invariant && tokens <= ops::kGemma4InvariantMaxColumns
+            ? ops::gemma4_attention_invariant_chunks(dim, weights.q_heads, weights.kv_heads)
+            : 0;
     ops::gemma4_attention(qn_heads, kv, positions, weights.window, 1.0f, attn_heads,
-                          workspace, stream);
+                          workspace, stream, plan_chunks);
     emit("attention", attn);
     project(attn, weights.o_proj, weights.o_ggml, weights.o_policy, projected, gemm, workspace, stream,
-            weights.q5_routes);
+            weights.q5_routes, weights.decode_invariant);
     emit("o_proj", projected);
     if (weights.moe) {
         if (moe_workspace == nullptr || !moe_workspace->prepared()) {
@@ -226,12 +236,16 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
 
     auto gate_up = workspace.alloc(DType::BF16, {2 * inter, tokens});
     project(hidden_n, weights.gate_up, weights.gate_up_ggml, weights.gate_up_policy, gate_up, gemm, workspace,
-            stream, weights.q5_routes);
+            stream, weights.q5_routes, weights.decode_invariant);
     const Tensor gate = gate_up.slice(0, 0, inter);
     const Tensor up = gate_up.slice(0, inter, inter);
     auto activated = workspace.alloc(DType::BF16, {inter, tokens});
+    // --gemma4-decode-invariant takes the projected (policy-bearing) call at the decode widths, so an
+    // FP8 down projection cannot slip onto an A8 ready-activation route there.
+    const bool invariant_down = weights.decode_invariant && tokens <= kDecodeInvariantMaxColumns;
     const bool fused_down =
-        !weights.down_ggml.active() && ops::linear_takes_a8_ready(weights.down, tokens, weights.down_policy);
+        !invariant_down && !weights.down_ggml.active() &&
+        ops::linear_takes_a8_ready(weights.down, tokens, weights.down_policy);
     const DownA8 down_codes = fused_down ? prepare_down_a8(workspace, inter, tokens) : DownA8{};
     ops::geglu(gate, up, activated, stream, down_codes.codes, down_codes.scales,
                hf_two_round_geglu ? ops::GegluVariant::kHfTwoRound : ops::GegluVariant::kTanh);
@@ -240,7 +254,7 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
                            gemm, workspace, stream);
     } else {
         project(activated, weights.down, weights.down_ggml, weights.down_policy, projected, gemm, workspace,
-                stream, weights.q5_routes);
+                stream, weights.q5_routes, weights.decode_invariant);
     }
     const Tensor next_norm = norm_weight(next_input_norm, hidden);
     ops::gemma4_residual_norm(projected, norm_weight(weights.post_ff_norm, hidden),
@@ -311,7 +325,8 @@ void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& tok
 
 void gemma4_logits(const Tensor& hidden, Tensor& logits, const void* final_norm,
                    const Weight& output_head, float softcap, float rms_eps,
-                   ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream) {
+                   ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
+                   bool decode_invariant) {
     if (hidden.ne[1] != logits.ne[1]) {
         throw std::invalid_argument("gemma4_logits: one logits column per hidden column");
     }
@@ -321,7 +336,8 @@ void gemma4_logits(const Tensor& hidden, Tensor& logits, const void* final_norm,
     auto scope = workspace.scope();
     auto normed = workspace.alloc(DType::BF16, {hidden.ne[0], hidden.ne[1]});
     ops::rmsnorm(hidden, norm_weight(final_norm, hidden.ne[0]), rms_eps, false, normed, stream);
-    project(normed, output_head, ops::LinearPolicy::A16Only, logits, gemm, workspace, stream);
+    project(normed, output_head, ops::LinearPolicy::A16Only, logits, gemm, workspace, stream,
+            ops::LinearRoutes::Exact, decode_invariant);
     ops::logit_softcap(logits, softcap, stream);
 }
 

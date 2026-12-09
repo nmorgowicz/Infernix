@@ -219,6 +219,23 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t
 
 inline bool uses_a8(std::int32_t, std::int32_t) { return false; }
 
+// A16ColumnInvariant: the eight-column K-split schedule at every width, one eight-column slice at a
+// time. That schedule's K warps, K slices and FP32 partial tree are compile-time constants and the
+// kernel masks the columns past the slice, so a column's output bits are a function of its own input
+// and the weight alone, at every T. Eight-column slices are the narrow decode tile, not a prefill
+// route; the Gemma 4 decode/verification caller selects this policy at no more than eight columns.
+template <class Geometry>
+void launch_invariant(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    constexpr int kSlice = 8;
+    for (std::int32_t offset = 0; offset < x.ne[1]; offset += kSlice) {
+        const std::int32_t remaining = x.ne[1] - offset;
+        const std::int32_t count     = remaining < kSlice ? remaining : kSlice;
+        const Tensor input       = x.slice(1, offset, count);
+        Tensor output            = out.slice(1, offset, count);
+        launch_ksplit<Geometry, kSlice>(input, weight, output, stream);
+    }
+}
+
 template <int N, int K>
 constexpr Fp8LinearShape shape() {
     return {N, K, launch_a16<Fp8Geometry<N, K>>, nullptr, uses_a8};

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/tensor.h"
+#include "infernix/ops/gemma4_attention.h"
 #include "infernix/ops/gemma4_cache.h"
 
 #include <cuda_runtime.h>
@@ -54,22 +55,27 @@ bool gemma4_decode_d512_selected(std::int32_t head_dim, std::int32_t q_heads,
 int gemma4_decode_d512_chunks(std::int32_t tokens, std::int32_t kv_heads);
 
 // Chunk count the SIMT decode path (query widths < 64) uses for this shape: the shared
-// D=512 kernel's when selected, else gemma4_attention_chunks.
+// D=512 kernel's when selected, else gemma4_attention_chunks. A nonzero plan_chunks is a pinned
+// width-independent plan (the one-column count) and wins, for the decode/verification widths
+// only.
 int gemma4_attention_simt_chunks(std::int32_t tokens, std::int32_t q_heads,
-                                 std::int32_t kv_heads, std::int32_t head_dim);
+                                 std::int32_t kv_heads, std::int32_t head_dim, int plan_chunks = 0);
 
 // KV-head-shared D=512 decode kernel (BF16 or FP8 KV). partial/stats use the layout of
-// gemma4_attention_launch with gemma4_decode_d512_chunks parts.
+// gemma4_attention_launch with gemma4_decode_d512_chunks parts; plan_chunks pins the one-column
+// count (--gemma4-decode-invariant).
 void gemma4_attention_decode_d512_launch(const Tensor& q, const Gemma4CacheView& cache,
                                          const Tensor& positions, int window, float scale,
                                          Tensor& out, float* partial, float* partial_stats,
-                                         cudaStream_t stream);
+                                         cudaStream_t stream, int plan_chunks = 0);
 
 // partial is FP32 [D, parts, Hq, T] and stats FP32 [2, parts, Hq, T], unused for parts=1.
 // parts is gemma4_attention_chunks for SIMT or gemma4_attention_mma_d512_segments for D512 MMA.
+// plan_chunks pins the width-independent decode/verification plan (dropped for wider calls).
 void gemma4_attention_launch(const Tensor& q, const Gemma4CacheView& cache,
                              const Tensor& positions, int window, float scale, Tensor& out,
-                             float* partial, float* stats, cudaStream_t stream);
+                             float* partial, float* stats, cudaStream_t stream,
+                             int plan_chunks = 0);
 
 // Tensor-core path for wide prefill chunks (D=256 or 512). The D=512 kernel may split the
 // context into segments and then needs the same partial/stats workspace as above.

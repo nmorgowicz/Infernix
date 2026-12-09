@@ -1101,8 +1101,13 @@ struct ProgramImpl {
     void head_body(int first, int n, int output_first = 0) {
         workspace.reset();
         auto out = head.slice(1, output_first, n);
+        // --gemma4-decode-invariant: a decode/verification head call (at most kDecodeInvariantMaxColumns
+        // columns) uses the same column-invariant route its layer projections take; a prompt head call
+        // keeps the artifact's A16 route (the width gate is inside project/gemma4_logits).
+        const bool decode_invariant = !parameters.layers.empty() && parameters.layers.front().decode_invariant;
         gemma4_logits(hidden_columns(first, n), out, parameters.final_norm, parameters.output_head,
-            config().final_logit_softcapping, config().rms_norm_eps, gemm, workspace, stream);
+            config().final_logit_softcapping, config().rms_norm_eps, gemm, workspace, stream,
+            decode_invariant);
     }
     void sample_body(std::int32_t purpose) {
         auto out = step.slice(0, 0, 1);

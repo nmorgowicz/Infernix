@@ -506,7 +506,8 @@ int device_sm_count() {
 
 template <Gemma4KvFormat Fmt, bool KeyValues = false>
 void launch(const Tensor& q, const Gemma4CacheView& cache, const Tensor& positions, int window,
-            float scale, Tensor& out, float* partial, float* partial_stats, cudaStream_t stream) {
+            float scale, Tensor& out, float* partial, float* partial_stats, cudaStream_t stream,
+            int plan_chunks = 0) {
     constexpr bool Quantized = Fmt != Gemma4KvFormat::BFloat16;
     const Tensor& k_pages     = *cache.k_pages;
     const Tensor& block_table = *cache.block_table;
@@ -514,7 +515,9 @@ void launch(const Tensor& q, const Gemma4CacheView& cache, const Tensor& positio
     const int tokens          = q.ne[2];
     const int kv_heads        = k_pages.ne[2];
     const int group           = q_heads / kv_heads;
-    int chunks                = gemma4_decode_d512_chunks(tokens, kv_heads);
+    // The pinned plan is the one-column chunk count of this shape (--gemma4-decode-invariant), so
+    // every column's chunk partition and per-chunk span are width-independent.
+    int chunks                = plan_chunks > 0 ? plan_chunks : gemma4_decode_d512_chunks(tokens, kv_heads);
     int splits_unused         = 0;
     gemma4_attention_diagnostic_plan(kD, q_heads, kv_heads, tokens, chunks, splits_unused);
     if (gemma4_attention_diagnostic_trace()) {
@@ -569,19 +572,19 @@ int gemma4_decode_d512_chunks(std::int32_t tokens, std::int32_t kv_heads) {
 void gemma4_attention_decode_d512_launch(const Tensor& q, const Gemma4CacheView& cache,
                                          const Tensor& positions, int window, float scale,
                                          Tensor& out, float* partial, float* partial_stats,
-                                         cudaStream_t stream) {
+                                         cudaStream_t stream, int plan_chunks) {
     if (q.ne[0] != kD || q.ne[1] / cache.k_pages->ne[2] > kGemma4DecodeD512MaxGroup) {
         throw std::invalid_argument("gemma4_attention: decode kernel needs D=512, group <= 8");
     }
     if (cache.value_source == Gemma4ValueSource::Key) {
         launch<Gemma4KvFormat::Fp8E4m3Row256, true>(q, cache, positions, window, scale, out, partial,
-                                                    partial_stats, stream);
+                                                    partial_stats, stream, plan_chunks);
     } else if (cache.format == Gemma4KvFormat::Fp8E4m3Row256) {
         launch<Gemma4KvFormat::Fp8E4m3Row256>(q, cache, positions, window, scale, out, partial,
-                                              partial_stats, stream);
+                                              partial_stats, stream, plan_chunks);
     } else {
         launch<Gemma4KvFormat::BFloat16>(q, cache, positions, window, scale, out, partial,
-                                         partial_stats, stream);
+                                         partial_stats, stream, plan_chunks);
     }
 }
 

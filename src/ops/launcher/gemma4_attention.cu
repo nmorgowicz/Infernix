@@ -313,19 +313,24 @@ __global__ void gemma4_attention_combine_kernel(const float* __restrict__ partia
 template <int D, Gemma4KvFormat Fmt>
 void launch(const Tensor& q, const Gemma4CacheView& cache,
             const Tensor& positions, int window, float scale, Tensor& out,
-            float* partial, float* partial_stats, cudaStream_t stream) {
+            float* partial, float* partial_stats, cudaStream_t stream, int plan_chunks = 0) {
     const Tensor& k_pages = *cache.k_pages;
     const Tensor& block_table = *cache.block_table;
     const int q_heads        = q.ne[1];
     const int tokens         = q.ne[2];
     const int kv_heads       = k_pages.ne[2];
     const int group          = q_heads / kv_heads;
-    int chunks               = gemma4_attention_chunks(tokens, kv_heads);
+    // A pinned plan (--gemma4-decode-invariant) is the one-column plan of this shape: the chunk count
+    // and the split count below are its width-one values, so a column's chunk partition and intra-chunk
+    // reduction order do not depend on how many columns the call holds.
+    const bool invariant_plan = plan_chunks > 0;
+    int chunks                = invariant_plan ? plan_chunks : gemma4_attention_chunks(tokens, kv_heads);
     const int keys           = window > 0 ? window : block_table.ne[0] * kPagedKVPageSize;
     const int stock_keys_per_chunk = (keys + chunks - 1) / chunks;
     const int max_splits     = std::max(1, kMaxThreads / (kWarp * group));
+    const int plan_tokens    = invariant_plan ? 1 : tokens;
     int splits               = 1;
-    while (splits * 2 <= max_splits && tokens * q_heads * chunks * splits < kTargetWarps &&
+    while (splits * 2 <= max_splits && plan_tokens * q_heads * chunks * splits < kTargetWarps &&
            splits * 2 * kMinKeysPerWarp <= stock_keys_per_chunk) {
         splits *= 2;
     }
@@ -398,10 +403,12 @@ bool gemma4_attention_diagnostic_trace() {
 }
 
 int gemma4_attention_simt_chunks(std::int32_t tokens, std::int32_t q_heads,
-                                 std::int32_t kv_heads, std::int32_t head_dim) {
-    int chunks = gemma4_decode_d512_selected(head_dim, q_heads, kv_heads)
-                     ? gemma4_decode_d512_chunks(tokens, kv_heads)
-                     : gemma4_attention_chunks(tokens, kv_heads);
+                                 std::int32_t kv_heads, std::int32_t head_dim, int plan_chunks) {
+    int chunks = plan_chunks > 0
+                     ? plan_chunks
+                     : (gemma4_decode_d512_selected(head_dim, q_heads, kv_heads)
+                            ? gemma4_decode_d512_chunks(tokens, kv_heads)
+                            : gemma4_attention_chunks(tokens, kv_heads));
     int splits = 0;
     gemma4_attention_diagnostic_plan(head_dim, q_heads, kv_heads, tokens, chunks, splits);
     return chunks;
@@ -409,10 +416,12 @@ int gemma4_attention_simt_chunks(std::int32_t tokens, std::int32_t q_heads,
 
 void gemma4_attention_launch(const Tensor& q, const Gemma4CacheView& cache,
                              const Tensor& positions, int window, float scale, Tensor& out,
-                             float* partial, float* stats, cudaStream_t stream) {
+                             float* partial, float* stats, cudaStream_t stream, int plan_chunks) {
     if (q.ne[1] / cache.k_pages->ne[2] * kWarp > kMaxThreads) {
         throw std::invalid_argument("gemma4_attention: at most 32 query heads per KV head");
     }
+    // The pinned plan is the decode/verification shape's one-column plan; a prompt call keeps its own.
+    if (plan_chunks > 0 && q.ne[2] > kGemma4InvariantMaxColumns) { plan_chunks = 0; }
     if (q.ne[2] >= kMmaMinTokens) {
         gemma4_attention_mma_launch(q, cache, positions, window, scale, out, partial, stats,
                                     stream);
@@ -420,7 +429,7 @@ void gemma4_attention_launch(const Tensor& q, const Gemma4CacheView& cache,
     }
     if (gemma4_decode_d512_selected(q.ne[0], q.ne[1], cache.k_pages->ne[2])) {
         gemma4_attention_decode_d512_launch(q, cache, positions, window, scale, out, partial,
-                                            stats, stream);
+                                            stats, stream, plan_chunks);
         return;
     }
     if (cache.value_source == Gemma4ValueSource::Key) {
@@ -430,17 +439,17 @@ void gemma4_attention_launch(const Tensor& q, const Gemma4CacheView& cache,
     if (q.ne[0] == 256) {
         if (cache.format == Gemma4KvFormat::Fp8E4m3Row256) {
             launch<256, Gemma4KvFormat::Fp8E4m3Row256>(q, cache, positions, window, scale, out,
-                                                       partial, stats, stream);
+                                                       partial, stats, stream, plan_chunks);
         } else {
             launch<256, Gemma4KvFormat::BFloat16>(q, cache, positions, window, scale, out, partial,
-                                                  stats, stream);
+                                                  stats, stream, plan_chunks);
         }
     } else if (cache.format == Gemma4KvFormat::Fp8E4m3Row256) {
         launch<512, Gemma4KvFormat::Fp8E4m3Row256>(q, cache, positions, window, scale, out,
-                                                   partial, stats, stream);
+                                                   partial, stats, stream, plan_chunks);
     } else {
         launch<512, Gemma4KvFormat::BFloat16>(q, cache, positions, window, scale, out, partial,
-                                              stats, stream);
+                                              stats, stream, plan_chunks);
     }
 }
 

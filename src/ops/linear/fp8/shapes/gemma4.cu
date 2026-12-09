@@ -16,6 +16,15 @@ constexpr Fp8LinearShape trunk() {
     shape.partial_capacity_bytes = gemma4_fp8::partial_capacity_bytes;
     return shape;
 }
+
+// --gemma4-decode-invariant (Gemma4DecodeInvariant): the dense A16 route of a 26B-A4B text
+// projection or head with a registered column-invariant route (fp8_dense::launch_invariant).
+template <int N, int K>
+constexpr Fp8LinearShape dense_invariant() {
+    Fp8LinearShape shape = fp8_dense::shape<N, K>();
+    shape.invariant      = fp8_dense::launch_invariant<Fp8Geometry<N, K>>;
+    return shape;
+}
 } // namespace
 
 const Fp8LinearShape kFp8N16384K5376  = trunk<16384, 5376>();
@@ -37,10 +46,11 @@ const Fp8LinearShape kFp8N1024K16384  = fp8_dense::shape<1024, 16384>();
 const Fp8LinearShape kFp8N4096K1024   = fp8_dense::shape<4096, 1024>();
 const Fp8LinearShape kFp8N1024K4096   = fp8_dense::shape<1024, 4096>();
 // 26B-A4B text attention and head: the fused sliding q/k/v, the fused global q/k, the
-// attention outputs and the vocabulary head.
-const Fp8LinearShape kFp8N8192K2816   = fp8_dense::shape<8192, 2816>();
-const Fp8LinearShape kFp8N9216K2816   = fp8_dense::shape<9216, 2816>();
-const Fp8LinearShape kFp8N2816K4096   = fp8_dense::shape<2816, 4096>();
-const Fp8LinearShape kFp8N2816K8192   = fp8_dense::shape<2816, 8192>();
-const Fp8LinearShape kFp8N262144K2816 = fp8_dense::shape<262144, 2816>();
+// attention outputs and the vocabulary head. These five register the decode/verification
+// column-invariant route (--gemma4-decode-invariant); the 31B shapes and the drafter do not.
+const Fp8LinearShape kFp8N8192K2816   = dense_invariant<8192, 2816>();
+const Fp8LinearShape kFp8N9216K2816   = dense_invariant<9216, 2816>();
+const Fp8LinearShape kFp8N2816K4096   = dense_invariant<2816, 4096>();
+const Fp8LinearShape kFp8N2816K8192   = dense_invariant<2816, 8192>();
+const Fp8LinearShape kFp8N262144K2816 = dense_invariant<262144, 2816>();
 } // namespace infernix::ops::detail

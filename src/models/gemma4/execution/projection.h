@@ -68,12 +68,16 @@ inline constexpr int kQ5DenseMinTokens = 64;
 // resources and per-call widening in the arena. An active GgmlProjection runs its routes below
 // (weight then only describes [N,K]); all other calls use ops::linear. `q5_routes` (q5_prefill_routes) selects the
 // opt-in INT8-activation route of a native Q5 trunk projection of 64 or more columns, whose scratch is the arena's.
+// `column_invariant` (--gemma4-decode-invariant) puts a call of at most kDecodeInvariantMaxColumns
+// columns of a row-scaled FP8 projection on its registered column-invariant A16 route, so a verify
+// round computes a column exactly as a one-column decode does; every other call keeps `policy`.
+[[nodiscard]] constexpr int kDecodeInvariantMaxColumns = 8;
 void project(const Tensor& x, const Weight& weight, ops::LinearPolicy policy, Tensor& out,
              ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
-             ops::LinearRoutes q5_routes = ops::LinearRoutes::Exact);
+             ops::LinearRoutes q5_routes = ops::LinearRoutes::Exact, bool column_invariant = false);
 void project(const Tensor& x, const Weight& weight, const GgmlProjection& ggml, ops::LinearPolicy policy,
              Tensor& out, ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
-             ops::LinearRoutes q5_routes = ops::LinearRoutes::Exact);
+             ops::LinearRoutes q5_routes = ops::LinearRoutes::Exact, bool column_invariant = false);
 
 // Producer-owned ready E4M3 activation [rows,tokens] and one FP32 scale per column.
 struct DownA8 {

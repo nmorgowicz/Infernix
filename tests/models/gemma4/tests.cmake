@@ -410,6 +410,18 @@ infernix_add_test(infernix_gemma4_26b_decode_schedule_stage_real_test
 set_tests_properties(infernix_gemma4_26b_decode_schedule_stage_real_test
   PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 900)
 
+# Column invariance of the MTP verification forward: the same token as a one-column call and as
+# column 0 of a 2- and 6-column call from the same KV state, with the per-layer stage tensors of
+# that column in each. Reports the first op whose column 0 moves and whether column 1's value
+# moves it (cross-column contamination). Diagnostic by default (prints, never fails on a width
+# difference); with INFERNIX_GEMMA4_DECODE_INVARIANT=on the width-invariant routes are selected and
+# a stage or logits difference fails (the --gemma4-decode-invariant gate).
+infernix_add_test(infernix_gemma4_26b_mtp_width_columns_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma4_26b_mtp_width_columns_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+set_tests_properties(infernix_gemma4_26b_mtp_width_columns_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 900)
+
 # Actual generated multi-turn 26B chat through the public Program/Engine path and the real artifact chat
 # template/tokenizer (INFERNIX_GEMMA4_ARTIFACT and INFERNIX_GEMMA4_26B_MULTITURN_FIXTURES; skips 77
 # without either). Two predeclared three-turn fixtures (roleplay/prose, instruction/order follow-up),

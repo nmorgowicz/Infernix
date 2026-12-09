@@ -306,6 +306,7 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         }
         Config out;
         out.text = text(directory.component("text").config);
+        out.has_mtp_component = directory.components.contains("mtp");
         if (options.gemma4_host_experts != 0 && options.gemma4_offload_frames != 0) {
             throw ArtifactError("--gemma4-host-experts and --gemma4-offload-frames are mutually exclusive");
         }

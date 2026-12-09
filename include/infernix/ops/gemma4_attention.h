@@ -11,14 +11,28 @@
 
 namespace infernix::ops {
 
+// The decode/verification query width a width-independent attention plan covers
+// (--gemma4-decode-invariant): at most eight columns share the one-column context split. A wider
+// call (a prompt chunk or tail) keeps its own plan.
+inline constexpr std::int32_t kGemma4InvariantMaxColumns = 8;
+
+// The one-column chunk count of this shape's selected decode kernel: the plan a
+// decode/verification call of at most kGemma4InvariantMaxColumns columns passes as plan_chunks,
+// so every column is computed from the same chunk partition and the same intra-chunk reduction
+// order a one-column decode uses.
+[[nodiscard]] int gemma4_attention_invariant_chunks(std::int32_t head_dim, std::int32_t q_heads,
+                                                    std::int32_t kv_heads);
+
 // Workspace gemma4_attention takes from the arena for any call with at most T query tokens.
 // Nonzero only when the grid is too small to fill the device and keys are split across blocks.
 // D512 tensor-core splits reserve the context-independent bound before graph capture.
+// A nonzero plan_chunks (the pinned width-independent plan) widens the narrow-call bound.
 // The active device and runtime switches must be selected before sizing/capture.
 [[nodiscard]] std::size_t gemma4_attention_workspace_capacity_bytes(std::int32_t head_dim,
                                                                     std::int32_t q_heads,
                                                                     std::int32_t kv_heads,
-                                                                    std::int32_t tokens);
+                                                                    std::int32_t tokens,
+                                                                    int plan_chunks = 0);
 
 /**
  * Causal grouped-query attention over a Gemma paged KV cache.
@@ -56,7 +70,10 @@ namespace infernix::ops {
  * pages, do not participate in softmax. A query with no visible mapped keys writes
  * an all-zero row. The Op writes all of out and never mutates the cache or inputs.
  * Context splitting can change FP32 reduction order; results need not be bit-exact
- * across split selections.
+ * across split selections. A nonzero plan_chunks (gemma4_attention_invariant_chunks of this
+ * shape) pins the one-column context split for calls of at most kGemma4InvariantMaxColumns
+ * columns, so those calls' columns are bit-identical to a one-column call's; a wider call
+ * ignores it.
  *
  * Workspace allocations are scoped to this call; the caller owns the arena storage
  * and must reserve the capacity above on the selected device before capture.
@@ -67,6 +84,7 @@ namespace infernix::ops {
  */
 void gemma4_attention(const Tensor& q, const Gemma4CacheView& cache,
                       const Tensor& positions, int window, float scale,
-                      Tensor& out, WorkspaceArena& workspace, cudaStream_t stream);
+                      Tensor& out, WorkspaceArena& workspace, cudaStream_t stream,
+                      int plan_chunks = 0);
 
 } // namespace infernix::ops

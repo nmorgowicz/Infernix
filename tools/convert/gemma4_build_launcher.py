@@ -521,6 +521,14 @@ def launcher_lines(
                      "587 MiB more startup reservation than FP8 at chunk 2048 (Q5 auto context in measured 32 GB "
                      "starts: 98,688 tokens BF16 ring, 101,632-104,128 FP8 ring). --gemma4-sliding-kv fp8 restores "
                      "the smaller ring.")
+    if profile.profile in DC26B_PROFILES:
+        lines.append("rem Width-invariant decode and verification (--gemma4-decode-invariant mtp, the engine default for "
+                     "a 26B-A4B text artifact with MTP, operator 2026-12-09): a verification call computes each column "
+                     "exactly as a one-column decode of the same prefix, so greedy MTP reproduces plain decode's ids "
+                     "(the 1-4 BF16 ulp width drift no longer flips near-tie argmaxes over 30 layers). Exact, no lossy "
+                     "step; TG with MTP d1 stays within the operator's 2% gate at 2k and 32k "
+                     "(docs/plans/20261209-dc26b-mtp-width-invariance.md). --gemma4-decode-invariant off restores the "
+                     "width-dispatched routes.")
     if profile.profile == "dc26b-general":
         lines.append("rem dc26b-general: --max-context 262144, the artifact's max_position_embeddings, at the adopted "
                      "chunk 2048 (operator 2026-12-09; greedy ids identical to chunk 512 after the partial-chunk tail fix). "

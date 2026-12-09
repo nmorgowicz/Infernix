@@ -188,12 +188,32 @@ int run_122b_fp8_f32_a16() {
 // Speculative verification relies on this for one row (design §11.3): an output column is
 // bit-identical whether it is computed alone or beside other columns, up to 8 columns on every
 // Flash-Next shape (its GEMV and SIMT routes reduce a column identically), and to 48 on the shared
-// expert's down, whose TMA tiles all share one reduction order.
+// expert's down, whose TMA tiles all share one reduction order. The Gemma 4 26B-A4B text shapes (the
+// fused sliding q/k/v, the fused global q/k, the two attention outputs and the vocabulary head)
+// dispatch by width under the default policy (a one-column GEMV against the eight-warp K split), so
+// they assert the same property on their registered column-invariant route
+// (--gemma4-decode-invariant), which is the eight-column K-split schedule at every width.
 int fp8_a16_column_invariance() {
+    struct Shape {
+        int n;
+        int k;
+        int columns;
+        ops::LinearPolicy policy;
+    };
     int failures = 0;
-    for (const auto& [n, k, columns] : {std::tuple{16384, 2560, 8}, std::tuple{13312, 2560, 8},
-                                        std::tuple{2560, 6144, 8}, std::tuple{1280, 2560, 8},
-                                        std::tuple{2560, 640, 48}}) {
+    for (const auto& shape : {Shape{16384, 2560, 8, ops::LinearPolicy::A16Only},
+                              Shape{13312, 2560, 8, ops::LinearPolicy::A16Only},
+                              Shape{2560, 6144, 8, ops::LinearPolicy::A16Only},
+                              Shape{1280, 2560, 8, ops::LinearPolicy::A16Only},
+                              Shape{2560, 640, 48, ops::LinearPolicy::A16Only},
+                              Shape{8192, 2816, 8, ops::LinearPolicy::A16ColumnInvariant},
+                              Shape{9216, 2816, 8, ops::LinearPolicy::A16ColumnInvariant},
+                              Shape{2816, 4096, 8, ops::LinearPolicy::A16ColumnInvariant},
+                              Shape{2816, 8192, 8, ops::LinearPolicy::A16ColumnInvariant},
+                              Shape{262144, 2816, 8, ops::LinearPolicy::A16ColumnInvariant}}) {
+        const int n       = shape.n;
+        const int k       = shape.k;
+        const int columns = shape.columns;
         // Checkpoint-like operands: every finite E4M3 code and activations over 25 binades, so the
         // FP32 sums round and any difference in reduction order changes bits. (The patterned
         // weight with uniform activations sums exactly in any order and cannot show one.)
@@ -220,11 +240,14 @@ int fp8_a16_column_invariance() {
         infernix::test::cuda_check(cudaMemcpy(x, activation.data(), activation.size() * 2, cudaMemcpyHostToDevice),
                                    "upload activation");
         const Weight w = host.device_weight(weight);
+        // The policy-bearing overload needs a workspace; both routes here allocate none, so one
+        // small arena serves every call.
+        DeviceArena workspace(256);
         std::vector<std::uint16_t> alone(static_cast<std::size_t>(n) * columns);
         for (int column = 0; column < columns; ++column) {
             Tensor input(static_cast<std::uint16_t*>(x) + static_cast<std::size_t>(column) * k, DType::BF16, {k, 1});
             Tensor output(y, DType::BF16, {n, 1});
-            ops::linear(input, w, output, nullptr);
+            ops::linear(input, w, output, shape.policy, workspace, nullptr);
             infernix::test::cuda_check(cudaMemcpy(alone.data() + static_cast<std::size_t>(column) * n, y,
                                                   static_cast<std::size_t>(n) * 2, cudaMemcpyDeviceToHost),
                                        "read single column");
@@ -232,14 +255,16 @@ int fp8_a16_column_invariance() {
         for (int t = 2; t <= columns; ++t) {
             Tensor input(x, DType::BF16, {k, t});
             Tensor output(y, DType::BF16, {n, t});
-            ops::linear(input, w, output, nullptr);
+            ops::linear(input, w, output, shape.policy, workspace, nullptr);
             std::vector<std::uint16_t> together(static_cast<std::size_t>(n) * t);
             infernix::test::cuda_check(cudaMemcpy(together.data(), y, together.size() * 2, cudaMemcpyDeviceToHost),
                                        "read columns");
             std::size_t differing = 0;
             for (std::size_t i = 0; i < together.size(); ++i) differing += together[i] != alone[i];
             if (differing != 0) {
-                std::cerr << "FP8_A16 [" << n << "," << k << "] T=" << t << ": " << differing
+                std::cerr << "FP8_A16 [" << n << "," << k << "] "
+                          << (shape.policy == ops::LinearPolicy::A16ColumnInvariant ? "invariant " : "")
+                          << "T=" << t << ": " << differing
                           << " outputs differ from the columns computed alone\n";
                 ++failures;
             }
