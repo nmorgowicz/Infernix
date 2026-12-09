@@ -1,5 +1,7 @@
 #include "models/gemma4/frontend/frontend.h"
 
+#include "models/gemma4/frontend/image.h"
+#include "models/gemma4/frontend/media_cache.h"
 #include "models/gemma4/frontend/tool_grammar.h"
 #include "text/grammar.h"
 #include "text/jinja.h"
@@ -117,14 +119,20 @@ const char* role_name(ChatRole role) {
     throw std::invalid_argument("gemma4 chat role is unknown");
 }
 
-Json template_context(const PromptInput& input, ChatTemplateRoleSupport support) {
+struct TemplateContext {
+    Json context;
+    std::vector<const OwnedMedia*> media;
+};
+
+TemplateContext template_context(const PromptInput& input, ChatTemplateRoleSupport support,
+                                 bool vision_enabled) {
     const auto& options = input.options;
     if (!options.deferred_tool_jsons.empty() || options.open_tool_names ||
         options.declared_parameter_names) {
         throw std::invalid_argument(
             "gemma4 does not support deferred tools, open tool names or declared parameter names");
     }
-    if (options.add_vision_id) { throw std::invalid_argument("gemma4 P4 is text-only"); }
+    if (options.add_vision_id) { throw std::invalid_argument("gemma4 does not support add_vision_id"); }
     if (options.continuation == PromptContinuationMode::NextTurnHistory) {
         throw std::invalid_argument("gemma4 P4 does not support next-turn cache preparation");
     }
@@ -148,6 +156,7 @@ Json template_context(const PromptInput& input, ChatTemplateRoleSupport support)
     }
     if (options.preserve_thinking) { context["preserve_thinking"] = *options.preserve_thinking; }
     Json messages = Json::array();
+    std::vector<const OwnedMedia*> media;
     const ChatMessage* tool_parent = nullptr;
     for (std::size_t i = 0; i < input.messages.size(); ++i) {
         const auto& message = input.messages[i];
@@ -170,12 +179,40 @@ Json template_context(const PromptInput& input, ChatTemplateRoleSupport support)
         } else if (i != 0 && role == ChatRole::System && support.lowers_late_system()) {
             role = ChatRole::User;
         }
-        std::string content;
-        for (const auto& part : message.parts) {
-            if (part.kind != MessagePartKind::Text) {
-                throw std::invalid_argument("gemma4 P4 does not support image, video or audio input");
+        const bool has_media = std::any_of(message.parts.begin(), message.parts.end(),
+            [](const MessagePart& part) { return part.kind == MessagePartKind::Media; });
+        Json content;
+        std::vector<const OwnedMedia*> message_media;
+        if (!has_media) {
+            std::string text;
+            for (const auto& part : message.parts) {
+                if (part.kind != MessagePartKind::Text) {
+                    throw std::invalid_argument("gemma4 does not support this message part");
+                }
+                text += part.text;
             }
-            content += part.text;
+            content = std::move(text);
+        } else {
+            // The template emits one `<|image|>` per image part, in part order (chat_template.jinja:338), so the
+            // content must be a parts array and the parts keep their order. The text-only path above stays a string:
+            // its rendering and tokenization are unchanged.
+            if (!vision_enabled) {
+                throw std::invalid_argument("gemma4 does not support image, video or audio input without --vision");
+            }
+            content = Json::array();
+            for (const auto& part : message.parts) {
+                if (part.kind == MessagePartKind::Text) {
+                    content.push_back(Json{{"type", "text"}, {"text", part.text}});
+                } else if (part.kind == MessagePartKind::Media) {
+                    if (part.media.kind != MediaKind::Image) {
+                        throw std::invalid_argument("gemma4 vision supports images; video is not supported");
+                    }
+                    message_media.push_back(&part.media);
+                    content.push_back(Json{{"type", "image"}});
+                } else {
+                    throw std::invalid_argument("gemma4 does not support this message part");
+                }
+            }
         }
         Json item{{"role", role_name(role)}, {"content", std::move(content)}};
         if (!message.reasoning_content.empty()) { item["reasoning_content"] = message.reasoning_content; }
@@ -186,6 +223,7 @@ Json template_context(const PromptInput& input, ChatTemplateRoleSupport support)
         }
         if (!message.tool_call_id.empty()) { item["tool_call_id"] = message.tool_call_id; }
         messages.push_back(std::move(item));
+        media.insert(media.end(), message_media.begin(), message_media.end());
     }
     context["messages"] = std::move(messages);
     context["bos_token"] = "<bos>";
@@ -195,7 +233,7 @@ Json template_context(const PromptInput& input, ChatTemplateRoleSupport support)
         for (const auto& source : options.tool_jsons) { tools.push_back(tool_declaration(source)); }
         context["tools"] = std::move(tools);
     }
-    return context;
+    return {std::move(context), std::move(media)};
 }
 
 ChatTemplateRoleSupport probe_roles(const text::JinjaTemplate& chat) {
@@ -313,6 +351,11 @@ struct Frontend::Impl {
     TokenId turn_close;
     std::shared_ptr<const std::vector<TokenId>> thinking_control;
     std::size_t grammar_cache_bytes;
+    VisionFrontendOptions vision;
+    TokenId boi_token   = -1;
+    TokenId image_token = -1;
+    TokenId eoi_token   = -1;
+    std::shared_ptr<VisionMediaCache> media_cache;
     mutable std::once_flag grammar_once;
     mutable std::unique_ptr<text::GrammarCompiler> grammar_compiler;
 
@@ -341,8 +384,28 @@ struct Frontend::Impl {
           tool_call_open(single_token(*tokenizer, "<|tool_call>")),
           tool_call_close(single_token(*tokenizer, "<tool_call|>")),
           turn_open(single_token(*tokenizer, "<|turn>")), turn_close(single_token(*tokenizer, "<turn|>")),
-          grammar_cache_bytes(options.grammar_cache_bytes) {
+          grammar_cache_bytes(options.grammar_cache_bytes), vision(options.vision) {
         if (max_context == 0) { throw std::invalid_argument("gemma4 max_context must be positive"); }
+        if (vision.enabled) {
+            if (!supported_soft_tokens(vision.max_soft_tokens)) {
+                throw std::invalid_argument(
+                    "gemma4 vision soft-token budget must be one of 70, 140, 280, 560 or 1120, not " +
+                    std::to_string(vision.max_soft_tokens));
+            }
+            // A picture must lie whole in one prefill chunk: its span is the soft tokens plus boi/eoi, and it is
+            // refused here, at start, rather than silently downscaled later (design §4.5).
+            if (vision.prefill_chunk != 0 &&
+                static_cast<std::uint64_t>(vision.max_soft_tokens) + 2U > vision.prefill_chunk) {
+                throw std::invalid_argument(
+                    "gemma4 vision soft-token budget " + std::to_string(vision.max_soft_tokens) +
+                    " (plus boi/eoi) does not fit the " + std::to_string(vision.prefill_chunk) +
+                    "-token prefill chunk");
+            }
+            boi_token   = single_token(*tokenizer, "<|image>");
+            image_token = single_token(*tokenizer, "<|image|>");
+            eoi_token   = single_token(*tokenizer, "<image|>");
+        }
+        media_cache = std::make_shared<VisionMediaCache>(vision.enabled ? vision.media_cache_bytes : 0);
         const Json generation = resources.generation_config_json.empty() ? Json::object()
             : parse_object(resources.generation_config_json, "generation_config.json");
         Json eos;
@@ -392,10 +455,12 @@ struct Frontend::Impl {
         }
     }
 
-    std::string render(const PromptInput& input, const PreparationControl& control) const {
+    std::string render(const PromptInput& input, const PreparationControl& control,
+                       std::vector<const OwnedMedia*>* media = nullptr) const {
         checkpoint(control);
-        const Json context = template_context(input, roles);
-        std::string rendered = chat.render(context, {.checkpoint = [&] { checkpoint(control); }}).text;
+        TemplateContext built = template_context(input, roles, vision.enabled);
+        if (media != nullptr) { *media = std::move(built.media); }
+        std::string rendered = chat.render(built.context, {.checkpoint = [&] { checkpoint(control); }}).text;
         if (input.options.continuation == PromptContinuationMode::ContinueFinalAssistant &&
             rendered.ends_with(kTurnEnd)) { rendered.resize(rendered.size() - kTurnEnd.size()); }
         checkpoint(control);
@@ -498,10 +563,73 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool) co
 }
 
 PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& control) const {
-    const auto rendered = impl_->render(input, control);
+    std::vector<const OwnedMedia*> media;
+    const std::string rendered = impl_->render(input, control, &media);
     auto tokens = impl_->tokenizer->encode(rendered, &control);
     checkpoint(control);
-    auto prompt = prepare_tokens(std::move(tokens));
+
+    std::vector<TokenId> ids;
+    PromptMedia prompt_media;
+    VisionMediaRequestStats cache_stats;
+    const auto media_start = std::chrono::steady_clock::now();
+    if (impl_->vision.enabled) {
+        ids.reserve(tokens.size());
+        std::size_t next_media = 0;
+        for (const TokenId token : tokens) {
+            if (token != impl_->image_token) {
+                ids.push_back(token);
+                continue;
+            }
+            // One `<|image|>` placeholder per media item, in prompt order (HF's processor splices each in turn;
+            // processing_gemma4.py:169-171). A literal `<|image|>` with no media is a layout error.
+            if (next_media >= media.size()) {
+                throw std::invalid_argument("gemma4 prompt has more <|image|> placeholders than media items");
+            }
+            const OwnedMedia& source = *media[next_media++];
+            if (source.kind != MediaKind::Image) {
+                throw std::invalid_argument("gemma4 vision supports images; video is not supported");
+            }
+            checkpoint(control);
+            std::shared_ptr<const VisionImage> image = impl_->media_cache->get_or_prepare(
+                source.bytes, impl_->vision.max_soft_tokens, [&] { checkpoint(control); }, cache_stats);
+            PromptImageSpan span;
+            span.boi_token   = ids.size();
+            ids.push_back(impl_->boi_token);
+            span.token_begin = ids.size();
+            span.soft_tokens = image->plan.soft_tokens;
+            ids.insert(ids.end(), span.soft_tokens, impl_->image_token);
+            ids.push_back(impl_->eoi_token);
+            span.image = std::move(image);
+            prompt_media.images.push_back(std::move(span));
+        }
+        if (next_media != media.size()) {
+            throw std::invalid_argument("gemma4 prompt has fewer <|image|> placeholders than media items");
+        }
+    } else {
+        ids = std::move(tokens);
+    }
+    const double media_seconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - media_start).count();
+
+    auto prompt = prepare_tokens(std::move(ids));
+    prompt.media_ = std::move(prompt_media);
+    prompt.summary_.has_media = !prompt.media_.images.empty();
+    prompt.summary_.media.reserve(prompt.media_.images.size());
+    for (const PromptImageSpan& span : prompt.media_.images) {
+        const VisionImagePlan& plan = span.image->plan;
+        prompt.summary_.media.push_back({plan.source_width, plan.source_height});
+        prompt.stats_.raw_patches += static_cast<std::uint64_t>(plan.cols) * static_cast<std::uint64_t>(plan.rows);
+        prompt.stats_.vision_tokens += span.soft_tokens;
+        prompt.stats_.patch_bytes += span.image->patches.size() * sizeof(std::uint16_t);
+    }
+    prompt.stats_.media_items              = media.size();
+    prompt.stats_.media_cache_hits         = cache_stats.hits;
+    prompt.stats_.media_cache_misses       = cache_stats.misses;
+    prompt.stats_.media_singleflight_waits = cache_stats.singleflight_waits;
+    prompt.stats_.built_patch_bytes        = cache_stats.built_patch_bytes;
+    prompt.stats_.reused_patch_bytes       = cache_stats.reused_patch_bytes;
+    prompt.stats_.media_preprocess_seconds = media_seconds;
+    for (const OwnedMedia* item : media) { prompt.stats_.media_bytes += item->bytes.size(); }
     prompt.summary_.starts_in_reasoning = rendered.ends_with(kReasoningStart);
     // A prompt that ends at the model-turn opener generates a reply the model itself may open inside
     // its thought channel (PromptSummary::opens_reasoning): the thinking controls apply to it even
@@ -524,7 +652,34 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     return prompt;
 }
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
-    return prepare(std::move(input), control).summary().prompt_tokens;
+    // The exact count without decoding pixels or patchifying: each `<|image|>` placeholder becomes
+    // boi + n + eoi, so the count grows by n + 1 per image, and n follows from the decoded geometry alone.
+    std::vector<const OwnedMedia*> media;
+    const std::string rendered = impl_->render(input, control, &media);
+    auto ids = impl_->tokenizer->encode(rendered, &control);
+    checkpoint(control);
+    std::size_t total = ids.size();
+    if (impl_->vision.enabled) {
+        const auto placeholders = static_cast<std::size_t>(
+            std::count(ids.begin(), ids.end(), impl_->image_token));
+        if (placeholders != media.size()) {
+            throw std::invalid_argument("gemma4 prompt has " + std::to_string(placeholders) +
+                " <|image|> placeholders but " + std::to_string(media.size()) + " media items");
+        }
+        for (const OwnedMedia* source : media) {
+            if (source->kind != MediaKind::Image) {
+                throw std::invalid_argument("gemma4 vision supports images; video is not supported");
+            }
+            checkpoint(control);
+            const MediaGeometry geometry = vision_image_geometry(source->bytes);
+            const VisionImagePlan plan =
+                vision_image_plan(geometry.width, geometry.height, impl_->vision.max_soft_tokens);
+            // Total already holds the one placeholder token that the expansion replaces.
+            total += static_cast<std::size_t>(plan.soft_tokens) + 1U;
+        }
+    }
+    impl_->check_length(total);
+    return static_cast<std::uint32_t>(total);
 }
 std::vector<TokenId> Frontend::tokenize_text(std::string_view text) const {
     return impl_->tokenizer->encode(text);
@@ -543,7 +698,10 @@ std::string Frontend::render(const PromptInput& input) const { return impl_->ren
 
 ChatTokens Frontend::tokenize_chat(PromptInput input) const {
     ChatTokens result;
-    result.ids = tokenize_text(render(input));
+    // prepare() is the rendition the Engine runs, image expansion included; a text-only prompt's ids equal
+    // tokenize_text(render(input)).
+    const PreparedPrompt prompt = prepare(std::move(input));
+    result.ids.assign(prompt.tokens().begin(), prompt.tokens().end());
     result.generated.assign(result.ids.size(), 0);
     // Gemma turns are <|turn>ROLE\nBODY<turn|>. Only a completed model turn's body and
     // closing token are generated; the appended next-assistant opener is prompt text.
@@ -709,5 +867,14 @@ std::uint32_t Frontend::thinking_close_tokens() const noexcept {
 }
 const ModelSamplingDefaults& Frontend::sampling_defaults() const noexcept { return impl_->sampling; }
 ChatTemplateRoleSupport Frontend::chat_template_role_support() const noexcept { return impl_->roles; }
+MediaCacheSummary Frontend::media_cache_summary() const noexcept { return impl_->media_cache->summary(); }
+VisionImageBudget Frontend::vision_image_budget() const noexcept {
+    if (!impl_->vision.enabled) { return {}; }
+    const auto edge = static_cast<std::uint64_t>(kVisionTokenEdge);
+    return {.prompt_tokens = impl_->max_context,
+            .token_edge    = kVisionTokenEdge,
+            .min_pixels    = edge * edge,
+            .max_pixels    = static_cast<std::uint64_t>(impl_->vision.max_soft_tokens) * edge * edge};
+}
 
 } // namespace infernix::models::gemma4
