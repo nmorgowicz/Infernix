@@ -328,6 +328,12 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
             const auto available = planned_free_after_weights(
                 before.device_free, weight_bytes + vision_workspace);
             resident_fits = available >= static_cast<std::size_t>(curve.minimum_device_reservation_bytes) + headroom;
+            // A fixed context must also keep its KV capacity beside the resident tower (the startup refuses a capacity
+            // below --max-context); --max-context auto lowers its own ceiling to what fits, so the minimum decides.
+            if (resident_fits && !options.max_context_auto) {
+                resident_fits = resolve_kv_capacity(options.kv_capacity, curve, shared_room(curve, available),
+                                                    headroom).resolved_tokens >= probe.max_context;
+            }
         } catch (const std::exception&) {
             resident_fits = false;
         }
