@@ -2615,22 +2615,19 @@ def test_dc26b_tight_profiles_store_key_only_global_kv_and_revert_on_request():
         "1024", "2", 512, "mine")
 
 
-def test_dc26b_24gb_uses_embedding_host_above_131k_only():
-    """The 24 GB rule changes explicit contexts above 131k; auto and lower contexts keep their existing flags."""
+def test_dc26b_24gb_uses_embedding_host_above_131k_and_auto():
+    """Auto and explicit contexts above 131k use embedding-host; lower contexts do not."""
     name = "dc26b-24gb"
     for context in (131072, 65536, 32768):
         profile = launcher.ServeProfile(profile=name, context=context)
         assert profile.prefill_chunk == "2048", (name, context)
         assert "--embedding-host" not in serve_flags(profile)
-    for context in (131073, 262144):
+    for context in (131073, 262144, "auto"):
         profile = launcher.ServeProfile(profile=name, context=context)
         flags = serve_flags(profile)
         assert profile.prefill_chunk == "2048", (name, context)
         assert flags[flags.index("--prefill-chunk") + 1] == "2048"
         assert "--embedding-host" in flags
-    automatic = launcher.ServeProfile(profile=name, context="auto")
-    assert automatic.prefill_chunk == "512"
-    assert "--embedding-host" not in serve_flags(automatic)
     assert launcher.ServeProfile(profile=name, context=131072, prefill_chunk="512").prefill_chunk == "512"
     assert launcher.ServeProfile(profile=name, context=262144, prefill_chunk="512").prefill_chunk == "512"
     assert not launcher.ServeProfile(profile=name, context=262144, gemma4_embedding_host=False).gemma4_embedding_host

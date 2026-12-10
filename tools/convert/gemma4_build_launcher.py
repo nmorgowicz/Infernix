@@ -156,12 +156,9 @@ class ArtifactInfo:
 def dc26b_prefill_chunk(profile: str, context: int | str) -> str:
     """The 26B prefill chunk for a profile at its requested context (operator 2026-12-10).
 
-    Chunk 2048 is id-identical to 512 after the partial-chunk tail fix. The 24 GB tier now uses it at every
-    explicit context; an automatic context preserves its existing 512 default. The 16 GB tier uses 2048 at every
-    context with the engine's automatic cold-expert selection.
+    Chunk 2048 is id-identical to 512 after the partial-chunk tail fix. All 26B tiers use it at every
+    context; the 16 GB tier also uses the engine's automatic cold-expert selection.
     """
-    if profile == "dc26b-24gb" and context == "auto":
-        return "512"
     return "2048"
 
 
@@ -250,10 +247,10 @@ class ServeProfile:
             # The 26B 24/16 GB tiers default it on (the 262k/auto-capacity decision); --no-gemma4-key-only-kv reverts.
             "gemma4_key_only_kv": True if small or class_b or dc26b_tight else False,
             # The 16 GB tier runs the expert-frame offload route and keeps the token embedding in pinned
-            # host RAM; 24 GB enables it only above 131,072 tokens.
+            # host RAM; 24 GB enables it above 131,072 tokens or for automatic context.
             "gemma4_embedding_host": self.profile == "dc26b-16gb" or
-            (self.profile == "dc26b-24gb" and context != "auto" and
-             context > DC26B_CHUNK_2048_MAX_CONTEXT),
+            (self.profile == "dc26b-24gb" and (context == "auto" or
+             context > DC26B_CHUNK_2048_MAX_CONTEXT)),
             # The roleplay tiers cap model-origin thinking unless the request (or an explicit --default-
             # thinking-budget) says otherwise; every other profile keeps "no flag, the answer room decides".
             "default_thinking_budget": ROLEPLAY_DEFAULT_THINKING_BUDGET if self.profile in CM2_PROFILES else None,
@@ -637,7 +634,7 @@ def launcher_lines(
         chunk_note = (
             "Chunk " + profile.prefill_chunk + " here (operator 2026-12-10): 2048 plus --embedding-host above "
             "131,072 tokens; headroom 64 MiB. "
-            if profile.context != "auto" and profile.context > DC26B_CHUNK_2048_MAX_CONTEXT else
+            if profile.context == "auto" or profile.context > DC26B_CHUNK_2048_MAX_CONTEXT else
             "Chunk " + profile.prefill_chunk + " here: 2048 at or below 131,072 tokens, 512 above it "
             "(262,144 keeps 636 MiB free at 2048, operator 2026-12-09); headroom 64 MiB. "
         )

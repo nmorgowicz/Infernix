@@ -139,8 +139,8 @@ measured with the generated command; the FP8 ring costs +2.1 % to +6.7 % KL on t
 artifact (an omitted `--profile` there selects `dc26b-general`; `build` refuses them because the 26B route has no preset).
 All four use FP8 global KV, FP8 QK and MTP d1; `dc26b-general`, `dc26b-rp-quality` and `dc26b-24gb` keep the BF16
 sliding ring (the FP8 ring saves only ~70-150 MiB on the 26B and no prompt speed at 131k); `dc26b-16gb` keeps FP8.
-The 26B profiles use chunk 2048; `dc26b-24gb` preserves its old 512 when explicitly set to auto context, and above
-131,072 it also emits `--embedding-host` (operator, 2026-12-10). `dc26b-rp-quality` keeps 131,072 context (262,144 via
+The 26B profiles use chunk 2048; `dc26b-24gb` also emits `--embedding-host` above 131,072 and for auto context
+(operator, 2026-12-10). `dc26b-rp-quality` keeps 131,072 context (262,144 via
 `--context`); `dc26b-general` asks for 262,144; `dc26b-24gb` (262,144, ballast-emulated) and `dc26b-16gb`
 (auto-fitted context) store key-only global KV.
 `dc26b-16gb` additionally runs the dynamic expert-frame tier: it emits `--no-cuda-graph
