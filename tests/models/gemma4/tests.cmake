@@ -195,6 +195,51 @@ target_compile_definitions(infernix_gemma4_frontend_fixtures_test PRIVATE
   INFERNIX_GEMMA4_FIXTURE_DIR="${CMAKE_CURRENT_LIST_DIR}/fixtures")
 set_tests_properties(infernix_gemma4_frontend_fixtures_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# Vision preprocessing parity against transformers' Gemma4ImageProcessor: synthetic fixture PNGs at every
+# supported soft-token budget, the aspect plan, the resized RGB, the patch rows (BF16) and the position ids
+# compared by SHA-256, plus the budget arithmetic and the media cache's hit / single-flight behaviour. CPU
+# only, no tokenizer: the fixture is committed (generate_vision_fixtures.py regenerates it).
+infernix_add_test(infernix_gemma4_vision_image_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_image.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/frontend/image.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/frontend/media_cache.cpp"
+          "${PROJECT_SOURCE_DIR}/src/core/content_hash.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/digest.cpp"
+  LIBRARIES infernix_media_decode infernix::json)
+target_compile_definitions(infernix_gemma4_vision_image_test PRIVATE
+  INFERNIX_GEMMA4_VISION_FIXTURE_DIR="${CMAKE_CURRENT_LIST_DIR}/fixtures/vision")
+
+# Vision in the prompt: the `<|image|>` layout rule and placeholder expansion (boi + n x <|image|> + eoi),
+# soft-token spans and media payload, count_tokens agreement, two images, the budget/prefill-chunk refusals
+# and the image budget. A real tokenizer and chat template are required; skips (77) without
+# INFERNIX_GEMMA4_HF (a Hugging Face Gemma 4 directory). Compiled from the frontend's own sources (as
+# test_tool_parser.cpp is), so it needs no model runtime or device.
+infernix_add_test(infernix_gemma4_vision_frontend_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_frontend.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/frontend/frontend.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/frontend/image.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/frontend/media_cache.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/frontend/output_session.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/frontend/tokenizer.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/frontend/tool_grammar.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/gemma4/frontend/tool_parser.cpp"
+          "${PROJECT_SOURCE_DIR}/src/core/content_hash.cpp"
+          "${PROJECT_SOURCE_DIR}/src/runtime/prefix_cache/block_hash.cpp"
+          # CancellationView::requested (PreparationControl's checkpoint); pure types.h code.
+          "${PROJECT_SOURCE_DIR}/src/runtime/engine/public_types.cpp"
+  LIBRARIES infernix_text infernix_grammar infernix_xgrammar infernix_jinja infernix_media_decode
+            infernix::json)
+target_include_directories(infernix_gemma4_vision_frontend_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp
+  # output_session.cpp includes runtime/contract/execution.h, whose DeviceMemoryExhausted lives beside
+  # cuda_runtime.h in core/device.h. The test compiles that header only; no CUDA code is built or linked.
+  ${CUDAToolkit_INCLUDE_DIRS})
+target_include_directories(infernix_gemma4_vision_frontend_test SYSTEM PRIVATE
+  ${PROJECT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson)
+target_compile_definitions(infernix_gemma4_vision_frontend_test PRIVATE
+  INFERNIX_GEMMA4_VISION_FIXTURE_DIR="${CMAKE_CURRENT_LIST_DIR}/fixtures/vision")
+set_tests_properties(infernix_gemma4_vision_frontend_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # Isolated behavioral constraints against the real 262144-token vocabulary: JSON-schema, GBNF,
 # regex, choice, Gemma-style tool arguments, transactional masks, split streams and multi-EOS.
 infernix_add_test(infernix_gemma4_grammar_test

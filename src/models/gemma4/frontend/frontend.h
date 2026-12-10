@@ -2,7 +2,7 @@
 
 #include "models/gemma4/frontend/output_session.h"
 #include "models/gemma4/frontend/prompt.h"
-#include "models/gemma4/model.h"
+#include "models/gemma4/frontend/text_resources.h"
 #include <filesystem>
 #include <memory>
 #include <span>
@@ -12,6 +12,21 @@
 
 namespace infernix::models::gemma4 {
 
+struct VisionFrontendOptions {
+    // Vision is opt-in (design §0.2.3): a text-only start refuses image input exactly as before. The loader sets
+    // this from --vision when the artifact carries the vision component.
+    bool enabled = false;
+    // The artifact's declared budget cap (70, 140, 280, 560 or 1120; default 280) and the profile's choice. An
+    // image yields at most this many soft tokens; a request may not exceed it.
+    std::uint32_t max_soft_tokens = kVisionDefaultSoftTokens;
+    // The prefill chunk the server runs: a picture must lie whole in one chunk, so a budget whose span (soft tokens
+    // plus boi/eoi) does not fit is refused at construction rather than silently downscaled (design §4.5).
+    // 0 disables the check.
+    std::uint32_t prefill_chunk = 0;
+    // Prepared-image cache capacity; 0 disables retaining payloads (single-flight still applies).
+    std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
+};
+
 struct FrontendOptions {
     std::uint32_t max_context = 2048;
     std::filesystem::path chat_template_path;
@@ -20,6 +35,7 @@ struct FrontendOptions {
     // guard concludes). Empty keeps the built-in message; a message that does not end with the
     // canonical close ("\n<channel|>") gets it appended at startup.
     std::string thinking_budget_message;
+    VisionFrontendOptions vision;
 };
 
 class Frontend {
@@ -41,9 +57,10 @@ public:
     [[nodiscard]] std::string detokenize_bytes(std::span<const TokenId> token_ids) const;
     [[nodiscard]] std::string render(const PromptInput& input) const;
     [[nodiscard]] ChatTokens tokenize_chat(PromptInput input) const;
-    [[nodiscard]] MediaCacheSummary media_cache_summary() const noexcept { return {}; }
-    // Text-only runtime: no attached vision processor, so every image-budget dimension is zero.
-    [[nodiscard]] VisionImageBudget vision_image_budget() const noexcept { return {}; }
+    [[nodiscard]] MediaCacheSummary media_cache_summary() const noexcept;
+    // The image sizing for callers that render images themselves (PDF pages): zero without vision, else the
+    // soft-token cap as pixels at the 48-pixel token edge (design §4.5/§5).
+    [[nodiscard]] VisionImageBudget vision_image_budget() const noexcept;
     [[nodiscard]] OutputSession make_output_session(const PreparedPrompt& prompt,
         const StopPolicy& caller_stop, const OutputOptions& output = {},
         const ThinkingControlOptions& thinking = {},

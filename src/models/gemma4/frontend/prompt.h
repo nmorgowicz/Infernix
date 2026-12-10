@@ -1,6 +1,7 @@
 #pragma once
 
 #include "infernix/types.h"
+#include "models/gemma4/frontend/image.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/tap_planner.h"
 #include "models/gemma4/ngram.h"
@@ -13,6 +14,32 @@
 #include <vector>
 
 namespace infernix::models::gemma4 {
+
+// One image inside a prepared prompt, in the exact token layout the text forward receives (design §1.3/§7 V3):
+//   token_ids[boi_token]     = <|image>   (255999)
+//   token_ids[token_begin .. token_begin + soft_tokens) = <|image|> (258880), one per soft token
+//   token_ids[token_end()]   = <image|>   (258882)
+// The image's embeddings replace those soft-token ids as they are (not scaled); the tower input is `image`.
+struct PromptImageSpan {
+    std::size_t boi_token   = 0;
+    std::size_t token_begin = 0; // first soft token
+    std::size_t soft_tokens = 0;
+    std::shared_ptr<const VisionImage> image;
+
+    [[nodiscard]] std::size_t token_end() const noexcept { return token_begin + soft_tokens; }
+};
+
+// The prompt's media in prompt order; empty for a text-only prompt.
+struct PromptMedia {
+    std::vector<PromptImageSpan> images;
+
+    [[nodiscard]] bool empty() const noexcept { return images.empty(); }
+    [[nodiscard]] std::size_t soft_tokens() const noexcept {
+        std::size_t total = 0;
+        for (const PromptImageSpan& image : images) { total += image.soft_tokens; }
+        return total;
+    }
+};
 
 class PreparedPrompt {
 public:
@@ -27,6 +54,9 @@ public:
     [[nodiscard]] explicit operator bool() const noexcept { return !tokens_.empty(); }
     [[nodiscard]] const std::vector<TokenId>& tokens() const noexcept { return tokens_; }
     [[nodiscard]] std::span<const TokenId> token_ids() const noexcept { return tokens_; }
+    // The prompt's images and their soft-token spans (empty for a text-only prompt). The images' rows replace the
+    // <|image|> ids in place during the first prefill forward (V4).
+    [[nodiscard]] const PromptMedia& media() const noexcept { return media_; }
     // Prefix-cache lookup keys over the tokens (docs/maintainer/hybrid-prefix-cache-spec.md §5.1): one
     // chained hash per full 64-token block, and one extra key per block (empty: a text-only prompt
     // carries none, so every block's extra is zero). Recomputed whenever the tokens change.
@@ -58,6 +88,7 @@ private:
     };
 
     std::vector<TokenId> tokens_;
+    PromptMedia media_;
     std::vector<std::uint64_t> block_hashes_;
     std::vector<std::uint64_t> block_extras_;
     std::vector<runtime::prefix_cache::TapHint> tap_hints_;
