@@ -17,7 +17,9 @@ namespace infernix::ops {
  * contiguous FP32 [72,T]: per token cos and sin of the 18 x angles (theta^-2i/36, theta=100),
  * then cos and sin of the 18 y angles. Dims [0,36) rotate-half with the x angles and [36,72) with
  * the y angles:
- *   x[o+i] = bf16(a*c - b*s), x[o+18+i] = bf16(b*c + a*s), a = x[o+i], b = x[o+18+i].
+ *   x[o+i] = bf16(bf16(a*c) - bf16(b*s)), x[o+18+i] = bf16(bf16(b*c) + bf16(a*s)),
+ *   a = x[o+i], b = x[o+18+i]: HF rounds each rope product to bf16 (bf16 elementwise mul)
+ *   before the add, and the per-layer deviation compounds over 27 encoder layers.
  *
  * gemma4_vision_pool: hidden is contiguous BF16 [W,T], out contiguous BF16 [W,P]. Bin b sums
  * the tokens members[offsets[b] .. offsets[b+1]) in that order in double, then

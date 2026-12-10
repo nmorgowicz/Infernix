@@ -35,8 +35,13 @@ __global__ void gemma4_vision_axial_rope_kernel(const float* table, __nv_bfloat1
     const auto rotate = [&](__nv_bfloat16* x) {
         const float a = __bfloat162float(x[base]);
         const float b = __bfloat162float(x[base + 18]);
-        x[base]      = __float2bfloat16_rn(__fsub_rn(__fmul_rn(a, c), __fmul_rn(b, s)));
-        x[base + 18] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(b, c), __fmul_rn(a, s)));
+        // HF rounds each product to bf16 (bf16 elementwise mul) before the bf16 add.
+        const __nv_bfloat16 ac = __float2bfloat16_rn(__fmul_rn(a, c));
+        const __nv_bfloat16 bs = __float2bfloat16_rn(__fmul_rn(b, s));
+        const __nv_bfloat16 bc = __float2bfloat16_rn(__fmul_rn(b, c));
+        const __nv_bfloat16 as = __float2bfloat16_rn(__fmul_rn(a, s));
+        x[base]      = __float2bfloat16_rn(__fsub_rn(__bfloat162float(ac), __bfloat162float(bs)));
+        x[base + 18] = __float2bfloat16_rn(__fadd_rn(__bfloat162float(bc), __bfloat162float(as)));
     };
     rotate(q);
     rotate(k);
