@@ -305,6 +305,57 @@ std::vector<Result> encode_all(DeviceContext& device, const std::string& artifac
     return out;
 }
 
+// --dump-stages DIR: write layer-0 stage taps of the first case as raw BF16 files (one per stage,
+// HF-comparable layouts) and exit. Diagnostics only; the parity gates do not run.
+void dump_stages(DeviceContext& device, const Loaded& loaded, const Case& item,
+                 const std::string& dir) {
+    const g4::VisionConfig& config = *loaded.model->config().vision;
+    const ex::VisionInput input{item.patches, item.positions, item.cols, item.rows};
+    const ex::VisionWorkspace plan =
+        ex::plan_vision_workspace(config, loaded.geometry, std::span<const ex::VisionInput>(&input, 1));
+    const std::size_t plane = static_cast<std::size_t>(config.head_dim) * 16 * plan.max_patches;
+    DeviceBuffer arena(plan.bytes);
+    DeviceBuffer output(static_cast<std::size_t>(config.text_hidden_size) * plan.total_soft_tokens * 2);
+    Tensor rows(output.p, DType::BF16, {static_cast<std::int32_t>(config.text_hidden_size),
+                                       plan.total_soft_tokens});
+    std::vector<DeviceBuffer> buffers;
+    buffers.reserve(18);
+    ex::VisionDebugTaps taps;
+    Tensor** slots[] = {&taps.patch_scaled, &taps.patch_proj, &taps.pos_added, &taps.input_norm,
+                       &taps.q, &taps.k, &taps.v, &taps.q_normed, &taps.k_normed, &taps.v_normed,
+                       &taps.q_rotated, &taps.k_rotated, &taps.attended, &taps.o_projected,
+                       &taps.post_attn_normed, &taps.attn_residual, &taps.mlp_out, &taps.layer_out};
+    const char* names[] = {"patch_scaled", "patch_proj", "pos_added", "input_norm", "q", "k", "v",
+                           "q_normed", "k_normed", "v_normed", "q_rotated", "k_rotated", "attended",
+                           "o_projected", "post_attn_normed", "attn_residual", "mlp_out", "layer_out"};
+    const std::size_t hidden_span = static_cast<std::size_t>(config.hidden_size) * plan.max_patches;
+    for (std::size_t i = 0; i < 18; ++i) {
+        const std::size_t elems =
+            i == 0 ? static_cast<std::size_t>(kPatchPixels) * plan.max_patches
+                   : (i >= 4 && i <= 12 ? plane : hidden_span);
+        buffers.emplace_back(elems * 2);
+        *slots[i] = new Tensor(buffers.back().p, DType::BF16,
+                               {static_cast<std::int32_t>(elems), 1});
+    }
+    ops::Fp8RowCublasContext gemm(device.stream);
+    ex::vision_encode(device.execution_view(), config, loaded.parameters,
+                      std::span<const ex::VisionInput>(&input, 1), rows, plan,
+                      DeviceSpan{arena.p, arena.bytes}, gemm, device.stream, {}, nullptr, &taps);
+    device.synchronize();
+    for (std::size_t i = 0; i < 18; ++i) {
+        const std::string path = dir + "/" + names[i] + ".bin";
+        std::ofstream out(path, std::ios::binary);
+        require(out.good(), "cannot open " + path);
+        std::vector<std::uint16_t> raw( buffers[i].bytes / 2);
+        require(cudaMemcpy(raw.data(), buffers[i].p, buffers[i].bytes,
+                           cudaMemcpyDeviceToHost) == cudaSuccess,
+                "reading a stage tap failed");
+        out.write(reinterpret_cast<const char*>(raw.data()),
+                  static_cast<std::streamsize>(raw.size() * 2));
+        std::printf("STAGE %s elems=%zu\n", names[i], raw.size());
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -314,6 +365,7 @@ int main(int argc, char** argv) {
         double min_cosine = 0.9995, max_nrmse = 0.02, tap_cosine = 0.999;
         VisionOffload offload_mode = VisionOffload::Off;
         std::int32_t synthetic_cols = 84, synthetic_rows = 30;
+        std::string dump_dir;
         for (int i = 1; i < argc; ++i) {
             const std::string arg(argv[i]);
             const auto value = [&]() -> std::string {
@@ -343,6 +395,8 @@ int main(int argc, char** argv) {
                 } else {
                     throw std::invalid_argument("--offload accepts on, auto or off");
                 }
+            } else if (arg == "--dump-stages") {
+                dump_dir = value();
             } else if (arg == "--synthetic") {
                 const std::string grid = value();
                 const auto x = grid.find('x');
@@ -396,6 +450,12 @@ int main(int argc, char** argv) {
         }
 
         DeviceContext device(0);
+        if (!dump_dir.empty()) {
+            const Loaded loaded = load(artifact, device);
+            dump_stages(device, loaded, items.front(), dump_dir);
+            std::cout << "OK dump-stages\n";
+            return 0;
+        }
         const std::vector<Result> results = encode_all(device, artifact, items, offload_mode);
         for (std::size_t i = 0; i < items.size(); ++i) {
             const Case& item = items[i];

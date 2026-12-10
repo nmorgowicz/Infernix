@@ -245,7 +245,8 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
                    const VisionParameters& parameters_in, std::span<const VisionInput> items,
                    Tensor& output, const VisionWorkspace& plan, DeviceSpan arena,
                    ops::Fp8RowCublasContext& gemm, cudaStream_t stream,
-                   std::span<Tensor> layer_taps, VisionOffloadedTower* offload) {
+                   std::span<Tensor> layer_taps, VisionOffloadedTower* offload,
+                   VisionDebugTaps* debug) {
     // An offloaded encode reads the staging window (§5); the resident parameters stay the extent
     // and byte source. Byte copies only, so the two routes compute the same bits.
     const VisionParameters& parameters =
@@ -293,6 +294,46 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
     const double gain = std::sqrt(static_cast<double>(H)) /
                         static_cast<double>(config.patches_per_token());
 
+    // One debug-tap copy: contiguous tensors by bytes, the pitched [D,16,T] head views as a
+    // 2-D copy into the caller's contiguous [D,16,T] buffer.
+    const auto snap = [&](Tensor* tap, const Tensor& source) {
+        if (tap == nullptr || tap->data == nullptr) { return; }
+        require(tap->dtype == DType::BF16 && tap->numel() == source.numel() &&
+                    tap->is_contiguous(),
+                "a debug tap has the wrong shape or dtype");
+        if (source.is_contiguous()) {
+            const cudaError_t status = cudaMemcpyAsync(tap->data, source.data, source.bytes(),
+                                                       cudaMemcpyDeviceToDevice, stream);
+            if (status != cudaSuccess) {
+                throw std::runtime_error(std::string("vision tower: debug tap copy failed: ") +
+                                         cudaGetErrorString(status));
+            }
+            return;
+        }
+        // One strided trailing dim: the [D,16,T] head views (nb[2]) or a rank-2 column slice
+        // (nb[1]). Everything inner is contiguous.
+        int strided = -1;
+        std::int64_t expected = static_cast<std::int64_t>(kWord);
+        for (int i = 0; i < 4; ++i) {
+            if (source.ne[i] == 1) { continue; }
+            if (source.nb[i] != expected) { strided = i; break; }
+            expected *= source.ne[i];
+        }
+        require(strided == 1 || strided == 2, "a debug tap source has an unexpected layout");
+        const std::int64_t inner = strided == 2 ? static_cast<std::int64_t>(source.ne[0]) * source.ne[1]
+                                                : source.ne[0];
+        const std::int64_t height = strided == 2 ? source.ne[2] : source.ne[1];
+        const cudaError_t status = cudaMemcpy2DAsync(
+            tap->data, static_cast<std::size_t>(inner) * kWord,
+            static_cast<const std::byte*>(source.data),
+            static_cast<std::size_t>(source.nb[strided]), static_cast<std::size_t>(inner) * kWord,
+            static_cast<std::size_t>(height), cudaMemcpyDeviceToDevice, stream);
+        if (status != cudaSuccess) {
+            throw std::runtime_error(std::string("vision tower: debug tap copy failed: ") +
+                                     cudaGetErrorString(status));
+        }
+    };
+
     std::int32_t pooled_base = 0;
     for (const VisionInput& item : items) {
         const int T = dim(item.patch_count()), tokens = T / 9;
@@ -306,15 +347,18 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
             copy_host(stream, rope.data, table.data(), table.size() * sizeof(float), "rope table");
         }
         {
+            // The op reads controls patch-major: control = patch * 4 + corner. Corners are
+            // (x-table, y-table) at weight 1 and two zero-weight padding corners.
             std::vector<std::int32_t> indices(static_cast<std::size_t>(4) * T, 0);
             std::vector<float> weights(static_cast<std::size_t>(4) * T, 0.0F);
             for (int t = 0; t < T; ++t) {
-                indices[static_cast<std::size_t>(t)] =
+                indices[static_cast<std::size_t>(4 * t)] =
                     item.positions[static_cast<std::size_t>(2 * t)];
-                indices[static_cast<std::size_t>(T) + t] =
+                indices[static_cast<std::size_t>(4 * t + 1)] =
                     static_cast<std::int32_t>(config.position_embedding_size) +
                     item.positions[static_cast<std::size_t>(2 * t + 1)];
-                weights[static_cast<std::size_t>(t)] = 1.0F;
+                weights[static_cast<std::size_t>(4 * t)]     = 1.0F;
+                weights[static_cast<std::size_t>(4 * t + 1)] = 1.0F;
             }
             copy_host(stream, pos_indices.data, indices.data(), indices.size() * sizeof(std::int32_t),
                       "position indices");
@@ -333,10 +377,13 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
         // The patch projection's input scale is its own first Op, in place.
         Tensor item_patches = patches.slice(1, 0, T);
         ops::gemma4_vision_scale_patches(item_patches, item_patches, stream);
+        snap(debug != nullptr ? debug->patch_scaled : nullptr, item_patches);
         Tensor x_item = x.slice(1, 0, T);
         project(item_patches, parameters.patch_projection, x_item, arena_workspace, gemm, stream);
+        snap(debug != nullptr ? debug->patch_proj : nullptr, x_item);
         ops::vision_pos_embed_add(parameters.position_table, pos_indices.slice(1, 0, T),
                                   pos_weights.slice(1, 0, T), x_item, stream);
+        snap(debug != nullptr ? debug->pos_added : nullptr, x_item);
 
         const auto head_plane = [&](int index) {
             return view(base, plan.heads + static_cast<std::size_t>(index) * H * P * kWord,
@@ -358,7 +405,9 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
             Tensor gate_up_t   = gate_up.slice(1, 0, T);
             Tensor product_t   = product.slice(1, 0, T);
             // Attention: input norm, fused q/k/v, per-head norms, axial RoPE, unscaled attention.
+            const bool tap0 = debug != nullptr && layer == 0;
             ops::rmsnorm(x_item, block.input_norm, config.rms_norm_eps, false, norm_t, stream);
+            if (tap0) { snap(debug->input_norm, norm_t); }
             Tensor qkv_t = qkv.slice(1, 0, T);
             project(norm_t, block.qkv, qkv_t, arena_workspace, gemm, stream);
             // The V1 ops read contiguous [D, 16, T] planes; the fused projection writes [3H, T], so
@@ -379,10 +428,14 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
             Tensor qn = heads_view(attention_t, D, T, H);      // query norm, rotated in place
             Tensor kn = heads_view(projected.slice(1, 0, T), D, T, H);  // key norm, rotated in place
             Tensor vn = heads_view(norm_t, D, T, H);        // v norm (the input norm is dead)
+            if (tap0) { snap(debug->q, q); snap(debug->k, k); snap(debug->v, v); }
             ops::rmsnorm(q, block.query_norm, config.rms_norm_eps, false, qn, stream);
             ops::rmsnorm(k, block.key_norm, config.rms_norm_eps, false, kn, stream);
             ops::gemma4_vision_rmsnorm(v, config.rms_norm_eps, vn, stream);
+            if (tap0) { snap(debug->q_normed, qn); snap(debug->k_normed, kn);
+                         snap(debug->v_normed, vn); }
             ops::gemma4_vision_axial_rope(rope.slice(1, 0, T), qn, kn, stream);
+            if (tap0) { snap(debug->q_rotated, qn); snap(debug->k_rotated, kn); }
             // The attention output aliases the first H rows of the not-yet-written gate/up buffer.
             // Tensor's convention is ne[0]-fastest, so the kernel's token-major bytes ARE the
             // [H, T] tensor x(h,t) = x_bytes[t * H + h] the projection reads; the [D, 16, T] view
@@ -390,19 +443,25 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
             Tensor attended_heads = attended_buffer.slice(1, 0, T);
             Tensor attended_3d    = attended_heads.view({D, kHeads, T});
             ops::gemma4_vision_attention(qn, kn, vn, nullptr, attended_3d, stream);
+            if (tap0) { snap(debug->attended, attended_3d); }
             Tensor projected_t = projected.slice(1, 0, T);
             project(attended_heads, block.output, projected_t, arena_workspace, gemm, stream);
+            if (tap0) { snap(debug->o_projected, projected_t); }
             ops::rmsnorm(projected_t, block.post_attention_norm, config.rms_norm_eps, false, norm_t, stream);
+            if (tap0) { snap(debug->post_attn_normed, norm_t); }
             ops::residual_add(norm_t, x_item, stream);
+            if (tap0) { snap(debug->attn_residual, x_item); }
             // MLP: pre-FF norm, fused gate/up, the HF gelu boundary, down, post-FF norm.
             ops::rmsnorm(x_item, block.pre_feedforward_norm, config.rms_norm_eps, false, norm_t, stream);
             project(norm_t, block.gate_up, gate_up_t, arena_workspace, gemm, stream);
             ops::geglu(gate_up_t.slice(0, 0, I), gate_up_t.slice(0, I, I), product_t, stream, nullptr,
                        nullptr, ops::GegluVariant::kHfTwoRound);
             project(product_t, block.down, attention_t, arena_workspace, gemm, stream);
+            if (tap0) { snap(debug->mlp_out, attention_t); }
             ops::rmsnorm(attention_t, block.post_feedforward_norm, config.rms_norm_eps, false, norm_t,
                          stream);
             ops::residual_add(norm_t, x_item, stream);
+            if (tap0) { snap(debug->layer_out, x_item); }
             if (!layer_taps.empty() && layer_taps[layer].data != nullptr) {
                 const Tensor& tap = layer_taps[layer];
                 require(tap.dtype == DType::BF16 && tap.ne[0] == H && tap.ne[1] == T &&

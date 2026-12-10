@@ -96,11 +96,36 @@ struct VisionWorkspace {
 // row projection; a BF16/Q8 tower never touches it). `layer_taps`, when non-empty, holds one entry
 // per encoder layer and requires exactly one item: a non-null tap receives that layer's residual
 // x, BF16 [hidden, patches], for parity harnesses.
+// Optional per-stage taps for the parity harness (layer 0 only). Each pointer, when non-null,
+// receives a copy of that stage's device tensor (BF16). Q/K/V planes are the contiguous
+// [head_dim, heads, patches] views the tower itself uses.
+struct VisionDebugTaps {
+    Tensor* patch_scaled = nullptr;      // [patch_pixels, patches] after 2*(x-0.5)
+    Tensor* patch_proj = nullptr;        // [hidden, patches] before the position add
+    Tensor* pos_added = nullptr;         // [hidden, patches]
+    Tensor* input_norm = nullptr;        // layer 0's input_layernorm output
+    Tensor* q = nullptr;                 // q_proj output, [head_dim, heads, patches]
+    Tensor* k = nullptr;
+    Tensor* v = nullptr;
+    Tensor* q_normed = nullptr;          // after q_norm
+    Tensor* k_normed = nullptr;
+    Tensor* v_normed = nullptr;
+    Tensor* q_rotated = nullptr;         // after axial RoPE
+    Tensor* k_rotated = nullptr;
+    Tensor* attended = nullptr;          // attention output, [head_dim, heads, patches]
+    Tensor* o_projected = nullptr;       // [hidden, patches]
+    Tensor* post_attn_normed = nullptr;  // post_attention_layernorm output
+    Tensor* attn_residual = nullptr;     // x after the attention residual add
+    Tensor* mlp_out = nullptr;           // down projection output, pre post-FF norm
+    Tensor* layer_out = nullptr;         // x after the FF residual add
+};
+
 void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
                    const VisionParameters& parameters, std::span<const VisionInput> items,
                    Tensor& output, const VisionWorkspace& plan, DeviceSpan arena,
                    ops::Fp8RowCublasContext& gemm, cudaStream_t stream,
                    std::span<Tensor> layer_taps = {},
-                   VisionOffloadedTower* offload = nullptr);
+                   VisionOffloadedTower* offload = nullptr,
+                   VisionDebugTaps* debug = nullptr);
 
 } // namespace infernix::models::gemma4::execution
