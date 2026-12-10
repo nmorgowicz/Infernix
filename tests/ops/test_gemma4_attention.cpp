@@ -194,7 +194,7 @@ int run_case(const char* base_label, int head_dim, int q_heads, int kv_heads, in
         std::cerr << label << ": a second run changed the output\n";
         ++failures;
     }
-    if (tokens < kMmaMinTokens) {
+    if (tokens < kMmaMinTokens && spans.empty()) {
         // The decode grid is fixed at capture and every key range comes from the device
         // positions: capture at early positions, replay at the real ones (the context grows
         // under the captured grid), then at the early ones again, then with no visible key.
@@ -302,6 +302,9 @@ int run_cases() {
     failures += run_case("sliding two spans", 256, 32, 16, 260, 260, 1024, 1.0f, {{10, 80}, {100, 250}});
     failures += run_case("sliding span to the end", 256, 32, 16, 130, 130, 1024, 1.0f, {{60, 130}});
     failures += run_case("sliding span narrow window", 256, 32, 16, 129, 129, 2, 1.0f, {{5, 120}});
+    // A call narrower than one tile that holds a (small) span takes the tensor-core kernel too.
+    failures += run_case("sliding span small call", 256, 32, 16, 20, 20, 1024, 1.0f, {{4, 12}});
+    failures += run_case("sliding span small call after prefix", 256, 32, 16, 30, 300, 100, 1.0f, {{275, 295}});
     return failures;
 }
 

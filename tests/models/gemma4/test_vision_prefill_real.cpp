@@ -38,6 +38,9 @@ struct Options {
     std::uint32_t chunk = 512;
     std::uint32_t budget = 280;
     bool text_only = false;
+    std::string image_file = "03_bars_640x480.png";
+    std::string answer = "The image shows several vertical bars of different colours.";
+    std::string label; // names the output files; the image file's stem when empty
     std::uint32_t max_new = 24;
 };
 
@@ -105,9 +108,9 @@ void write_file(const fs::path& path, const void* data, std::size_t bytes) {
 // ---- score ----------------------------------------------------------------------------------------------------------
 
 void phase_score(const char* artifact, const fs::path& fixtures, const Options& o) {
-    const std::vector<std::uint8_t> image = read_bytes(fixtures / "images" / "03_bars_640x480.png");
+    const std::vector<std::uint8_t> image = read_bytes(fixtures / "images" / o.image_file);
     const std::string question = "Describe this image in one sentence.";
-    const std::string answer = "The image shows several vertical bars of different colours.";
+    const std::string answer = o.answer;
     Engine scorer(engine_options(artifact, o, EnginePurpose::CausalScoring, false));
     const PromptInput lead = user_prompt(o.text_only ? nullptr : &image, question);
     PromptInput full = lead;
@@ -155,12 +158,14 @@ void phase_score(const char* artifact, const fs::path& fixtures, const Options& 
         const fs::path dir = out_dir;
         fs::create_directories(dir);
         const std::string tag = std::string(o.text_only ? "text" : "image") + "_" +
+                                (o.label.empty() ? fs::path(o.image_file).stem().string() : o.label) + "_" +
                                 (o.ring == KvCacheStorage::Fp8E4M3Row256 ? "fp8" : "bf16") + "_c" +
                                 std::to_string(o.chunk);
         write_file(dir / (tag + ".ids.bin"), ids.data(), ids.size() * sizeof(TokenId));
         write_file(dir / (tag + ".logits.bin"), first.logits.data(), first.logits.size() * sizeof(float));
         std::ofstream meta(dir / (tag + ".meta.json"));
-        meta << "{\"first_target\":" << first_target << ",\"positions\":" << positions << ",\"tokens\":" << ids.size()
+        meta << "{\"image\":\"" << (fixtures / "images" / o.image_file).generic_string() << "\",\"first_target\":"
+             << first_target << ",\"positions\":" << positions << ",\"tokens\":" << ids.size()
              << ",\"vocab\":" << first.logits.size() / positions << ",\"text_only\":" << (o.text_only ? "true" : "false")
              << ",\"vision_tokens\":" << full_prompt.preparation_stats().vision_tokens << "}\n";
     }
@@ -268,6 +273,9 @@ int main(int argc, char** argv) {
         else if (arg == "--budget") { options.budget = static_cast<std::uint32_t>(std::stoul(next())); }
         else if (arg == "--max-new") { options.max_new = static_cast<std::uint32_t>(std::stoul(next())); }
         else if (arg == "--text-only") { options.text_only = true; }
+        else if (arg == "--image") { options.image_file = next(); }
+        else if (arg == "--answer") { options.answer = next(); }
+        else if (arg == "--label") { options.label = next(); }
         else if (arg.rfind("--", 0) != 0) { options.phase = arg; }
         else { std::cerr << "unknown option " << arg << '\n'; return 2; }
     }

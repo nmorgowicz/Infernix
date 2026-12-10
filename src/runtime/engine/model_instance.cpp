@@ -703,7 +703,8 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
             spec.ngram_draft_tokens != 0 || spec.ngram_draft_tokens_auto) {
             ignore("speculative decoding (--spec, --draft-model, --ngram-draft-tokens)");
         }
-        if (options.enable_vision) { ignore("vision"); }
+        // Gemma 4 scores image prompts (Engine::score_prompt: the HF parity instrument), so it keeps --vision.
+        if (options.enable_vision && architecture != models::Architecture::Gemma4) { ignore("vision"); }
         if (!options.context_cache.hybrid.persistent_file.empty()) { ignore("--prefix-cache-file"); }
         if (!ignored.empty()) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -717,7 +718,7 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
         options.kv_capacity         = options.max_context_auto ? KvCapacityPolicy::automatic()
                                                                : KvCapacityPolicy::explicit_capacity(options.max_context);
         options.speculative          = {};
-        options.enable_vision        = false;
+        options.enable_vision        = options.enable_vision && architecture == models::Architecture::Gemma4;
         options.use_cuda_graph       = false;
         options.context_cache        = ContextCacheOptions{.enabled = false};
         break;

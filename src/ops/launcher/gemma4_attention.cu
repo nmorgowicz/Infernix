@@ -423,7 +423,8 @@ void gemma4_attention_launch(const Tensor& q, const Gemma4CacheView& cache,
     }
     // The pinned plan is the decode/verification shape's one-column plan; a prompt call keeps its own.
     if (plan_chunks > 0 && q.ne[2] > kGemma4InvariantMaxColumns) { plan_chunks = 0; }
-    if (q.ne[2] >= kMmaMinTokens) {
+    // A call holding image spans takes the tensor-core kernel whatever its width: only it carries the span mask.
+    if (q.ne[2] >= kMmaMinTokens || spans != nullptr) {
         gemma4_attention_mma_launch(q, cache, positions, window, scale, out, partial, stats,
                                     stream, spans);
         return;

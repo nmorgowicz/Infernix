@@ -112,9 +112,9 @@ void gemma4_attention(const Tensor& q, const Gemma4CacheView& cache,
         if (spans->count < 0 || spans->count > kGemma4AttentionMaxSpans) {
             throw std::invalid_argument("gemma4_attention: at most 64 image spans per call");
         }
-        if (window <= 0 || head_dim != 256 || tokens < detail::kGemma4AttentionMmaMinTokens) {
+        if (window <= 0 || head_dim != 256) {
             throw std::invalid_argument(
-                "gemma4_attention: image spans need a sliding D=256 call of at least 64 query tokens");
+                "gemma4_attention: image spans are a sliding D=256 mask");
         }
         for (std::int32_t i = 0; i < spans->count; ++i) {
             if (spans->begin[i] < 0 || spans->end[i] <= spans->begin[i] ||
