@@ -189,13 +189,14 @@ void PrefixCache::append_block_pieces(std::span<const std::uint32_t> pages,
 // ---- blocks ----------------------------------------------------------------------------------
 
 pc::InsertResult PrefixCache::insert_block(pc::NodeRef parent, std::uint64_t lookup_hash,
-                                           std::span<const TokenId> tokens, std::uint32_t page) {
+                                           std::span<const TokenId> tokens, std::uint32_t page,
+                                           std::uint64_t extra) {
     if (tokens.size() != pc::kBlockTokens) {
         throw std::invalid_argument("Gemma4 prefix cache: a block is one full page of tokens");
     }
     // attach = false: an existing Host twin keeps its bytes (no write, no replacement); the
     // sequence's page stays its own.
-    const pc::InsertResult result = index_->insert_block(parent, lookup_hash, tokens, 0, page, false);
+    const pc::InsertResult result = index_->insert_block(parent, lookup_hash, tokens, extra, page, false);
     ++(result.inserted ? counters_.blocks_inserted : counters_.blocks_duplicate);
     return result;
 }

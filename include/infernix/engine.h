@@ -164,6 +164,10 @@ public:
     // distribution outputs options requests for those positions.
     [[nodiscard]] ScoreResult score_tokens(std::vector<TokenId> tokens, std::uint32_t first_target,
                                            ScoreOptions options = {});
+    // The same over an already prepared prompt (a Gemma 4 image prompt keeps its images): log p(token[i] | token[0..i))
+    // for i in [first_target, token count).
+    [[nodiscard]] ScoreResult score_prompt(PreparedPrompt prompt, std::uint32_t first_target,
+                                           ScoreOptions options = {});
 
     // Includes any model-owned prompt suffix selected by tool_choice, as submission does.
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input,

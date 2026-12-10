@@ -1795,9 +1795,6 @@ enum class RequestErrorKind : std::uint8_t {
     ThinkingBudgetCapacityInsufficient,
     MediaBudgetExceeded,
     InvalidMedia,
-    // The artifact's vision component is present and --vision was given, but this build has no image execution
-    // (Gemma 4 slice V4): a media request is refused by name, never run as if the images were absent.
-    VisionNotImplemented,
     Overloaded,
     QueueTimeout,
     Cancelled,

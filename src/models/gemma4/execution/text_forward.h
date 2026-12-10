@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "infernix/ops/fp8_row_cublas.h"
+#include "infernix/ops/gemma4_attention.h"
 #include "infernix/ops/gemma4_cache.h"
 #include "infernix/ops/linear.h"
 #include "models/gemma4/execution/gpu_moe_block.h"
@@ -125,6 +126,20 @@ struct Gemma4RingStage {
     int persistent_rows = 0;
 };
 
+// A prefill call's image rows (Gemma 4 vision, design §1.3/§1.5). Soft-token rows replace the embedding of their
+// placeholder columns as they are (not scaled by sqrt(hidden)); the sliding layers' attention sees `spans`
+// bidirectionally (absolute positions); global layers stay causal. Only a prompt call holds one: decode,
+// verification and drafting pass none.
+struct Gemma4ImageRows {
+    struct Run {
+        std::int32_t column = 0; // first column of the call the rows replace
+        std::int32_t count  = 0;
+        const void* rows    = nullptr; // device BF16 [hidden, count]
+    };
+    std::span<const Run> runs;
+    ops::Gemma4AttentionSpans spans;
+};
+
 // A test/diagnostic observer of one layer's output residual. Never set on a captured graph path.
 using Gemma4LayerObserver = std::function<void(std::uint32_t, const Tensor&)>;
 
@@ -134,6 +149,7 @@ using Gemma4LayerObserver = std::function<void(std::uint32_t, const Tensor&)>;
 // hidden state. Every layer's K/V is identical either way, because a layer's K/V depends only on the
 // layer below it. The caller must not read hidden afterwards. `stage` (optional) is the shared staging
 // ring of a smaller persistent sliding ring; prompt positions must then be contiguous from positions[0].
+// `images` (optional) holds the call's whole image spans.
 void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& token_embedding,
                    std::span<const Gemma4LayerWeights> layers,
                    std::span<const Gemma4CacheLayer> caches, const Tensor& positions,
@@ -144,7 +160,8 @@ void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& tok
                    const Gemma4StageObserver* stage_observer = nullptr,
                    bool hf_two_round_geglu = false,
                    const Gemma4RouteObserver* route_observer = nullptr,
-                   const gpu::OffloadPlan* offload = nullptr);
+                   const gpu::OffloadPlan* offload = nullptr,
+                   const Gemma4ImageRows* images = nullptr);
 
 // Final norm, A16-only output head and logit softcap for hidden [hidden,C] into logits [vocab,C].
 // hidden is not modified. The Gemma FP8 vocabulary projection writes BF16 logits. decode_invariant

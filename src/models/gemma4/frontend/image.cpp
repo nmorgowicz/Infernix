@@ -1,5 +1,6 @@
 #include "models/gemma4/frontend/image.h"
 
+#include "core/content_hash.h"
 #include "media/decode/decode.h"
 #include "media/decode/resize.h"
 
@@ -168,4 +169,13 @@ VisionImage prepare_vision_image(std::span<const std::uint8_t> bytes, std::uint3
     return out;
 }
 
+std::uint64_t vision_image_key(const VisionImage& image) noexcept {
+    std::uint64_t key = 0x67656d6d6134696dULL;
+    key = key * 0x9e3779b97f4a7c15ULL + static_cast<std::uint32_t>(image.plan.rows);
+    key = key * 0x9e3779b97f4a7c15ULL + static_cast<std::uint32_t>(image.plan.cols);
+    key = key * 0x9e3779b97f4a7c15ULL +
+          content_hash(reinterpret_cast<const std::byte*>(image.patches.data()),
+                       image.patches.size() * sizeof(std::uint16_t));
+    return key * 0x9e3779b97f4a7c15ULL + image.patches.size();
+}
 } // namespace infernix::models::gemma4

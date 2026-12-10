@@ -25,9 +25,6 @@ struct VisionFrontendOptions {
     std::uint32_t prefill_chunk = 0;
     // Prepared-image cache capacity; 0 disables retaining payloads (single-flight still applies).
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
-    // This build can execute image spans (the LM side, slice V4). A build without it refuses a media request by
-    // name rather than running the prompt as if the images were absent.
-    bool execution_ready = true;
 };
 
 struct FrontendOptions {

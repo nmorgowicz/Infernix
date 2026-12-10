@@ -416,7 +416,8 @@ int gemma4_attention_simt_chunks(std::int32_t tokens, std::int32_t q_heads,
 
 void gemma4_attention_launch(const Tensor& q, const Gemma4CacheView& cache,
                              const Tensor& positions, int window, float scale, Tensor& out,
-                             float* partial, float* stats, cudaStream_t stream, int plan_chunks) {
+                             float* partial, float* stats, cudaStream_t stream, int plan_chunks,
+                             const Gemma4AttentionSpans* spans) {
     if (q.ne[1] / cache.k_pages->ne[2] * kWarp > kMaxThreads) {
         throw std::invalid_argument("gemma4_attention: at most 32 query heads per KV head");
     }
@@ -424,7 +425,7 @@ void gemma4_attention_launch(const Tensor& q, const Gemma4CacheView& cache,
     if (plan_chunks > 0 && q.ne[2] > kGemma4InvariantMaxColumns) { plan_chunks = 0; }
     if (q.ne[2] >= kMmaMinTokens) {
         gemma4_attention_mma_launch(q, cache, positions, window, scale, out, partial, stats,
-                                    stream);
+                                    stream, spans);
         return;
     }
     if (gemma4_decode_d512_selected(q.ne[0], q.ne[1], cache.k_pages->ne[2])) {

@@ -12,9 +12,11 @@
 #include "models/gemma4/frontend/frontend.h"
 #include "models/gemma4/frontend/image.h"
 #include "models/gemma4/frontend/tokenizer.h"
+#include "vision_png.h"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -63,8 +65,7 @@ struct Fixture {
 };
 
 g4::Frontend make_frontend(const Fixture& fixture, std::uint32_t max_soft_tokens = 280,
-                           std::uint32_t prefill_chunk = 0, bool vision = true,
-                           bool execution_ready = true) {
+                           std::uint32_t prefill_chunk = 0, bool vision = true) {
     g4::TextResources resources;
     resources.tokenizer_json = fixture.tokenizer_json;
     resources.tokenizer_config_json = fixture.tokenizer_config_json;
@@ -75,7 +76,6 @@ g4::Frontend make_frontend(const Fixture& fixture, std::uint32_t max_soft_tokens
     options.vision.enabled = vision;
     options.vision.max_soft_tokens = max_soft_tokens;
     options.vision.prefill_chunk = prefill_chunk;
-    options.vision.execution_ready = execution_ready;
     return g4::Frontend(resources, options);
 }
 
@@ -291,17 +291,45 @@ int main() {
             expect_invalid_argument([&] { (void)frontend.prepare(bad); },
                                     "vision_max_soft_tokens must be one of", "unsupported request budget");
         }
-        // A build without the LM-side image execution refuses the request by name (slice V4 is not in this one).
-        g4::Frontend not_ready = make_frontend(fixture, 280, 0, true, false);
-        expect_invalid_argument([&] { (void)not_ready.prepare(image_prompt(bytes)); },
-                                "not implemented", "execution not implemented");
         infernix::PromptInput text_only_prompt;
         infernix::ChatMessage text_message;
         text_message.role = infernix::ChatRole::User;
         text_message.parts.push_back(text_part("Hello.\n"));
         text_only_prompt.messages.push_back(std::move(text_message));
-        check(!not_ready.prepare(text_only_prompt).tokens().empty(),
-              "a text-only prompt still prepares without image execution");
+        const auto text_prompt = frontend.prepare(text_only_prompt);
+        check(!text_prompt.tokens().empty() && text_prompt.block_extras().empty(),
+              "a text-only prompt carries no image prefix keys");
+
+        // Prefix keys (design §6.7): the same image keys identically; two images with the same placeholder ids key
+        // differently from the block that holds the first soft token on, and a shared text prefix before it still
+        // keys alike.
+        {
+            const auto first_a = frontend.prepare(image_prompt(solid_png(96, 96, 200, 30, 30)));
+            const auto first_b = frontend.prepare(image_prompt(solid_png(96, 96, 30, 30, 200)));
+            const auto again_a = frontend.prepare(image_prompt(solid_png(96, 96, 200, 30, 30)));
+            check(std::equal(first_a.token_ids().begin(), first_a.token_ids().end(), first_b.token_ids().begin(),
+                             first_b.token_ids().end()),
+                  "two images of one geometry have identical prompt ids");
+            check(first_a.block_hashes() == again_a.block_hashes() && first_a.block_extras() == again_a.block_extras(),
+                  "the same image keys identically");
+            const std::size_t begin_block = first_a.media().images[0].token_begin / 64;
+            const auto& ha = first_a.block_hashes();
+            const auto& hb = first_b.block_hashes();
+            check(ha.size() == hb.size() && ha.size() > begin_block, "keyed blocks cover the image");
+            bool prefix_alike = true, image_differs = true;
+            for (std::size_t block = 0; block < ha.size(); ++block) {
+                if (block < begin_block) { prefix_alike &= ha[block] == hb[block]; }
+                else { image_differs &= ha[block] != hb[block]; }
+            }
+            check(prefix_alike, "blocks before the image key alike");
+            check(image_differs, "blocks from the image on key differently for different images");
+            check(first_a.block_extras().size() == ha.size() && first_a.block_extras().back() != 0 &&
+                      first_a.block_extras().back() != first_b.block_extras().back(),
+                  "the extra key carries the image identity");
+            const auto two = frontend.prepare(image_prompt(solid_png(96, 96, 200, 30, 30), 2));
+            check(!two.block_extras().empty() && two.block_extras().back() != first_a.block_extras().back(),
+                  "two images key differently from one");
+        }
 
         // No media: the prompt bytes and ids are those of the text-only gemma4 frontend, unchanged by --vision.
         text_only_prompt_bytes(fixtures.parent_path(), frontend);

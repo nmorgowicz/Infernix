@@ -79,7 +79,7 @@ std::size_t gemma4_attention_workspace_capacity_bytes(std::int32_t head_dim, std
 void gemma4_attention(const Tensor& q, const Gemma4CacheView& cache,
                       const Tensor& positions, int window, float scale,
                       Tensor& out, WorkspaceArena& workspace, cudaStream_t stream,
-                      int plan_chunks) {
+                      int plan_chunks, const Gemma4AttentionSpans* spans) {
     require_bf16(q, "q");
     detail::validate_gemma4_cache(cache, q.ne[0], window == 0, "gemma4_attention");
     const Tensor& k_pages = *cache.k_pages;
@@ -108,7 +108,21 @@ void gemma4_attention(const Tensor& q, const Gemma4CacheView& cache,
     if (positions.ne[0] != tokens || positions.ne[1] != 1) {
         throw std::invalid_argument("gemma4_attention: positions must be [T]");
     }
-    // Plane geometry and represented storage are validated together above.
+    if (spans != nullptr && spans->count != 0) {
+        if (spans->count < 0 || spans->count > kGemma4AttentionMaxSpans) {
+            throw std::invalid_argument("gemma4_attention: at most 64 image spans per call");
+        }
+        if (window <= 0 || head_dim != 256 || tokens < detail::kGemma4AttentionMmaMinTokens) {
+            throw std::invalid_argument(
+                "gemma4_attention: image spans need a sliding D=256 call of at least 64 query tokens");
+        }
+        for (std::int32_t i = 0; i < spans->count; ++i) {
+            if (spans->begin[i] < 0 || spans->end[i] <= spans->begin[i] ||
+                (i != 0 && spans->begin[i] < spans->end[i - 1])) {
+                throw std::invalid_argument("gemma4_attention: image spans must be ascending, disjoint and nonempty");
+            }
+        }
+    }
     if (block_table.ne[0] <= 0) {
         throw std::invalid_argument("gemma4_attention: block_table must be nonempty");
     }
@@ -148,7 +162,8 @@ void gemma4_attention(const Tensor& q, const Gemma4CacheView& cache,
     }
     detail::gemma4_attention_launch(q, cache, positions, window, scale, out,
                                     partial, stats, stream,
-                                    tokens <= kGemma4InvariantMaxColumns ? plan_chunks : 0);
+                                    tokens <= kGemma4InvariantMaxColumns ? plan_chunks : 0,
+                                    spans != nullptr && spans->count != 0 ? spans : nullptr);
 }
 
 } // namespace infernix::ops

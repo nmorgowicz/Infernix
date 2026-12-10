@@ -512,3 +512,21 @@ set_tests_properties(infernix_gemma4_vision_real_test
 infernix_add_test(infernix_gemma4_vision_loading_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma4_vision_loading.cpp"
   LIBRARIES infernix_model_loading infernix_model_runtime)
+
+# Image spans in the prefill schedule and the prefix identity (design §1.5/§4.5/§6.6/§6.7, slice V4): where a prefill
+# call may end beside a span, which cached prefix an image state may serve, and the image block keys. Pure headers,
+# CPU only.
+infernix_add_test(infernix_gemma4_vision_spans_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_spans.cpp"
+  LIBRARIES infernix_model_runtime)
+
+# Images through the language model on a real artifact with the `vision` component (INFERNIX_GEMMA4_ARTIFACT; phases
+# score|prefix|mtp as argv): scored logits (BF16 and FP8 sliding rings, any chunk) for the HF parity instrument, the
+# prefix cache's image identity and greedy MTP equality on an image prompt. Skips (77) without an artifact.
+infernix_add_test(infernix_gemma4_vision_prefill_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_prefill_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+target_compile_definitions(infernix_gemma4_vision_prefill_real_test PRIVATE
+  INFERNIX_GEMMA4_VISION_FIXTURE_DIR="${CMAKE_CURRENT_LIST_DIR}/fixtures/vision")
+set_tests_properties(infernix_gemma4_vision_prefill_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)

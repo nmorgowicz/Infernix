@@ -389,15 +389,6 @@ struct Frontend::Impl {
         return std::min(requested, vision.max_soft_tokens);
     }
 
-    void require_vision_execution() const {
-        if (vision.enabled && !vision.execution_ready) {
-            throw RequestError(RequestErrorKind::VisionNotImplemented,
-                               "Gemma 4 image execution is not implemented in this build: the artifact's vision "
-                               "tower and --vision are accepted, but the LM side that consumes image spans is not "
-                               "present, so this request was refused rather than run without its images");
-        }
-    }
-
     Impl(const TextResources& resources, const FrontendOptions& options)
         : tokenizer(std::make_shared<const Tokenizer>(resources.tokenizer_json)),
           chat(template_source(resources, options), "gemma4-chat"), max_context(options.max_context),
@@ -595,7 +586,6 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     VisionMediaRequestStats cache_stats;
     const auto media_start = std::chrono::steady_clock::now();
     if (impl_->vision.enabled) {
-        if (!media.empty()) { impl_->require_vision_execution(); }
         const std::uint32_t image_budget = impl_->image_budget(input.options);
         ids.reserve(tokens.size());
         std::size_t next_media = 0;
@@ -623,6 +613,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             span.soft_tokens = image->plan.soft_tokens;
             ids.insert(ids.end(), span.soft_tokens, impl_->image_token);
             ids.push_back(impl_->eoi_token);
+            span.key   = vision_image_key(*image);
             span.image = std::move(image);
             prompt_media.images.push_back(std::move(span));
         }
@@ -637,6 +628,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
 
     auto prompt = prepare_tokens(std::move(ids));
     prompt.media_ = std::move(prompt_media);
+    prompt.refresh_block_keys();
     prompt.summary_.has_media = !prompt.media_.images.empty();
     prompt.summary_.media.reserve(prompt.media_.images.size());
     for (const PromptImageSpan& span : prompt.media_.images) {
@@ -684,7 +676,6 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
     checkpoint(control);
     std::size_t total = ids.size();
     if (impl_->vision.enabled) {
-        if (!media.empty()) { impl_->require_vision_execution(); }
         const std::uint32_t image_budget = impl_->image_budget(input.options);
         const auto placeholders = static_cast<std::size_t>(
             std::count(ids.begin(), ids.end(), impl_->image_token));

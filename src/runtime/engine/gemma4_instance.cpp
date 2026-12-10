@@ -68,56 +68,10 @@ ProgramOptions program_options(const EngineOptions& options, std::uint64_t host_
     out.gemma4_decode_promote = options.gemma4_decode_promote;
     out.diagnostics = options.diagnostic_observer;
     out.startup_observer = options.startup_observer;
+    // --vision: the tower's budget (resolved by construct_gemma4 before any plan) and whether it streams from pinned RAM.
+    out.vision_soft_tokens = options.enable_vision ? options.vision_max_soft_tokens : 0U;
+    out.vision_offload = options.enable_vision && options.vision_offload == VisionOffload::On;
     return out;
-}
-
-// The vision component's device weight bytes: every object its bindings view, counted once. Slice V2's loader binds
-// the tower itself; until then the plan charges these bytes here, so --plan and the launcher's fit panel do not
-// under-report a resident tower by its 0.63 GB.
-std::uint64_t vision_component_device_bytes(const artifact::Directory& directory) {
-    if (!directory.components.contains("vision")) { return 0; }
-    // A Part's range is in logical elements, not bytes (a quantized object packs them), so each object is charged
-    // by its stored bytes: whole when a binding views all of it, else the element share of it.
-    struct Viewed {
-        bool whole     = false;
-        std::uint64_t elements = 0;
-    };
-    std::vector<Viewed> viewed(directory.objects.size());
-    for (const auto& [name, binding] : directory.bindings) {
-        if (!name.starts_with("vision/")) { continue; }
-        for (const auto& part : binding.parts) {
-            if (part.object.index >= viewed.size()) { continue; }
-            Viewed& entry = viewed[part.object.index];
-            entry.whole   = entry.whole || binding.whole_object;
-            entry.elements += part.end > part.begin ? part.end - part.begin : 0;
-        }
-    }
-    std::uint64_t bytes = 0;
-    for (std::size_t index = 0; index < viewed.size(); ++index) {
-        if (!viewed[index].whole && viewed[index].elements == 0) { continue; }
-        const artifact::Object& object = directory.object(artifact::ObjectHandle{index});
-        const std::uint64_t object_bytes = artifact::object_bytes(object);
-        if (viewed[index].whole) {
-            bytes += object_bytes;
-            continue;
-        }
-        const auto* tensor = std::get_if<artifact::TensorObject>(&object);
-        std::uint64_t elements = 0;
-        if (tensor != nullptr) {
-            elements = 1;
-            for (const std::uint64_t dimension : tensor->shape) { elements *= dimension; }
-        }
-        bytes += elements == 0 ? 0 : object_bytes * std::min(viewed[index].elements, elements) / elements;
-    }
-    return bytes;
-}
-
-// The encoder's work buffers at the 280-token default (design §5: patch rows, x, gate/up, q/k/v, pooled and the
-// cuBLAS workspace, about 110 MB); the buffers scale with the image's patches, so the charge follows the budget.
-constexpr std::uint64_t kVisionEncodeWorkspaceAt280 = 110ULL << 20;
-
-std::uint64_t vision_encode_workspace_bytes(std::uint32_t soft_tokens) {
-    return kVisionEncodeWorkspaceAt280 * soft_tokens / models::gemma4::kVisionDefaultSoftTokens;
 }
 
 // The image budget a start runs: --vision-max-soft-tokens, else the artifact's declared default, else 280.
@@ -308,10 +262,7 @@ Gemma4Instance::Gemma4Instance(std::unique_ptr<models::gemma4::Model> source,
                 .vision = {.enabled = options.enable_vision,
                            .max_soft_tokens = vision_soft_tokens(options, model->config()),
                            .prefill_chunk = options.prefill_chunk,
-                           .media_cache_bytes = options.media_cache_bytes,
-                           // Slice V4 owns the LM-side image spans; until it lands a media request is refused by
-                           // name (VisionNotImplemented) instead of running the prompt as if the images were absent.
-                           .execution_ready = false}}),
+                           .media_cache_bytes = options.media_cache_bytes}}),
       capacity(options.max_context) {}
 
 Gemma4Instance::~Gemma4Instance() = default;
@@ -352,8 +303,16 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
     auto geometry = models::gemma4::plan_model(std::move(cold_plan));
     // --vision: the tower (resident unless offloaded) and the encoder's workspace enter every memory check below.
     const std::uint32_t image_budget = options.enable_vision ? vision_soft_tokens(options, geometry->config()) : 0;
-    const std::uint64_t vision_workspace = options.enable_vision ? vision_encode_workspace_bytes(image_budget) : 0;
-    std::uint64_t vision_weights = options.enable_vision ? vision_component_device_bytes(reader.directory()) : 0;
+    if (options.enable_vision) { options.vision_max_soft_tokens = image_budget; }
+    // The tower's weights are bound into the Model (weight_bytes holds them); what is charged beside them is the
+    // encode workspace and one call's soft-token rows, sized exactly as the Program allocates them (chunk 2048 while
+    // the chunk is still auto).
+    std::uint64_t vision_workspace = 0;
+    if (options.enable_vision) {
+        auto sizing = program_options(options, 0);
+        sizing.prefill_chunk = options.prefill_chunk_auto ? 2048U : options.prefill_chunk;
+        vision_workspace = Program::vision_device_bytes(*geometry, sizing);
+    }
     bool vision_resident = options.enable_vision && !load_options.vision_offload;
     if (options.enable_vision && options.vision_offload == VisionOffload::Auto) {
         // The upstream rule generalized (design §5): auto overlays only when the resident plan does not fit. The
@@ -367,7 +326,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
             const auto curve =
                 Program::plan_device(*geometry, probe, geometry->config().text.vocab_size).capacity_curve();
             const auto available = planned_free_after_weights(
-                before.device_free, weight_bytes + vision_weights + vision_workspace);
+                before.device_free, weight_bytes + vision_workspace);
             resident_fits = available >= static_cast<std::size_t>(curve.minimum_device_reservation_bytes) + headroom;
         } catch (const std::exception&) {
             resident_fits = false;
@@ -380,7 +339,8 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
             vision_resident = false;
         }
     }
-    const std::uint64_t vision_charge = (vision_resident ? vision_weights : 0) + vision_workspace;
+    if (options.enable_vision) { options.vision_offload = vision_resident ? VisionOffload::Off : VisionOffload::On; }
+    const std::uint64_t vision_charge = vision_workspace;
     const std::uint64_t prepared_weights =
         options.gemma4_host_experts != 0
             ? models::gemma4::execution::Parameters::geometry(*geometry).derived_device_bytes

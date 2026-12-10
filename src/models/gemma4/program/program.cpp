@@ -21,6 +21,10 @@
 #include "infernix/ops/speculative_round.h"
 #include "infernix/ops/target_logprobs.h"
 #include "infernix/ops/top_logprobs.h"
+#include "models/gemma4/execution/vision_offload.h"
+#include "models/gemma4/execution/vision_tower.h"
+#include "models/gemma4/execution/vision_weights.h"
+#include "models/gemma4/program/image_spans.h"
 #include "models/gemma4/program/prefix/layout_identity.h"
 #include "models/gemma4/program/prefix/prefix_cache.h"
 #include "models/gemma4/program/prefix/state_image.h"
@@ -240,6 +244,25 @@ void validate_options(const Model& model, const ProgramOptions& o, std::uint32_t
         }
     }
 }
+// The tower's device needs beside the weights (slice V4): the workspace of one encode at the largest image the budget
+// allows (a 3 x patches/3 grid has that patch count, and the plan depends on the count alone) and the soft-token rows of
+// one prefill call (a call holds at most `prefill_chunk` of them).
+struct VisionSizing {
+    std::uint64_t arena = 0, rows = 0;
+};
+VisionSizing vision_sizing(const Model& model, const ProgramOptions& options) {
+    if (options.vision_soft_tokens == 0) { return {}; }
+    const auto& config = model.config().vision;
+    if (!config) { throw std::invalid_argument("Gemma4 vision needs a Model loaded with --vision"); }
+    const std::int32_t patches = execution::vision_patches_for_soft_tokens(*config, options.vision_soft_tokens);
+    const std::vector<std::uint16_t> pixels(static_cast<std::size_t>(patches) * config->patch_pixels);
+    const std::vector<std::int32_t> positions(static_cast<std::size_t>(patches) * 2);
+    const execution::VisionInput item{pixels, positions, 3, patches / 3};
+    const auto plan = execution::plan_vision_workspace(*config, execution::vision_tower_geometry(model),
+                                                      std::span<const execution::VisionInput>(&item, 1));
+    return {.arena = plan.bytes,
+            .rows  = static_cast<std::uint64_t>(model.config().text.hidden_size) * options.prefill_chunk * 2};
+}
 } // namespace
 
 ProgramDevicePlan Program::plan_device(const Model& model, const ProgramOptions& options,
@@ -398,6 +421,11 @@ ProgramDevicePlan Program::plan_device(const Model& model, const ProgramOptions&
     return plan;
 }
 
+std::uint64_t Program::vision_device_bytes(const Model& model, const ProgramOptions& options) {
+    const VisionSizing sizing = vision_sizing(model, options);
+    return sizing.arena + sizing.rows;
+}
+
 namespace detail {
 struct RequestPlan {
     const void* owner = nullptr;
@@ -409,6 +437,10 @@ struct RequestPlan {
     // chained block hashes over `tokens` and the Frontend's tap hints.
     bool reuse = false;
     std::vector<std::uint64_t> block_hashes;
+    // The prompt's images (empty for a text prompt) and the image key of each block of `block_hashes` (empty: every
+    // key zero); both are part of a block's identity.
+    PromptMedia media;
+    std::vector<std::uint64_t> block_extras;
     std::vector<pc::TapHint> hints;
 };
 struct ResumeData {
@@ -579,8 +611,85 @@ struct ProgramImpl {
     // Every binding clears it before its first forward; a restore skips the parts it still holds.
     struct ResidentState {
         std::vector<TokenId> tokens;
+        std::vector<ImageIdentity> media; // the images inside `tokens`, whole
         std::uint32_t ring_low = 0, ring_end = 0;
     } resident;
+    // ---- vision (Gemma 4 images, design §1.3/§1.5, slice V4) ----
+    // The tower's weights (resident, or streamed from pinned RAM), the workspace of one encode at the budget's largest
+    // image and the soft-token rows of one prefill call. Absent without --vision.
+    struct VisionRuntime {
+        execution::VisionParameters parameters;
+        execution::VisionTowerGeometry geometry;
+        VisionConfig config;
+        DeviceBuffer arena, rows;
+        std::unique_ptr<execution::VisionOffloadedTower> offload;
+    };
+    std::unique_ptr<VisionRuntime> vision;
+    // A scoring call's own media (causal_score binds no request); else the bound request's.
+    const PromptMedia* scoring_media = nullptr;
+    std::vector<Gemma4ImageRows::Run> image_runs;
+    [[nodiscard]] const PromptMedia* media_of_call() const noexcept {
+        if (scoring_media != nullptr) { return scoring_media; }
+        return request ? &request->media : nullptr;
+    }
+    // The image key of block `block` of the bound request (zero for a block no image reaches).
+    [[nodiscard]] std::uint64_t extra_of_block(std::size_t block) const noexcept {
+        return request ? request->media.block_extra(block) : 0;
+    }
+    // The end of the prefill call [first, first + want) after no image span straddles it (image_spans.h).
+    [[nodiscard]] std::uint32_t call_width(std::uint32_t first, std::uint32_t want) const {
+        const PromptMedia* media = media_of_call();
+        if (media == nullptr || media->empty()) { return want; }
+        return whole_span_call_end(*media, first, first + want, options.prefill_chunk) - first;
+    }
+    // Encodes the images whose spans lie in the call [first, first + width) into `vision->rows` and describes their
+    // rows and spans for the layers. False (nothing to do) for a call without images.
+    bool prepare_images(std::uint32_t first, std::uint32_t width, Gemma4ImageRows& out) {
+        const PromptMedia* media = media_of_call();
+        if (media == nullptr || media->empty()) { return false; }
+        image_runs.clear();
+        const auto hidden_size = static_cast<std::size_t>(config().hidden_size);
+        std::uint32_t used = 0;
+        for (const PromptImageSpan& image : media->images) {
+            const auto begin = static_cast<std::uint32_t>(image.token_begin);
+            const auto end   = static_cast<std::uint32_t>(image.token_end());
+            if (end <= first) { continue; }
+            if (begin >= first + width) { break; }
+            if (begin < first || end > first + width) {
+                throw std::logic_error("Gemma4 prefill call splits an image span");
+            }
+            if (!vision) { throw std::logic_error("Gemma4 prompt carries images but the Program has no vision tower"); }
+            if (out.spans.count >= ops::kGemma4AttentionMaxSpans) {
+                throw std::logic_error("Gemma4 prefill call holds too many image spans");
+            }
+            const VisionImagePlan& geometry = image.image->plan;
+            const execution::VisionInput item{image.image->patches, image.image->positions, geometry.cols,
+                                              geometry.rows};
+            const auto workspace = execution::plan_vision_workspace(
+                vision->config, vision->geometry, std::span<const execution::VisionInput>(&item, 1));
+            if (workspace.total_soft_tokens != static_cast<std::int32_t>(image.soft_tokens) ||
+                workspace.bytes > vision->arena.bytes) {
+                throw std::logic_error("Gemma4 image outgrows the tower workspace sized at startup");
+            }
+            std::byte* destination = static_cast<std::byte*>(vision->rows.p) + std::size_t{used} * hidden_size * 2;
+            Tensor rows(destination, DType::BF16,
+                        {static_cast<std::int32_t>(hidden_size), static_cast<std::int32_t>(image.soft_tokens)});
+            execution::vision_encode(device.execution_view(), vision->config, vision->parameters,
+                                     std::span<const execution::VisionInput>(&item, 1), rows, workspace,
+                                     DeviceSpan{vision->arena.p, vision->arena.bytes}, gemm, stream, {},
+                                     vision->offload.get());
+            image_runs.push_back({.column = static_cast<std::int32_t>(begin - first),
+                                  .count   = static_cast<std::int32_t>(image.soft_tokens),
+                                  .rows    = destination});
+            out.spans.begin[out.spans.count] = static_cast<std::int32_t>(begin);
+            out.spans.end[out.spans.count]   = static_cast<std::int32_t>(end);
+            ++out.spans.count;
+            used += static_cast<std::uint32_t>(image.soft_tokens);
+        }
+        if (image_runs.empty()) { return false; }
+        out.runs = image_runs;
+        return true;
+    }
     std::uint32_t ring_low = 0; // the live sequence's lowest ring position holding its own state
     std::uint64_t prefix_publications_seen = 0;
     // Last: destroyed first, waiting for its copies before the Device buffers it reads are freed.
@@ -660,6 +769,19 @@ struct ProgramImpl {
             }
         }
         if (plan.staging_pages != 0) { create_staging_ring(); }
+        if (options.vision_soft_tokens != 0) {
+            const VisionSizing sizing = vision_sizing(p.model, options);
+            auto runtime = std::make_unique<VisionRuntime>();
+            runtime->config     = *p.model.config().vision;
+            runtime->parameters = execution::vision_parameters(p.model);
+            runtime->geometry   = execution::vision_tower_geometry(p.model);
+            runtime->arena      = DeviceBuffer(static_cast<std::size_t>(sizing.arena));
+            runtime->rows       = DeviceBuffer(static_cast<std::size_t>(sizing.rows));
+            if (options.vision_offload) {
+                runtime->offload = std::make_unique<execution::VisionOffloadedTower>(device, runtime->parameters);
+            }
+            vision = std::move(runtime);
+        }
         // Every reserve() above is complete; the descriptors now point at stable Tensor storage.
         for (std::size_t i = 0; i < layers; ++i) {
             const auto& layer = p.layers[i];
@@ -1006,7 +1128,8 @@ struct ProgramImpl {
         offload_residency->after_round(stream, static_cast<std::int32_t>(width),
                                        options.gemma4_decode_promote ? 1 : 0);
     }
-    void layers_body(std::uint32_t width, bool final_hidden = true, bool force_eager = false) {
+    void layers_body(std::uint32_t width, bool final_hidden = true, bool force_eager = false,
+                     const Gemma4ImageRows* images = nullptr) {
         offload_begin_round();
         workspace.reset();
         auto input = ids.slice(0, 0, static_cast<int>(width));
@@ -1094,7 +1217,7 @@ struct ProgramImpl {
         gemma4_layers(input, out, parameters.embedding, parameters.layers, caches, pos,
             gemm, workspace, stream, final_hidden, stage(), moe_workspace.get(), observer_ptr,
             stage_trace_ptr, hf_two_round_geglu, route_trace_ptr,
-            offload_plans.empty() ? nullptr : offload_plans.data());
+            offload_plans.empty() ? nullptr : offload_plans.data(), images);
         offload_end_round(width, final_hidden, width > 1, banked);
         (void)force_eager;
     }
@@ -1368,6 +1491,7 @@ struct ProgramImpl {
     // its blocks are on the Host (none still being written), it is not on an SSD tier and its
     // image header validates against this process's layout identity.
     PrefixCandidates prefix_candidates(std::span<const TokenId> tokens, std::span<const std::uint64_t> hashes,
+                                       std::span<const std::uint64_t> extras, const PromptMedia& media,
                                        std::uint32_t maximum_frontier, bool resumed) {
         PrefixCandidates out;
         const auto n = static_cast<std::uint32_t>(tokens.size());
@@ -1377,7 +1501,7 @@ struct ProgramImpl {
         // With no sequence mapping the cache, a Device copy is a leftover (a write refused its
         // block): none is worth keeping.
         if (!occupied && !binding) { prefix_cache->sweep_device_copies(); }
-        pc::MatchResult match = index.match(tokens, hashes, {}, n);
+        pc::MatchResult match = index.match(tokens, hashes, extras, n);
         const auto filling = [](const pc::MatchResult& m) {
             return std::any_of(m.candidates.begin(), m.candidates.end(),
                                [](const pc::MatchCandidate& c) { return c.filling_blocks != 0; });
@@ -1385,14 +1509,14 @@ struct ProgramImpl {
         if (prefix_cache->transfers_pending() && filling(match)) {
             // Blocks being written land within a copy time: a cached source is not given up for them.
             prefix_cache->drain();
-            match = index.match(tokens, hashes, {}, n);
+            match = index.match(tokens, hashes, extras, n);
         }
         out.cached_tokens = static_cast<std::uint32_t>(match.path.size()) * pc::kBlockTokens;
         // On the reproducible route only a grid frontier restores to a cold prefill's state
         // (PrefixLane::exact_through); a snapshot elsewhere is skipped. free-cache-resume takes any.
         std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
             return c.filling_blocks != 0 || c.ssd_only_blocks != 0 || c.image_on_ssd_only || c.tail_on_ssd_only ||
-                   c.frontier > maximum_frontier ||
+                   c.frontier > maximum_frontier || inside_image_span(media, c.frontier) ||
                    (!options.free_cache_resume && c.frontier % options.prefill_chunk != 0) ||
                    !prefix_cache->image_valid(c.snapshot);
         });
@@ -1446,12 +1570,16 @@ struct ProgramImpl {
     // Only on the free route: the reproducible route copies everything, so its bits never depend on
     // which call partition computed the resident state.
     // How many leading `tokens` the lane's Device state holds.
-    [[nodiscard]] std::uint32_t resident_common(std::span<const TokenId> tokens) const noexcept {
+    [[nodiscard]] std::uint32_t resident_common(std::span<const TokenId> tokens, const PromptMedia* media) const {
         if (!options.free_cache_resume) { return 0; }
         const auto limit = std::min(resident.tokens.size(), tokens.size());
         std::size_t common = 0;
         while (common < limit && resident.tokens[common] == tokens[common]) { ++common; }
-        return static_cast<std::uint32_t>(common);
+        // An image the resident state was computed from must be the same image (equal placeholder ids prove nothing),
+        // and the shared prefix never ends inside a span.
+        const std::vector<ImageIdentity> wanted =
+            media == nullptr ? std::vector<ImageIdentity>{} : image_identities(*media, tokens.size());
+        return common_image_prefix(resident.media, wanted, static_cast<std::uint32_t>(common));
     }
     // Whether the rings still hold the window [image_start, frontier) of the resident state: no later
     // write wrapped a ring over it.
@@ -1464,7 +1592,7 @@ struct ProgramImpl {
     // prefix, the tail page when that prefix reaches the frontier, and the ring window when it is intact.
     [[nodiscard]] prefix::ResidentParts resident_parts(std::uint32_t frontier) const {
         prefix::ResidentParts out;
-        const std::uint32_t common = resident_common(ledger);
+        const std::uint32_t common = resident_common(ledger, request ? &request->media : nullptr);
         out.blocks = std::min(common, frontier) / pc::kBlockTokens;
         if (common == 0 || common < frontier) { return out; }
         out.tail = true;
@@ -1474,9 +1602,10 @@ struct ProgramImpl {
     // The frontier a request over `tokens` can continue the lane's state at without any copy (live reuse):
     // the common prefix, leaving at least the last prompt token to compute, when the rings
     // still hold its window; 0 when none.
-    [[nodiscard]] std::uint32_t live_frontier(std::span<const TokenId> tokens, std::uint32_t maximum) const {
+    [[nodiscard]] std::uint32_t live_frontier(std::span<const TokenId> tokens, const PromptMedia* media,
+                                              std::uint32_t maximum) const {
         if (!prefix_cache || tokens.size() < 2) { return 0; }
-        const std::uint32_t live = std::min({resident_common(tokens), static_cast<std::uint32_t>(tokens.size() - 1),
+        const std::uint32_t live = std::min({resident_common(tokens, media), static_cast<std::uint32_t>(tokens.size() - 1),
                                              maximum});
         return live != 0 && resident_ring_holds(live) ? live : 0;
     }
@@ -1525,10 +1654,11 @@ struct ProgramImpl {
                 const std::size_t at = pl.hashes.size();
                 const std::uint64_t previous = at == 0 ? pc::kRootLookupHash : pl.hashes[at - 1];
                 pl.hashes.push_back(pc::block_lookup_hash(
-                    previous, std::span<const TokenId>(ledger.data() + at * pc::kBlockTokens, pc::kBlockTokens), 0));
+                    previous, std::span<const TokenId>(ledger.data() + at * pc::kBlockTokens, pc::kBlockTokens),
+                    extra_of_block(at)));
             }
             const pc::NodeRef parent = b == 0 ? pc::NodeRef{} : pl.path.back();
-            const pc::InsertResult result = prefix_cache->insert_block(parent, pl.hashes[b], tokens, b);
+            const pc::InsertResult result = prefix_cache->insert_block(parent, pl.hashes[b], tokens, b, extra_of_block(b));
             pl.path.push_back(result.node);
             if (result.device_attached) {
                 pl.owned.push_back(result.node);
@@ -1649,6 +1779,7 @@ struct ProgramImpl {
             }
             if (options.free_cache_resume) {
                 resident.tokens.assign(ledger.begin(), ledger.begin() + static_cast<std::ptrdiff_t>(F));
+                resident.media = request ? image_identities(request->media, F) : std::vector<ImageIdentity>{};
                 resident.ring_low = ring_low;
                 resident.ring_end = std::max(physical_written, fed);
             }
@@ -1802,6 +1933,11 @@ struct ProgramImpl {
         for (std::size_t i = 0; i < tokens.size(); ++i) { host_positions[i] = static_cast<int>(first + i); }
         upload_pinned(ids.data, tokens.data(), tokens.size_bytes(), stream);
         upload_pinned(positions.data, host_positions.data(), tokens.size() * sizeof(std::int32_t), stream);
+        // Image spans of this call: encode each image and place its rows over the placeholder embeddings. The call
+        // runs eagerly (the rows and span bounds are per-call kernel parameters no captured graph holds).
+        Gemma4ImageRows images;
+        const bool has_images = prepare_images(first, static_cast<std::uint32_t>(tokens.size()), images);
+        if (has_images) { force_eager = true; }
         physical_written = first + static_cast<std::uint32_t>(tokens.size());
         const bool skip_tail = !final_hidden;
         bool graphed = false;
@@ -1814,7 +1950,10 @@ struct ProgramImpl {
                 prefill_graphs[i].executable.launch(stream); graphed = true; break;
             }
         }
-        if (!graphed) { layers_body(static_cast<std::uint32_t>(tokens.size()), !skip_tail); tail_skipped = skip_tail; }
+        if (!graphed) {
+            layers_body(static_cast<std::uint32_t>(tokens.size()), !skip_tail, false, has_images ? &images : nullptr);
+            tail_skipped = skip_tail;
+        }
         if (timing) { prefill_timer.record_stop(); }
         synchronize(timing);
         if (timing) {
@@ -1977,8 +2116,17 @@ RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::Re
     plan->reuse = impl_->prefix_cache != nullptr && options.allow_prefix_reuse;
     // The Frontend keys the prompt; a prompt whose keys do not cover its tokens (changed after
     // preparation) is keyed here.
-    plan->block_hashes = prompt.block_hashes_.size() == tokens.size() / pc::kBlockTokens
-        ? std::move(prompt.block_hashes_) : pc::block_lookup_hashes(tokens, {});
+    if (!prompt.media_.empty() && !impl_->vision) {
+        throw std::invalid_argument("Gemma4 prompt carries images but the Program was planned without --vision");
+    }
+    plan->media = std::move(prompt.media_);
+    if (prompt.block_hashes_.size() == tokens.size() / pc::kBlockTokens) {
+        plan->block_hashes = std::move(prompt.block_hashes_);
+        plan->block_extras = plan->media.block_extras(plan->block_hashes.size());
+    } else {
+        plan->block_extras = plan->media.block_extras(tokens.size() / pc::kBlockTokens);
+        plan->block_hashes = pc::block_lookup_hashes(tokens, plan->block_extras);
+    }
     plan->hints = std::move(prompt.tap_hints_);
     plan->tokens = std::move(prompt.tokens_);
     plan->sampling = s; plan->readout_tokens = options.readout_tokens;
@@ -2003,11 +2151,11 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
         // The lane's own state when it continues further than any snapshot (free-cache-resume), the
         // index's choice, then a root start. A resumed request's quote is bounded by its frontier; its
         // binding re-selects over its whole ledger (and skips what the lane holds of that restore).
-        const auto candidates = p.prefix_candidates(plan.tokens, plan.block_hashes, maximum_frontier,
-                                                    maximum_frontier != UINT32_MAX);
+        const auto candidates = p.prefix_candidates(plan.tokens, plan.block_hashes, plan.block_extras, plan.media,
+                                                    maximum_frontier, maximum_frontier != UINT32_MAX);
         cached = candidates.cached_tokens;
         const std::uint32_t snapshot = candidates.list.empty() ? 0U : candidates.list.front().frontier;
-        const std::uint32_t live = resume ? 0U : p.live_frontier(plan.tokens, maximum_frontier);
+        const std::uint32_t live = resume ? 0U : p.live_frontier(plan.tokens, &plan.media, maximum_frontier);
         if (live > snapshot) { sources.push_back(SourceCandidate{live, PrefixReusePath::LaneResident, cached}); }
         if (!candidates.list.empty()) {
             const auto& best = candidates.list.front();
@@ -2037,15 +2185,20 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     detail::ProgramImpl::PrefixCandidates candidates;
     std::optional<detail::ProgramImpl::PrefixSelection> selection;
     if (cached) {
-        std::vector<std::uint64_t> ledger_hashes;
-        if (resume) { ledger_hashes = pc::block_lookup_hashes(ledger, {}); }
+        std::vector<std::uint64_t> ledger_hashes, ledger_extras;
+        if (resume) {
+            ledger_extras = plan.media.block_extras(ledger.size() / pc::kBlockTokens);
+            ledger_hashes = pc::block_lookup_hashes(ledger, ledger_extras);
+        }
         candidates = p.prefix_candidates(ledger, resume ? std::span<const std::uint64_t>(ledger_hashes)
                                                          : std::span<const std::uint64_t>(plan.block_hashes),
-                                         resume ? resume->impl_->frontier : UINT32_MAX, resume != nullptr);
+                                         resume ? std::span<const std::uint64_t>(ledger_extras)
+                                                : std::span<const std::uint64_t>(plan.block_extras),
+                                         plan.media, resume ? resume->impl_->frontier : UINT32_MAX, resume != nullptr);
         if (source.reuse_path == PrefixReusePath::LaneResident) {
             // The lane's own state, still exactly where the quote found it (no forward ran since).
             if (resume || source.reused_tokens == 0 ||
-                p.live_frontier(ledger, UINT32_MAX) != source.reused_tokens) {
+                p.live_frontier(ledger, &plan.media, UINT32_MAX) != source.reused_tokens) {
                 return {.source_valid = false};
             }
         } else if (source.reused_tokens != 0) {
@@ -2230,7 +2383,7 @@ ReplayProgress Program::advance_replay(SequenceHandle sequence, runtime::Executi
     if (!p.replaying || p.pending) { throw std::logic_error("Gemma4 sequence is not replaying"); }
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
     try {
-        const auto n = std::min(p.options.prefill_chunk, p.replay_target - p.fed);
+        const auto n = p.call_width(p.fed, std::min(p.options.prefill_chunk, p.replay_target - p.fed));
         const std::uint32_t first = p.fed;
         // The replay's last call leaves the carry the next round starts from; earlier ones only rebuild K/V.
         p.run_layers(std::span<const TokenId>(p.ledger).subspan(p.fed, n), p.fed, &timing, first + n == p.replay_target);
@@ -2246,7 +2399,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::Execu
     if (p.prefilled || p.replaying || p.pending || p.finishable) { throw std::logic_error("Gemma4 sequence is not prefilling"); }
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
     try {
-        const auto n = std::min(p.options.prefill_chunk, p.next_call_end() - p.fed);
+        const auto n = p.call_width(p.fed, std::min(p.options.prefill_chunk, p.next_call_end() - p.fed));
         const std::uint32_t first = p.fed;
         // The prompt's last call is the only one whose final hidden state is read (head, readout, MTP carry).
         p.run_layers(std::span<const TokenId>(p.ledger).subspan(p.fed, n), p.fed, &timing,
@@ -2512,7 +2665,8 @@ void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue,
             const auto& plan = *base->impl_;
             // A paused request holds the deepest source up to its paused frontier.
             const std::uint32_t bound = resumes[entry] ? resumes[entry]->frontier() : UINT32_MAX;
-            const auto candidates = p.prefix_candidates(plan.tokens, plan.block_hashes, bound, bound != UINT32_MAX);
+            const auto candidates = p.prefix_candidates(plan.tokens, plan.block_hashes, plan.block_extras, plan.media,
+                                                        bound, bound != UINT32_MAX);
             if (!candidates.list.empty()) { holds.push_back(*candidates.list.front().snapshot); }
         }
         p.prefix_cache->index().set_queue_holds(holds);
@@ -2704,6 +2858,14 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
     if (!p.options.causal_scoring) { throw std::logic_error("Gemma4 Program was not planned for causal scoring"); }
     if (p.occupied || has_context_transaction() || p.pending) { throw std::logic_error("Gemma4 scoring needs an idle Program"); }
     const auto& tokens = prompt.tokens(); const auto n = tokens.size();
+    if (!prompt.media().empty() && !p.vision) {
+        throw std::invalid_argument("Gemma4 prompt carries images but the Program was planned without --vision");
+    }
+    p.scoring_media = prompt.media().empty() ? nullptr : &prompt.media();
+    struct ScoringMedia {
+        const PromptMedia*& slot;
+        ~ScoringMedia() { slot = nullptr; }
+    } scoring_media{p.scoring_media};
     if (n < 2 || n > p.capacity() || first_target == 0 || first_target >= n) {
         throw std::invalid_argument("Gemma4 causal scoring window or first_target is invalid");
     }
@@ -2763,6 +2925,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
             if (options.incremental) {
                 width = cursor < first_target ? std::min(width, first_target - cursor) : 1;
             }
+            width = p.call_width(cursor, width);
             // Only a chunk with a predictor reads its final hidden state; an earlier one only feeds K/V.
             const bool predicts = std::max(cursor, first_target - 1) < cursor + width;
             // The last input position scoring actually processes: tokens[n-1] is only a target, so
@@ -2867,7 +3030,7 @@ ScoreResult Program::diagnostic_score_bound(SequenceHandle sequence, std::uint32
         // Feed the full prompt, as serving does, including its final non-predictor input token.
         while (p.fed < n) {
             const auto cursor = p.fed;
-            const auto width = std::min(p.options.prefill_chunk, p.next_call_end() - cursor);
+            const auto width = p.call_width(cursor, std::min(p.options.prefill_chunk, p.next_call_end() - cursor));
             if (width == 0) { throw std::logic_error("Gemma4 diagnostic prefill made no progress"); }
             const bool predicts = std::max(cursor, first_target - 1) < std::min(cursor + width, n - 1);
             p.run_layers(std::span<const TokenId>(p.ledger).subspan(cursor, width), cursor, nullptr, predicts);

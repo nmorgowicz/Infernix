@@ -75,13 +75,14 @@ void gemma4_attention_decode_d512_launch(const Tensor& q, const Gemma4CacheView&
 void gemma4_attention_launch(const Tensor& q, const Gemma4CacheView& cache,
                              const Tensor& positions, int window, float scale, Tensor& out,
                              float* partial, float* stats, cudaStream_t stream,
-                             int plan_chunks = 0);
+                             int plan_chunks = 0, const Gemma4AttentionSpans* spans = nullptr);
 
 // Tensor-core path for wide prefill chunks (D=256 or 512). The D=512 kernel may split the
 // context into segments and then needs the same partial/stats workspace as above.
 void gemma4_attention_mma_launch(const Tensor& q, const Gemma4CacheView& cache,
                                  const Tensor& positions, int window, float scale, Tensor& out,
-                                 float* partial, float* stats, cudaStream_t stream);
+                                 float* partial, float* stats, cudaStream_t stream,
+                                 const Gemma4AttentionSpans* spans = nullptr);
 
 // The D=512 kernel behind gemma4_attention_mma_launch.
 void gemma4_attention_mma_d512_launch(const Tensor& q, const Gemma4CacheView& cache,

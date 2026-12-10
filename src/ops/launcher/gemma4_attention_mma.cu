@@ -39,6 +39,15 @@ __device__ __forceinline__ void stage_keys(__nv_bfloat16* dst, const __nv_bfloat
                                               column, tid);
 }
 
+// The end (exclusive) of the image span holding `position`, or 0 when the position lies in none.
+__device__ __forceinline__ int span_end_of(const Gemma4AttentionSpans& spans, int position) {
+    int end = 0;
+    for (int i = 0; i < spans.count; ++i) {
+        if (position >= spans.begin[i] && position < spans.end[i]) { end = spans.end[i]; }
+    }
+    return end;
+}
+
 // grid (query tiles, Hq, D / 256); CTA (tile, h, s) writes dimensions [256 s, 256 s + 256) of
 // query rows [64 tile, 64 tile + 64) of head h. Online softmax over the union of the rows'
 // visible keys in Bc-key tiles; each row masks with its own position and the window. Used for
@@ -47,7 +56,10 @@ __device__ __forceinline__ void stage_keys(__nv_bfloat16* dst, const __nv_bfloat
 // BF16 tile, their 64 row scales in a small shared array, and expand in place
 // (gemma4_expand_quant_tile) to BF16(FP32(code) x FP32(scale)), the values every Gemma FP8 reader
 // consumes; QK and PV then run unchanged on the BF16 tiles.
-template <int D, int Bc, Gemma4KvFormat Fmt>
+// Spans (Gemma 4 vision, design §1.5): a query row inside an image span also sees the span's later keys, up to window - 1
+// rows ahead. The span's keys are all in this call (the program never splits a span), so the key range of the row's
+// tile reaches the span's end and the masked tile path admits `position < key < min(span_end, position + window)`.
+template <int D, int Bc, Gemma4KvFormat Fmt, bool Spans>
 __launch_bounds__(kThreads, 1) __global__
     void gemma4_attention_mma_kernel(const __nv_bfloat16* __restrict__ q,
                                      const void* __restrict__ k_pages,
@@ -58,7 +70,8 @@ __launch_bounds__(kThreads, 1) __global__
                                      const std::int32_t* __restrict__ positions,
                                      __nv_bfloat16* __restrict__ out, int tokens, int q_heads,
                                      int kv_heads, int window, float scale,
-                                     std::int32_t logical_pages, std::int32_t physical_pages) {
+                                     std::int32_t logical_pages, std::int32_t physical_pages,
+                                     const __grid_constant__ Gemma4AttentionSpans spans) {
     constexpr bool kQuantKv     = Fmt != Gemma4KvFormat::BFloat16;
     static_assert(!kQuantKv || D == kSlice, "the FP8 ring is D256: one V slice is the whole row");
     constexpr int QKNt          = Bc / 8;
@@ -97,7 +110,9 @@ __launch_bounds__(kThreads, 1) __global__
     if (tid < rows) {
         const int position = positions[q0 + tid];
         atomicMin(&range[0], window == 0 ? 0 : max(0, position + 1 - window));
-        atomicMax(&range[1], position);
+        int reach          = position;
+        if constexpr (Spans) { reach = max(position, span_end_of(spans, position) - 1); }
+        atomicMax(&range[1], reach);
         atomicMin(&range[2], position);
     }
     __syncthreads();
@@ -151,6 +166,12 @@ __launch_bounds__(kThreads, 1) __global__
     const int position1 = row1 < rows ? positions[q0 + row1] : -1;
     const int low0      = window == 0 ? 0 : position0 + 1 - window;
     const int low1      = window == 0 ? 0 : position1 + 1 - window;
+    int span_end0       = 0;
+    int span_end1       = 0;
+    if constexpr (Spans) {
+        span_end0 = span_end_of(spans, position0);
+        span_end1 = span_end_of(spans, position1);
+    }
 
     float acc[PVNt][4];
 #pragma unroll
@@ -277,10 +298,15 @@ __launch_bounds__(kThreads, 1) __global__
             for (int nt = 0; nt < QKNt; ++nt) {
                 const int key0 = mapped ? k0 + nt * 8 + 2 * lid : INT_MAX - 1;
                 const int key1 = key0 + 1;
-                score[nt][0]   = (key0 <= position0 && key0 >= low0) ? score[nt][0] : -CUDART_INF_F;
-                score[nt][1]   = (key1 <= position0 && key1 >= low0) ? score[nt][1] : -CUDART_INF_F;
-                score[nt][2]   = (key0 <= position1 && key0 >= low1) ? score[nt][2] : -CUDART_INF_F;
-                score[nt][3]   = (key1 <= position1 && key1 >= low1) ? score[nt][3] : -CUDART_INF_F;
+                const auto visible = [&](int key, int position, int low, int span_end) {
+                    bool seen = key <= position && key >= low;
+                    if constexpr (Spans) { seen = seen || (key > position && key < span_end && key < position + window); }
+                    return seen;
+                };
+                score[nt][0]   = visible(key0, position0, low0, span_end0) ? score[nt][0] : -CUDART_INF_F;
+                score[nt][1]   = visible(key1, position0, low0, span_end0) ? score[nt][1] : -CUDART_INF_F;
+                score[nt][2]   = visible(key0, position1, low1, span_end1) ? score[nt][2] : -CUDART_INF_F;
+                score[nt][3]   = visible(key1, position1, low1, span_end1) ? score[nt][3] : -CUDART_INF_F;
                 bm0            = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));
                 bm1            = fmaxf(bm1, fmaxf(score[nt][2], score[nt][3]));
             }
@@ -396,14 +422,14 @@ __launch_bounds__(kThreads, 1) __global__
     }
 }
 
-template <int D, int Bc, Gemma4KvFormat Fmt>
+template <int D, int Bc, Gemma4KvFormat Fmt, bool Spans>
 void launch(const Tensor& q, const Gemma4CacheView& cache, const Tensor& positions, int window,
-            float scale, Tensor& out, cudaStream_t stream) {
+            float scale, Tensor& out, cudaStream_t stream, const Gemma4AttentionSpans& spans) {
     constexpr bool Quantized     = Fmt != Gemma4KvFormat::BFloat16;
     constexpr std::size_t shared = kSharedBytes<D, Bc>;
     static bool configured       = false;
     if (!configured) {
-        CUDA_CHECK(cudaFuncSetAttribute(gemma4_attention_mma_kernel<D, Bc, Fmt>,
+        CUDA_CHECK(cudaFuncSetAttribute(gemma4_attention_mma_kernel<D, Bc, Fmt, Spans>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         static_cast<int>(shared)));
         configured = true;
@@ -416,13 +442,13 @@ void launch(const Tensor& q, const Gemma4CacheView& cache, const Tensor& positio
     const int tokens = q.ne[2];
     const dim3 grid(static_cast<unsigned>((tokens + kRows - 1) / kRows),
                     static_cast<unsigned>(q.ne[1]), static_cast<unsigned>(D / kSlice));
-    gemma4_attention_mma_kernel<D, Bc, Fmt><<<grid, kThreads, shared, stream>>>(
+    gemma4_attention_mma_kernel<D, Bc, Fmt, Spans><<<grid, kThreads, shared, stream>>>(
         static_cast<const __nv_bfloat16*>(q.data), k_pages.data, cache.v_pages->data,
         Quantized ? static_cast<const __half*>(cache.k_scales->data) : nullptr,
         Quantized ? static_cast<const __half*>(cache.v_scales->data) : nullptr,
         static_cast<const std::int32_t*>(block_table.data),
         static_cast<const std::int32_t*>(positions.data), static_cast<__nv_bfloat16*>(out.data),
-        tokens, q.ne[1], k_pages.ne[2], window, scale, block_table.ne[0], k_pages.ne[3]);
+        tokens, q.ne[1], k_pages.ne[2], window, scale, block_table.ne[0], k_pages.ne[3], spans);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -430,14 +456,25 @@ void launch(const Tensor& q, const Gemma4CacheView& cache, const Tensor& positio
 
 void gemma4_attention_mma_launch(const Tensor& q, const Gemma4CacheView& cache,
                                  const Tensor& positions, int window, float scale,
-                                 Tensor& out, float* partial, float* stats, cudaStream_t stream) {
+                                 Tensor& out, float* partial, float* stats, cudaStream_t stream,
+                                 const Gemma4AttentionSpans* spans) {
+    static const Gemma4AttentionSpans none{};
+    const bool spanned = spans != nullptr && spans->count != 0;
     if (q.ne[0] == 256) {
+        const Gemma4AttentionSpans& use = spanned ? *spans : none;
         if (cache.format == Gemma4KvFormat::Fp8E4m3Row256) {
-            launch<256, 64, Gemma4KvFormat::Fp8E4m3Row256>(q, cache, positions, window, scale, out, stream);
+            if (spanned) {
+                launch<256, 64, Gemma4KvFormat::Fp8E4m3Row256, true>(q, cache, positions, window, scale, out, stream, use);
+            } else {
+                launch<256, 64, Gemma4KvFormat::Fp8E4m3Row256, false>(q, cache, positions, window, scale, out, stream, use);
+            }
+        } else if (spanned) {
+            launch<256, 64, Gemma4KvFormat::BFloat16, true>(q, cache, positions, window, scale, out, stream, use);
         } else {
-            launch<256, 64, Gemma4KvFormat::BFloat16>(q, cache, positions, window, scale, out, stream);
+            launch<256, 64, Gemma4KvFormat::BFloat16, false>(q, cache, positions, window, scale, out, stream, use);
         }
     } else if (q.ne[0] == 512) {
+        if (spanned) { throw std::invalid_argument("gemma4_attention: image spans are a sliding D=256 mask"); }
         gemma4_attention_mma_d512_launch(q, cache, positions, window, scale, out, partial, stats,
                                          stream);
     } else {

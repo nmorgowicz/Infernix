@@ -56,8 +56,9 @@ std::size_t kv_index(int head_dim, int kv_heads, int pages, int head, int positi
 }
 
 // Queries sit at the last `tokens` of `kv_len` cached positions.
+// `spans` are image spans (absolute positions): a query inside one also sees the span's later keys within the window.
 int run_case(const char* base_label, int head_dim, int q_heads, int kv_heads, int tokens,
-             int kv_len, int window, float scale = 1.0f) {
+             int kv_len, int window, float scale = 1.0f, const std::vector<std::pair<int, int>>& spans = {}) {
     const std::string name(base_label);
     const char* label = name.c_str();
     const int pages            = (kv_len + kPage - 1) / kPage;
@@ -96,9 +97,15 @@ int run_case(const char* base_label, int head_dim, int q_heads, int kv_heads, in
             for (int qh = 0; qh < q_heads; ++qh) {
                 const int kvh   = qh / group;
                 const int first = window == 0 ? 0 : std::max(0, position - window + 1);
-                scores.assign(static_cast<std::size_t>(position - first + 1), 0.0);
+                int last        = position;
+                for (const auto& span : spans) {
+                    if (position >= span.first && position < span.second) {
+                        last = std::max(position, std::min(span.second - 1, position + window - 1));
+                    }
+                }
+                scores.assign(static_cast<std::size_t>(last - first + 1), 0.0);
                 double max_score = -1.0e300;
-                for (int key = first; key <= position; ++key) {
+                for (int key = first; key <= last; ++key) {
                     double dot = 0.0;
                     for (int dim = 0; dim < head_dim; ++dim) {
                         dot += static_cast<double>(
@@ -117,7 +124,7 @@ int run_case(const char* base_label, int head_dim, int q_heads, int kv_heads, in
                     sum += value;
                 }
                 double* row = &expected[(static_cast<std::size_t>(token) * q_heads + qh) * head_dim];
-                for (int key = first; key <= position; ++key) {
+                for (int key = first; key <= last; ++key) {
                     const double weight = scores[static_cast<std::size_t>(key - first)] / sum;
                     for (int dim = 0; dim < head_dim; ++dim) {
                         row[dim] += weight *
@@ -166,15 +173,21 @@ int run_case(const char* base_label, int head_dim, int q_heads, int kv_heads, in
     WorkspaceArena workspace(std::max<std::size_t>(capacity, 256));
     const ops::Gemma4CacheView cache{ops::Gemma4KvFormat::BFloat16, &k_tensor, &v_tensor,
                                     nullptr, nullptr, &table_tensor};
+    ops::Gemma4AttentionSpans span_set;
+    for (const auto& span : spans) {
+        span_set.begin[span_set.count] = span.first;
+        span_set.end[span_set.count++] = span.second;
+    }
+    const ops::Gemma4AttentionSpans* span_ptr = spans.empty() ? nullptr : &span_set;
     ops::gemma4_attention(q_tensor, cache, pos_tensor, window, scale,
-                          out_tensor, workspace, nullptr);
+                          out_tensor, workspace, nullptr, 0, span_ptr);
     cuda_synchronize();
     std::vector<std::uint16_t> first_bits(q_count), second_bits(q_count);
     dout.copy_to_host(first_bits.data(), dout.bytes());
     int failures =
         verify_pointwise(label, from_device_bf16(dout.data(), q_count), expected, kCriterion);
     ops::gemma4_attention(q_tensor, cache, pos_tensor, window, scale,
-                          out_tensor, workspace, nullptr);
+                          out_tensor, workspace, nullptr, 0, span_ptr);
     cuda_synchronize();
     dout.copy_to_host(second_bits.data(), dout.bytes());
     if (second_bits != first_bits) {
@@ -280,6 +293,15 @@ int run_cases() {
     failures += run_case("global chunk after prefix", 512, 32, 4, 193, 700, 0);
     failures += run_case("global split context scaled", 512, 4, 2, 65, 769, 0, 0.125f);
     failures += run_case("global split context sharp", 512, 4, 2, 64, 1025, 0);
+    // Image spans (Gemma 4 vision): a span inside one 64-row tile, across tiles, wider than the window (the window
+    // clause limits reach), two spans, a span running to the end of the call, and a window of one key.
+    failures += run_case("sliding span in tile", 256, 32, 16, 100, 100, 1024, 1.0f, {{20, 90}});
+    failures += run_case("sliding span across tiles", 256, 32, 16, 300, 300, 1024, 1.0f, {{70, 270}});
+    failures += run_case("sliding span past window", 256, 32, 16, 300, 1400, 1024, 1.0f, {{1150, 1380}});
+    failures += run_case("sliding span wider than window", 256, 32, 16, 400, 400, 70, 1.0f, {{30, 350}});
+    failures += run_case("sliding two spans", 256, 32, 16, 260, 260, 1024, 1.0f, {{10, 80}, {100, 250}});
+    failures += run_case("sliding span to the end", 256, 32, 16, 130, 130, 1024, 1.0f, {{60, 130}});
+    failures += run_case("sliding span narrow window", 256, 32, 16, 129, 129, 2, 1.0f, {{5, 120}});
     return failures;
 }
 

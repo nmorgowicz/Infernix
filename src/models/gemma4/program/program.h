@@ -283,6 +283,11 @@ struct ProgramOptions {
     std::uint32_t gemma4_decode_threads = 0;
     std::string gemma4_decode_share = "auto";
     bool gemma4_decode_promote = true;
+    // --vision (design §5, slice V4): the soft-token budget the vision tower is sized for (0: no tower, a text-only
+    // Program that refuses a prompt carrying images) and whether the tower streams from pinned RAM. The Model must
+    // have been loaded with LoadOptions::vision.
+    std::uint32_t vision_soft_tokens = 0;
+    bool vision_offload = false;
 };
 class Program {
 public:
@@ -291,6 +296,10 @@ public:
     Program(const Program&) = delete;
     Program& operator=(const Program&) = delete;
     [[nodiscard]] static ProgramDevicePlan plan_device(const Model&, const ProgramOptions&, std::uint32_t public_tokens);
+    // The device bytes the tower's encode needs beside the weights: the workspace for one encode at the budget's
+    // largest image plus the soft-token rows of one prefill call (0 without vision). plan_device excludes them (they
+    // are the vision charge of EnginePlan::vram).
+    [[nodiscard]] static std::uint64_t vision_device_bytes(const Model&, const ProgramOptions&);
     [[nodiscard]] const ProgramDevicePlan& device_plan() const noexcept;
     // The 26B static CPU prefix's cumulative placement/transfer counters, absent on every other route.
     [[nodiscard]] std::optional<Gemma4HostExpertTotals> gemma4_host_expert_totals() const noexcept;

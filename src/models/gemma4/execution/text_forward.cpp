@@ -115,7 +115,8 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
                 const Gemma4StageObserver* trace = nullptr,
                 std::uint32_t layer_index = 0, bool hf_two_round_geglu = false,
                 const Gemma4RouteObserver* route_observer = nullptr,
-                const gpu::OffloadPlan* offload = nullptr) {
+                const gpu::OffloadPlan* offload = nullptr,
+                const ops::Gemma4AttentionSpans* spans = nullptr) {
     const int tokens = x.ne[1];
     const int hidden = weights.hidden;
     const int dim = weights.head_dim;
@@ -171,7 +172,8 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
             ? ops::gemma4_attention_invariant_chunks(dim, weights.q_heads, weights.kv_heads)
             : 0;
     ops::gemma4_attention(qn_heads, kv, positions, weights.window, 1.0f, attn_heads,
-                          workspace, stream, plan_chunks);
+                          workspace, stream, plan_chunks,
+                          !weights.global_layer && spans != nullptr && spans->count != 0 ? spans : nullptr);
     emit("attention", attn);
     project(attn, weights.o_proj, weights.o_ggml, weights.o_policy, projected, gemm, workspace, stream,
             weights.q5_routes, weights.decode_invariant);
@@ -290,11 +292,26 @@ void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& tok
                    gpu::BlockWorkspace* moe_workspace, const Gemma4LayerObserver* observer,
                    const Gemma4StageObserver* stage_observer,
                    bool hf_two_round_geglu, const Gemma4RouteObserver* route_observer,
-                   const gpu::OffloadPlan* offload) {
+                   const gpu::OffloadPlan* offload, const Gemma4ImageRows* images) {
     if (layers.size() != caches.size()) {
         throw std::invalid_argument("gemma4_layers: one cache per layer");
     }
     ops::embedding(ids, token_embedding.table, token_embedding.scale, hidden, stream);
+    if (images != nullptr) {
+        const auto row_bytes = static_cast<std::size_t>(hidden.ne[0]) * 2;
+        for (const Gemma4ImageRows::Run& run : images->runs) {
+            if (run.column < 0 || run.count <= 0 || run.column + run.count > hidden.ne[1] || run.rows == nullptr) {
+                throw std::invalid_argument("gemma4_layers: an image run lies outside the call's columns");
+            }
+            const cudaError_t status = cudaMemcpyAsync(
+                static_cast<std::byte*>(hidden.data) + static_cast<std::size_t>(run.column) * row_bytes, run.rows,
+                static_cast<std::size_t>(run.count) * row_bytes, cudaMemcpyDeviceToDevice, stream);
+            if (status != cudaSuccess) {
+                throw std::runtime_error(std::string("gemma4_layers: placing image rows failed: ") +
+                                         cudaGetErrorString(status));
+            }
+        }
+    }
     if (layers.empty()) { return; }
     auto scope = workspace.scope();
     auto hidden_n = workspace.alloc(DType::BF16, {hidden.ne[0], hidden.ne[1]});
@@ -310,7 +327,8 @@ void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& tok
         layer_body(hidden, hidden_n, layers[layer], next, positions, caches[layer], gemm,
                    workspace, stream, last && !final_hidden, stage, moe_workspace, stage_observer,
                    static_cast<std::uint32_t>(layer), hf_two_round_geglu, route_observer,
-                   offload == nullptr ? nullptr : &offload[layer]);
+                   offload == nullptr ? nullptr : &offload[layer],
+                   images == nullptr ? nullptr : &images->spans);
         if (layers[layer].moe && !last) {
             // The routed block writes the layer output directly, so the fused dense tail could not
             // pre-compute the next layer's input norm. Compute the same rmsnorm here.

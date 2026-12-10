@@ -13,9 +13,9 @@ Gemma Basalt/infernix benchmark.
 
 The implemented adapter is **dense 31B text**, generation and causal scoring, one execution lane.
 The [converter](../../tools/convert/gemma4.py) rejects MoE; the
-[config loader](../../src/models/gemma4/config.cpp) rejects runtime vision, host embeddings/streamed weights,
-external draft models, proposal heads, YaRN and the lossless/reference route.
-An artifact retaining a vision component is therefore not a runtime multimodal model.
+[config loader](../../src/models/gemma4/config.cpp) rejects host embeddings/streamed weights,
+external draft models, proposal heads, YaRN and the lossless/reference route. Runtime vision is an opt-in
+(`--vision`) of artifacts that retain the `vision` component: see "Images in the language model" below.
 
 | 31B axis | Native contract |
 |---|---|
@@ -1718,3 +1718,30 @@ read-only; no new artifact, no full rehash.
 reinterpreted. This section adds generated-text/scheduler coverage on two fixtures only. Non-greedy sampling,
 long context, arbitrary-frontier/free-cache-resume restore, MTP/assistant, vision, dynamic host/streamed experts (not the static CPU prefix) and human
 or model-judged quality remain unmeasured; nothing here is a benchmark or a capability claim.
+
+## Images in the language model (vision slice V4)
+
+With `--vision` and an artifact carrying the `vision` component, a prompt's images reach the text forward as follows
+(design `docs/plans/20261209-gemma4-vision-design.md` §1.3, §1.5, §4.5, §6.6/§6.7):
+
+- **Rows.** The frontend expands each image to `<|image>` + `soft_tokens x <|image|>` + `<image|>` and keeps the prepared
+  patches (`PromptMedia`). Before a prefill call that holds an image span, `ProgramImpl::prepare_images` runs the tower
+  (`vision_encode`, resident or streamed from pinned RAM) into one `[hidden, prefill_chunk]` BF16 buffer and
+  `gemma4_layers` copies the rows over the placeholder embeddings **as they are**: the vision rows bypass the
+  `sqrt(hidden)` scale the token table carries. The call runs eagerly (spans are per-call kernel parameters no captured
+  graph holds); decode, MTP rounds and drafting never see an image (the drafter reads the target's KV).
+- **Mask.** Sliding layers see a span bidirectionally (`Gemma4AttentionSpans`, the window clause kept:
+  `p < j < min(span_end, p + window)`), global layers stay causal, prefill only: HF `create_masks_for_vision_model`
+  (`AND(sliding_window, OR(causal, blockwise))`). One tensor-core kernel serves the BF16 and the FP8 ring
+  (`gemma4_attention_mma.cu`, template parameter `Spans`; calls without spans compile to the unchanged kernel). A span
+  is at least 70 rows, so a call holding one always takes the tensor-core path.
+- **Whole spans.** `whole_span_call_end` (`program/image_spans.h`) moves a prefill call's end before a span it would
+  split (or extends a call that starts at a span over it); a call never holds more than 64 spans. The frontend already
+  refuses a budget that does not fit the chunk. A call that starts inside a span is a bug (`std::logic_error`).
+- **Identity.** Each image has a content key (grid + every patch word, `vision_image_key`). `PromptMedia::block_extra`
+  chains the keys of the images that begin before a 64-token block's end into the block's prefix-cache extra key (and
+  hash), so two prompts with the same placeholder ids but different images never share a block; the lane-resident
+  state (`resident.media`) and snapshot restore compare images too, and no state is restored from inside a span.
+- **Scoring.** `Engine::score_prompt` scores a prepared prompt (a Gemma image prompt keeps its images); `score_tokens`
+  remains the text entry. `tools/eval/gemma4_vision_logit_reference.py` / `..._logit_compare.py` are the HF parity
+  instrument for it.

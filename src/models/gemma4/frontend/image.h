@@ -97,4 +97,7 @@ struct VisionImage {
                                                const std::function<void()>& checkpoint = {},
                                                bool keep_rgb = false);
 
+// The image's content identity for prefix-cache keys: its grid and every word of its processed patches (the tower's
+// whole input), so two images with the same placeholder ids never share a cached block.
+[[nodiscard]] std::uint64_t vision_image_key(const VisionImage& image) noexcept;
 } // namespace infernix::models::gemma4

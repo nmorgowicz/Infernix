@@ -15,6 +15,13 @@
 
 namespace infernix::models::gemma4 {
 
+// One step of the image-identity chain (the prefix keys below): the splitmix-style mixer the Inkling 2 image keys use.
+[[nodiscard]] constexpr std::uint64_t mix_image_key(std::uint64_t state, std::uint64_t value) noexcept {
+    state ^= value + 0x9e3779b97f4a7c15ULL + (state << 6U) + (state >> 2U);
+    state *= 0xbf58476d1ce4e5b9ULL;
+    return state ^ (state >> 31U);
+}
+
 // One image inside a prepared prompt, in the exact token layout the text forward receives (design §1.3/§7 V3):
 //   token_ids[boi_token]     = <|image>   (255999)
 //   token_ids[token_begin .. token_begin + soft_tokens) = <|image|> (258880), one per soft token
@@ -25,6 +32,9 @@ struct PromptImageSpan {
     std::size_t token_begin = 0; // first soft token
     std::size_t soft_tokens = 0;
     std::shared_ptr<const VisionImage> image;
+    // The image's content identity: its grid and every word of its processed patches, which are all the tower reads.
+    // Two images with identical placeholder ids differ here, so their prefixes never share a cached block.
+    std::uint64_t key = 0;
 
     [[nodiscard]] std::size_t token_end() const noexcept { return token_begin + soft_tokens; }
 };
@@ -38,6 +48,27 @@ struct PromptMedia {
         std::size_t total = 0;
         for (const PromptImageSpan& image : images) { total += image.soft_tokens; }
         return total;
+    }
+    // The prefix cache's extra key of 64-token block `block`: the chained identity of every image whose soft tokens
+    // begin before the block's end (a block holding any of an image's rows, or following them, was computed from the
+    // whole image). Zero for a block no image reaches, so a text prefix keys exactly as before.
+    [[nodiscard]] std::uint64_t block_extra(std::size_t block) const noexcept {
+        const std::size_t end = (block + 1) * runtime::prefix_cache::kBlockTokens;
+        std::uint64_t through = 0;
+        for (const PromptImageSpan& image : images) {
+            if (image.token_begin >= end) { break; }
+            through = mix_image_key(mix_image_key(through == 0 ? 0x67656d6d6134696dULL : through, image.token_begin),
+                                    mix_image_key(image.soft_tokens, image.key));
+        }
+        return through;
+    }
+    // The extra keys of the first `blocks` blocks; empty for a text-only prompt (every key zero).
+    [[nodiscard]] std::vector<std::uint64_t> block_extras(std::size_t blocks) const {
+        std::vector<std::uint64_t> out;
+        if (images.empty()) { return out; }
+        out.reserve(blocks);
+        for (std::size_t block = 0; block < blocks; ++block) { out.push_back(block_extra(block)); }
+        return out;
     }
 };
 
@@ -77,6 +108,7 @@ private:
         : tokens_(std::move(tokens)), summary_(summary) { refresh_block_keys(); }
 
     void refresh_block_keys() {
+        block_extras_ = media_.block_extras(tokens_.size() / runtime::prefix_cache::kBlockTokens);
         block_hashes_ = runtime::prefix_cache::block_lookup_hashes(tokens_, block_extras_);
     }
 

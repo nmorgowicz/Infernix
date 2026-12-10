@@ -303,6 +303,11 @@ std::vector<PromptMediaItem> PreparedPrompt::media_items() const {
             items.push_back({.first_token = data.images[i].first_token,
                              .content     = i < data.image_prefix_keys.size() ? data.image_prefix_keys[i] : 0});
         }
+    } else if (const auto* gemma = std::get_if<models::gemma4::PreparedPrompt>(&impl_->value); gemma != nullptr && *gemma) {
+        // An image's identity: its content key (grid and every processed patch word).
+        for (const models::gemma4::PromptImageSpan& image : gemma->media().images) {
+            items.push_back({.first_token = static_cast<std::uint32_t>(image.token_begin), .content = image.key});
+        }
     }
     return items;
 }
@@ -798,22 +803,34 @@ ChatTokens Engine::tokenize_chat(PromptInput input) const {
 
 ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t first_target,
                                  ScoreOptions options) {
-    nvtx::ScopedRange score_range(nvtx::Name::Score, nvtx::Category::Scoring,
-                                  static_cast<std::uint64_t>(tokens.size()));
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (impl_->options.purpose != EnginePurpose::CausalScoring) {
+        throw std::logic_error("score_tokens requires a CausalScoring Engine");
+    }
+    if (tokens.size() < 2 || tokens.size() > impl_->options.max_context) {
+        throw std::invalid_argument("score_tokens token count must be in [2,max_context]");
+    }
+    return score_prompt(prepare_tokens(std::move(tokens), false), first_target, std::move(options));
+}
+
+ScoreResult Engine::score_prompt(PreparedPrompt prompt, std::uint32_t first_target, ScoreOptions options) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (!prompt) { throw std::invalid_argument("score_prompt needs a prepared prompt"); }
+    const std::size_t token_count = prompt.token_ids().size();
+    nvtx::ScopedRange score_range(nvtx::Name::Score, nvtx::Category::Scoring, static_cast<std::uint64_t>(token_count));
     if (impl_->options.purpose != EnginePurpose::CausalScoring) {
         throw std::logic_error("score_tokens requires a CausalScoring Engine");
     }
     if (options.incremental && impl_->architecture != models::Architecture::Gemma4) {
         throw std::invalid_argument("incremental causal scoring is supported only for Gemma4");
     }
-    if (tokens.size() < 2 || tokens.size() > impl_->options.max_context) {
+    if (token_count < 2 || token_count > impl_->options.max_context) {
         throw std::invalid_argument("score_tokens token count must be in [2,max_context]");
     }
-    if (first_target == 0 || first_target >= tokens.size()) {
+    if (first_target == 0 || first_target >= token_count) {
         throw std::invalid_argument("score_tokens first_target must be in [1,token_count-1]");
     }
-    const std::size_t positions = tokens.size() - first_target;
+    const std::size_t positions = token_count - first_target;
     if (options.top_k > kMaximumScoreTopTokens ||
         options.candidates_per_position > kMaximumScoreTopTokens) {
         throw std::invalid_argument("score_tokens top_k and candidates_per_position must be in "
@@ -857,7 +874,6 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
     const std::size_t logit_rows       = options.logits_positions.size();
     const std::size_t top_values       = positions * options.top_k;
     const std::size_t candidate_values = options.candidates.size();
-    PreparedPrompt prompt              = prepare_tokens(std::move(tokens), false);
     ScoreResult result                 = std::visit(
         [&](auto& core) -> ScoreResult {
             using CoreState = std::remove_cvref_t<decltype(core)>;

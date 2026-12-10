@@ -136,12 +136,13 @@ public:
     [[nodiscard]] std::uint64_t pinned_bytes() const noexcept { return store_.pinned_bytes(); }
 
     // ---- blocks ------------------------------------------------------------------------------
-    // Inserts the sequence's committed full block whose page is `page` (its virtual device id).
+    // Inserts the sequence's committed full block whose page is `page` (its virtual device id). `extra` is the
+    // block's image identity (PromptMedia::block_extra; zero for a text block).
     // A new node is Device Resident and pinned by the sequence (device_attached); an identical
     // existing node is only pinned and the page stays the sequence's private page (a duplicate).
     [[nodiscard]] runtime::prefix_cache::InsertResult
     insert_block(runtime::prefix_cache::NodeRef parent, std::uint64_t lookup_hash,
-                 std::span<const TokenId> tokens, std::uint32_t page);
+                 std::span<const TokenId> tokens, std::uint32_t page, std::uint64_t extra = 0);
     // Writes the Device-only nodes of `nodes` (page pages[i]) through to Host slabs on the stream.
     void write_blocks(std::span<const runtime::prefix_cache::NodeRef> nodes, std::span<const std::uint32_t> pages);
 
