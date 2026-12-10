@@ -782,6 +782,20 @@ void test_option_support() {
     check(supports_option(kind("gemma4_text"), "--repetition-penalty"),
           "Gemma exposes the implemented repetition override in Configure");
     row("--vision", false, false, false, false, false); // none of these holds a vision component
+    // A vision artifact: --vision is the opt-in for every family, Gemma 4 included (design §0.2.3). The image
+    // budget is Gemma's; Qwen and Inkling 2 keep --vision-max-merged.
+    ScannedModel gemma_vision = kind("gemma4_text");
+    gemma_vision.has_vision   = true;
+    ScannedModel dense_vision = dense;
+    dense_vision.has_vision   = true;
+    check(supports_option(gemma_vision, "--vision") && supports_option(gemma_vision, "--vision-offload") &&
+              supports_option(gemma_vision, "--vision-max-soft-tokens") &&
+              !supports_option(gemma_vision, "--vision-max-merged") &&
+              !supports_option(kind("gemma4_text"), "--vision"),
+          "Gemma 4 takes the vision options only with the artifact's component, and the image budget is its own");
+    check(supports_option(dense_vision, "--vision") && supports_option(dense_vision, "--vision-max-merged") &&
+              !supports_option(dense_vision, "--vision-max-soft-tokens"),
+          "Qwen takes --vision-max-merged, not Gemma's --vision-max-soft-tokens");
     check(!supports_option(inkling, "--lm-head-draft"), "--lm-head-draft needs Inkling's proposal/token_rank");
     ScannedModel ranked = inkling;
     ranked.has_proposal = true;

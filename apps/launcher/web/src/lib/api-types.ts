@@ -166,7 +166,7 @@ export interface ModelConfig {
   context_length: number;
   /** --max-context auto: the server sizes the context at startup. */
   context_auto: boolean;
-  /** The artifact has a vision tower and these parameters enable it (--vision): images can be sent. */
+  /** The artifact has a vision tower (its component); whether images can be sent also needs --vision in args. */
   vision: boolean;
   updated_at: UnixMs | null;
 }

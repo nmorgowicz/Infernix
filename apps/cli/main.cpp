@@ -538,6 +538,7 @@ int main(int argc, char** argv) {
         engine_options.enable_vision            = cli.enable_vision;
         engine_options.vision_offload           = cli.vision_offload;
         engine_options.vision_max_merged_tokens = cli.vision_max_merged_tokens;
+        engine_options.vision_max_soft_tokens   = cli.vision_max_soft_tokens;
         engine_options.use_cuda_graph           = cli.use_cuda_graph;
         // One CLI invocation owns exactly one request and needs no prefix cache.
         engine_options.context_cache.enabled             = false;

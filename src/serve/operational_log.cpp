@@ -207,6 +207,9 @@ OperationalRecord render_request_start(const RequestLogContext& context) {
     }
     if (context.media_item_count != 0) {
         append_counted_clause(out, "media", context.media_item_count);
+        if (context.vision_max_soft_tokens) {
+            out << ", image budget " << *context.vision_max_soft_tokens << " soft tokens";
+        }
         if (context.preparation.seconds > 0.0) {
             out << ", prepared " << product::format_pretty_duration(context.preparation.seconds);
         }
@@ -744,6 +747,13 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
         logger_->info("media | {} preprocess workers | cache {} | live {}",
                       media.preprocess_threads, product::format_pretty_bytes(media.capacity_bytes),
                       product::format_pretty_bytes(media.live_capacity_bytes));
+        const infernix::VisionImageBudget budget = service.vision_image_budget();
+        if (budget.token_edge != 0) {
+            const auto edge = static_cast<std::uint64_t>(budget.token_edge);
+            logger_->info("vision | {} soft tokens per image ({} px per token edge) | prompt budget {} tokens",
+                          budget.max_pixels / (edge * edge), budget.token_edge,
+                          product::format_pretty_count(budget.prompt_tokens));
+        }
     }
 
     if (memory.draft_screen_bytes != 0 || memory.adapter_bytes != 0) {

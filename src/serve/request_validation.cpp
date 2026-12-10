@@ -201,6 +201,16 @@ void parse_loop_passes(const RequestJson& body, GenerationRequest& request) {
     request.loop_passes = static_cast<std::uint32_t>(value.get<std::int64_t>());
 }
 
+void parse_vision_max_soft_tokens(const RequestJson& body, GenerationRequest& request) {
+    if (!body.contains("vision_max_soft_tokens") || body.at("vision_max_soft_tokens").is_null()) { return; }
+    const std::optional<int> budget = optional_int(body, "vision_max_soft_tokens");
+    if (!budget || (*budget != 70 && *budget != 140 && *budget != 280 && *budget != 560 && *budget != 1120)) {
+        bad_request("vision_max_soft_tokens must be one of 70, 140, 280, 560 or 1120",
+                    "vision_max_soft_tokens");
+    }
+    request.vision_max_soft_tokens = static_cast<std::uint32_t>(*budget);
+}
+
 [[noreturn]] void bad_request(std::string message, std::string param, std::string code) {
     ApiError error;
     error.status  = 400;

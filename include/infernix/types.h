@@ -1193,6 +1193,10 @@ struct EngineOptions {
     VisionOffload vision_offload = VisionOffload::Auto;
     // Upper bound on merged tokens per vision item; zero leaves the compiled limit.
     std::uint32_t vision_max_merged_tokens = 32768;
+    // Gemma 4 only (--vision-max-soft-tokens): the image soft-token budget, one of 70, 140, 280, 560 or 1120.
+    // Zero leaves the artifact's default (280). A budget above the prefill chunk is refused at startup; Qwen
+    // bounds images with vision_max_merged_tokens and refuses this one.
+    std::uint32_t vision_max_soft_tokens = 0;
     bool use_cuda_graph                    = true;
     ContextCacheOptions context_cache;
     ContextCostOptions context_cost;
@@ -1670,6 +1674,9 @@ struct PromptOptions {
     // JSON object of template parameters. Unset typed fields leave template defaults intact.
     std::string chat_template_kwargs_json;
     bool add_vision_id = false;
+    // Gemma 4: the request's image soft-token budget (vision_max_soft_tokens), one of 70/140/280/560/1120 and
+    // clamped to the server's --vision-max-soft-tokens cap. Unset uses the profile's budget.
+    std::optional<std::uint32_t> vision_max_soft_tokens;
     std::vector<std::string> tool_jsons;
     // Declarations the prompt does not list (deferred tools). Tool-call parsing, selection and
     // constraints cover them after tool_jsons, in this order, while the template's tool section
@@ -1788,6 +1795,9 @@ enum class RequestErrorKind : std::uint8_t {
     ThinkingBudgetCapacityInsufficient,
     MediaBudgetExceeded,
     InvalidMedia,
+    // The artifact's vision component is present and --vision was given, but this build has no image execution
+    // (Gemma 4 slice V4): a media request is refused by name, never run as if the images were absent.
+    VisionNotImplemented,
     Overloaded,
     QueueTimeout,
     Cancelled,
@@ -2762,6 +2772,9 @@ struct EnginePlanVram {
     // per-call workspace is in workspace_bytes. Empty when the start has none.
     std::optional<std::uint64_t> draft_screen_bytes;
     std::optional<std::uint64_t> adapter_bytes;
+    // Gemma 4 --vision: the resident tower and the image encoder's workspace the start charges beside the weights
+    // (nothing with --vision-offload on, whose tower lives in pinned RAM). Empty when the start has no vision.
+    std::optional<std::uint64_t> vision_bytes;
     // Left free for the display and other programs (--vram-headroom-mib or the automatic headroom).
     std::uint64_t headroom_bytes = 0;
     // Everything planned on the device (weights, the draft screen, the adapter, the Program's reservation, expert

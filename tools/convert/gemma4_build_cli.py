@@ -302,6 +302,15 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
         help="keep the token embedding in pinned host RAM, zero-copy (Gemma 4 and Qwen3.5-family; dc26b-16gb "
         "defaults it on). Saves 1.375 GiB on the 26B; --no-embedding-host restores the device-resident embedding")
     add("--cuda-bin", type=Path, help="directory the launcher puts on PATH (if the DLLs are not beside the exe)")
+    add("--vision", action="store_true",
+        help="generate the launcher with --vision (default off, as upstream's vision is opt-in: the artifact may "
+        "carry the tower and still start text-only)")
+    add("--vision-max-soft-tokens", type=int,
+        help="Gemma 4's image soft tokens, one of 70/140/280/560/1120 (default: the artifact's 280). Needs --vision; "
+        "a budget above the prefill chunk is refused (512-chunk profiles stop at 280)")
+    add("--vision-offload", choices=("auto", "on", "off"), default="auto",
+        help="keep the vision tower in pinned RAM (default auto: overlay only when the resident plan does not fit); "
+        "needs --vision for on/off")
 
 
 def serve_kwargs(args: argparse.Namespace, *, default_profile: str | None = "default") -> dict:
@@ -322,6 +331,9 @@ def serve_kwargs(args: argparse.Namespace, *, default_profile: str | None = "def
         "gemma4_offload_frames": args.gemma4_offload_frames,
         "gemma4_prefill_cold": args.gemma4_prefill_cold.resolve() if args.gemma4_prefill_cold else None,
         "gemma4_embedding_host": args.embedding_host,
+        "vision": args.vision,
+        "vision_max_soft_tokens": args.vision_max_soft_tokens,
+        "vision_offload": args.vision_offload,
     }
 
 
@@ -481,6 +493,8 @@ def resolve_config(args: argparse.Namespace) -> tuple[BuildConfig, ServeSettings
     if args.profile == "memory-16gb" and args.preset not in MEMORY_16GB_PRESETS:
         raise ValueError("--profile memory-16gb builds --preset iq3-xxs, forum-iq3-16gb or "
                          "forum-iq3-16gb-quality only")
+    if args.vision and not args.with_vision:
+        raise ValueError("--vision generates a launcher for the vision tower; add --with-vision to keep it")
     if args.preset is None:
         raise ValueError("--preset is required (see --list-presets)")
     if args.preset in UNAVAILABLE_PRESETS:
@@ -674,10 +688,11 @@ def run_launcher(args: argparse.Namespace) -> int:
         raise ValueError("--profile memory-16gb requires a text-only IQ3_XXS artifact; build with "
                          "--profile memory-16gb or select its IQ3_XXS .ninfer")
     info = launcher_tools.write_launcher(
-        args.out.resolve(), args.artifact.resolve(), server, profile, no_mtp=args.no_mtp, cuda_bin=args.cuda_bin, info=info,
+        args.out.resolve(), args.artifact.resolve(), server, profile, no_mtp=args.no_mtp, cuda_bin=args.cuda_bin,
+        info=info, vision=args.vision,
     )
     print(f"Wrote {args.out}: server {server}; MTP {'on' if info.mtp and not args.no_mtp else 'off'}; "
-          f"vision {'on' if info.vision else 'off'}; --model-id {profile.model_id}; context {profile.context}; "
+          f"vision {'on' if args.vision else 'off'}; --model-id {profile.model_id}; context {profile.context}; "
           f"KV {profile.kv_dtype}; QK {profile.gemma4_qk}; Q5 prefill {profile.gemma4_q5_prefill}; "
           f"ring {profile.gemma4_sliding_kv}; http://{args.host}:{args.port}")
     return 0

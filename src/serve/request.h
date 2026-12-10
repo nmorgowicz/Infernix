@@ -304,6 +304,9 @@ struct GenerationRequest {
     std::optional<RequestedReasoningEffort> reasoning_effort;
     // The loop depth the request names (loop_passes, infernix::PromptOptions::loop_passes); unset => the server's.
     std::optional<std::uint32_t> loop_passes;
+    // Gemma 4: this prompt's image soft-token budget (vision_max_soft_tokens), one of 70/140/280/560/1120;
+    // unset uses the server's --vision-max-soft-tokens, whose cap clamps a larger request.
+    std::optional<std::uint32_t> vision_max_soft_tokens;
     std::optional<bool> preserve_thinking;
     std::string chat_template_kwargs_json;
     infernix::PromptContinuationMode continuation = infernix::PromptContinuationMode::NewAssistantTurn;

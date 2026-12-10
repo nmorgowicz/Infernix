@@ -1552,6 +1552,7 @@ ParsedPromptFields parse_prompt_fields(const Json& body, const RequestLimits& li
     out.prompt.generation.tool_choice.parallel &= out.parallel_tool_calls;
     parse_reasoning(body, out.prompt);
     parse_loop_passes(body, out.prompt.generation);
+    parse_vision_max_soft_tokens(body, out.prompt.generation);
     parse_text(body, out.prompt.generation);
     parse_truncation(body);
     parse_preserve_thinking(body, out.prompt);

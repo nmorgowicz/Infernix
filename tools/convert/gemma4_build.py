@@ -1553,7 +1553,7 @@ def build_info(builder: "Builder") -> dict:
         serve = format_command(
             launcher_tools.serve_argv(
                 server, cfg.artifact, settings, mtp=info_artifact.mtp and not cfg.preset.launcher_no_mtp,
-                vision=info_artifact.vision,
+                vision=settings.vision,
             )
         )
     roleplay = None
@@ -1630,7 +1630,7 @@ def finalize(builder: "Builder") -> None:
         info = launcher_tools.write_launcher(
             cfg.out_dir / f"serve-{cfg.name}.cmd", cfg.artifact, builder.server_exe, settings,
             cuda_bin=settings.cuda_bin, info=builder.read_artifact_info(), overwrite=True,
-            no_mtp=cfg.preset.launcher_no_mtp,
+            no_mtp=cfg.preset.launcher_no_mtp, vision=settings.vision,
         )
         if cfg.preset.launcher_no_mtp and info.mtp:
             # The explicit opt-in override: the same settings with the assistant enabled and the shortfall allowed
@@ -1638,7 +1638,7 @@ def finalize(builder: "Builder") -> None:
             launcher_tools.write_launcher(
                 cfg.out_dir / f"serve-{cfg.name}-mtp.cmd", cfg.artifact, builder.server_exe,
                 dataclasses_replace(settings, allow_shared_memory=True),
-                cuda_bin=settings.cuda_bin, info=info, overwrite=True,
+                cuda_bin=settings.cuda_bin, info=info, overwrite=True, vision=settings.vision,
             )
             builder.log("wrote the MTP-off launcher and the explicit serve-<name>-mtp.cmd override launcher")
     write_summary(builder)

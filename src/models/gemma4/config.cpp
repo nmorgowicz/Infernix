@@ -371,6 +371,14 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         Config out;
         out.text = text(directory.component("text").config);
         out.has_mtp_component = directory.components.contains("mtp");
+        out.has_vision_component = directory.components.contains("vision");
+        if (out.has_vision_component) {
+            const auto& vision_json = directory.component("vision").config;
+            if (vision_json.contains("default_output_length")) {
+                out.vision_default_soft_tokens =
+                    integer(vision_json.at("default_output_length"), "vision.default_output_length");
+            }
+        }
         if (options.vision_offload && !options.vision) {
             throw ArtifactError("--vision-offload needs --vision");
         }

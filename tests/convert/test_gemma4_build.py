@@ -1213,12 +1213,25 @@ def test_write_launcher_detects_components_and_never_overwrites(tmp_path):
         path.write_bytes(b"x")
     out = tmp_path / "serve.cmd"
     info = launcher.ArtifactInfo(mtp=True, vision=True, max_context=262144)
+    # Vision is opt-in: the artifact carries the tower, the generated launcher still starts text-only.
     launcher.write_launcher(out, artifact, server, launcher.ServeProfile(chat_template=template), info=info)
     data = out.read_bytes()
     assert b"\r\n" in data and data.rstrip().endswith(b"%errorlevel%")
     plan = build.parse_launcher(out)
-    assert "--vision" in plan.flags and plan.draft_tokens == "2"
+    assert "--vision" not in plan.flags and plan.draft_tokens == "2"
     assert Path(plan.flags[plan.flags.index("--chat-template") + 1]) == template.resolve()  # a path with a space
+    vision_out = tmp_path / "serve-vision.cmd"
+    launcher.write_launcher(vision_out, artifact, server, launcher.ServeProfile(), info=info, vision=True)
+    vision = build.parse_launcher(vision_out)
+    assert "--vision" in vision.flags and "--vision-max-soft-tokens" not in vision.flags
+    budget_out = tmp_path / "serve-vision-1120.cmd"
+    launcher.write_launcher(
+        budget_out, artifact, server,
+        launcher.ServeProfile(vision_max_soft_tokens=1120, vision_offload="on", prefill_chunk="2048"),
+        info=info, vision=True)
+    budget = build.parse_launcher(budget_out)
+    assert budget.flags[budget.flags.index("--vision-max-soft-tokens") + 1] == "1120"
+    assert budget.flags[budget.flags.index("--vision-offload") + 1] == "on"
     with pytest.raises(FileExistsError):
         launcher.write_launcher(out, artifact, server, info=info)
     with pytest.raises(ValueError, match="position limit"):
@@ -1229,6 +1242,27 @@ def test_write_launcher_detects_components_and_never_overwrites(tmp_path):
     off = tmp_path / "nomtp.cmd"
     launcher.write_launcher(off, artifact, server, info=info, no_mtp=True)
     assert b"--spec" not in off.read_bytes()
+    with pytest.raises(ValueError, match="vision component"):
+        launcher.write_launcher(tmp_path / "text-only.cmd", artifact, server,
+                                launcher.ServeProfile(), info=launcher.ArtifactInfo(True, False, 262144),
+                                vision=True)
+
+
+def test_launcher_vision_budget_refusals():
+    with pytest.raises(ValueError, match="does not fit"):
+        launcher.check_serve_settings(
+            launcher.ServeProfile(vision=True, vision_max_soft_tokens=1120, prefill_chunk="512"))
+    with pytest.raises(ValueError, match="needs --vision"):
+        launcher.check_serve_settings(launcher.ServeProfile(vision_max_soft_tokens=280))
+    with pytest.raises(ValueError, match="needs --vision"):
+        launcher.check_serve_settings(launcher.ServeProfile(vision_offload="on"))
+    with pytest.raises(ValueError, match="one of 70, 140, 280, 560 or 1120"):
+        launcher.check_serve_settings(launcher.ServeProfile(vision=True, vision_max_soft_tokens=300))
+    # 280 plus boi/eoi fits a 512-token chunk; 560 does not.
+    launcher.check_serve_settings(launcher.ServeProfile(vision=True, vision_max_soft_tokens=280, prefill_chunk="512"))
+    with pytest.raises(ValueError, match="does not fit"):
+        launcher.check_serve_settings(
+            launcher.ServeProfile(vision=True, vision_max_soft_tokens=560, prefill_chunk="512"))
 
 
 def test_launcher_subcommand(tmp_path, monkeypatch, capsys):
@@ -1244,6 +1278,28 @@ def test_launcher_subcommand(tmp_path, monkeypatch, capsys):
     assert (plan.host, plan.port, plan.alias, plan.context) == ("127.0.0.1", 8002, "262k", 262144)
     assert "--spec" not in plan.flags
     assert cli.main(["launcher", "--artifact", str(artifact), "--serve", str(server), "--out", str(out)]) == 1
+
+
+def test_launcher_subcommand_vision_is_opt_in(tmp_path, monkeypatch, capsys):
+    server, artifact = tmp_path / "s.exe", tmp_path / "a.ninfer"
+    server.write_bytes(b"x")
+    artifact.write_bytes(b"x")
+    monkeypatch.setattr(launcher, "artifact_info", lambda path: launcher.ArtifactInfo(True, True, 262144))
+    base = ["launcher", "--artifact", str(artifact), "--serve", str(server)]
+    plain = tmp_path / "plain.cmd"
+    assert cli.main(base + ["--out", str(plain)]) == 0
+    assert "--vision" not in build.parse_launcher(plain).flags
+    vision = tmp_path / "vision.cmd"
+    assert cli.main(base + ["--out", str(vision), "--vision", "--vision-max-soft-tokens", "560",
+                            "--vision-offload", "on", "--prefill-chunk", "1024"]) == 0
+    flags = build.parse_launcher(vision).flags
+    assert "--vision" in flags and flags[flags.index("--vision-max-soft-tokens") + 1] == "560"
+    assert flags[flags.index("--vision-offload") + 1] == "on"
+    refused = tmp_path / "refused.cmd"
+    capsys.readouterr()
+    assert cli.main(base + ["--out", str(refused), "--vision", "--prefill-chunk", "512",
+                            "--vision-max-soft-tokens", "1120"]) == 1
+    assert "does not fit" in capsys.readouterr().err and not refused.exists()
 
 
 def test_launcher_subcommand_defaults_and_overrides(tmp_path, monkeypatch, capsys):
@@ -2488,6 +2544,27 @@ def test_dc26b_rp_quality_profile_pins_the_bf16_ring_and_keeps_the_roleplay_cont
     assert launcher.ServeProfile(profile="dc26b-rp-quality", context=262144).context == 262144
     text = "\n".join(launcher.launcher_lines("S", "A", profile, mtp=True, vision=False))
     assert "--context 262144" in text and "BF16 sliding K/V ring" in text and "0.0096 general" in text
+
+
+def test_dc26b_tight_tiers_start_vision_with_the_tower_in_pinned_ram():
+    """Operator 2026-12-09 (provisional until V7 measures the fit): on 24/16 GB the Q8 tower (~0.6 GiB) and its
+    encoder workspace do not fit the free-VRAM floor, so a vision-on launcher names --vision-offload auto."""
+    for name in ("dc26b-24gb", "dc26b-16gb"):
+        profile = launcher.ServeProfile(profile=name, vision=True)
+        flags = launcher.serve_groups(profile, mtp=True, vision=True)
+        flat = [flag for group in flags for flag in group]
+        assert "--vision" in flat
+        assert flat[flat.index("--vision-offload") + 1] == "auto", f"{name} vision did not overlay"
+        assert launcher.vision_offload_mode(profile, True) == "auto"
+        # An explicit on is the same overlay route and is kept; off is refused rather than silently changed.
+        assert launcher.vision_offload_mode(launcher.ServeProfile(profile=name, vision=True, vision_offload="on"),
+                                            True) == "on"
+        with pytest.raises(ValueError, match="free-VRAM floor"):
+            launcher.vision_offload_mode(launcher.ServeProfile(profile=name, vision=True, vision_offload="off"), True)
+    # The 32 GB tiers keep the server default (no flag).
+    general = launcher.ServeProfile(profile="dc26b-general", vision=True)
+    flat = [flag for group in launcher.serve_groups(general, mtp=True, vision=True) for flag in group]
+    assert "--vision" in flat and "--vision-offload" not in flat
 
 
 def test_dc26b_launcher_documents_the_bf16_ring_default_and_the_16gb_fp8_exception():

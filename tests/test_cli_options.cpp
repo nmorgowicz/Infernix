@@ -423,6 +423,23 @@ int run_tests() {
     failures +=
         check(infernix::cli::usage_text("infernix-cli").find("--vision-offload") != std::string::npos,
               "CLI help omits --vision-offload");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--vision",
+                             "--vision-max-soft-tokens", "560"})
+                              .vision_max_soft_tokens == 560,
+                      "--vision-max-soft-tokens did not reach CLI options");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--vision",
+                                       "--vision-max-soft-tokens", "300"});
+                      }),
+                      "--vision-max-soft-tokens accepted a value outside 70/140/280/560/1120");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
+                                       "--vision-max-soft-tokens", "280"});
+                      }),
+                      "--vision-max-soft-tokens without --vision was accepted");
+    failures += check(infernix::cli::usage_text("infernix-cli").find("--vision-max-soft-tokens") !=
+                          std::string::npos,
+                      "CLI help omits --vision-max-soft-tokens");
     failures += check(rejects([] {
                           (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
                                        "--vision-offload", "overlay"});

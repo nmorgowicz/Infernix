@@ -146,6 +146,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--vision", false},
     ServeOptionArity{"--vision-offload"},
     ServeOptionArity{"--vision-max-merged"},
+    ServeOptionArity{"--vision-max-soft-tokens"},
     ServeOptionArity{"--no-cuda-graph", false},
     ServeOptionArity{"--no-prefix-reuse", false},
     ServeOptionArity{"--lm-head-draft", false},
@@ -820,6 +821,10 @@ std::string serve_usage_text(const char* argv0) {
            "                             (default auto: on with offloaded experts, else\n"
            "                             off); on requires --vision\n"
            "  --vision-max-merged N      bound merged vision tokens, 64-32768 (default 32768)\n"
+           "  --vision-max-soft-tokens N  Gemma 4 image soft-token budget: 70, 140, 280, 560 or 1120\n"
+           "                             (default: the artifact's 280). A budget (plus the two image\n"
+           "                             markers) must fit the prefill chunk; a request's\n"
+           "                             vision_max_soft_tokens field is clamped to this cap\n"
            "  --media-cache-mib N        retained decoded-media cache\n"
            "                             (default 1024; 0 disables)\n"
            "  --media-live-mib N         cap on live BF16 patch payloads (default 2048)\n"
@@ -1559,6 +1564,13 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument("--vision-max-merged must be in [64, 32768]");
             }
             options.vision_max_merged_tokens = merged;
+        } else if (arg == "--vision-max-soft-tokens") {
+            const std::uint32_t soft =
+                parse_nonnegative_int(require_value("--vision-max-soft-tokens"), "vision-max-soft-tokens");
+            if (soft != 70 && soft != 140 && soft != 280 && soft != 560 && soft != 1120) {
+                throw std::invalid_argument("--vision-max-soft-tokens must be one of 70, 140, 280, 560 or 1120");
+            }
+            options.vision_max_soft_tokens = soft;
         } else if (arg == "--no-cuda-graph") {
             options.use_cuda_graph = false;
         } else if (arg == "--no-prefix-reuse") {
@@ -1740,6 +1752,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     product::validate_speculative_cli_options(options.speculative);
     if (options.vision_offload == VisionOffload::On && !options.enable_vision) {
         throw std::invalid_argument("--vision-offload on requires --vision");
+    }
+    if (options.vision_max_soft_tokens != 0 && !options.enable_vision) {
+        throw std::invalid_argument("--vision-max-soft-tokens requires --vision");
     }
     if (options.ngram_native_sessions && options.speculative.ngram_archive_bytes == 0) {
         throw std::invalid_argument("--ngram-native-sessions requires --ngram-archive-mib");

@@ -489,7 +489,10 @@ export function imageSupport(
     found = findConfig(library, loaded);
     if (!found) return { allowed: false, note: "No model is loaded: images need one started with --vision" };
   }
-  return found.config.vision
+  if (!found.config.vision) {
+    return { allowed: false, note: `${found.config.alias} has no vision tower: images are refused` };
+  }
+  return found.config.args.includes("--vision")
     ? { allowed: true, note: null }
     : { allowed: false, note: `${found.config.alias} was not started with --vision: images are refused` };
 }

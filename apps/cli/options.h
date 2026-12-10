@@ -97,6 +97,8 @@ struct Options {
     bool enable_vision                     = false;
     VisionOffload vision_offload                    = VisionOffload::Auto;
     std::uint32_t vision_max_merged_tokens = 32768;
+    // Gemma 4 (--vision-max-soft-tokens): 70/140/280/560/1120; 0 uses the artifact's default (280).
+    std::uint32_t vision_max_soft_tokens = 0;
     bool use_cuda_graph                    = true;
 
     bool raw_output      = false;

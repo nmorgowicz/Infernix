@@ -130,6 +130,7 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
                        {"parts", parts(vram, {{"weights_bytes", "Weights"},
                                               {"draft_screen_bytes", "Draft screen"},
                                               {"adapter_bytes", "Adapters"},
+                                              {"vision_bytes", "Vision tower"},
                                               {"kv_bytes", "KV cache"},
                                               {"workspace_bytes", "Workspace"},
                                               {"graph_allowance_bytes", "CUDA graphs"},
@@ -302,6 +303,9 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     }
     if (flag_value(args, "--vision-offload").value_or("") == "on" && !has_flag(args, "--vision")) {
         warnings.push_back("--vision-offload on needs --vision");
+    }
+    if (flag_value(args, "--vision-max-soft-tokens").has_value() && !has_flag(args, "--vision")) {
+        warnings.push_back("--vision-max-soft-tokens needs --vision");
     }
     // The dense 27Bs' default context is auto, which sizes a generation server; a scoring server refuses it.
     if (has_flag(args, "--causal-scoring") && flag_value(args, "--max-context").value_or("") == "auto") {

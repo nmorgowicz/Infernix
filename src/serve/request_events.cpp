@@ -25,6 +25,7 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string protoco
     context.media_item_count                   = request.media_item_count();
     context.requested_output_tokens            = request.max_tokens;
     context.requested_output_tokens_client_set = metadata.output_tokens_explicit;
+    context.vision_max_soft_tokens             = request.vision_max_soft_tokens;
     context.tool_count                         = request.tools.size();
     context.tool_choice                        = request.tool_choice;
     context.has_tool_history                   = request.has_tool_history();
@@ -63,6 +64,7 @@ RequestRejectionLogContext make_request_rejection_log_context(std::uint64_t id,
     context.media_item_count                   = request.media_item_count();
     context.requested_output_tokens            = request.max_tokens;
     context.requested_output_tokens_client_set = metadata.output_tokens_explicit;
+    context.vision_max_soft_tokens             = request.vision_max_soft_tokens;
     context.tool_count                         = request.tools.size();
     context.tool_choice                        = request.tool_choice;
     context.has_tool_history                   = request.has_tool_history();

@@ -934,6 +934,23 @@ int main() {
     } catch (const std::invalid_argument&) { high_merged_rejected = true; }
     failures += check(high_merged_rejected, "--vision-max-merged above 32768 was accepted");
 
+    // Gemma 4's image budget: the artifact's default when unset, its declared set when given, and --vision to apply.
+    failures += check(defaults.vision_max_soft_tokens == 0, "the image budget does not default to the artifact's");
+    const ServeOptions soft = parse({"infernix-serve", "model.ninfer", "--vision",
+                                     "--vision-max-soft-tokens", "1120"});
+    failures += check(soft.enable_vision && soft.vision_max_soft_tokens == 1120,
+                      "--vision-max-soft-tokens did not reach serving options");
+    bool soft_unlisted_rejected = false;
+    try {
+        (void)parse({"infernix-serve", "model.ninfer", "--vision", "--vision-max-soft-tokens", "300"});
+    } catch (const std::invalid_argument&) { soft_unlisted_rejected = true; }
+    failures += check(soft_unlisted_rejected, "--vision-max-soft-tokens accepted a value outside 70/140/280/560/1120");
+    bool soft_without_vision_rejected = false;
+    try {
+        (void)parse({"infernix-serve", "model.ninfer", "--vision-max-soft-tokens", "280"});
+    } catch (const std::invalid_argument&) { soft_without_vision_rejected = true; }
+    failures += check(soft_without_vision_rejected, "--vision-max-soft-tokens without --vision was accepted");
+
     bool implicit_backend_rejected = false;
     try {
         (void)parse({"infernix-serve", "model.ninfer", "--draft-tokens", "3"});
@@ -1819,6 +1836,8 @@ int main() {
                       "serve help omits --thinking-budget-message");
     failures += check(serve_usage_text("infernix-serve").find("--vision") != std::string::npos,
                       "serve help omits --vision");
+    failures += check(serve_usage_text("infernix-serve").find("--vision-max-soft-tokens") != std::string::npos,
+                      "serve help omits --vision-max-soft-tokens");
     failures += check(serve_usage_text("infernix-serve").find("--usage-chunk-choice") !=
                           std::string::npos,
                       "serve help omits --usage-chunk-choice");

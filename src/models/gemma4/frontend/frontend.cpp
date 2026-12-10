@@ -376,6 +376,28 @@ struct Frontend::Impl {
         return *grammar_compiler;
     }
 
+    // The image budget this prompt runs at: its own vision_max_soft_tokens when set (validated here for callers
+    // outside the serving layer), clamped to the profile's --vision-max-soft-tokens cap.
+    std::uint32_t image_budget(const PromptOptions& options) const {
+        if (!options.vision_max_soft_tokens) { return vision.max_soft_tokens; }
+        const std::uint32_t requested = *options.vision_max_soft_tokens;
+        if (!supported_soft_tokens(requested)) {
+            throw RequestError(RequestErrorKind::InvalidMedia,
+                               "vision_max_soft_tokens must be one of 70, 140, 280, 560 or 1120, not " +
+                                   std::to_string(requested));
+        }
+        return std::min(requested, vision.max_soft_tokens);
+    }
+
+    void require_vision_execution() const {
+        if (vision.enabled && !vision.execution_ready) {
+            throw RequestError(RequestErrorKind::VisionNotImplemented,
+                               "Gemma 4 image execution is not implemented in this build: the artifact's vision "
+                               "tower and --vision are accepted, but the LM side that consumes image spans is not "
+                               "present, so this request was refused rather than run without its images");
+        }
+    }
+
     Impl(const TextResources& resources, const FrontendOptions& options)
         : tokenizer(std::make_shared<const Tokenizer>(resources.tokenizer_json)),
           chat(template_source(resources, options), "gemma4-chat"), max_context(options.max_context),
@@ -573,6 +595,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     VisionMediaRequestStats cache_stats;
     const auto media_start = std::chrono::steady_clock::now();
     if (impl_->vision.enabled) {
+        if (!media.empty()) { impl_->require_vision_execution(); }
+        const std::uint32_t image_budget = impl_->image_budget(input.options);
         ids.reserve(tokens.size());
         std::size_t next_media = 0;
         for (const TokenId token : tokens) {
@@ -591,7 +615,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             }
             checkpoint(control);
             std::shared_ptr<const VisionImage> image = impl_->media_cache->get_or_prepare(
-                source.bytes, impl_->vision.max_soft_tokens, [&] { checkpoint(control); }, cache_stats);
+                source.bytes, image_budget, [&] { checkpoint(control); }, cache_stats);
             PromptImageSpan span;
             span.boi_token   = ids.size();
             ids.push_back(impl_->boi_token);
@@ -660,6 +684,8 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
     checkpoint(control);
     std::size_t total = ids.size();
     if (impl_->vision.enabled) {
+        if (!media.empty()) { impl_->require_vision_execution(); }
+        const std::uint32_t image_budget = impl_->image_budget(input.options);
         const auto placeholders = static_cast<std::size_t>(
             std::count(ids.begin(), ids.end(), impl_->image_token));
         if (placeholders != media.size()) {
@@ -673,7 +699,7 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
             checkpoint(control);
             const MediaGeometry geometry = vision_image_geometry(source->bytes);
             const VisionImagePlan plan =
-                vision_image_plan(geometry.width, geometry.height, impl_->vision.max_soft_tokens);
+                vision_image_plan(geometry.width, geometry.height, image_budget);
             // Total already holds the one placeholder token that the expansion replaces.
             total += static_cast<std::size_t>(plan.soft_tokens) + 1U;
         }
