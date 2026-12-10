@@ -2583,8 +2583,8 @@ def test_dc26b_launcher_documents_the_bf16_ring_default_and_the_16gb_fp8_excepti
 
 def test_dc26b_tight_profiles_store_key_only_global_kv_and_revert_on_request():
     expected_ring = {"dc26b-24gb": "bf16", "dc26b-16gb": "fp8"}
-    # 262,144 is above the chunk-2048 line on the 24 GB tier; dc26b-16gb's auto fit is 131,072 (below it).
-    expected_chunk = {"dc26b-24gb": "512", "dc26b-16gb": "2048"}
+    # 262,144 uses chunk 2048 plus embedding-host on 24 GB; the 16 GB auto fit retains its frame route.
+    expected_chunk = {"dc26b-24gb": "2048", "dc26b-16gb": "2048"}
     for name, context in (("dc26b-24gb", 262144), ("dc26b-16gb", "auto")):
         profile = launcher.ServeProfile(profile=name)
         assert (profile.context, profile.kv_dtype, profile.gemma4_sliding_kv, profile.gemma4_key_only_kv) == (
@@ -2595,6 +2595,8 @@ def test_dc26b_tight_profiles_store_key_only_global_kv_and_revert_on_request():
         assert "--gemma4-key-only-kv" in flags and flags[flags.index("--kv-dtype") + 1] == "fp8"
         assert flags[flags.index("--gemma4-sliding-kv") + 1] == expected_ring[name]
         assert flags[flags.index("--prefill-chunk") + 1] == expected_chunk[name]
+        assert profile.gemma4_embedding_host is True
+        assert "--embedding-host" in flags
         reverted = launcher.ServeProfile(profile=name, gemma4_key_only_kv=False)
         assert not reverted.gemma4_key_only_kv and "--gemma4-key-only-kv" not in serve_flags(reverted)
     assert launcher.ServeProfile(profile="dc26b-16gb").mtp_fallback
@@ -2613,38 +2615,33 @@ def test_dc26b_tight_profiles_store_key_only_global_kv_and_revert_on_request():
         "1024", "2", 512, "mine")
 
 
-def test_dc26b_tight_tiers_take_chunk_2048_at_or_below_131k():
-    """Operator 2026-12-09: chunk 2048 everywhere; 512 only where 262k context needs it on the 24 GB tier, and the
-    16 GB tier keeps 2048 above the line by moving to cold 72 (ledger DC22)."""
+def test_dc26b_24gb_uses_embedding_host_above_131k_only():
+    """The 24 GB rule changes explicit contexts above 131k; auto and lower contexts keep their existing flags."""
     name = "dc26b-24gb"
     for context in (131072, 65536, 32768):
         profile = launcher.ServeProfile(profile=name, context=context)
         assert profile.prefill_chunk == "2048", (name, context)
-        assert serve_flags(profile)[serve_flags(profile).index("--prefill-chunk") + 1] == "2048"
+        assert "--embedding-host" not in serve_flags(profile)
     for context in (131073, 262144):
         profile = launcher.ServeProfile(profile=name, context=context)
-        assert profile.prefill_chunk == "512", (name, context)
-        assert serve_flags(profile)[serve_flags(profile).index("--prefill-chunk") + 1] == "512"
-    # An explicit --prefill-chunk wins on both sides of the line.
+        flags = serve_flags(profile)
+        assert profile.prefill_chunk == "2048", (name, context)
+        assert flags[flags.index("--prefill-chunk") + 1] == "2048"
+        assert "--embedding-host" in flags
+    automatic = launcher.ServeProfile(profile=name, context="auto")
+    assert automatic.prefill_chunk == "512"
+    assert "--embedding-host" not in serve_flags(automatic)
     assert launcher.ServeProfile(profile=name, context=131072, prefill_chunk="512").prefill_chunk == "512"
-    assert launcher.ServeProfile(profile=name, context=262144, prefill_chunk="2048").prefill_chunk == "2048"
-    text = "\n".join(launcher.launcher_lines("S", "A", launcher.ServeProfile(profile=name, context=262144),
-                                             mtp=True, vision=False))
-    assert "Chunk 512 here: 2048 at or below 131,072 tokens" in text
-    # The 16 GB tier keeps 2048 at every context; above 131,072 the cold list moves instead.
+    assert launcher.ServeProfile(profile=name, context=262144, prefill_chunk="512").prefill_chunk == "512"
+    assert not launcher.ServeProfile(profile=name, context=262144, gemma4_embedding_host=False).gemma4_embedding_host
     for context in (32768, 131072, 131073, 262144, "auto"):
         profile = launcher.ServeProfile(profile="dc26b-16gb", context=context)
         assert profile.prefill_chunk == "2048", context
         assert serve_flags(profile)[serve_flags(profile).index("--prefill-chunk") + 1] == "2048"
     assert launcher.ServeProfile(profile="dc26b-16gb", context=131072, prefill_chunk="512").prefill_chunk == "512"
-    # The 32 GB tiers keep 2048 at every context (262,144 measured with 5.9 GiB free at 2048).
     for name in ("dc26b-general", "dc26b-rp-quality"):
         for context in (32768, 131072, 262144, "auto"):
             assert launcher.ServeProfile(profile=name, context=context).prefill_chunk == "2048"
-    # 24 GB auto may reach its key-only 262,144 ceiling; 16 GB auto fit 131,072 on the measured class.
-    assert launcher.ServeProfile(profile="dc26b-24gb", context="auto").prefill_chunk == "512"
-    assert launcher.ServeProfile(profile="dc26b-16gb", context="auto").prefill_chunk == "2048"
-    # Every other tier is untouched by the rule.
     assert launcher.ServeProfile().prefill_chunk == "auto"
     assert launcher.ServeProfile(profile="cm2-24gb").prefill_chunk == "512"
     assert launcher.ServeProfile(profile="cm2-32gb").prefill_chunk == "2048"
@@ -2697,14 +2694,17 @@ def test_dc26b_16gb_launcher_emits_the_expert_frame_offload_route():
     with pytest.raises(ValueError, match="derives the cold list"):
         launcher.ServeProfile(profile="dc26b-16gb", gemma4_prefill_cold_auto=launcher.DC26B_COLD_PROFILE_DIR,
                               gemma4_offload_frames=1920)
-    # Only dc26b-16gb defaults the route; the resident 26B tiers stay byte-identical.
+    # Only dc26b-16gb defaults the cold route; dc26b-24gb adds embedding-host above its cutoff.
     for name in ("dc26b-general", "dc26b-rp-quality", "dc26b-24gb"):
         resident = launcher.ServeProfile(profile=name)
         assert resident.gemma4_offload_frames is None and resident.gemma4_prefill_cold is None
-        assert resident.gemma4_prefill_cold_auto is None and resident.gemma4_embedding_host is False
+        expected_embedding_host = name == "dc26b-24gb"
+        assert resident.gemma4_prefill_cold_auto is None
+        assert resident.gemma4_embedding_host is expected_embedding_host
         text = "\n".join(launcher.launcher_lines("S", "A", resident, mtp=True, vision=False))
-        assert "--gemma4-offload-frames" not in text and "--embedding-host" not in text
-        assert "--no-cuda-graph" not in text and "--gemma4-prefill-cold" not in text
+        assert ("--embedding-host" in text) is expected_embedding_host
+        assert "--gemma4-offload-frames" not in text and "--gemma4-prefill-cold" not in text
+        assert "--no-cuda-graph" not in text
 
 
 def test_dc26b_16gb_cold_level_is_the_engines_choice_at_every_context():
@@ -2754,7 +2754,7 @@ def test_dc26b_launcher_cmd_names_the_26b_artifact_and_its_flags(tmp_path):
     expected = {
         "dc26b-general": (262144, "bf16", False, "2048"),
         "dc26b-rp-quality": (131072, "bf16", False, "2048"),
-        "dc26b-24gb": (262144, "bf16", True, "512"),
+        "dc26b-24gb": (262144, "bf16", True, "2048"),
         "dc26b-16gb": ("auto", "fp8", True, "2048"),
     }
     for name, (context, ring, key_only, chunk) in expected.items():

@@ -261,11 +261,10 @@ def add_serve_arguments(parser: argparse.ArgumentParser, *, prefix: str) -> None
         help="opt in to starting when the model does not fit the free VRAM: the shortfall runs in shared GPU memory "
         "(system RAM over PCIe, much slower; default off = the server refuses). memory-16gb tries resident starts first")
     add("--prefill-chunk",
-        help="prefill chunk: Q5 default 2048; memory-16gb 128; the 26B profiles 2048 at or below 131,072 tokens "
-        "(dc26b-16gb 2048 at every context, with cold 72 above that line) and 512 above it on dc26b-24gb; "
-        "general default auto (the server "
-        "picks the largest of 2048/1024/512/256/128 that fits full context after weights load), or a multiple of 128 "
-        "up to 16384")
+        help="prefill chunk: Q5 default 2048; memory-16gb 128; dc26b-24gb uses 2048 at every explicit context (auto "
+        "retains 512); dc26b-16gb uses 2048 with cold auto at every context. The 24 GB profile enables "
+        "embedding-host above 131,072; general default auto (the server picks the largest of 2048/1024/512/256/128 "
+        "that fits full context after weights load), or a multiple of 128 up to 16384")
     add("--draft-tokens", default=None,
         help="MTP drafts per round: 2 (the 31B profile default; memory-16gb and the 26B profiles stay 1), 1 or 3..7, "
         "or auto (6). Ignored without an MTP assistant")

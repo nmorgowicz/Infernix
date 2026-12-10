@@ -15,10 +15,8 @@ roleplay default with the same ring; `dc26b-24gb` stores 262,144 with key-only g
 `dc26b-16gb` keeps key-only global FP8 KV and the smaller FP8 ring, auto-fits its context, and runs the dynamic
 expert-frame tier (`--gemma4-offload-frames --gemma4-prefill-cold`, eager with `--no-cuda-graph`) with the token
 embedding in pinned host RAM. Chunk 2048 is the adopted 26B plan (operator 2026-12-09); the 24 GB tier takes it at
-or below 131,072 tokens and keeps 512 above, where 262,144 leaves 636 MiB free. The 16 GB tier keeps 2048 at every
-context and above 131,072 pairs it with the cold-72 expert list (frames 1,680), which returns the 715 MiB chunk 2048
-costs there for about 3 percent TG (docs/plans/20261209-dc26b-offload-vs-chunk.md, ledger DC22). Every field can
-still be set explicitly.
+every context and enables embedding-host above 131,072 to restore startup margin (operator 2026-12-10). The 16 GB tier
+keeps 2048 at every context with automatic cold-expert selection; explicit settings still win.
 This module imports nothing from the other `gemma4_build*` modules.
 """
 
@@ -65,15 +63,15 @@ SERVE_PROFILES = ("default", "memory-16gb", "q5-quality", "q5-long-context", "cm
 # ceiling cannot fit there (24 GB reaches 262,144 with key-only, measured emulated). MTP d1 is the only measured
 # draft depth on the 26B. Chunk 2048 is the adopted 32 GB plan (operator 2026-12-09): the Dec-3 chunk-2048 id
 # divergence was the partial-chunk tail bug fixed in 5c6d02b3, and greedy ids are now identical to chunk 512
-# (docs/plans/20261209-dc26b-chunk-fit-vision.md); the 24 GB tier takes it at or below 131,072 tokens and keeps 512
-# above that, where 262,144 leaves only 636 MiB free at chunk 2048 (operator 2026-12-09). The 16 GB tier takes chunk
-# 2048 at every context and lets the engine pick the cold level (--gemma4-prefill-cold auto:<dir>, cold 64 -> 72 -> 80: the
-# fewest offloaded experts that leave the free-VRAM margin at the requested context and vision setting; the 715 MiB
-# chunk 2048 costs at 262,144 costs -3 % TG per 8-expert step; docs/plans/20261209-dc26b-offload-vs-chunk.md, DC22).
+# (docs/plans/20261209-dc26b-chunk-fit-vision.md); the 24 GB tier takes chunk 2048 at every context and uses
+# `--embedding-host` above 131,072 to preserve its VRAM margin (operator 2026-12-10; docs/plans/
+# 20261209-dc26b-offload-vs-chunk.md, DC22). The 16 GB tier takes chunk 2048 at every context and lets the engine
+# pick the cold level (`--gemma4-prefill-cold auto:<dir>`, cold 64 -> 72 -> 80: fewest offloaded experts that leave
+# the free-VRAM margin at the requested context and vision setting; docs/plans/20261209-dc26b-offload-vs-chunk.md).
 # These profiles are opt-in on a 26B artifact and refused on other artifacts; the 26B route has no build preset.
 DC26B_PROFILES = ("dc26b-general", "dc26b-rp-quality", "dc26b-24gb", "dc26b-16gb")
-# The 24 GB tier takes chunk 2048 at or below DC26B_CHUNK_2048_MAX_CONTEXT and 512 above it; the 16 GB tier takes
-# 2048 at every context and lets the engine size the cold level (ledger DC22).
+# The 24 GB tier takes chunk 2048 at every context; above 131,072 it also keeps token embeddings in pinned host RAM.
+# The 16 GB tier takes 2048 at every context and lets the engine size the cold level (ledger DC22).
 DC26B_TIGHT_PROFILES = ("dc26b-24gb", "dc26b-16gb")
 DC26B_CHUNK_2048_MAX_CONTEXT = 131072
 # The one 26B tier that keeps the FP8 ring (operator decision 2026-12-07 follow-up): the ring saves only ~70-150 MiB
@@ -156,22 +154,15 @@ class ArtifactInfo:
 
 
 def dc26b_prefill_chunk(profile: str, context: int | str) -> str:
-    """The 26B prefill chunk for a profile at the context it asks for (operator 2026-12-09).
+    """The 26B prefill chunk for a profile at its requested context (operator 2026-12-10).
 
-    Chunk 2048 is id-identical to 512 after the partial-chunk tail fix and buys +17-89 % prompt throughput, so the
-    32 GB tiers take it at every context. The 24 GB tier takes it at or below 131,072 tokens and keeps 512 above,
-    where 262,144 leaves 636 MiB free at 2048. The 16 GB tier takes it at every context: the engine's
-    `--gemma4-prefill-cold auto:` moves as many more experts per layer to host as the free VRAM needs. `auto`
-    counts as the measured startup fit: 131,072 on dc26b-16gb, while dc26b-24gb's auto can reach the key-only
-    262,144 ceiling.
+    Chunk 2048 is id-identical to 512 after the partial-chunk tail fix. The 24 GB tier now uses it at every
+    explicit context; an automatic context preserves its existing 512 default. The 16 GB tier uses 2048 at every
+    context with the engine's automatic cold-expert selection.
     """
-    if profile == "dc26b-16gb":
-        return "2048"
-    if profile not in DC26B_TIGHT_PROFILES:
-        return "2048"
-    if context == "auto":
+    if profile == "dc26b-24gb" and context == "auto":
         return "512"
-    return "2048" if context <= DC26B_CHUNK_2048_MAX_CONTEXT else "512"
+    return "2048"
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,8 +235,8 @@ class ServeProfile:
             # MTP depth 2 is the adopted 31B default (2026-12-01 candidate-local Gate 1 re-run); the 16 GB
             # layout is qualified and validated for d1 only, and d1 is the only depth measured on the 26B.
             "draft_tokens": "1" if small or dc26b else DEFAULT_DRAFT_TOKENS,
-            # Chunk 2048 at every 32 GB 26B context and at or below 131,072 tokens on the 24/16 GB tiers (adopted
-            # 2026-12-09: id-identical to 512 after the partial-chunk tail fix); an explicit --prefill-chunk wins.
+            # Chunk 2048 is adopted at every 26B context; the 24 GB profile enables embedding-host above 131,072
+            # to recover startup margin, and the 16 GB tier uses automatic cold-expert selection.
             "prefill_chunk": dc26b_prefill_chunk(self.profile, context) if dc26b else "128" if small
             else "512" if class_b else "2048" if q5 else DEFAULT_PREFILL_CHUNK,
             "vram_headroom_mib": SMALL_VRAM_HEADROOM_MIB if small or dc26b_tight else
@@ -259,8 +250,10 @@ class ServeProfile:
             # The 26B 24/16 GB tiers default it on (the 262k/auto-capacity decision); --no-gemma4-key-only-kv reverts.
             "gemma4_key_only_kv": True if small or class_b or dc26b_tight else False,
             # The 16 GB tier runs the expert-frame offload route and keeps the token embedding in pinned
-            # host RAM; every other profile stays resident unless the caller names the flags.
-            "gemma4_embedding_host": self.profile == "dc26b-16gb",
+            # host RAM; 24 GB enables it only above 131,072 tokens.
+            "gemma4_embedding_host": self.profile == "dc26b-16gb" or
+            (self.profile == "dc26b-24gb" and context != "auto" and
+             context > DC26B_CHUNK_2048_MAX_CONTEXT),
             # The roleplay tiers cap model-origin thinking unless the request (or an explicit --default-
             # thinking-budget) says otherwise; every other profile keeps "no flag, the answer room decides".
             "default_thinking_budget": ROLEPLAY_DEFAULT_THINKING_BUDGET if self.profile in CM2_PROFILES else None,
@@ -641,12 +634,17 @@ def launcher_lines(
                      "explicit opt-in (--context 262144); all five measured KV arms fit it on the 32 GB card (single "
                      "starts: PP 1,351-1,569 tok/s, TTFT 167-194 s).")
     elif profile.profile == "dc26b-24gb":
+        chunk_note = (
+            "Chunk " + profile.prefill_chunk + " here (operator 2026-12-10): 2048 plus --embedding-host above "
+            "131,072 tokens; headroom 64 MiB. "
+            if profile.context != "auto" and profile.context > DC26B_CHUNK_2048_MAX_CONTEXT else
+            "Chunk " + profile.prefill_chunk + " here: 2048 at or below 131,072 tokens, 512 above it "
+            "(262,144 keeps 636 MiB free at 2048, operator 2026-12-09); headroom 64 MiB. "
+        )
         lines.append("rem dc26b-24gb (class B; measured only on a ballast-emulated 24 GB card, never a physical one): "
                      "262,144 with key-only FP8 KV, the BF16 ring and MTP d1 measured fit (peak 27,317 MiB, 3.63 GiB "
                      "engine free after startup; ordinary FP8 also fit at 2.36 GiB, BF16 global KV refused 17.2 MiB "
-                     "short). Chunk " + profile.prefill_chunk + " here: 2048 at or below 131,072 tokens, 512 above "
-                     "it (262,144 keeps 636 MiB free at 2048, operator 2026-12-09); headroom 64 MiB. "
-                     "--no-gemma4-key-only-kv restores ordinary global FP8 K/V.")
+                     "short). " + chunk_note + "--no-gemma4-key-only-kv restores ordinary global FP8 K/V.")
     elif profile.profile == "dc26b-16gb":
         lines.append("rem dc26b-16gb (class A; measured only on a ballast-emulated 16 GB card, never a physical one): "
                      "the routed experts do not fit, so this profile runs the dynamic expert-frame tier "
