@@ -246,8 +246,6 @@ void BlockWorkspace::prepare(const Gemma4ExpertBankGeometry& geometry,
     group_pairs_.allocate(bytes_of(c * slots, 4));
     group_chunks_.allocate(bytes_of(geometry.experts + 1, 4));
     group_work_.allocate(bytes_of(1, 4));
-    group_chunks_.allocate(bytes_of(geometry.experts + 1, 4));
-    group_work_.allocate(bytes_of(1, 4));
 
     router_scratch_.normalized = f32(router_normalized_);
     router_scratch_.logits     = f32(router_logits_);
@@ -274,8 +272,6 @@ void BlockWorkspace::prepare(const Gemma4ExpertBankGeometry& geometry,
 
     group_scratch_.offsets = i32(group_offsets_);
     group_scratch_.pairs   = i32(group_pairs_);
-    group_scratch_.chunks  = i32(group_chunks_);
-    group_scratch_.work    = i32(group_work_);
     group_scratch_.chunks  = i32(group_chunks_);
     group_scratch_.work    = i32(group_work_);
 
@@ -305,7 +301,6 @@ bool BlockWorkspace::guards_intact() const {
         &router_logits_,     &router_ids_,       &router_weights_,    &router_error_,
         &x_encoded_,         &x_exponent_,       &middle_encoded_,    &middle_exponent_,
         &middle_,            &expert_outputs_,   &group_offsets_,     &group_pairs_,
-        &group_chunks_,      &group_work_,
         &group_chunks_,      &group_work_,
     };
     for (const Region* region : regions) {

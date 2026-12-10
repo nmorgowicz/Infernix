@@ -976,6 +976,7 @@ __global__ __launch_bounds__(kA8Threads) void grouped_a8_wide_gate_up_kernel(
     constexpr int kOffset = Bits == 5 ? 16 : 8;
     constexpr int kStages = WideStaging::kStages;
     const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int id = lane >> 2, quarter = lane & 3;
     const int groups     = k / G;
     const int row_blocks = (rows + kA8RowsPerCta - 1) / kA8RowsPerCta;
@@ -1025,7 +1026,7 @@ __global__ __launch_bounds__(kA8Threads) void grouped_a8_wide_gate_up_kernel(
         __pipeline_wait_prior(0);
         __syncthreads();
         for (int row_block = 0; row_block < row_blocks; ++row_block) {
-            const int row_base = row_block * kA8RowsPerCta;
+            const int row_base = row_block * kA8RowsPerCta + warp * 16;
             const int a_row0 = min(row_base + id, rows - 1);
             const int a_row1 = min(row_base + id + 8, rows - 1);
             // Prime the pipeline for this row block (the slices re-stream from L2).

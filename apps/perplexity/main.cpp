@@ -90,6 +90,7 @@ struct Options {
     infernix::KvCacheStorage gemma4_sliding_kv = infernix::KvCacheStorage::BFloat16;
     infernix::Gemma4Q5Prefill gemma4_q5_prefill = infernix::Gemma4Q5Prefill::A16;
     infernix::Gemma4MoePrefill gemma4_moe_prefill = infernix::Gemma4MoePrefill::Int8G64;
+    infernix::Gemma4MoeKernel gemma4_moe_kernel = infernix::Gemma4MoeKernel::Grouped;
     infernix::Gemma4DecodeInvariant gemma4_decode_invariant = infernix::Gemma4DecodeInvariant::Mtp;
     std::uint32_t gemma4_host_experts = 0;
     std::uint32_t gemma4_offload_frames = 0;
@@ -339,6 +340,12 @@ Options parse_options(int argc, char** argv) {
         } else if (option == "--gemma4-moe-prefill") {
             try {
                 out.gemma4_moe_prefill = infernix::parse_gemma4_moe_prefill(value("--gemma4-moe-prefill"));
+            } catch (const std::invalid_argument& error) {
+                usage_error(error.what());
+            }
+        } else if (option == "--gemma4-moe-prefill-kernel") {
+            try {
+                out.gemma4_moe_kernel = infernix::parse_gemma4_moe_kernel(value("--gemma4-moe-prefill-kernel"));
             } catch (const std::invalid_argument& error) {
                 usage_error(error.what());
             }
@@ -982,6 +989,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.gemma4_sliding_kv = options.gemma4_sliding_kv;
     engine_options.gemma4_q5_prefill = options.gemma4_q5_prefill;
     engine_options.gemma4_moe_prefill = options.gemma4_moe_prefill;
+    engine_options.gemma4_moe_kernel = options.gemma4_moe_kernel;
     engine_options.gemma4_decode_invariant = options.gemma4_decode_invariant;
     engine_options.gemma4_host_experts = options.gemma4_host_experts;
     engine_options.gemma4_offload_frames = options.gemma4_offload_frames;

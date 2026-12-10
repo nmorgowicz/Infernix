@@ -145,7 +145,7 @@ private:
 
 struct Fixture {
     Gemma4ExpertBankGeometry geometry;
-    std::int32_t columns = 32;
+    std::int32_t columns = 512;
     std::int64_t pairs   = 0;
     Device<std::byte> bank{};
     Device<std::uint16_t> x{};
@@ -167,7 +167,7 @@ struct Fixture {
 };
 
 Fixture make_fixture(QType gate_up, QType down, std::uint32_t seed) {
-    std::array<std::uint64_t, 3> shape{8, 256, 256};
+    std::array<std::uint64_t, 3> shape{128, 2816, 704};
     Fixture f;
     f.geometry = gemma4_expert_bank_geometry(gate_up, down, shape);
     f.pairs    = static_cast<std::int64_t>(f.columns) * kSlots;
@@ -193,8 +193,9 @@ Fixture make_fixture(QType gate_up, QType down, std::uint32_t seed) {
     std::vector<std::uint32_t> ids(static_cast<std::size_t>(f.pairs));
     for (std::int32_t c = 0; c < f.columns; ++c) {
         for (std::int32_t s = 0; s < kSlots; ++s) {
-            ids[static_cast<std::size_t>(c) * kSlots + s] =
-                static_cast<std::uint32_t>((c * 7 + s * 13 + seed) % f.geometry.experts);
+            ids[static_cast<std::size_t>(c) * kSlots + s] = static_cast<std::uint32_t>(
+                (static_cast<std::uint32_t>(c) * static_cast<std::uint32_t>(c) * 5U + c / 3 +
+                 static_cast<std::uint32_t>(s) * 13U + seed) % (f.geometry.experts - 2));
         }
     }
     f.ids = Device<std::uint32_t>(ids.size());
@@ -238,6 +239,11 @@ struct Row {
 
 Row run(Fixture& f, gpuops::GateFunction gate, gpuops::ExpertPrefill mode, bool wide = false) {
     const auto expert0 = models::gemma4::gpu::device_expert(f.geometry, f.bank.get(), 0);
+    // Poison the destinations so a row a kernel never writes cannot hide behind a prior run.
+    check(cudaMemset(f.middle.get(), 0xA5, static_cast<std::size_t>(f.pairs) * f.geometry.intermediate * 2),
+          "poison middle");
+    check(cudaMemset(f.outputs.get(), 0xA5, static_cast<std::size_t>(f.pairs) * f.geometry.hidden * 2),
+          "poison outputs");
     if (mode == gpuops::ExpertPrefill::A16) {
         gpuops::dispatch_grouped_launch(
             expert0, f.geometry.record_stride, static_cast<std::uint32_t>(f.geometry.experts),
@@ -385,7 +391,7 @@ int main() {
         }
         check(cudaSetDevice(0), "cudaSetDevice");
 
-        std::printf("expert A8 qualification (hidden 256, intermediate 256, 8 experts, 32 columns)\n");
+        std::printf("expert A8 qualification (hidden 2816, intermediate 704, 128 experts, 512 columns)\n");
         exercise(QType::Q4_G64_FP16, QType::Q4_G64_FP16, gpuops::ExpertPrefill::Int8G64, 1);
         exercise(QType::Q4_G32_FP16, QType::Q4_G32_FP16, gpuops::ExpertPrefill::Int8G32, 2);
         exercise(QType::Q5_G64_FP16, QType::Q5_G64_FP16, gpuops::ExpertPrefill::Int8G64, 3);
