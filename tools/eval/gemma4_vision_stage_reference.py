@@ -145,11 +145,13 @@ def main() -> int:
 
     original_rope = mg.apply_multidimensional_rope
 
+    rope_budget = [2]  # layer 0 only: the first two rope calls are its q then its k
+
     def rope_wrapper(x, cos, sin, position_ids, unsqueeze_dim=2):
         result = original_rope(x, cos, sin, position_ids, unsqueeze_dim)
-        if x.ndim == 4 and x.shape[0] == 1:  # [1, T, heads, head_dim] from the vision attention
-            name = "q" if x.reshape(-1).data_ptr() == out_ptrs.get("q_normed") else "k"
-            save(f"{name}_rotated", result[0])
+        if rope_budget[0] > 0 and x.ndim == 4 and x.shape[0] == 1:
+            rope_budget[0] -= 1
+            save("k_rotated" if rope_budget[0] == 0 else "q_rotated", result[0])
         return result
 
     mg.apply_multidimensional_rope = rope_wrapper

@@ -99,32 +99,33 @@ VisionOffloadedTower::VisionOffloadedTower(DeviceContext& device, const VisionPa
     : device_(device), resident_(resident) {
     // Enumerate the tower in phase order, capture each extent, and size the pinned block.
     std::size_t host_bytes = 0;
-    const auto add = [&](std::vector<Staged>& phase, const void* source, std::size_t bytes) {
+    const auto add = [&](std::vector<Staged>& phase, const void* source, std::size_t bytes,
+                         const char* name) {
         if (source == nullptr || bytes == 0) {
             throw std::invalid_argument("vision offload: a staged weight has no device bytes");
         }
         phase.push_back(Staged{static_cast<const std::byte*>(source), bytes, nullptr});
         host_bytes += align_up(bytes);
     };
-    add(prelude_, resident.patch_projection.storage, resident.patch_projection.storage_bytes);
-    add(prelude_, resident.position_table.data, resident.position_table.bytes());
-    add(prelude_, resident.std_bias.data, resident.std_bias.bytes());
-    add(prelude_, resident.std_scale.data, resident.std_scale.bytes());
-    add(merger_, resident.embedding_projection.storage, resident.embedding_projection.storage_bytes);
+    add(prelude_, resident.patch_projection.storage, resident.patch_projection.storage_bytes, "patch_projection");
+    add(prelude_, resident.position_table.data, resident.position_table.bytes(), "position_table");
+    add(prelude_, resident.std_bias.data, resident.std_bias.bytes(), "std_bias");
+    add(prelude_, resident.std_scale.data, resident.std_scale.bytes(), "std_scale");
+    add(merger_, resident.embedding_projection.storage, resident.embedding_projection.storage_bytes, "embedding_projection");
     layers_.resize(resident.layers.size());
     for (std::size_t i = 0; i < resident.layers.size(); ++i) {
         const VisionBlockParameters& block = resident.layers[i];
         std::vector<Staged>& phase         = layers_[i];
-        add(phase, block.qkv.storage, block.qkv.storage_bytes);
-        add(phase, block.output.storage, block.output.storage_bytes);
-        add(phase, block.gate_up.storage, block.gate_up.storage_bytes);
-        add(phase, block.down.storage, block.down.storage_bytes);
-        add(phase, block.query_norm.data, block.query_norm.bytes());
-        add(phase, block.key_norm.data, block.key_norm.bytes());
-        add(phase, block.input_norm.data, block.input_norm.bytes());
-        add(phase, block.post_attention_norm.data, block.post_attention_norm.bytes());
-        add(phase, block.pre_feedforward_norm.data, block.pre_feedforward_norm.bytes());
-        add(phase, block.post_feedforward_norm.data, block.post_feedforward_norm.bytes());
+        add(phase, block.qkv.storage, block.qkv.storage_bytes, "qkv");
+        add(phase, block.output.storage, block.output.storage_bytes, "output");
+        add(phase, block.gate_up.storage, block.gate_up.storage_bytes, "gate_up");
+        add(phase, block.down.storage, block.down.storage_bytes, "down");
+        add(phase, block.query_norm.data, block.query_norm.bytes(), "query_norm");
+        add(phase, block.key_norm.data, block.key_norm.bytes(), "key_norm");
+        add(phase, block.input_norm.data, block.input_norm.bytes(), "input_norm");
+        add(phase, block.post_attention_norm.data, block.post_attention_norm.bytes(), "post_attention_norm");
+        add(phase, block.pre_feedforward_norm.data, block.pre_feedforward_norm.bytes(), "pre_feedforward_norm");
+        add(phase, block.post_feedforward_norm.data, block.post_feedforward_norm.bytes(), "post_feedforward_norm");
     }
     tower_bytes_ = host_bytes;
     // The pinned block: the tower's whole stored size, page-locked for async copies.
@@ -142,9 +143,28 @@ VisionOffloadedTower::VisionOffloadedTower(DeviceContext& device, const VisionPa
     {
         std::size_t offset = 0;
         const auto pull = [&](const Staged& staged) {
+            cudaPointerAttributes attributes{};
+            const cudaError_t queried = cudaPointerGetAttributes(&attributes, staged.source);
+            const char* kind = queried != cudaSuccess
+                                   ? "query-failed"
+                                   : (attributes.type == cudaMemoryTypeDevice      ? "device"
+                                      : attributes.type == cudaMemoryTypeHost      ? "host"
+                                      : attributes.type == cudaMemoryTypeManaged   ? "managed"
+                                                                                   : "unregistered");
             check(cudaMemcpyAsync(host_block_ + offset, staged.source, staged.bytes,
                                   cudaMemcpyDeviceToHost, copy),
-                  "device-to-host copy failed");
+                  ("device-to-host copy of " + std::string(staged.name) + " at offset " +
+                   std::to_string(offset) + " bytes " +
+                   std::to_string(staged.bytes) + " src=" + kind + " host=" +
+                   std::to_string(reinterpret_cast<std::uintptr_t>(host_block_ + offset)) +
+                   " device=" +
+                   std::to_string(reinterpret_cast<std::uintptr_t>(staged.source)))
+                      .c_str());
+            check(cudaStreamSynchronize(copy),
+                  ("device-to-host sync of " + std::string(staged.name) + " at offset " +
+                   std::to_string(offset))
+                      .c_str());
+            check(cudaGetLastError(), "last error after a device-to-host pull");
             offset += align_up(staged.bytes);
         };
         for (const Staged& staged : prelude_) { pull(staged); }

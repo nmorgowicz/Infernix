@@ -58,6 +58,7 @@ private:
         const std::byte* source = nullptr;
         std::size_t bytes       = 0;
         std::byte* host         = nullptr;
+        const char* name        = "";
     };
 
     std::byte* pin(Staged& staged) noexcept;
