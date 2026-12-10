@@ -71,6 +71,20 @@ foreach(op IN LISTS infernix_op_tests)
     LIBRARIES infernix_ops)
 endforeach()
 
+
+# Gemma 4 vision encoder ops: each Op is its own CTest cell. They link the vision tower archive
+# (infernix_gemma4_ops) rather than all of infernix_ops, so a fresh build only compiles the Gemma 4
+# families. The four prep passes share one FP64 oracle source.
+foreach(op IN ITEMS attention scale_patches axial_rope pool rmsnorm)
+  set(source test_gemma4_vision_prep.cpp)
+  if(op STREQUAL "attention")
+    set(source test_gemma4_vision_attention.cpp)
+  endif()
+  infernix_add_family_op_test(infernix_gemma4_vision_${op}_test FAMILY gemma4_vision
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/${source}"
+    LIBRARIES infernix_gemma4_ops)
+endforeach()
+
 # GGUF expert banks through the layer route (frames, zero-copy, staged and forked misses) against the
 # exact host expert, bit for bit.
 infernix_add_family_op_test(infernix_offloaded_moe_ggml_test FAMILY offloaded_moe
@@ -736,3 +750,9 @@ infernix_add_family_op_test(infernix_inkling2_vision_test FAMILY inkling2
 
 # The family executables of every op test above (infernix_ops_<family>_test).
 infernix_finish_op_families()
+
+# The public Op headers expose cudaStream_t, and this family links a CUDA-only archive, so the
+# test executable needs the toolkit headers on its C++ compile line (CUDA targets get them from
+# their CUDA sources; this executable has none).
+target_include_directories(infernix_ops_gemma4_vision_test PRIVATE
+  ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
