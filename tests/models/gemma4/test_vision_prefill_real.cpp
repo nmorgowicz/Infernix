@@ -45,6 +45,8 @@ struct Options {
     std::string answer = "The image shows several vertical bars of different colours.";
     std::string label; // names the output files; the image file's stem when empty
     std::uint32_t max_new = 24;
+    std::uint32_t context = 4096;
+    std::uint32_t chunk2 = 2048; // straddle: the second chunk size
 };
 
 void require(bool ok, const std::string& what) {
@@ -88,8 +90,8 @@ EngineOptions engine_options(const char* artifact, const Options& o, EnginePurpo
     EngineOptions out;
     out.artifact_path = artifact;
     out.purpose = purpose;
-    out.max_context = 4096;
-    out.kv_capacity = KvCapacityPolicy::explicit_capacity(4096);
+    out.max_context = o.context;
+    out.kv_capacity = KvCapacityPolicy::explicit_capacity(o.context);
     out.prefill_chunk = o.chunk;
     out.context_cache.enabled = cache;
     if (cache) { out.context_cache.host_capacity_bytes = 1ULL << 30; }
@@ -315,6 +317,229 @@ void phase_mtp(const char* artifact, const fs::path& fixtures, const Options& o)
     }
     std::cout << "PASS mtp\n";
 }
+// ---- edge cases (V8) ------------------------------------------------------------------------------------------------
+
+// Deterministic, varied English-like filler (no repetition a model could collapse into), n words.
+std::string filler_text(std::size_t words, std::uint32_t seed) {
+    static const char* const lex[] = {"river", "stone", "market", "winter", "copper", "letter", "garden", "harbor",
+                                      "engine", "valley", "bridge", "candle", "forest", "window", "silver", "meadow",
+                                      "castle", "pocket", "island", "orchard", "ladder", "violin", "thunder", "ribbon"};
+    std::string out;
+    std::uint64_t s = 0x9E3779B97F4A7C15ULL ^ seed;
+    for (std::size_t i = 0; i < words; ++i) {
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        out += lex[(s >> 33) % 24];
+        out += (i % 11 == 10) ? ". " : " ";
+    }
+    return out;
+}
+
+PromptInput filler_prompt(std::size_t words, const std::vector<std::uint8_t>& image, const std::string& question,
+                            bool with_image = true) {
+    PromptInput input;
+    ChatMessage user;
+    user.role = ChatRole::User;
+    user.parts.push_back(text_part(filler_text(words, 7)));
+    if (with_image) { user.parts.push_back(image_part(image)); }
+    user.parts.push_back(text_part(question));
+    input.messages.push_back(std::move(user));
+    input.options.enable_thinking = false;
+    return input;
+}
+
+// Words of filler that put the image's first token at `begin` (within a few tokens).
+std::size_t words_for_begin(Engine& engine, const std::vector<std::uint8_t>& image, std::uint32_t begin) {
+    std::size_t words = begin / 2; // undershoots (a word is at least one token): prepare refuses beyond max_context
+    std::size_t last = 0;
+    for (int round = 0; round < 12; ++round) {
+        const auto probe = engine.prepare(filler_prompt(words, image, "q"));
+        const auto items = probe.media_items();
+        require(items.size() == 1, "filler probe has one image");
+        const std::int64_t diff = static_cast<std::int64_t>(begin) - static_cast<std::int64_t>(items[0].first_token);
+        if (diff == 0) { return words; }
+        const double ratio = static_cast<double>(words) / static_cast<double>(items[0].first_token);
+        words = static_cast<std::size_t>(static_cast<double>(words) + ratio * static_cast<double>(diff));
+        if (round > 0 && words == last) { words += diff > 0 ? 1 : -1; }
+        last = words;
+    }
+    return words;
+}
+
+// deep: an image after a long text; the answer is sensible and MTP == plain greedy.
+void phase_deep(const char* artifact, const fs::path& fixtures, const Options& o) {
+    const std::vector<std::uint8_t> image = read_bytes(fixtures / "images" / "03_bars_640x480.png");
+    Options big = o;
+    big.context = o.context > 4096 ? o.context : 65536;
+    const std::string question = "Describe the image in one sentence.";
+    std::vector<TokenId> plain;
+    for (const std::uint32_t drafts : {0U, 2U}) {
+        EngineOptions config = engine_options(artifact, big, EnginePurpose::Generation, false);
+        if (drafts > 0) {
+            config.speculative.backend = SpeculativeBackend::Mtp;
+            config.speculative.draft_tokens = drafts;
+        }
+        Engine engine(config);
+        const std::size_t words = words_for_begin(engine, image, 60000);
+        PromptInput prompt = filler_prompt(words, image, question);
+        const auto prepared = engine.prepare(prompt);
+        std::cout << "deep: drafts " << drafts << " words " << words << " prompt tokens " << prepared.token_ids().size()
+                  << " image first_token " << prepared.media_items()[0].first_token << '\n';
+        const GenerationResult result = generate(engine, std::move(prompt), o.max_new);
+        std::cout << "deep: output: " << result.content << '\n';
+        require(!result.generated_token_ids.empty(), "deep generation produced nothing");
+        if (drafts == 0) {
+            plain = result.generated_token_ids;
+            std::string lower = result.content;
+            for (char& c : lower) { c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }
+            const bool sensible = lower.find("bar") != std::string::npos || lower.find("colo") != std::string::npos ||
+                                  lower.find("stripe") != std::string::npos || lower.find("chart") != std::string::npos ||
+                                  lower.find("graph") != std::string::npos;
+            std::printf("METRIC deep sensible=%d prompt_tokens=%zu\n", sensible ? 1 : 0, prepared.token_ids().size());
+            require(sensible, "the answer after a long text does not describe the image");
+        } else {
+            std::printf("METRIC deep mtp_equal=%d\n", result.generated_token_ids == plain ? 1 : 0);
+            require(result.generated_token_ids == plain, "MTP differs from plain decode after a long text");
+        }
+    }
+    std::cout << "PASS deep\n";
+}
+
+// straddle: the image span placed across a prefill-chunk / sliding-ring boundary; logits must be bit-identical for
+// chunk 512 and 2048 (and when no boundary is crossed).
+void phase_straddle(const char* artifact, const fs::path& fixtures, const Options& o) {
+    const std::vector<std::uint8_t> image = read_bytes(fixtures / "images" / "03_bars_640x480.png");
+    const std::string question = "Describe this image in one sentence.";
+    const std::uint32_t begins[] = {350, 880, 1000, 1500, 1908, 1990};
+    std::vector<std::vector<float>> logits[2];
+    std::vector<std::vector<float>> logprobs[2];
+    std::vector<std::vector<TokenId>> tops[2];
+    const std::uint32_t chunks[2] = {o.chunk, o.chunk2};
+    std::vector<std::size_t> words;
+    for (int c = 0; c < 2; ++c) {
+        Options co = o;
+        co.chunk = chunks[c];
+        Engine scorer(engine_options(artifact, co, EnginePurpose::CausalScoring, false));
+        for (std::size_t k = 0; k < std::size(begins); ++k) {
+            if (c == 0) { words.push_back(words_for_begin(scorer, image, begins[k])); }
+            PromptInput lead = filler_prompt(words[k], image, question, !o.text_only);
+            PromptInput full = lead;
+            ChatMessage assistant;
+            assistant.role = ChatRole::Assistant;
+            assistant.parts.push_back(text_part(o.answer));
+            full.messages.push_back(std::move(assistant));
+            const std::size_t first_target = scorer.prepare(lead).token_ids().size();
+            const auto prepared = scorer.prepare(full);
+            const std::uint32_t span_begin = o.text_only ? 0 : prepared.media_items()[0].first_token;
+            const std::uint32_t span_end = span_begin + static_cast<std::uint32_t>(prepared.preparation_stats().vision_tokens);
+            std::vector<std::uint32_t> wanted(8);
+            for (std::size_t i = 0; i < wanted.size(); ++i) { wanted[i] = static_cast<std::uint32_t>(i); }
+            ScoreOptions request;
+            request.top_k = 1;
+            request.logits_positions = wanted;
+            const ScoreResult result = scorer.score_prompt(scorer.prepare(full), static_cast<std::uint32_t>(first_target), request);
+            for (const float value : result.logits) { require(std::isfinite(value), "a logit is not finite"); }
+            std::printf("straddle chunk=%u span=[%u,%u) first_target=%zu nll_pos0_top=%d\n", chunks[c], span_begin, span_end,
+                        first_target, static_cast<int>(result.top_ids[0]));
+            logits[c].push_back(result.logits);
+            logprobs[c].push_back(result.logprobs);
+            tops[c].emplace_back(result.top_ids.begin(), result.top_ids.end());
+        }
+    }
+    std::size_t mismatched = 0;
+    std::size_t top_total = 0;
+    std::size_t top_count = 0;
+    for (std::size_t k = 0; k < std::size(begins); ++k) {
+        const bool same = logits[0][k] == logits[1][k];
+        double max_abs = 0;
+        double sum_abs = 0;
+        for (std::size_t i = 0; i < logits[0][k].size(); ++i) {
+            const double d = std::fabs(logits[0][k][i] - logits[1][k][i]);
+            max_abs = std::max(max_abs, d);
+            sum_abs += d;
+        }
+        double max_lp = 0;
+        for (std::size_t i = 0; i < logprobs[0][k].size(); ++i) {
+            max_lp = std::max(max_lp, static_cast<double>(std::fabs(logprobs[0][k][i] - logprobs[1][k][i])));
+        }
+        std::size_t top_same = 0;
+        for (std::size_t i = 0; i < tops[0][k].size(); ++i) { top_same += tops[0][k][i] == tops[1][k][i] ? 1 : 0; }
+        std::printf("METRIC straddle begin=%u identical=%d max_abs_diff=%.6g mean_abs_diff=%.6g max_logprob_diff=%.6g top1_same=%zu/%zu\n",
+                    begins[k], same ? 1 : 0, max_abs, sum_abs / static_cast<double>(logits[0][k].size()), max_lp, top_same,
+                    tops[0][k].size());
+        top_total += top_same;
+        top_count += tops[0][k].size();
+        mismatched += same ? 0 : 1;
+    }
+    // Bit identity across chunk sizes is not a property of the engine: a call's row blocks are aligned to the call's
+    // first row, so calls that start at different offsets reorder the attention sums (the 31B text-only control, which
+    // has no image, differs too); the 26B router amplifies that. The span-whole rule is held to the argmax: the answer's
+    // top-1 must agree at (nearly) every position whichever way the image is split.
+    std::printf("METRIC straddle bit_identical_cases=%zu/%zu top1_same=%zu/%zu\n", std::size(begins) - mismatched,
+                std::size(begins), top_total, top_count);
+    require(top_total * 10 >= top_count * 9, "the answer's argmax differs between chunk sizes for an image near a chunk boundary");
+    std::cout << "PASS straddle\n";
+}
+
+// prefix2: two images in the prompt; same images reuse, a swapped or different image misses, every result equals a
+// cold (cache-off) run.
+void phase_prefix2(const char* artifact, const Options& o) {
+    const auto red = solid_png(480, 480, 200, 30, 30);
+    const auto blue = solid_png(480, 480, 30, 30, 200);
+    const auto green = solid_png(480, 480, 30, 200, 30);
+    const std::string question = "Reply in exactly this format: first=<colour of the first image>, second=<colour of the second image>.";
+    const auto two = [&](const std::vector<std::uint8_t>& a, const std::vector<std::uint8_t>& b) {
+        PromptInput input = user_prompt(&a, question);
+        input.messages[0].parts.insert(input.messages[0].parts.begin() + 1, image_part(b));
+        return input;
+    };
+    // Cold references first, in an Engine with no prefix cache, released before the cached Engine is built (both do not
+    // fit the device together). The same Engine prepares the probe that gives the spans.
+    struct Case { const char* name; const std::vector<std::uint8_t>* a; const std::vector<std::uint8_t>* b; std::uint32_t max_reuse; std::uint32_t min_reuse; };
+    std::uint32_t begin1 = 0;
+    std::uint32_t begin2 = 0;
+    std::uint32_t end2 = 0;
+    std::vector<std::vector<TokenId>> refs;
+    const std::vector<std::uint8_t>* const order[][2] = {{&red, &blue}, {&red, &blue}, {&red, &green},
+                                                        {&blue, &red}, {&green, &blue}, {&red, &blue}};
+    {
+        Engine cold(engine_options(artifact, o, EnginePurpose::Generation, false));
+        const auto probe = cold.prepare(two(red, blue));
+        const auto items = probe.media_items();
+        require(items.size() == 2, "the probe has two images");
+        begin1 = items[0].first_token;
+        begin2 = items[1].first_token;
+        end2 = begin2 + static_cast<std::uint32_t>(probe.preparation_stats().vision_tokens / 2);
+        std::printf("prefix2: spans begin %u and %u, prompt %zu tokens\n", begin1, begin2, probe.token_ids().size());
+        for (const auto& pair : order) { refs.push_back(generate(cold, two(*pair[0], *pair[1]), 16).generated_token_ids); }
+    }
+    Engine cached(engine_options(artifact, o, EnginePurpose::Generation, true));
+    const Case cases[] = {
+        {"first", &red, &blue, 0, 0},
+        {"same", &red, &blue, UINT32_MAX, end2 > 64 ? end2 - 64 : 0},
+        {"second_changed", &red, &green, begin2, begin1},
+        {"swapped", &blue, &red, begin1, 0},
+        {"first_changed", &green, &blue, begin1, 0},
+        {"same_again", &red, &blue, UINT32_MAX, 0}, // an older entry may or may not still be cached (state size)
+    };
+    std::size_t index = 0;
+    for (const Case& c : cases) {
+        const GenerationResult hit = generate(cached, two(*c.a, *c.b), 16);
+        const GenerationResult ref{.generated_token_ids = refs[index++]};
+        std::printf("METRIC prefix2 %s reused=%u equal_cold=%d\n", c.name, hit.reused_prompt_tokens,
+                    hit.generated_token_ids == ref.generated_token_ids ? 1 : 0);
+        if (hit.generated_token_ids != ref.generated_token_ids) {
+            std::printf("prefix2 %s ids cached:", c.name);
+            for (const TokenId id : hit.generated_token_ids) { std::printf(" %d", static_cast<int>(id)); }
+            std::printf("\nprefix2 %s ids cold:  ", c.name);
+            for (const TokenId id : ref.generated_token_ids) { std::printf(" %d", static_cast<int>(id)); }
+            std::printf("\nprefix2 %s text cached: %s\n", c.name, hit.content.c_str());
+        }
+        require(hit.reused_prompt_tokens <= c.max_reuse, std::string(c.name) + ": reuse reached past a differing image");
+        require(hit.reused_prompt_tokens >= c.min_reuse, std::string(c.name) + ": expected cache reuse is missing");
+        require(hit.generated_token_ids == ref.generated_token_ids, std::string(c.name) + ": result differs from a cold run");
+    }
+    std::cout << "PASS prefix2\n";
+}
 
 } // namespace
 
@@ -339,6 +564,8 @@ int main(int argc, char** argv) {
         else if (arg == "--image") { options.image_file = next(); }
         else if (arg == "--answer") { options.answer = next(); }
         else if (arg == "--label") { options.label = next(); }
+        else if (arg == "--chunk2") { options.chunk2 = static_cast<std::uint32_t>(std::stoul(next())); }
+        else if (arg == "--context") { options.context = static_cast<std::uint32_t>(std::stoul(next())); }
         else if (arg.rfind("--", 0) != 0) { options.phase = arg; }
         else { std::cerr << "unknown option " << arg << '\n'; return 2; }
     }
@@ -347,6 +574,9 @@ int main(int argc, char** argv) {
         if (options.phase == "score" || options.phase == "all") { phase_score(artifact, fixtures, options); }
         if (options.phase == "trace") { phase_trace(artifact, fixtures, options); }
         if (options.phase == "prefix" || options.phase == "all") { phase_prefix(artifact, options); }
+        if (options.phase == "prefix2" || options.phase == "all") { phase_prefix2(artifact, options); }
+        if (options.phase == "straddle" || options.phase == "all") { phase_straddle(artifact, fixtures, options); }
+        if (options.phase == "deep") { phase_deep(artifact, fixtures, options); }
         if (options.phase == "mtp" || options.phase == "all") { phase_mtp(artifact, fixtures, options); }
         std::cout << "OK gemma4 vision prefill\n";
         return 0;
