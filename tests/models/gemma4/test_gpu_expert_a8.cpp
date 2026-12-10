@@ -153,6 +153,8 @@ struct Fixture {
     Device<std::int32_t> errors{};
     Device<std::int32_t> group_offsets{};
     Device<std::int32_t> group_pairs{};
+    Device<std::int32_t> group_chunks{};
+    Device<std::int32_t> group_work{};
     Device<std::int32_t> x_exponent{};
     Device<std::int32_t> middle_exponent{};
     Device<std::uint16_t> middle{};
@@ -201,6 +203,8 @@ Fixture make_fixture(QType gate_up, QType down, std::uint32_t seed) {
     check(cudaMemset(f.errors.get(), 0, f.columns * sizeof(std::int32_t)), "errors");
     f.group_offsets = Device<std::int32_t>(static_cast<std::size_t>(f.geometry.experts) + 1);
     f.group_pairs   = Device<std::int32_t>(static_cast<std::size_t>(f.pairs));
+    f.group_chunks  = Device<std::int32_t>(static_cast<std::size_t>(f.geometry.experts) + 1);
+    f.group_work    = Device<std::int32_t>(1);
     f.x_exponent    = Device<std::int32_t>(static_cast<std::size_t>(f.columns));
     f.middle_exponent = Device<std::int32_t>(static_cast<std::size_t>(f.pairs));
     f.middle        = Device<std::uint16_t>(static_cast<std::size_t>(f.pairs) * inter);
@@ -222,6 +226,8 @@ Fixture make_fixture(QType gate_up, QType down, std::uint32_t seed) {
         f.middle_region.get() + static_cast<std::size_t>(f.pairs) * inter);
     f.group.offsets = f.group_offsets.get();
     f.group.pairs   = f.group_pairs.get();
+    f.group.chunks  = f.group_chunks.get();
+    f.group.work    = f.group_work.get();
     return f;
 }
 
@@ -230,7 +236,7 @@ struct Row {
     std::vector<std::uint16_t> outputs;
 };
 
-Row run(Fixture& f, gpuops::GateFunction gate, gpuops::ExpertPrefill mode) {
+Row run(Fixture& f, gpuops::GateFunction gate, gpuops::ExpertPrefill mode, bool wide = false) {
     const auto expert0 = models::gemma4::gpu::device_expert(f.geometry, f.bank.get(), 0);
     if (mode == gpuops::ExpertPrefill::A16) {
         gpuops::dispatch_grouped_launch(
@@ -241,7 +247,7 @@ Row run(Fixture& f, gpuops::GateFunction gate, gpuops::ExpertPrefill mode) {
         gpuops::dispatch_grouped_a8_launch(
             expert0, f.geometry.record_stride, static_cast<std::uint32_t>(f.geometry.experts),
             f.ids.get(), f.errors.get(), f.x.get(), f.columns, kSlots, f.scratch, f.group, gate,
-            mode, nullptr);
+            mode, nullptr, nullptr, nullptr, wide);
     }
     check(cudaStreamSynchronize(nullptr), "sync");
     Row row;
@@ -292,6 +298,16 @@ void exercise(QType gate_up, QType down, gpuops::ExpertPrefill mode, std::uint32
     Fixture f = make_fixture(gate_up, down, seed);
     const auto reference = run(f, gpuops::GateFunction::kGegluTanh, gpuops::ExpertPrefill::A16);
     const auto candidate = run(f, gpuops::GateFunction::kGegluTanh, mode);
+    // The wide (persistent) schedule must reproduce the grouped kernel's bits exactly.
+    const auto wide = run(f, gpuops::GateFunction::kGegluTanh, mode, true);
+    for (std::size_t i = 0; i < candidate.middle.size(); ++i) {
+        require(candidate.middle[i] == wide.middle[i],
+                "the wide gate/up schedule is not bit-identical to the grouped kernel (middle)");
+    }
+    for (std::size_t i = 0; i < candidate.outputs.size(); ++i) {
+        require(candidate.outputs[i] == wide.outputs[i],
+                "the wide schedule changed the down route's outputs");
+    }
     const auto widths = std::pair<std::uint64_t, std::uint64_t>{f.geometry.hidden,
                                                                 f.geometry.intermediate};
 
@@ -344,6 +360,18 @@ void check_contract() {
     routed.ids.upload(ids);
     const auto out = run(routed, gpuops::GateFunction::kGegluTanh, gpuops::ExpertPrefill::Int8G64);
     check_canonical_nan(out, 3 * kSlots + 5, routed.geometry.hidden);
+
+    // The wide schedule keeps the route contract too.
+    const auto zero_wide = run(zero, gpuops::GateFunction::kGegluTanh, gpuops::ExpertPrefill::Int8G64, true);
+    for (std::size_t i = 0; i < a16.outputs.size(); ++i) {
+        require(a16.outputs[i] == zero_wide.outputs[i], "the wide zero activation is not zero");
+    }
+    const auto bad_wide = run(bad, gpuops::GateFunction::kGegluTanh, gpuops::ExpertPrefill::Int8G64, true);
+    for (std::int32_t slot = 0; slot < kSlots; ++slot) {
+        check_canonical_nan(bad_wide, slot, bad.geometry.hidden);
+    }
+    const auto routed_wide = run(routed, gpuops::GateFunction::kGegluTanh, gpuops::ExpertPrefill::Int8G64, true);
+    check_canonical_nan(routed_wide, 3 * kSlots + 5, routed.geometry.hidden);
 }
 
 } // namespace

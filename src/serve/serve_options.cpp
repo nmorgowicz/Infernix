@@ -117,7 +117,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--gemma4-sliding-kv"},
     ServeOptionArity{"--gemma4-q5-prefill"},
     ServeOptionArity{"--gemma4-moe-prefill"},
-    ServeOptionArity{"--gemma4-decode-invariant"},
+    ServeOptionArity{"--gemma4-moe-prefill-kernel"},    ServeOptionArity{"--gemma4-decode-invariant"},
     ServeOptionArity{"--gemma4-offload-frames"},
     ServeOptionArity{"--gemma4-prefill-cold"},
     ServeOptionArity{"--allow-shared-memory", false},
@@ -628,6 +628,9 @@ std::string serve_usage_text(const char* argv0) {
            "                             route, int8-g* quantize the activation per 32/64 values of K\n"
            "                             and use the s8 tensor cores (lossy, weights exact). Narrow\n"
            "                             decode/MTP calls stay A16; needs a matching bank group.\n"
+           "  --gemma4-moe-prefill-kernel M  grouped (default) | wide: the INT8 gate/up prefill\n"
+           "                             schedule; wide is the persistent dynamic-tile grid\n"
+           "                             of the same arithmetic (bit for bit).\n"
            "  --gemma4-decode-invariant M  off | on | mtp (default): Gemma4 decode and MTP-verification\n"
            "                             calls of at most 8 columns run each projection's\n"
            "                             column-invariant route and the one-column attention split, so a\n"
@@ -1440,6 +1443,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.gemma4_q5_prefill = parse_gemma4_q5_prefill(require_value("--gemma4-q5-prefill"));
         } else if (arg == "--gemma4-moe-prefill") {
             options.gemma4_moe_prefill = parse_gemma4_moe_prefill(require_value("--gemma4-moe-prefill"));
+        } else if (arg == "--gemma4-moe-prefill-kernel") {
+            options.gemma4_moe_kernel = parse_gemma4_moe_kernel(require_value("--gemma4-moe-prefill-kernel"));
         } else if (arg == "--gemma4-decode-invariant") {
             options.gemma4_decode_invariant = parse_gemma4_decode_invariant(require_value("--gemma4-decode-invariant"));
         } else if (arg == "--gemma4-offload-frames") {

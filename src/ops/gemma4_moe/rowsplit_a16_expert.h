@@ -239,6 +239,11 @@ void dispatch_launch(const Expert& expert0, std::uint64_t record_stride, std::ui
 struct GroupScratch {
     std::int32_t* offsets = nullptr; // [experts + 1] device: bucket starts, offsets[experts] = routed pairs
     std::int32_t* pairs   = nullptr; // [columns * slots] device: pair index (column * slots + slot)
+    // The wide gate/up kernel's schedule (--gemma4-moe-prefill-kernel wide): `chunks` is the
+    // exclusive prefix of per-expert 16-pair chunk counts, chunks[experts] the item total, and
+    // `work` a one-slot counter the route kernel zeroes each call.
+    std::int32_t* chunks  = nullptr; // [experts + 1] device
+    std::int32_t* work    = nullptr; // [1] device
 };
 
 // The bucketing kernel counts into shared memory; a bank wider than this keeps the stock dispatch.
@@ -277,6 +282,7 @@ void dispatch_grouped_a8_launch(const Expert& expert0, std::uint64_t record_stri
                                 const DispatchScratch& scratch, const GroupScratch& group,
                                 GateFunction gate, ExpertPrefill prefill, cudaStream_t stream,
                                 const std::int32_t* frame_table = nullptr,
-                                const StreamedBank* bank = nullptr);
+                                const StreamedBank* bank = nullptr,
+                                bool wide_kernel = false);
 
 } // namespace infernix::ops::gemma4_moe
