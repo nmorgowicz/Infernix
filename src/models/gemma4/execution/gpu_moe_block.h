@@ -232,6 +232,9 @@ struct BlockWeights {
     // exact grouped integer route; the INT8 modes quantize the activation and use the s8 tensor
     // cores. A bank whose group size does not match the mode keeps the A16 route.
     ops::gemma4_moe::ExpertPrefill expert_prefill = ops::gemma4_moe::ExpertPrefill::A16;
+    // --gemma4-moe-prefill-kernel: `wide` (default, set at load) is the persistent dynamic-tile
+    // schedule of the same arithmetic, bit for bit; `grouped` is the stock grid.
+    bool expert_kernel_wide = false;
     float eps          = 0.0F;
     std::uint16_t layer_scalar = 0; // the checkpoint's BF16 [1] scalar word
     // Non-null with experts > 0 selects the static host tier: router ids/weights and the expert input
@@ -451,6 +454,8 @@ private:
     Region expert_outputs_;
     Region group_offsets_;
     Region group_pairs_;
+    Region group_chunks_;
+    Region group_work_;
 
     ops::gemma4_moe::RouterScratch router_scratch_{};
     ops::gemma4_moe::DispatchScratch dispatch_scratch_{};

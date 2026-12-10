@@ -168,7 +168,9 @@ __global__ __launch_bounds__(kGroupedThreads) void grouped_route_kernel(
     const std::uint32_t* __restrict__ ids, std::int32_t* __restrict__ column_error,
     std::uint32_t experts, std::int32_t columns, std::int32_t slots,
     std::int32_t* __restrict__ offsets, std::int32_t* __restrict__ pairs,
-    const std::int32_t* __restrict__ frame_table, const std::int32_t* __restrict__ bank_slots) {
+    const std::int32_t* __restrict__ frame_table, const std::int32_t* __restrict__ bank_slots,
+    std::int32_t* __restrict__ chunk_prefix = nullptr,
+    std::int32_t* __restrict__ work_counter = nullptr) {
     extern __shared__ int counts[]; // [experts], then reused as the placement cursor
     const int tid = static_cast<int>(threadIdx.x);
     const int total = columns * slots;
@@ -187,12 +189,22 @@ __global__ __launch_bounds__(kGroupedThreads) void grouped_route_kernel(
     }
     __syncthreads();
     if (tid == 0) {
+        constexpr int kChunkPairs = 16; // kA8PairsPerTile (asserted equal below)
         int running = 0;
+        int chunks_running = 0;
         for (std::uint32_t e = 0; e < experts; ++e) {
             offsets[e] = running;
             running += counts[e];
+            if (chunk_prefix != nullptr) {
+                chunk_prefix[e] = chunks_running;
+                chunks_running += (counts[e] + kChunkPairs - 1) / kChunkPairs;
+            }
         }
         offsets[experts] = running;
+        if (chunk_prefix != nullptr) {
+            chunk_prefix[experts] = chunks_running;
+            *work_counter = 0;
+        }
     }
     __syncthreads();
     for (std::uint32_t e = static_cast<std::uint32_t>(tid); e < experts;
@@ -631,6 +643,7 @@ namespace {
 constexpr int kA8Threads       = 128;
 constexpr int kA8RowsPerCta    = 64; // 4 warps x 16 rows
 constexpr int kA8PairsPerTile  = 16; // 2 m16n8 tiles
+static_assert(kA8PairsPerTile == 16, "the route kernel's chunk constant must match");
 constexpr int kA8PairSplit     = 4;
 constexpr int kA8QuantThreads  = 256;
 
@@ -906,6 +919,227 @@ __global__ __launch_bounds__(kA8Threads) void grouped_a8_gate_up_kernel(
     }
 }
 
+// Persistent wide-call gate/up (upstream wide_expert_a8's schedule, our arithmetic): a fixed grid
+// of CTAs pulls (expert, chunk) work items from an atomic counter (dynamic tiles) and runs the
+// stock grouped gate/up math unchanged, so every output is the grouped kernel's bits. Each item
+// stages its 16 pairs' per-group activation slices and A8Meta through a three-stage cp.async
+// pipeline (the activations stay hot across the item's row blocks; the weight fragments are read
+// exactly as the grouped kernel reads them). Work decomposition and the per-group fold order are
+// value-neutral: every (row, pair) output sees the same operands in the same order as today.
+struct WideStaging {
+    static constexpr int kStages = 3;
+    static constexpr int kSliceBytes(int group) { return kA8PairsPerTile * group; }
+    static constexpr int kMetaBytes = kA8PairsPerTile * static_cast<int>(sizeof(A8Meta));
+    static constexpr int kPairBytes = kA8PairsPerTile * static_cast<int>(sizeof(int));
+    static constexpr int kSharedBytes(int group) {
+        return kStages * (kSliceBytes(group) + kMetaBytes) + 2 * kPairBytes + 16;
+    }
+};
+
+template <int G>
+__device__ __forceinline__ void wide_prefetch(const std::int8_t* __restrict__ act_codes,
+                                              const A8Meta* __restrict__ act_meta,
+                                              const int* s_pair, int group,
+                                              int slots, int groups, int k, std::int8_t* codes_stage,
+                                              A8Meta* meta_stage) {
+    // 16 pairs x G code bytes, then 16 A8Meta words (the x quantizer writes one meta row per
+    // COLUMN: meta[(pair / slots) * groups + group]). G is a multiple of 16, so the group slice of
+    // a row is a run of 16-byte chunks: chunk t of pair i is handled by thread t.
+    const int chunk = static_cast<int>(threadIdx.x);
+#pragma unroll
+    for (int i = 0; i < kA8PairsPerTile; ++i) {
+        const int pair = s_pair[i];
+        if (pair >= 0 && chunk < G / 16) {
+            // The x quantizer writes one code row per COLUMN; the (column, slot) pairs share it.
+            __pipeline_memcpy_async(codes_stage + i * G + chunk * 16,
+                                    act_codes + static_cast<std::size_t>(pair / slots) * k +
+                                        group * G + chunk * 16, 16);
+        }
+        if (pair >= 0 && chunk == i) {
+            __pipeline_memcpy_async(meta_stage + i,
+                                    act_meta + static_cast<std::size_t>(pair / slots) * groups + group,
+                                    sizeof(A8Meta));
+        }
+    }
+}
+
+template <int G, int Bits, GateFunction Gate>
+__global__ __launch_bounds__(kA8Threads) void grouped_a8_wide_gate_up_kernel(
+    Expert expert0, Expert bank0, std::uint64_t record_stride,
+    const std::int8_t* __restrict__ act_codes, const A8Meta* __restrict__ act_meta,
+    std::uint16_t* __restrict__ middle, const std::int32_t* __restrict__ group_offsets,
+    const std::int32_t* __restrict__ group_pairs, const std::int32_t* __restrict__ chunk_prefix,
+    std::int32_t* __restrict__ work_counter, const std::int32_t* __restrict__ column_error,
+    std::int32_t rows, std::int32_t k, std::int32_t experts, std::int32_t slots,
+    const std::int32_t* __restrict__ frame_table, const std::int32_t* __restrict__ bank_slots) {
+    constexpr int kSteps  = G / 32;
+    constexpr int kOffset = Bits == 5 ? 16 : 8;
+    constexpr int kStages = WideStaging::kStages;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int id = lane >> 2, quarter = lane & 3;
+    const int groups     = k / G;
+    const int row_blocks = (rows + kA8RowsPerCta - 1) / kA8RowsPerCta;
+    const int total      = chunk_prefix[experts];
+
+    extern __shared__ __align__(16) unsigned char wide_shared[];
+    auto* codes_stages  = reinterpret_cast<std::int8_t*>(wide_shared);
+    auto* meta_stages   = reinterpret_cast<A8Meta*>(codes_stages + kStages * kA8PairsPerTile * G);
+    int* s_pair         = reinterpret_cast<int*>(meta_stages + kStages * kA8PairsPerTile);
+    int* s_error        = s_pair + kA8PairsPerTile;
+    int* s_item         = s_error + kA8PairsPerTile;
+
+    for (;;) {
+        __syncthreads(); // every thread has read the previous item before it is replaced
+        if (threadIdx.x == 0) { *s_item = atomicAdd(work_counter, 1); }
+        __syncthreads();
+        const int item = *s_item;
+        if (item >= total) { return; }
+        // Binary search of the owning expert in the chunk prefix (monotone, experts <= 12,288).
+        int expert_id = 0;
+        {
+            int lo = 0, hi = static_cast<int>(experts) - 1;
+            while (lo <= hi) {
+                const int mid = (lo + hi) / 2;
+                if (chunk_prefix[mid + 1] <= item) { lo = mid + 1; } else { expert_id = mid; hi = mid - 1; }
+            }
+        }
+        const int expert_id_found = expert_id;
+        const std::int32_t begin = group_offsets[expert_id_found];
+        const std::int32_t end   = group_offsets[expert_id_found + 1];
+        const BucketRecord bucket =
+            resolve_bucket(expert0, bank0, record_stride, frame_table, bank_slots,
+                           static_cast<std::uint32_t>(expert_id_found));
+        if (!bucket.valid || begin == end) { continue; }
+        const Expert& expert = bucket.expert;
+        const int chunk      = item - chunk_prefix[expert_id_found];
+
+        if (threadIdx.x < kA8PairsPerTile) {
+            const int index          = static_cast<int>(threadIdx.x);
+            const std::int32_t bucket_pair = begin + chunk * kA8PairsPerTile + index;
+            const int pair = bucket_pair < end ? group_pairs[bucket_pair] : -1;
+            s_pair[index]  = pair;
+            s_error[index] = pair >= 0 && column_error[pair / slots] != 0 ? 1 : 0;
+        }
+        __syncthreads();
+        const int k_stride = k;
+        __pipeline_wait_prior(0);
+        __syncthreads();
+        for (int row_block = 0; row_block < row_blocks; ++row_block) {
+            const int row_base = row_block * kA8RowsPerCta + warp * 16;
+            const int a_row0 = min(row_base + id, rows - 1);
+            const int a_row1 = min(row_base + id + 8, rows - 1);
+            // Prime the pipeline for this row block (the slices re-stream from L2).
+            if (groups > 0) {
+                wide_prefetch<G>(act_codes, act_meta, s_pair, 0, slots, groups, k_stride,
+                                 codes_stages, meta_stages);
+            }
+            __pipeline_commit();
+            if (groups > 1) {
+                wide_prefetch<G>(act_codes, act_meta, s_pair, 1, slots, groups, k_stride,
+                                 codes_stages + kA8PairsPerTile * G, meta_stages + kA8PairsPerTile);
+            }
+            __pipeline_commit();
+            float run_gate[2][4] = {};
+            float run_up[2][4]   = {};
+            for (int g = 0; g < groups; ++g) {
+                const int stage = g % kStages;
+                __pipeline_wait_prior(kStages - 2); // the slice of g landed; <=kStages-2 in flight
+                __syncthreads();
+                if (g + kStages - 1 < groups) {
+                    wide_prefetch<G>(act_codes, act_meta, s_pair, g + kStages - 1, slots, groups,
+                                     k_stride,
+                                     codes_stages + (g + kStages - 1) % kStages * kA8PairsPerTile * G,
+                                     meta_stages + (g + kStages - 1) % kStages * kA8PairsPerTile);
+                }
+                __pipeline_commit();
+                const std::int8_t* codes_stage = codes_stages + stage * kA8PairsPerTile * G;
+                const A8Meta* meta_stage = meta_stages + stage * kA8PairsPerTile;
+                const std::int8_t* b_codes[2];
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    // Slot i's slice is staged at row i; an empty slot's stale row is never stored.
+                    b_codes[nt] = codes_stage + (nt * 8 + id) * G;
+                }
+                int dot_gate[2][4] = {};
+                int dot_up[2][4]   = {};
+#pragma unroll
+                for (int step = 0; step < kSteps; ++step) {
+                    const int ko = step * 32 + quarter * 4;
+                    unsigned ag[4], au[4];
+                    a8_load_a<Bits>(expert.gate, a_row0, a_row1, g * G / 32 * 32 + ko, ag);
+                    a8_load_a<Bits>(expert.up, a_row0, a_row1, g * G / 32 * 32 + ko, au);
+#pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        const unsigned b0 = *reinterpret_cast<const unsigned*>(b_codes[nt] + ko);
+                        const unsigned b1 = *reinterpret_cast<const unsigned*>(b_codes[nt] + ko + 16);
+                        mma_u8s8_k32(dot_gate[nt][0], dot_gate[nt][1], dot_gate[nt][2],
+                                     dot_gate[nt][3], ag[0], ag[1], ag[2], ag[3], b0, b1);
+                        mma_u8s8_k32(dot_up[nt][0], dot_up[nt][1], dot_up[nt][2], dot_up[nt][3],
+                                     au[0], au[1], au[2], au[3], b0, b1);
+                    }
+                }
+                for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const int row = row_base + id + h * 8;
+                        if (row >= rows) { continue; }
+                        const std::uint16_t gate_scale_word = *reinterpret_cast<const std::uint16_t*>(
+                            expert.gate.scales + static_cast<std::size_t>(row) *
+                                                    expert.gate.scale_row_bytes +
+                            static_cast<std::size_t>(g) * 2);
+                        const std::uint16_t up_scale_word = *reinterpret_cast<const std::uint16_t*>(
+                            expert.up.scales + static_cast<std::size_t>(row) *
+                                                  expert.up.scale_row_bytes +
+                            static_cast<std::size_t>(g) * 2);
+                        const float gate_scale = __half2float(__ushort_as_half(gate_scale_word));
+                        const float up_scale   = __half2float(__ushort_as_half(up_scale_word));
+#pragma unroll
+                        for (int c = 0; c < 2; ++c) {
+                            const int slot = nt * 8 + 2 * quarter + c;
+                            const int pair = s_pair[slot];
+                            if (pair < 0) { continue; }
+                            const A8Meta meta = meta_stage[slot];
+                            const int gate_int = dot_gate[nt][2 * h + c] - kOffset * meta.sum;
+                            const int up_int   = dot_up[nt][2 * h + c] - kOffset * meta.sum;
+                            const float gate_value = canon::mul_rn(
+                                canon::mul_rn(__int2float_rn(gate_int), meta.scale), gate_scale);
+                            const float up_value = canon::mul_rn(
+                                canon::mul_rn(__int2float_rn(up_int), meta.scale), up_scale);
+                            run_gate[nt][2 * h + c] =
+                                canon::add_rn(run_gate[nt][2 * h + c], gate_value);
+                            run_up[nt][2 * h + c] = canon::add_rn(run_up[nt][2 * h + c], up_value);
+                        }
+                    }
+                }
+                __syncthreads(); // the staged slice is consumed before its stage may be refilled
+            }
+            for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int row = row_base + id + h * 8;
+                    if (row >= rows) { continue; }
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        const int slot = nt * 8 + 2 * quarter + c;
+                        const int pair = s_pair[slot];
+                        if (pair < 0) { continue; }
+                        middle[static_cast<std::size_t>(pair) * rows + row] =
+                            s_error[slot] != 0
+                                ? 0x7FC0U
+                                : canon::gate_mul_bf16<Gate>(
+                                      canon::f32_to_bf16_rn(run_gate[nt][2 * h + c]),
+                                      canon::f32_to_bf16_rn(run_up[nt][2 * h + c]));
+                    }
+                }
+            }
+            __pipeline_wait_prior(0);
+            __syncthreads();
+        }
+        __syncthreads(); // the pair staging of the last item precedes the next item's overwrite
+    }
+}
+
 // down of one bucket chunk: the same tile, one matrix.
 template <int G, int Bits>
 __global__ __launch_bounds__(kA8Threads) void grouped_a8_down_kernel(
@@ -1029,12 +1263,15 @@ void a8_pair_launch(const Expert& expert0, const Expert& bank0, std::uint64_t re
                     std::uint32_t experts, const std::uint32_t* ids, std::int32_t* column_error,
                     const std::uint16_t* expert_input, std::int32_t columns, std::int32_t slots,
                     const DispatchScratch& scratch, const GroupScratch& group, cudaStream_t stream,
-                    const std::int32_t* frame_table, const std::int32_t* bank_slots) {
+                    const std::int32_t* frame_table, const std::int32_t* bank_slots,
+                    bool wide_kernel) {
     a8_quantize_launch<G>(expert_input, scratch.x_a8_codes, scratch.x_a8_meta, columns,
                           expert0.gate.k, stream);
     grouped_route_kernel<<<1, kGroupedThreads, static_cast<std::size_t>(experts) * sizeof(int),
                            stream>>>(ids, column_error, experts, columns, slots, group.offsets,
-                                     group.pairs, frame_table, bank_slots);
+                                     group.pairs, frame_table, bank_slots,
+                                     wide_kernel ? group.chunks : nullptr,
+                                     wide_kernel ? group.work : nullptr);
     CUDA_CHECK(cudaGetLastError());
     const unsigned pairs = static_cast<unsigned>(columns * slots);
     grouped_invalid_kernel<<<pairs, kGroupedThreads, 0, stream>>>(
@@ -1044,12 +1281,39 @@ void a8_pair_launch(const Expert& expert0, const Expert& bank0, std::uint64_t re
 
     const unsigned gate_blocks = static_cast<unsigned>((expert0.gate.rows + kA8RowsPerCta - 1) /
                                                        kA8RowsPerCta);
-    grouped_a8_gate_up_kernel<G, Bits, Gate>
-        <<<dim3(gate_blocks, experts, kA8PairSplit), kA8Threads, 0, stream>>>(
-            expert0, bank0, record_stride, scratch.x_a8_codes, scratch.x_a8_meta, scratch.middle,
-            group.offsets, group.pairs, column_error, expert0.gate.rows, expert0.gate.k, slots,
-            frame_table, bank_slots);
-    CUDA_CHECK(cudaGetLastError());
+    if (wide_kernel) {
+        // The persistent wide schedule: one occupancy-sized wave of CTAs pulling (expert, chunk)
+        // items. The shared footprint depends only on the group size, so the wave is per-G.
+        auto wide_launch = [&]<int WG>() {
+            constexpr int kShared = WideStaging::kSharedBytes(WG);
+            static const int wave = [=] {
+                int device = 0, sms = 1, per_sm = 1;
+                cudaGetDevice(&device);
+                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+                cudaFuncSetAttribute(grouped_a8_wide_gate_up_kernel<WG, Bits, Gate>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, kShared);
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &per_sm, grouped_a8_wide_gate_up_kernel<WG, Bits, Gate>, kA8Threads, kShared);
+                return sms * (per_sm > 0 ? per_sm : 1);
+            }();
+            grouped_a8_wide_gate_up_kernel<WG, Bits, Gate>
+                <<<wave, kA8Threads, kShared, stream>>>(
+                    expert0, bank0, record_stride, scratch.x_a8_codes, scratch.x_a8_meta,
+                    scratch.middle, group.offsets, group.pairs, group.chunks, group.work,
+                    column_error, expert0.gate.rows, expert0.gate.k,
+                    static_cast<std::int32_t>(experts), slots, frame_table, bank_slots);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        wide_launch.template operator()<G>();
+        // fall through to the shared down path below
+    } else {
+        grouped_a8_gate_up_kernel<G, Bits, Gate>
+            <<<dim3(gate_blocks, experts, kA8PairSplit), kA8Threads, 0, stream>>>(
+                expert0, bank0, record_stride, scratch.x_a8_codes, scratch.x_a8_meta, scratch.middle,
+                group.offsets, group.pairs, column_error, expert0.gate.rows, expert0.gate.k, slots,
+                frame_table, bank_slots);
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     // The middle carries one activation per pair; quantize at the down matrix's own group size.
     const auto middle_quantize = [&]<int DG>() {
@@ -1087,33 +1351,34 @@ void a8_gate_launch(const Expert& expert0, const Expert& bank0, std::uint64_t re
                     std::uint32_t experts, const std::uint32_t* ids, std::int32_t* column_error,
                     const std::uint16_t* expert_input, std::int32_t columns, std::int32_t slots,
                     const DispatchScratch& scratch, const GroupScratch& group, cudaStream_t stream,
-                    const std::int32_t* frame_table, const std::int32_t* bank_slots) {
+                    const std::int32_t* frame_table, const std::int32_t* bank_slots,
+                    bool wide_kernel) {
     const auto gate_format = std::pair<std::int32_t, std::int32_t>{expert0.gate.group_size,
                                                                    expert0.gate.bits};
     if (gate_format == std::pair<std::int32_t, std::int32_t>{32, 4}) {
         a8_pair_launch<32, 4, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
                                     expert_input, columns, slots, scratch, group, stream,
-                                    frame_table, bank_slots);
+                                    frame_table, bank_slots, wide_kernel);
     } else if (gate_format == std::pair<std::int32_t, std::int32_t>{32, 5}) {
         a8_pair_launch<32, 5, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
                                     expert_input, columns, slots, scratch, group, stream,
-                                    frame_table, bank_slots);
+                                    frame_table, bank_slots, wide_kernel);
     } else if (gate_format == std::pair<std::int32_t, std::int32_t>{64, 4}) {
         a8_pair_launch<64, 4, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
                                     expert_input, columns, slots, scratch, group, stream,
-                                    frame_table, bank_slots);
+                                    frame_table, bank_slots, wide_kernel);
     } else if (gate_format == std::pair<std::int32_t, std::int32_t>{64, 5}) {
         a8_pair_launch<64, 5, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
                                     expert_input, columns, slots, scratch, group, stream,
-                                    frame_table, bank_slots);
+                                    frame_table, bank_slots, wide_kernel);
     } else if (gate_format == std::pair<std::int32_t, std::int32_t>{128, 4}) {
         a8_pair_launch<128, 4, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
                                      expert_input, columns, slots, scratch, group, stream,
-                                     frame_table, bank_slots);
+                                     frame_table, bank_slots, wide_kernel);
     } else if (gate_format == std::pair<std::int32_t, std::int32_t>{256, 4}) {
         a8_pair_launch<256, 4, Gate>(expert0, bank0, record_stride, experts, ids, column_error,
                                      expert_input, columns, slots, scratch, group, stream,
-                                     frame_table, bank_slots);
+                                     frame_table, bank_slots, wide_kernel);
     } else {
         reject("A8 expert prefill does not support this gate/up format");
     }
@@ -1140,7 +1405,8 @@ void dispatch_grouped_a8_launch(const Expert& expert0, std::uint64_t record_stri
                                 std::int32_t columns, std::int32_t slots,
                                 const DispatchScratch& scratch, const GroupScratch& group,
                                 GateFunction gate, ExpertPrefill prefill, cudaStream_t stream,
-                                const std::int32_t* frame_table, const StreamedBank* bank) {
+                                const std::int32_t* frame_table, const StreamedBank* bank,
+                                bool wide_kernel) {
     if (ids == nullptr || column_error == nullptr || expert_input == nullptr) {
         reject("A8 grouped dispatch received a null device routing pointer");
     }
@@ -1151,6 +1417,9 @@ void dispatch_grouped_a8_launch(const Expert& expert0, std::uint64_t record_stri
     require_group(expert0, record_stride, experts, columns, slots, group);
     if (prefill == ExpertPrefill::A16) {
         reject("A8 grouped dispatch requires an INT8 activation mode");
+    }
+    if (wide_kernel && (group.chunks == nullptr || group.work == nullptr)) {
+        reject("the wide A8 gate/up kernel needs the chunk prefix and work counter scratch");
     }
     const std::int32_t wanted = prefill == ExpertPrefill::Int8G32 ? 32 : 64;
     if (expert0.gate.group_size != wanted) {
@@ -1171,17 +1440,17 @@ void dispatch_grouped_a8_launch(const Expert& expert0, std::uint64_t record_stri
     case GateFunction::kGegluTanh:
         a8_gate_launch<GateFunction::kGegluTanh>(expert0, bank0, record_stride, experts, ids,
                                                  column_error, expert_input, columns, slots, scratch,
-                                                 group, stream, frame_table, bank_slots);
+                                                 group, stream, frame_table, bank_slots, wide_kernel);
         break;
     case GateFunction::kGegluTanhTwoRound:
         a8_gate_launch<GateFunction::kGegluTanhTwoRound>(
             expert0, bank0, record_stride, experts, ids, column_error, expert_input, columns,
-            slots, scratch, group, stream, frame_table, bank_slots);
+            slots, scratch, group, stream, frame_table, bank_slots, wide_kernel);
         break;
     case GateFunction::kSwiglu:
         a8_gate_launch<GateFunction::kSwiglu>(expert0, bank0, record_stride, experts, ids,
                                               column_error, expert_input, columns, slots, scratch,
-                                              group, stream, frame_table, bank_slots);
+                                              group, stream, frame_table, bank_slots, wide_kernel);
         break;
     }
 }

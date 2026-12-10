@@ -244,6 +244,8 @@ void BlockWorkspace::prepare(const Gemma4ExpertBankGeometry& geometry,
     expert_outputs_.allocate(bytes_of(hidden_columns * slots, 2));
     group_offsets_.allocate(bytes_of(geometry.experts + 1, 4));
     group_pairs_.allocate(bytes_of(c * slots, 4));
+    group_chunks_.allocate(bytes_of(geometry.experts + 1, 4));
+    group_work_.allocate(bytes_of(1, 4));
 
     router_scratch_.normalized = f32(router_normalized_);
     router_scratch_.logits     = f32(router_logits_);
@@ -270,6 +272,8 @@ void BlockWorkspace::prepare(const Gemma4ExpertBankGeometry& geometry,
 
     group_scratch_.offsets = i32(group_offsets_);
     group_scratch_.pairs   = i32(group_pairs_);
+    group_scratch_.chunks  = i32(group_chunks_);
+    group_scratch_.work    = i32(group_work_);
 
     prepared_ = true;
 }
@@ -297,6 +301,7 @@ bool BlockWorkspace::guards_intact() const {
         &router_logits_,     &router_ids_,       &router_weights_,    &router_error_,
         &x_encoded_,         &x_exponent_,       &middle_encoded_,    &middle_exponent_,
         &middle_,            &expert_outputs_,   &group_offsets_,     &group_pairs_,
+        &group_chunks_,      &group_work_,
     };
     for (const Region* region : regions) {
         if (!region->guards_intact()) { return false; }
@@ -447,7 +452,8 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
                     expert0, geometry.record_stride, static_cast<std::uint32_t>(geometry.experts),
                     workspace.router_scratch_.ids, workspace.router_scratch_.error,
                     workspace.expert_input_view(), columns, slots, workspace.dispatch_scratch_,
-                    workspace.group_scratch_, expert_gate, weights.expert_prefill, stream);
+                    workspace.group_scratch_, expert_gate, weights.expert_prefill, stream,
+                    nullptr, nullptr, weights.expert_kernel_wide);
             } else {
                 gpuops::dispatch_grouped_launch(
                     expert0, geometry.record_stride, static_cast<std::uint32_t>(geometry.experts),
@@ -490,7 +496,7 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
                         workspace.router_scratch_.ids, workspace.router_scratch_.error,
                         workspace.expert_input_view(), columns, slots, workspace.dispatch_scratch_,
                         workspace.group_scratch_, expert_gate, weights.expert_prefill, stream,
-                        plan.frame_table, &bank);
+                        plan.frame_table, &bank, weights.expert_kernel_wide);
                 } else {
                     gpuops::dispatch_grouped_launch(
                         expert0, plan.frame_pitch, plan.experts,

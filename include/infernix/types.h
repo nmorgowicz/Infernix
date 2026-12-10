@@ -82,6 +82,16 @@ enum class Gemma4Q5Prefill : std::uint8_t { A16, Fp8, Int8G32, Int8G64 };
 // decode/MTP calls and a bank whose group size differs from the mode stay A16.
 enum class Gemma4MoePrefill : std::uint8_t { A16, Int8G32, Int8G64 };
 
+// The routed-expert prefill gate/up schedule: `grouped` is the stock grid; `wide` is the persistent
+// dynamic-tile schedule of the same arithmetic (bit for bit).
+enum class Gemma4MoeKernel : std::uint8_t { Grouped, Wide };
+
+[[nodiscard]] inline Gemma4MoeKernel parse_gemma4_moe_kernel(std::string_view value) {
+    if (value == "grouped") { return Gemma4MoeKernel::Grouped; }
+    if (value == "wide") { return Gemma4MoeKernel::Wide; }
+    throw std::invalid_argument("--gemma4-moe-prefill-kernel must be grouped or wide");
+}
+
 [[nodiscard]] inline Gemma4MoePrefill parse_gemma4_moe_prefill(std::string_view value) {
     if (value == "a16") { return Gemma4MoePrefill::A16; }
     if (value == "int8-g32") { return Gemma4MoePrefill::Int8G32; }
@@ -954,6 +964,9 @@ struct EngineOptions {
     // exact grouped integer route (the opt-out). int8-g* quantize per 32/64 K values and run
     // the grouped s8 tensor-core GEMM. Lossy activation-only opt-ins; weights stay exact.
     Gemma4MoePrefill gemma4_moe_prefill = Gemma4MoePrefill::Int8G64;
+    // Gemma4 26B-A4B (--gemma4-moe-prefill-kernel): the INT8 gate/up prefill schedule; wide
+    // (default) is bit-identical to grouped, which stays as the opt-out.
+    Gemma4MoeKernel gemma4_moe_kernel = Gemma4MoeKernel::Wide;
     // Gemma4 (--gemma4-decode-invariant off|on|mtp): width-invariant decode and verification (the
     // registered dense projection routes and the attention context split). mtp (default) applies it on
     // a Gemma 4 text artifact at hidden 2,816 (26B-A4B) or 5,376 (31B) that carries an MTP assistant,

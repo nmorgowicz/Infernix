@@ -426,6 +426,8 @@ ParameterGeometry Parameters::geometry(const Model& source) {
             moe.block.eps = layer.rms_eps;
             moe.block.layer_scalar = stored_moe.layer_scalar_bf16;
             moe.block.expert_prefill = expert_prefill(source.options().gemma4_moe_prefill);
+            moe.block.expert_kernel_wide =
+                source.options().gemma4_moe_kernel == Gemma4MoeKernel::Wide;
             layer.moe = moe;
         }
         for (const Weight* projection : {&layer.qkv, &layer.o_proj, &layer.gate_up, &layer.down}) {
