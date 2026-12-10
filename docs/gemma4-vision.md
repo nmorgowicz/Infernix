@@ -133,6 +133,12 @@ Measured fits on the 16 GB tier (26B-A4B `dc26b-f64-d`, MTP, prefill chunk 2048,
 
 A resident tower at 262k / cold 64 does not fit; `auto` now picks offload there.
 
+## Quality
+
+Measured against an unquantized Hugging Face fp32 reference on two pictures (40 answer positions), the 280 and the
+1120 budgets are both at the quantization floor of the trunk: mean KL 0.20 (280) and 0.30 (1120) on 26B-A4B, 0.15
+and 0.09 on 31B. The 26B mean is carried by a few positions (median 0.002-0.006); see the limit below.
+
 ## Known limits
 
 - **26B-A4B routing is sensitive on image prompts.** The expert routers are close to uniform on image rows, so any
