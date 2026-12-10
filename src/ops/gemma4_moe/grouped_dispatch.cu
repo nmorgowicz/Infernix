@@ -932,7 +932,7 @@ struct WideStaging {
     static constexpr int kMetaBytes = kA8PairsPerTile * static_cast<int>(sizeof(A8Meta));
     static constexpr int kPairBytes = kA8PairsPerTile * static_cast<int>(sizeof(int));
     static constexpr int kSharedBytes(int group) {
-        return kStages * (kSliceBytes(group) + kMetaBytes) + 2 * kPairBytes;
+        return kStages * (kSliceBytes(group) + kMetaBytes) + 2 * kPairBytes + 16;
     }
 };
 
@@ -940,7 +940,7 @@ template <int G>
 __device__ __forceinline__ void wide_prefetch(const std::int8_t* __restrict__ act_codes,
                                               const A8Meta* __restrict__ act_meta,
                                               const int* s_pair, int group,
-                                              int slots, int groups, std::int8_t* codes_stage,
+                                              int slots, int groups, int k, std::int8_t* codes_stage,
                                               A8Meta* meta_stage) {
     // 16 pairs x G code bytes, then 16 A8Meta words (the x quantizer writes one meta row per
     // COLUMN: meta[(pair / slots) * groups + group]). G is a multiple of 16, so the group slice of
@@ -952,7 +952,8 @@ __device__ __forceinline__ void wide_prefetch(const std::int8_t* __restrict__ ac
         if (pair >= 0 && chunk < G / 16) {
             // The x quantizer writes one code row per COLUMN; the (column, slot) pairs share it.
             __pipeline_memcpy_async(codes_stage + i * G + chunk * 16,
-                                    act_codes + static_cast<std::size_t>(pair / slots) * G + chunk * 16, 16);
+                                    act_codes + static_cast<std::size_t>(pair / slots) * k +
+                                        group * G + chunk * 16, 16);
         }
         if (pair >= 0 && chunk == i) {
             __pipeline_memcpy_async(meta_stage + i,
@@ -975,7 +976,6 @@ __global__ __launch_bounds__(kA8Threads) void grouped_a8_wide_gate_up_kernel(
     constexpr int kOffset = Bits == 5 ? 16 : 8;
     constexpr int kStages = WideStaging::kStages;
     const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int id = lane >> 2, quarter = lane & 3;
     const int groups     = k / G;
     const int row_blocks = (rows + kA8RowsPerCta - 1) / kA8RowsPerCta;
@@ -986,9 +986,13 @@ __global__ __launch_bounds__(kA8Threads) void grouped_a8_wide_gate_up_kernel(
     auto* meta_stages   = reinterpret_cast<A8Meta*>(codes_stages + kStages * kA8PairsPerTile * G);
     int* s_pair         = reinterpret_cast<int*>(meta_stages + kStages * kA8PairsPerTile);
     int* s_error        = s_pair + kA8PairsPerTile;
+    int* s_item         = s_error + kA8PairsPerTile;
 
     for (;;) {
-        const int item = atomicAdd(work_counter, 1);
+        __syncthreads(); // every thread has read the previous item before it is replaced
+        if (threadIdx.x == 0) { *s_item = atomicAdd(work_counter, 1); }
+        __syncthreads();
+        const int item = *s_item;
         if (item >= total) { return; }
         // Binary search of the owning expert in the chunk prefix (monotone, experts <= 12,288).
         int expert_id = 0;
@@ -1017,27 +1021,33 @@ __global__ __launch_bounds__(kA8Threads) void grouped_a8_wide_gate_up_kernel(
             s_error[index] = pair >= 0 && column_error[pair / slots] != 0 ? 1 : 0;
         }
         __syncthreads();
-        if (groups > 0) {
-            wide_prefetch<G>(act_codes, act_meta, s_pair, 0, slots, groups, codes_stages,
-                             meta_stages);
-        }
-        __pipeline_commit();
-        if (groups > 1) {
-            wide_prefetch<G>(act_codes, act_meta, s_pair, 1, slots, groups,
-                             codes_stages + kA8PairsPerTile * G, meta_stages + kA8PairsPerTile);
-        }
-        __pipeline_commit();
-
+        const int k_stride = k;
+        __pipeline_wait_prior(0);
+        __syncthreads();
         for (int row_block = 0; row_block < row_blocks; ++row_block) {
             const int row_base = row_block * kA8RowsPerCta;
             const int a_row0 = min(row_base + id, rows - 1);
             const int a_row1 = min(row_base + id + 8, rows - 1);
+            // Prime the pipeline for this row block (the slices re-stream from L2).
+            if (groups > 0) {
+                wide_prefetch<G>(act_codes, act_meta, s_pair, 0, slots, groups, k_stride,
+                                 codes_stages, meta_stages);
+            }
+            __pipeline_commit();
+            if (groups > 1) {
+                wide_prefetch<G>(act_codes, act_meta, s_pair, 1, slots, groups, k_stride,
+                                 codes_stages + kA8PairsPerTile * G, meta_stages + kA8PairsPerTile);
+            }
+            __pipeline_commit();
+            float run_gate[2][4] = {};
+            float run_up[2][4]   = {};
             for (int g = 0; g < groups; ++g) {
                 const int stage = g % kStages;
                 __pipeline_wait_prior(kStages - 2); // the slice of g landed; <=kStages-2 in flight
                 __syncthreads();
                 if (g + kStages - 1 < groups) {
                     wide_prefetch<G>(act_codes, act_meta, s_pair, g + kStages - 1, slots, groups,
+                                     k_stride,
                                      codes_stages + (g + kStages - 1) % kStages * kA8PairsPerTile * G,
                                      meta_stages + (g + kStages - 1) % kStages * kA8PairsPerTile);
                 }
@@ -1047,12 +1057,9 @@ __global__ __launch_bounds__(kA8Threads) void grouped_a8_wide_gate_up_kernel(
                 const std::int8_t* b_codes[2];
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
-                    // The x quantizer writes one row per COLUMN; the (column, slot) pairs of a column
-                    // share it. An empty slot clamps to pair 0's staged slice, never read.
-                    b_codes[nt] = codes_stage + max(s_pair[nt * 8 + id], 0) / slots * G;
+                    // Slot i's slice is staged at row i; an empty slot's stale row is never stored.
+                    b_codes[nt] = codes_stage + (nt * 8 + id) * G;
                 }
-                float run_gate[2][4] = {};
-                float run_up[2][4]   = {};
                 int dot_gate[2][4] = {};
                 int dot_up[2][4]   = {};
 #pragma unroll
@@ -1104,27 +1111,29 @@ __global__ __launch_bounds__(kA8Threads) void grouped_a8_wide_gate_up_kernel(
                         }
                     }
                 }
-                for (int nt = 0; nt < 2; ++nt) {
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        const int row = row_base + id + h * 8;
-                        if (row >= rows) { continue; }
-#pragma unroll
-                        for (int c = 0; c < 2; ++c) {
-                            const int slot = nt * 8 + 2 * quarter + c;
-                            const int pair = s_pair[slot];
-                            if (pair < 0) { continue; }
-                            middle[static_cast<std::size_t>(pair) * rows + row] =
-                                s_error[slot] != 0
-                                    ? 0x7FC0U
-                                    : canon::gate_mul_bf16<Gate>(
-                                          canon::f32_to_bf16_rn(run_gate[nt][2 * h + c]),
-                                          canon::f32_to_bf16_rn(run_up[nt][2 * h + c]));
-                        }
-                    }
-                }
                 __syncthreads(); // the staged slice is consumed before its stage may be refilled
             }
+            for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int row = row_base + id + h * 8;
+                    if (row >= rows) { continue; }
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        const int slot = nt * 8 + 2 * quarter + c;
+                        const int pair = s_pair[slot];
+                        if (pair < 0) { continue; }
+                        middle[static_cast<std::size_t>(pair) * rows + row] =
+                            s_error[slot] != 0
+                                ? 0x7FC0U
+                                : canon::gate_mul_bf16<Gate>(
+                                      canon::f32_to_bf16_rn(run_gate[nt][2 * h + c]),
+                                      canon::f32_to_bf16_rn(run_up[nt][2 * h + c]));
+                    }
+                }
+            }
+            __pipeline_wait_prior(0);
+            __syncthreads();
         }
         __syncthreads(); // the pair staging of the last item precedes the next item's overwrite
     }
