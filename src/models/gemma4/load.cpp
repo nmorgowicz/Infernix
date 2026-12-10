@@ -136,9 +136,10 @@ public:
     }
 
     // A vector read directly by an Op: stored in exactly `format` (BF16 norm weights).
-    WeightId direct(std::string name, Shape shape, QType format = QType::BF16) {
+    WeightId direct(std::string name, Shape shape, QType format = QType::BF16,
+                    Residency residency = Residency::Device) {
         PendingWeight pending;
-        pending.reference = binder.parameter(name, std::move(shape), Residency::Device, format);
+        pending.reference = binder.parameter(name, std::move(shape), residency, format);
         return declare(std::move(name), std::move(pending));
     }
 
@@ -366,47 +367,44 @@ TextWeights bind_text(Bindings& b, const TextConfig& c, bool embedding_host) {
 
 // The vision tower's parameters (tools/convert/gemma4.py _add_vision): q/k/v are one stored parent's
 // row ranges and so are gate/up. Every projection is A16Only and one of the three tower encodings.
-VisionWeights bind_vision(Bindings& b, const VisionConfig& c) {
+// `host` (--vision-offload on): the tower's weights are pinned host objects only; no device copy exists, and the
+// offloaded tower (execution/vision_offload.h) stages each encode from the pinned block.
+VisionWeights bind_vision(Bindings& b, const VisionConfig& c, bool host) {
     const std::uint64_t h = c.hidden_size, q = c.query_width(), inter = c.intermediate_size,
                         pixels = c.patch_pixels, hidden_text = c.text_hidden_size;
     if (q != h) { throw ArtifactError("vision attention must be MHA (query rows equal hidden_size)"); }
+    const Residency where = host ? Residency::HostPinned : Residency::Device;
     VisionWeights out;
     out.patch_projection = b.matrix("vision/patch_projection", {h, pixels}, {"vision/patch_input"}, false,
-                                    false, Residency::Device, true);
+                                    false, where, true);
     out.position_table = b.direct("vision/position_table",
-                                  {2, c.position_embedding_size, h}, QType::BF16);
-    out.std_bias       = b.direct("vision/std_bias", {h}, QType::BF16);
-    out.std_scale      = b.direct("vision/std_scale", {h}, QType::BF16);
+                                  {2, c.position_embedding_size, h}, QType::BF16, where);
+    out.std_bias       = b.direct("vision/std_bias", {h}, QType::BF16, where);
+    out.std_scale      = b.direct("vision/std_scale", {h}, QType::BF16, where);
     out.embedding_projection =
         b.matrix("vision/embedding_projection", {hidden_text, h}, {"vision/pooled_norm"}, false, false,
-                 Residency::Device, true);
+                 where, true);
     for (const WeightId id : {out.patch_projection, out.embedding_projection}) { b.require_a16(id); }
     out.layers.reserve(c.num_hidden_layers);
     for (std::uint32_t i = 0; i < c.num_hidden_layers; ++i) {
         const std::string p = "vision/layers/" + std::to_string(i) + "/";
         VisionLayerWeights layer;
-        layer.query  = b.matrix(p + "attention/query", {q, h}, {p + "mixer_input"}, true, false,
-                                Residency::Device, true);
-        layer.key    = b.matrix(p + "attention/key", {q, h}, {p + "mixer_input"}, true, false,
-                                Residency::Device, true);
-        layer.value  = b.matrix(p + "attention/value", {q, h}, {p + "mixer_input"}, true, false,
-                                Residency::Device, true);
+        layer.query  = b.matrix(p + "attention/query", {q, h}, {p + "mixer_input"}, true, false, where, true);
+        layer.key    = b.matrix(p + "attention/key", {q, h}, {p + "mixer_input"}, true, false, where, true);
+        layer.value  = b.matrix(p + "attention/value", {q, h}, {p + "mixer_input"}, true, false, where, true);
         b.group({layer.query, layer.key, layer.value});
-        layer.output = b.matrix(p + "attention/output", {h, q}, {p + "attention_output"}, false, false,
-                                Residency::Device, true);
-        layer.query_norm = b.direct(p + "attention/query_norm", {c.head_dim}, QType::BF16);
-        layer.key_norm   = b.direct(p + "attention/key_norm", {c.head_dim}, QType::BF16);
-        layer.gate = b.matrix(p + "mlp/gate", {inter, h}, {p + "ffn_input"}, true, false,
-                              Residency::Device, true);
-        layer.up   = b.matrix(p + "mlp/up", {inter, h}, {p + "ffn_input"}, true, false,
-                            Residency::Device, true);
+        layer.output = b.matrix(p + "attention/output", {h, q}, {p + "attention_output"}, false, false, where,
+                                true);
+        layer.query_norm = b.direct(p + "attention/query_norm", {c.head_dim}, QType::BF16, where);
+        layer.key_norm   = b.direct(p + "attention/key_norm", {c.head_dim}, QType::BF16, where);
+        layer.gate = b.matrix(p + "mlp/gate", {inter, h}, {p + "ffn_input"}, true, false, where, true);
+        layer.up   = b.matrix(p + "mlp/up", {inter, h}, {p + "ffn_input"}, true, false, where, true);
         b.group({layer.gate, layer.up});
-        layer.down = b.matrix(p + "mlp/down", {h, inter}, {p + "mlp/product"}, false, false,
-                              Residency::Device, true);
-        layer.input_norm            = b.direct(p + "input_norm", {h}, QType::BF16);
-        layer.post_attention_norm   = b.direct(p + "post_attention_norm", {h}, QType::BF16);
-        layer.pre_feedforward_norm  = b.direct(p + "pre_feedforward_norm", {h}, QType::BF16);
-        layer.post_feedforward_norm = b.direct(p + "post_feedforward_norm", {h}, QType::BF16);
+        layer.down = b.matrix(p + "mlp/down", {h, inter}, {p + "mlp/product"}, false, false, where, true);
+        layer.input_norm            = b.direct(p + "input_norm", {h}, QType::BF16, where);
+        layer.post_attention_norm   = b.direct(p + "post_attention_norm", {h}, QType::BF16, where);
+        layer.pre_feedforward_norm  = b.direct(p + "pre_feedforward_norm", {h}, QType::BF16, where);
+        layer.post_feedforward_norm = b.direct(p + "post_feedforward_norm", {h}, QType::BF16, where);
         layer.layer_scalar          = b.scalar(p + "layer_scalar", layer.layer_scalar_value);
         for (const WeightId id :
              {layer.query, layer.key, layer.value, layer.output, layer.gate, layer.up, layer.down}) {
@@ -549,7 +547,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     Bindings bindings(binder, options.gemma4_host_experts != 0 || options.gemma4_offload_frames != 0);
     out->weights.text = bind_text(bindings, out->config.text, options.embedding_host);
     if (out->config.mtp) { out->weights.mtp = bind_mtp(bindings, *out->config.mtp); }
-    if (out->config.vision) { out->weights.vision = bind_vision(bindings, *out->config.vision); }
+    if (out->config.vision) { out->weights.vision = bind_vision(bindings, *out->config.vision, options.vision_offload); }
     out->pending         = std::move(bindings.weights);
     out->materialization = std::move(binder).finish();
     out->info.name       = reader.directory().metadata.value(

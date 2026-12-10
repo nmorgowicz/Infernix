@@ -83,4 +83,13 @@ struct VisionTowerGeometry {
 // From the bound weight views alone: valid on a plan-only Model (no device read).
 [[nodiscard]] VisionTowerGeometry vision_tower_geometry(const Model& model);
 
+// The byte extents the offloaded tower stages, in its phase order (execution/vision_offload.h): the prelude (patch
+// projection, position table, std bias, std scale), the merger (embedding projection) and per layer qkv, output,
+// gate_up, down, then the six norms. Valid on a plan-only Model (geometry only), so the planner can charge the window.
+struct VisionStageExtents {
+    std::vector<std::size_t> prelude, merger;
+    std::vector<std::vector<std::size_t>> layers;
+};
+[[nodiscard]] VisionStageExtents vision_stage_extents(const Model& model);
+
 } // namespace infernix::models::gemma4::execution

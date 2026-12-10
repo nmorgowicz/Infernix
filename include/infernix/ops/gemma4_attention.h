@@ -85,7 +85,8 @@ inline constexpr std::int32_t kGemma4InvariantMaxColumns = 8;
 // Image spans of one prefill call (Gemma 4 vision, design §1.5): a query row inside span [begin, end) also sees every
 // key of that span after it, up to window - 1 rows ahead (the window clause of HF's AND(sliding_window, OR(causal,
 // blockwise))). Absolute key positions, ascending and disjoint; the call must hold each span whole (a span never
-// straddles two prefill calls). Only a sliding D=256 prefill call of at least 64 columns takes spans; global layers and
+// straddles two prefill calls). Only a sliding D=256 prefill call takes spans (of any width: a call holding spans takes
+// the tensor-core kernel, the only one with the mask); global layers and
 // every decode/verification call stay causal.
 inline constexpr std::int32_t kGemma4AttentionMaxSpans = 64;
 struct Gemma4AttentionSpans {
@@ -94,7 +95,7 @@ struct Gemma4AttentionSpans {
     std::int32_t end[kGemma4AttentionMaxSpans]   = {};
 };
 
-// `spans` (optional, non-empty only for a sliding D=256 call of at least 64 query tokens) adds the bidirectional
+// `spans` (optional, non-empty only for a sliding D=256 prefill call, whatever its width) adds the bidirectional
 // visibility inside each span: key j is also visible to the span's query row p when p < j < min(end, p + window).
 void gemma4_attention(const Tensor& q, const Gemma4CacheView& cache,
                       const Tensor& positions, int window, float scale,

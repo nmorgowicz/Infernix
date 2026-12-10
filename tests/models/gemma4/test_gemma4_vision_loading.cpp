@@ -220,7 +220,13 @@ int main() {
             auto offload = vision_options();
             offload.vision_offload = true;
             // The tower streams from pinned RAM (§5): accepted with vision, refused without it.
-            (void)g4::plan_load(reader, offload);
+            auto resident_plan = g4::plan_load(reader, vision_options());
+            auto offload_plan  = g4::plan_load(reader, offload);
+            require(offload_plan.materialization().pinned_capacity_bytes > 0,
+                    "the offloaded tower has no pinned block");
+            require(resident_plan.materialization().pinned_capacity_bytes == 0, "a resident tower was pinned");
+            require(offload_plan.device_bytes() < resident_plan.device_bytes(),
+                    "the offloaded tower is still charged to the device");
             auto offload_plain = offload;
             offload_plain.vision = false;
             rejects([&] { (void)g4::plan_load(reader, offload_plain); },

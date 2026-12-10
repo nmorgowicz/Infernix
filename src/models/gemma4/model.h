@@ -48,6 +48,8 @@ public:
     [[nodiscard]] const artifact::StreamSource& stream_source() const noexcept {
         return backing_.stream_source();
     }
+    // The pinned host block of the HostPinned objects (the vision tower under --vision-offload on); empty when none.
+    [[nodiscard]] std::span<const std::byte> pinned_bytes_range() const { return backing_.pinned_bytes_range(); }
 
 private:
     friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&,

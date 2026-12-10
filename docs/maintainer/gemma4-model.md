@@ -1733,8 +1733,9 @@ With `--vision` and an artifact carrying the `vision` component, a prompt's imag
 - **Mask.** Sliding layers see a span bidirectionally (`Gemma4AttentionSpans`, the window clause kept:
   `p < j < min(span_end, p + window)`), global layers stay causal, prefill only: HF `create_masks_for_vision_model`
   (`AND(sliding_window, OR(causal, blockwise))`). One tensor-core kernel serves the BF16 and the FP8 ring
-  (`gemma4_attention_mma.cu`, template parameter `Spans`; calls without spans compile to the unchanged kernel). A span
-  is at least 70 rows, so a call holding one always takes the tensor-core path.
+  (`gemma4_attention_mma.cu`, template parameter `Spans`; calls without spans compile to the unchanged kernel). A call
+  holding a span takes the tensor-core kernel whatever its width: an image can be narrower than 64 soft tokens (the
+  budget bounds it from above), and only that kernel carries the mask.
 - **Whole spans.** `whole_span_call_end` (`program/image_spans.h`) moves a prefill call's end before a span it would
   split (or extends a call that starts at a span over it); a call never holds more than 64 spans. The frontend already
   refuses a budget that does not fit the chunk. A call that starts inside a span is a bug (`std::logic_error`).
@@ -1745,3 +1746,10 @@ With `--vision` and an artifact carrying the `vision` component, a prompt's imag
 - **Scoring.** `Engine::score_prompt` scores a prepared prompt (a Gemma image prompt keeps its images); `score_tokens`
   remains the text entry. `tools/eval/gemma4_vision_logit_reference.py` / `..._logit_compare.py` are the HF parity
   instrument for it.
+- **Offloaded tower.** With `--vision-offload on` (or `auto` resolving to it) the load binds every tower tensor
+  `HostPinned` (`bind_vision`): the weights are read from the artifact into the model's pinned host block and are never
+  uploaded, so the device holds no tower copy (~594 MiB Q8 less in `gpu weights used`). `VisionOffloadedTower` resolves
+  each extent to its pinned host bytes (the weights address the block's mapped alias) and streams them through a staging
+  window (prelude, merger, two layer slots; `vision_staging_bytes`, 89.5 MiB for the Q8 tower) that the plan charges
+  with the encode workspace and soft-token rows; the resident tower is charged only through the weights. Every upload
+  is a byte copy, so the rows are bit-identical to the resident encode.

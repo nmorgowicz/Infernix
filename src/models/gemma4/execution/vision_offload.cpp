@@ -1,9 +1,11 @@
 #include "models/gemma4/execution/vision_offload.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cuda_runtime.h>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace infernix::models::gemma4::execution {
 namespace {
@@ -29,9 +31,16 @@ Weight rebased(const Weight& weight, ptrdiff_t delta, const std::byte* storage, 
         const auto* q = static_cast<const std::byte*>(p);
         return q == nullptr || (q >= storage && q < storage + bytes);
     };
-    if (!(in_extent(weight.payload) && in_extent(weight.qdata) && in_extent(weight.qhigh) &&
-          in_extent(weight.scales) && in_extent(weight.escapes) && in_extent(weight.row_scales))) {
-        throw std::invalid_argument("vision offload: a weight record spans more than its staged extent");
+    const std::pair<const char*, const void*> members[] = {{"payload", weight.payload}, {"qdata", weight.qdata},
+                                                          {"qhigh", weight.qhigh},     {"scales", weight.scales},
+                                                          {"escapes", weight.escapes}, {"row_scales", weight.row_scales}};
+    for (const auto& [name, pointer] : members) {
+        if (!in_extent(pointer)) {
+            throw std::invalid_argument(
+                std::string("vision offload: a weight record spans more than its staged extent (") + name + " at " +
+                std::to_string(static_cast<std::ptrdiff_t>(static_cast<const std::byte*>(pointer) - storage)) +
+                " bytes from the extent start, extent " + std::to_string(bytes) + " bytes)");
+        }
     }
     Weight out = weight;
     const auto move = [&](const void*& p) {
@@ -65,11 +74,21 @@ Tensor rebased_tensor(const Tensor& tensor, std::byte* stage) {
 
 } // namespace
 
-std::byte* VisionOffloadedTower::pin(Staged& staged) noexcept {
-    std::byte* host = host_block_ + staged_offset_;
-    staged.host     = host;
-    staged_offset_ += align_up(staged.bytes);
-    return host;
+const std::byte* VisionOffloadedTower::host_of(const void* aliased, std::size_t bytes, const std::byte* mapped,
+                                               std::span<const std::byte> pinned, const char* name) {
+    if (aliased == nullptr || bytes == 0) {
+        throw std::invalid_argument(std::string("vision offload: ") + name + " has no bytes");
+    }
+    // The weights address the block's mapped device alias (WeightParent::device); the host address is the same offset
+    // from the block's host base. Where the two coincide (UVA) either base resolves it.
+    const auto at = reinterpret_cast<std::uintptr_t>(aliased);
+    for (const std::byte* base : {mapped, pinned.data()}) {
+        const auto from = reinterpret_cast<std::uintptr_t>(base);
+        if (at >= from && at - from <= pinned.size() && bytes <= pinned.size() - (at - from)) {
+            return pinned.data() + (at - from);
+        }
+    }
+    throw std::invalid_argument(std::string("vision offload: ") + name + " does not lie in the Model's pinned block");
 }
 
 void VisionOffloadedTower::upload(const Staged& staged, std::byte* stage, cudaStream_t transfer) {
@@ -95,16 +114,19 @@ void VisionOffloadedTower::queue_merger(cudaStream_t transfer) {
     merger_queued_ = true;
 }
 
-VisionOffloadedTower::VisionOffloadedTower(DeviceContext& device, const VisionParameters& resident)
+VisionOffloadedTower::VisionOffloadedTower(DeviceContext& device, const VisionParameters& resident,
+                                           std::span<const std::byte> pinned)
     : device_(device), resident_(resident) {
-    // Enumerate the tower in phase order, capture each extent, and size the pinned block.
+    if (pinned.empty()) { throw std::invalid_argument("vision offload: the Model has no pinned block"); }
+    void* mapped_base = nullptr;
+    check(cudaHostGetDevicePointer(&mapped_base, const_cast<std::byte*>(pinned.data()), 0),
+          "the pinned block has no device alias");
+    const auto* mapped = static_cast<const std::byte*>(mapped_base);
+    // Enumerate the tower in phase order and resolve each extent to its host bytes in the Model's pinned block (the
+    // only copy of the tower: nothing is uploaded at load and nothing is pulled back here).
     std::size_t host_bytes = 0;
-    const auto add = [&](std::vector<Staged>& phase, const void* source, std::size_t bytes,
-                         const char* name) {
-        if (source == nullptr || bytes == 0) {
-            throw std::invalid_argument("vision offload: a staged weight has no device bytes");
-        }
-        phase.push_back(Staged{static_cast<const std::byte*>(source), bytes, nullptr, name});
+    const auto add = [&](std::vector<Staged>& phase, const void* source, std::size_t bytes, const char* name) {
+        phase.push_back(Staged{host_of(source, bytes, mapped, pinned, name), bytes, name});
         host_bytes += align_up(bytes);
     };
     add(prelude_, resident.patch_projection.storage, resident.patch_projection.storage_bytes, "patch_projection");
@@ -128,67 +150,6 @@ VisionOffloadedTower::VisionOffloadedTower(DeviceContext& device, const VisionPa
         add(phase, block.post_feedforward_norm.data, block.post_feedforward_norm.bytes(), "post_feedforward_norm");
     }
     tower_bytes_ = host_bytes;
-    // The pinned block: the tower's whole stored size, page-locked for async copies.
-    check(cudaHostAlloc(reinterpret_cast<void**>(&host_block_), host_bytes, cudaHostAllocDefault),
-          "pinning the tower failed");
-    staged_offset_ = 0;
-    for (Staged& staged : prelude_) { pin(staged); }
-    for (Staged& staged : merger_) { pin(staged); }
-    for (std::vector<Staged>& phase : layers_) {
-        for (Staged& staged : phase) { pin(staged); }
-    }
-    // One pass pulls each extent device -> pinned (the device addresses are scattered across the
-    // parents' allocations).
-    cudaStream_t copy = transfer_of(device_, device_.stream);
-    {
-        std::size_t offset = 0;
-        const auto pull = [&](const Staged& staged) {
-            cudaPointerAttributes attributes{};
-            const cudaError_t queried = cudaPointerGetAttributes(&attributes, staged.source);
-            const char* kind = queried != cudaSuccess
-                                   ? "query-failed"
-                                   : (attributes.type == cudaMemoryTypeDevice      ? "device"
-                                      : attributes.type == cudaMemoryTypeHost      ? "host"
-                                      : attributes.type == cudaMemoryTypeManaged   ? "managed"
-                                                                                   : "unregistered");
-            const cudaError_t pulled = cudaMemcpyAsync(host_block_ + offset, staged.source, staged.bytes,
-                                                       cudaMemcpyDeviceToHost, copy);
-            if (pulled != cudaSuccess) {
-                // Bisect the failing byte range in 64 KiB chunks for the report.
-                (void)cudaGetLastError();
-                std::string where;
-                constexpr std::size_t kChunk = 65536;
-                for (std::size_t at = 0; at < staged.bytes && where.size() < 400; at += kChunk) {
-                    const std::size_t n = std::min(kChunk, staged.bytes - at);
-                    const cudaError_t chunk = cudaMemcpy(host_block_ + offset + at, staged.source + at, n,
-                                                         cudaMemcpyDeviceToHost);
-                    if (chunk != cudaSuccess) {
-                        where += " chunk@" + std::to_string(at) + "=" + cudaGetErrorString(chunk);
-                        (void)cudaGetLastError();
-                    }
-                }
-                throw std::runtime_error(
-                    std::string("vision offload: device-to-host copy of ") + staged.name + " at offset " +
-                    std::to_string(offset) + " bytes " + std::to_string(staged.bytes) + " src=" + kind +
-                    " host=" + std::to_string(reinterpret_cast<std::uintptr_t>(host_block_ + offset)) +
-                    " device=" + std::to_string(reinterpret_cast<std::uintptr_t>(staged.source)) +
-                    " host_block_bytes=" + std::to_string(host_bytes) + ": " +
-                    cudaGetErrorString(pulled) + ";" + (where.empty() ? " all chunks ok" : where));
-            }
-            check(cudaStreamSynchronize(copy),
-                  ("device-to-host sync of " + std::string(staged.name) + " at offset " +
-                   std::to_string(offset))
-                      .c_str());
-            check(cudaGetLastError(), "last error after a device-to-host pull");
-            offset += align_up(staged.bytes);
-        };
-        for (const Staged& staged : prelude_) { pull(staged); }
-        for (const Staged& staged : merger_) { pull(staged); }
-        for (const std::vector<Staged>& phase : layers_) {
-            for (const Staged& staged : phase) { pull(staged); }
-        }
-        check(cudaStreamSynchronize(copy), "device-to-host copy sync failed");
-    }
     // Staging: prelude | merger | two layer slots (the larger of the two slots' layer bytes).
     const auto phase_bytes = [](const std::vector<Staged>& phase) {
         std::size_t bytes = 0;
@@ -257,7 +218,6 @@ VisionOffloadedTower::~VisionOffloadedTower() {
     if (fence_ != nullptr) { cudaEventDestroy(fence_); }
     if (merger_ready_ != nullptr) { cudaEventDestroy(merger_ready_); }
     if (staging_ != nullptr) { cudaFree(staging_); }
-    if (host_block_ != nullptr) { cudaFreeHost(host_block_); }
 }
 
 void VisionOffloadedTower::begin(cudaStream_t compute) {
@@ -310,18 +270,15 @@ void VisionOffloadedTower::finish(cudaStream_t compute) {
     wait(merger_ready_, compute);
 }
 
-bool vision_tower_needs_offload(const VisionParameters& resident, DeviceContext& device) {
-    std::size_t bytes = resident.patch_projection.storage_bytes + resident.embedding_projection.storage_bytes +
-                        resident.position_table.bytes() + resident.std_bias.bytes() + resident.std_scale.bytes();
-    for (const VisionBlockParameters& block : resident.layers) {
-        bytes += block.qkv.storage_bytes + block.output.storage_bytes + block.gate_up.storage_bytes +
-                 block.down.storage_bytes + block.query_norm.bytes() + block.key_norm.bytes() +
-                 block.input_norm.bytes() + block.post_attention_norm.bytes() +
-                 block.pre_feedforward_norm.bytes() + block.post_feedforward_norm.bytes();
-    }
-    std::size_t free_bytes = 0, total_bytes = 0;
-    check(cudaMemGetInfo(&free_bytes, &total_bytes), "querying free memory failed");
-    return bytes > free_bytes;
+std::size_t vision_staging_bytes(const VisionStageExtents& extents) {
+    const auto phase_bytes = [](const std::vector<std::size_t>& phase) {
+        std::size_t bytes = 0;
+        for (const std::size_t extent : phase) { bytes += align_up(extent); }
+        return bytes;
+    };
+    std::size_t layer_bytes = 0;
+    for (const std::vector<std::size_t>& phase : extents.layers) { layer_bytes = std::max(layer_bytes, phase_bytes(phase)); }
+    return align_up(phase_bytes(extents.prelude)) + align_up(phase_bytes(extents.merger)) + 2 * align_up(layer_bytes);
 }
 
 } // namespace infernix::models::gemma4::execution

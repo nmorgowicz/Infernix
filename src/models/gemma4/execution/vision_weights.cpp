@@ -99,35 +99,61 @@ Tensor direct_tensor(const BoundWeight& bound, std::int32_t width) {
     return out;
 }
 
-VisionLinear prepare(const Model& model, std::initializer_list<WeightId> ids) {
-    std::vector<ops::WeightInput> rows;
-    rows.reserve(ids.size());
-    // The device extent an offload window stages: a contiguous BF16 matrix (or fused group) is the
-    // words from its first member's begin to its last member's end; every other layout addresses its
-    // codes, high plane and scales by parent offsets, so its extent is the whole parent's bytes.
-    const auto& bound = model.weight(*ids.begin());
-    const auto region = contiguous_weight_region(bound.view);
+// The stored extent an offload window stages for a projection (or fused group): a contiguous BF16 matrix is the words
+// from its first member's begin to its last member's end; every other layout addresses its codes, high plane and
+// scales by parent offsets, so its extent is the whole parent's bytes. Reads geometry only.
+std::size_t storage_extent(const Model& model, std::initializer_list<WeightId> ids) {
     constexpr std::uint64_t kWord = sizeof(std::uint16_t);
+    const auto region = contiguous_weight_region(model.weight(*ids.begin()).view);
+    if (region.parent->geometry.layout != QuantLayout::Contiguous) {
+        return static_cast<std::size_t>(region.parent->geometry.bytes);
+    }
     std::uint64_t last_end = region.end;
     for (const WeightId id : ids) {
-        const auto& entry = model.weight(id);
-        rows.push_back({entry.view, policy_of(entry)});
-        const auto member = contiguous_weight_region(entry.view);
+        const auto member = contiguous_weight_region(model.weight(id).view);
         if (member.parent != region.parent) {
-            throw std::invalid_argument(entry.name + ": a fused vision group must share one parent");
+            throw std::invalid_argument(model.weight(id).name + ": a fused vision group must share one parent");
         }
         last_end = std::max(last_end, member.end);
     }
-    VisionLinear out;
-    out.weight = ops::prepare_linear_weight(std::span<const ops::WeightInput>(rows)).weight;
-    out.policy = policy_of(bound);
-    if (region.parent->geometry.layout == QuantLayout::Contiguous) {
-        out.storage       = region.parent->device + region.begin * kWord;
-        out.storage_bytes = static_cast<std::size_t>((last_end - region.begin) * kWord);
-    } else {
-        out.storage       = region.parent->device;
-        out.storage_bytes = static_cast<std::size_t>(region.parent->geometry.bytes);
+    return static_cast<std::size_t>((last_end - region.begin) * kWord);
+}
+
+// A direct BF16 tensor's bytes (every word of its region).
+std::size_t direct_extent(const Model& model, WeightId id) {
+    const auto region = contiguous_weight_region(model.weight(id).view);
+    return static_cast<std::size_t>((region.end - region.begin) * sizeof(std::uint16_t));
+}
+
+VisionLinear prepare(const Model& model, std::initializer_list<WeightId> ids) {
+    std::vector<ops::WeightInput> rows;
+    rows.reserve(ids.size());
+    const auto& bound = model.weight(*ids.begin());
+    const auto region = contiguous_weight_region(bound.view);
+    constexpr std::uint64_t kWord = sizeof(std::uint16_t);
+    for (const WeightId id : ids) {
+        const auto& entry = model.weight(id);
+        rows.push_back({entry.view, policy_of(entry)});
     }
+    VisionLinear out;
+    out.weight        = ops::prepare_linear_weight(std::span<const ops::WeightInput>(rows)).weight;
+    // prepare_linear_weight addresses the parent's host `data`; a pinned parent (--vision-offload on) is read by the
+    // device at its mapped alias (`device`), and for device memory the two are the same address.
+    if (!region.parent->device) { throw std::invalid_argument(bound.name + ": the weight is not device-visible"); }
+    const auto alias = [&](const void*& p) {
+        if (p != nullptr) { p = region.parent->device + (static_cast<const std::byte*>(p) - region.parent->data); }
+    };
+    alias(out.weight.payload);
+    alias(out.weight.qdata);
+    alias(out.weight.qhigh);
+    alias(out.weight.scales);
+    alias(out.weight.escapes);
+    alias(out.weight.row_scales);
+    out.policy        = policy_of(bound);
+    out.storage_bytes = storage_extent(model, ids);
+    out.storage       = region.parent->geometry.layout == QuantLayout::Contiguous
+                            ? region.parent->device + region.begin * kWord
+                            : region.parent->device;
     return out;
 }
 
@@ -186,6 +212,25 @@ VisionParameters vision_parameters(const Model& model) {
     return out;
 }
 
+VisionStageExtents vision_stage_extents(const Model& model) {
+    const VisionWeights& w = bound_vision(model);
+    VisionStageExtents out;
+    out.prelude = {storage_extent(model, {w.patch_projection}), direct_extent(model, w.position_table),
+                   direct_extent(model, w.std_bias), direct_extent(model, w.std_scale)};
+    out.merger  = {storage_extent(model, {w.embedding_projection})};
+    out.layers.reserve(w.layers.size());
+    for (const VisionLayerWeights& layer : w.layers) {
+        out.layers.push_back({storage_extent(model, {layer.query, layer.key, layer.value}),
+                              storage_extent(model, {layer.output}),
+                              storage_extent(model, {layer.gate, layer.up}),
+                              storage_extent(model, {layer.down}),
+                              direct_extent(model, layer.query_norm), direct_extent(model, layer.key_norm),
+                              direct_extent(model, layer.input_norm), direct_extent(model, layer.post_attention_norm),
+                              direct_extent(model, layer.pre_feedforward_norm),
+                              direct_extent(model, layer.post_feedforward_norm)});
+    }
+    return out;
+}
 VisionTowerGeometry vision_tower_geometry(const Model& model) {
     const VisionWeights& w = bound_vision(model);
     VisionTowerGeometry out;

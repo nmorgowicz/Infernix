@@ -10,7 +10,8 @@
 
 namespace infernix::ops::detail {
 
-// From one full 64-row query tile on, prefill goes through the tensor-core kernel.
+// From one full 64-row query tile on, prefill goes through the tensor-core kernel; so does a call of any width holding
+// image spans (it alone carries the span mask).
 inline constexpr std::int32_t kGemma4AttentionMmaMinTokens = 64;
 
 // Number of query rows in one D=512 tensor-core query tile.

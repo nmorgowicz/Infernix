@@ -245,10 +245,11 @@ void validate_options(const Model& model, const ProgramOptions& o, std::uint32_t
     }
 }
 // The tower's device needs beside the weights (slice V4): the workspace of one encode at the largest image the budget
-// allows (a 3 x patches/3 grid has that patch count, and the plan depends on the count alone) and the soft-token rows of
-// one prefill call (a call holds at most `prefill_chunk` of them).
+// allows (a 3 x patches/3 grid has that patch count, and the plan depends on the count alone), the soft-token rows of
+// one prefill call (a call holds at most `prefill_chunk` of them) and, with --vision-offload on, the staging window the
+// pinned tower streams through (the tower's weights themselves are pinned host bytes, never device memory).
 struct VisionSizing {
-    std::uint64_t arena = 0, rows = 0;
+    std::uint64_t arena = 0, rows = 0, staging = 0;
 };
 VisionSizing vision_sizing(const Model& model, const ProgramOptions& options) {
     if (options.vision_soft_tokens == 0) { return {}; }
@@ -260,8 +261,11 @@ VisionSizing vision_sizing(const Model& model, const ProgramOptions& options) {
     const execution::VisionInput item{pixels, positions, 3, patches / 3};
     const auto plan = execution::plan_vision_workspace(*config, execution::vision_tower_geometry(model),
                                                       std::span<const execution::VisionInput>(&item, 1));
-    return {.arena = plan.bytes,
-            .rows  = static_cast<std::uint64_t>(model.config().text.hidden_size) * options.prefill_chunk * 2};
+    return {.arena   = plan.bytes,
+            .rows    = static_cast<std::uint64_t>(model.config().text.hidden_size) * options.prefill_chunk * 2,
+            .staging = options.vision_offload
+                           ? execution::vision_staging_bytes(execution::vision_stage_extents(model))
+                           : 0};
 }
 } // namespace
 
@@ -423,7 +427,7 @@ ProgramDevicePlan Program::plan_device(const Model& model, const ProgramOptions&
 
 std::uint64_t Program::vision_device_bytes(const Model& model, const ProgramOptions& options) {
     const VisionSizing sizing = vision_sizing(model, options);
-    return sizing.arena + sizing.rows;
+    return sizing.arena + sizing.rows + sizing.staging;
 }
 
 namespace detail {
@@ -778,7 +782,11 @@ struct ProgramImpl {
             runtime->arena      = DeviceBuffer(static_cast<std::size_t>(sizing.arena));
             runtime->rows       = DeviceBuffer(static_cast<std::size_t>(sizing.rows));
             if (options.vision_offload) {
-                runtime->offload = std::make_unique<execution::VisionOffloadedTower>(device, runtime->parameters);
+                runtime->offload = std::make_unique<execution::VisionOffloadedTower>(
+                    device, runtime->parameters, p.model.pinned_bytes_range());
+                if (runtime->offload->staging_bytes() != sizing.staging) {
+                    throw std::logic_error("Gemma4 vision staging pricing disagrees with its allocation");
+                }
             }
             vision = std::move(runtime);
         }

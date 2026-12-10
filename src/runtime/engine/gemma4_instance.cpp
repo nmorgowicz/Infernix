@@ -339,7 +339,16 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
             vision_resident = false;
         }
     }
-    if (options.enable_vision) { options.vision_offload = vision_resident ? VisionOffload::Off : VisionOffload::On; }
+    if (options.enable_vision) {
+        options.vision_offload = vision_resident ? VisionOffload::Off : VisionOffload::On;
+        if (!vision_resident) {
+            // The tower is pinned host bytes (not in weight_bytes); the device is charged the encode workspace, the
+            // soft-token rows and the staging window the tower streams through.
+            auto sizing          = program_options(options, 0);
+            sizing.prefill_chunk = options.prefill_chunk_auto ? 2048U : options.prefill_chunk;
+            vision_workspace     = Program::vision_device_bytes(*geometry, sizing);
+        }
+    }
     const std::uint64_t vision_charge = vision_workspace;
     const std::uint64_t prepared_weights =
         options.gemma4_host_experts != 0

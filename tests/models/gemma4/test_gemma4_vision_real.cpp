@@ -180,9 +180,12 @@ struct Loaded {
     ex::VisionTowerGeometry geometry;
 };
 
-Loaded load(const std::string& path, DeviceContext& device) {
+// `offload`: the tower is bound HostPinned (--vision-offload on): there are no device tower weights, so the parameters
+// address the pinned block and only a VisionOffloadedTower may encode with them.
+Loaded load(const std::string& path, DeviceContext& device, bool offload = false) {
     models::LoadOptions options;
-    options.vision = true;
+    options.vision         = true;
+    options.vision_offload = offload;
     Loaded out;
     out.model = g4::load_model(path, options, device);
     require(out.model->config().vision.has_value(), path + ": vision config missing");
@@ -259,48 +262,54 @@ struct Result {
 };
 
 // Loads `artifact`, encodes every case once (taps included) and once more for determinism, then
-// releases the model. The two engines run one artifact at a time: the 26B file is 21 GB.
+// releases the model. The two engines run one artifact at a time: the 26B file is 21 GB. With offload the tower is then
+// reloaded HostPinned (no device tower weights at all) and every case is encoded through the streamed window: the rows
+// must be bit-identical to the resident ones.
 std::vector<Result> encode_all(DeviceContext& device, const std::string& artifact,
                                const std::vector<Case>& items,
                                VisionOffload offload_mode = VisionOffload::Off) {
-    const Loaded loaded = load(artifact, device);
-    const g4::VisionConfig& config = *loaded.model->config().vision;
-    require(config.num_hidden_layers == loaded.parameters.layers.size(), "layer count differs");
-    // The offloaded tower (§5): pinned RAM, streamed per layer. `auto` resolves by the fit; the
-    // offloaded rows must be bit-identical to the resident ones.
-    std::unique_ptr<ex::VisionOffloadedTower> streamed;
-    if (offload_mode != VisionOffload::Off) {
-        if (offload_mode == VisionOffload::Auto && !ex::vision_tower_needs_offload(loaded.parameters, device)) {
-            std::printf("OFFLOAD auto: the tower fits the device; resident route only\n");
-        } else {
-            streamed = std::make_unique<ex::VisionOffloadedTower>(device, loaded.parameters);
-            std::printf("OFFLOAD on: tower_bytes=%.1f MiB\n",
-                        static_cast<double>(streamed->tower_bytes()) / (1024.0 * 1024.0));
-        }
-    }
     std::vector<Result> out;
     out.reserve(items.size());
-    for (const Case& item : items) {
-        const std::vector<std::uint32_t> layers = tap_list(item, config);
-        Result result;
-        result.layers = layers;
-        result.patches = patches_of(item);
-        double resident_ms = 0, streamed_ms = 0;
-        const std::vector<float> rows = encode(device, loaded, item, layers, &result.taps,
-                                               nullptr, &resident_ms);
-        const std::vector<float> repeat = encode(device, loaded, item, layers, nullptr);
-        require(std::memcmp(rows.data(), repeat.data(), rows.size() * sizeof(float)) == 0,
-                "the tower is not deterministic");
-        result.rows = rows;
-        if (streamed != nullptr) {
-            const std::vector<float> streamed_rows = encode(device, loaded, item, layers, nullptr,
-                                                            streamed.get(), &streamed_ms);
-            require(std::memcmp(rows.data(), streamed_rows.data(), rows.size() * sizeof(float)) == 0,
-                    "the offloaded tower is not bit-identical to the resident one");
-            std::printf("METRIC offload patches=%zu resident_ms=%.2f offload_ms=%.2f\n",
-                        result.patches, resident_ms, streamed_ms);
+    std::vector<double> resident_ms(items.size(), 0.0);
+    {
+        const Loaded loaded = load(artifact, device);
+        const g4::VisionConfig& config = *loaded.model->config().vision;
+        require(config.num_hidden_layers == loaded.parameters.layers.size(), "layer count differs");
+        for (std::size_t index = 0; index < items.size(); ++index) {
+            const Case& item = items[index];
+            const std::vector<std::uint32_t> layers = tap_list(item, config);
+            Result result;
+            result.layers = layers;
+            result.patches = patches_of(item);
+            const std::vector<float> rows = encode(device, loaded, item, layers, &result.taps);
+            // The timed encode is the second: the first pays the one-time context and plan costs.
+            const std::vector<float> repeat = encode(device, loaded, item, layers, nullptr, nullptr,
+                                                     &resident_ms[index]);
+            require(std::memcmp(rows.data(), repeat.data(), rows.size() * sizeof(float)) == 0,
+                    "the tower is not deterministic");
+            result.rows = rows;
+            out.push_back(std::move(result));
         }
-        out.push_back(std::move(result));
+    }
+    if (offload_mode == VisionOffload::On) {
+        const Loaded loaded = load(artifact, device, true);
+        const g4::VisionConfig& config = *loaded.model->config().vision;
+        ex::VisionOffloadedTower streamed(device, loaded.parameters, loaded.model->pinned_bytes_range());
+        std::printf("OFFLOAD on: tower_bytes=%.1f MiB staging_bytes=%.1f MiB\n",
+                    static_cast<double>(streamed.tower_bytes()) / (1024.0 * 1024.0),
+                    static_cast<double>(streamed.staging_bytes()) / (1024.0 * 1024.0));
+        for (std::size_t index = 0; index < items.size(); ++index) {
+            const Case& item = items[index];
+            double streamed_ms = 0;
+            (void)encode(device, loaded, item, tap_list(item, config), nullptr, &streamed);
+            const std::vector<float> streamed_rows = encode(device, loaded, item, tap_list(item, config), nullptr,
+                                                            &streamed, &streamed_ms);
+            require(std::memcmp(out[index].rows.data(), streamed_rows.data(),
+                                streamed_rows.size() * sizeof(float)) == 0,
+                    "the offloaded tower is not bit-identical to the resident one");
+            std::printf("METRIC offload patches=%zu resident_ms=%.2f offload_ms=%.2f\n", out[index].patches,
+                        resident_ms[index], streamed_ms);
+        }
     }
     return out;
 }
@@ -388,12 +397,10 @@ int main(int argc, char** argv) {
                 const std::string mode = value();
                 if (mode == "on") {
                     offload_mode = VisionOffload::On;
-                } else if (mode == "auto") {
-                    offload_mode = VisionOffload::Auto;
                 } else if (mode == "off") {
                     offload_mode = VisionOffload::Off;
                 } else {
-                    throw std::invalid_argument("--offload accepts on, auto or off");
+                    throw std::invalid_argument("--offload accepts on or off");
                 }
             } else if (arg == "--dump-stages") {
                 dump_dir = value();
@@ -409,7 +416,7 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument(
                     "usage: [--artifact PATH] [--bf16-artifact PATH] [--case PATH]... "
                     "[--min-cosine F] [--max-nrmse F] [--tap-cosine F] [--synthetic COLSxROWS] "
-                    "[--offload on|auto|off]");
+                    "[--offload on|off]");
             }
         }
         if (artifact.empty() && std::getenv("INFERNIX_GEMMA4_VISION_ARTIFACT") != nullptr) {
