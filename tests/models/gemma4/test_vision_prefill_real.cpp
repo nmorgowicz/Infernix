@@ -7,6 +7,8 @@
 //           With --text-only the same answer follows the same user text without the image (the quantization control).
 //   prefix  the prefix cache never serves one image's state to a prompt with another image of the same placeholder ids,
 //           and does serve it to the same image.
+//   trace   (26B-A4B) the per-layer router ids/weights/logits, post-attention residual and layer output of every column of
+//           the `score` prompt as float32 files under INFERNIX_VISION_OUT, for gemma4_vision_logit_reference.py --route-trace.
 //   mtp     greedy generation on an image prompt with MTP (1 and 2 drafts) equals plain decode.
 //
 // Options after the phase: --ring bf16|fp8, --chunk N, --budget N, --text-only, --max-new N.
@@ -23,6 +25,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -171,6 +174,66 @@ void phase_score(const char* artifact, const fs::path& fixtures, const Options& 
     }
 }
 
+// ---- trace ----------------------------------------------------------------------------------------------------------
+
+// The 26B router and residual trace of the same prompt `score` builds, for the HF reference
+// (tools/eval/gemma4_vision_route_trace.py): with INFERNIX_VISION_OUT set, every layer's post-attention residual, router
+// logits, top-8 ids and weights, and layer output at every column the (single) call processes, as float32
+// <tag>.trace.<stage>.f32 laid out [layer][column][rows], plus <tag>.trace.json.
+void phase_trace(const char* artifact, const fs::path& fixtures, const Options& o) {
+    const char* out_dir = std::getenv("INFERNIX_VISION_OUT");
+    require(out_dir != nullptr && *out_dir != '\0', "trace needs INFERNIX_VISION_OUT");
+    const std::vector<std::uint8_t> image = read_bytes(fixtures / "images" / o.image_file);
+    Engine scorer(engine_options(artifact, o, EnginePurpose::CausalScoring, false));
+    const PromptInput lead = user_prompt(o.text_only ? nullptr : &image, "Describe this image in one sentence.");
+    PromptInput full = lead;
+    ChatMessage assistant;
+    assistant.role = ChatRole::Assistant;
+    assistant.parts.push_back(text_part(o.answer));
+    full.messages.push_back(std::move(assistant));
+    const auto lead_prompt = scorer.prepare(lead);
+    const auto full_prompt = scorer.prepare(full);
+    const std::span<const TokenId> lead_ids = lead_prompt.token_ids();
+    const std::span<const TokenId> full_ids = full_prompt.token_ids();
+    std::size_t common = 0;
+    while (common < lead_ids.size() && common < full_ids.size() && lead_ids[common] == full_ids[common]) { ++common; }
+    require(common > 0 && common < full_ids.size(), "the answer must extend the prompt");
+    const auto first_target = static_cast<std::uint32_t>(common);
+    const std::size_t columns = full_ids.size() - 1; // the call processes tokens[0, n-1)
+    require(columns <= o.chunk, "trace needs the whole prompt in one prefill call (raise --chunk)");
+    std::map<std::string, std::vector<float>> stages;
+    std::uint32_t layers = 0;
+    ScoreOptions request;
+    request.stage_full_columns = true;
+    request.stage_observer = [&](std::uint32_t layer, std::string_view stage, std::span<const float> values) {
+        if (stage != "post_attention_residual" && stage != "router_logits" && stage != "router_ids" &&
+            stage != "router_weights" && stage != "output") {
+            return;
+        }
+        auto& sink = stages[std::string(stage)];
+        sink.insert(sink.end(), values.begin(), values.end());
+        layers = std::max(layers, layer + 1);
+    };
+    (void)scorer.score_prompt(scorer.prepare(full), first_target, request);
+    const std::string tag = std::string(o.text_only ? "text" : "image") + "_" +
+                            (o.label.empty() ? fs::path(o.image_file).stem().string() : o.label) + "_" +
+                            (o.ring == KvCacheStorage::Fp8E4M3Row256 ? "fp8" : "bf16") + "_c" + std::to_string(o.chunk);
+    const fs::path dir = out_dir;
+    fs::create_directories(dir);
+    std::ofstream meta(dir / (tag + ".trace.json"));
+    meta << "{\"first_target\":" << first_target << ",\"columns\":" << columns << ",\"layers\":" << layers
+         << ",\"text_only\":" << (o.text_only ? "true" : "false") << ",\"stages\":{";
+    bool first_stage = true;
+    for (const auto& [name, values] : stages) {
+        require(values.size() % (static_cast<std::size_t>(layers) * columns) == 0, "stage " + name + " size");
+        write_file(dir / (tag + ".trace." + name + ".f32"), values.data(), values.size() * sizeof(float));
+        meta << (first_stage ? "" : ",") << '"' << name << "\":" << values.size() / (static_cast<std::size_t>(layers) * columns);
+        first_stage = false;
+    }
+    meta << "}}\n";
+    std::printf("trace %s: layers %u columns %zu first_target %u\n", tag.c_str(), layers, columns, first_target);
+}
+
 // ---- prefix ---------------------------------------------------------------------------------------------------------
 
 GenerationResult generate(Engine& engine, PromptInput input, std::uint32_t tokens) {
@@ -282,6 +345,7 @@ int main(int argc, char** argv) {
     try {
         const fs::path fixtures = INFERNIX_GEMMA4_VISION_FIXTURE_DIR;
         if (options.phase == "score" || options.phase == "all") { phase_score(artifact, fixtures, options); }
+        if (options.phase == "trace") { phase_trace(artifact, fixtures, options); }
         if (options.phase == "prefix" || options.phase == "all") { phase_prefix(artifact, options); }
         if (options.phase == "mtp" || options.phase == "all") { phase_mtp(artifact, fixtures, options); }
         std::cout << "OK gemma4 vision prefill\n";

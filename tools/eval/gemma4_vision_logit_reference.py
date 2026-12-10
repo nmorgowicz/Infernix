@@ -13,8 +13,12 @@ floor of HF's own bf16). Weights beyond the GPU budget stream from CPU RAM and t
 26B checkpoint runs on a 32 GB card with 64 GB of RAM. One model load serves every `--tag`; the tag's meta file says
 whether it has an image.
 
+`--route-trace` also saves <tag>.hf_<dtype>.trace.npz: per decoder layer and input position the router input (the post-attention
+residual), router probabilities, top-k ids and weights, and the layer output, all FP32 [layers, tokens, ...]; the engine side
+is `gemma4_vision_prefill_real_test trace` (same tags, <tag>.trace.<stage>.f32).
+
 Usage: gemma4_vision_logit_reference.py --checkpoint DIR --dir OUTDIR --tag image_bf16_c512 text_bf16_c512 --image bars.png
-           [--dtype bf16|fp32] [--budget 280] [--gpu-gib 26] [--cpu-gib 20] [--offload DIR]
+           [--dtype bf16|fp32] [--budget 280] [--gpu-gib 26] [--cpu-gib 20] [--offload DIR] [--route-trace]
 """
 from __future__ import annotations
 
@@ -26,6 +30,27 @@ import numpy as np
 import torch
 from PIL import Image
 from transformers import Gemma4ForConditionalGeneration, Gemma4ImageProcessor
+
+
+def install_route_hooks(model, store: dict):
+    """Forward hooks on every decoder layer's router (input, probabilities, ids, weights) and the layer itself (output)."""
+    layers = model.model.language_model.layers
+    handles = []
+    for index, layer in enumerate(layers):
+        def router_hook(_module, inputs, output, index=index):
+            probs, weights, ids = output
+            store.setdefault("resid", {})[index] = inputs[0].detach().float().cpu()
+            store.setdefault("probs", {})[index] = probs.detach().float().cpu()
+            store.setdefault("weights", {})[index] = weights.detach().float().cpu()
+            store.setdefault("ids", {})[index] = ids.detach().cpu().to(torch.int32)
+
+        def layer_hook(_module, _inputs, output, index=index):
+            hidden = output[0] if isinstance(output, tuple) else output
+            store.setdefault("out", {})[index] = hidden.detach().float().cpu().reshape(-1, hidden.shape[-1])
+
+        handles.append(layer.router.register_forward_hook(router_hook))
+        handles.append(layer.register_forward_hook(layer_hook))
+    return handles
 
 
 def run_tag(model, processor, args, tag: str, dtype) -> None:
@@ -46,6 +71,8 @@ def run_tag(model, processor, args, tag: str, dtype) -> None:
         kwargs["pixel_values"] = prepared["pixel_values"].to(dtype)
         kwargs["image_position_ids"] = prepared["image_position_ids"]
         kwargs["mm_token_type_ids"] = (input_ids == image_token).long()
+    store: dict = {}
+    handles = install_route_hooks(model, store) if args.route_trace else []
     with torch.no_grad():
         keep = slice(first_target - 1, first_target - 1 + positions)
         out = model(input_ids=input_ids, attention_mask=torch.ones_like(input_ids), use_cache=False,
@@ -55,6 +82,12 @@ def run_tag(model, processor, args, tag: str, dtype) -> None:
     target = args.dir / f"{tag}.hf_{args.dtype}.logits.npy"
     np.save(target, logits)
     print(f"wrote {target} {logits.shape}", flush=True)
+    for handle in handles:
+        handle.remove()
+    if args.route_trace:
+        arrays = {name: np.stack([per_layer[i].numpy() for i in sorted(per_layer)]) for name, per_layer in store.items()}
+        np.savez(args.dir / f"{tag}.hf_{args.dtype}.trace.npz", **arrays)
+        print(f"wrote trace {tag} " + " ".join(f"{k}{v.shape}" for k, v in arrays.items()), flush=True)
 
 
 def main() -> int:
@@ -63,6 +96,7 @@ def main() -> int:
     parser.add_argument("--dir", required=True, type=Path, help="INFERNIX_VISION_OUT directory")
     parser.add_argument("--tag", required=True, nargs="+", help="engine output tags, e.g. image_bf16_c512")
     parser.add_argument("--image", type=Path)
+    parser.add_argument("--route-trace", action="store_true", help="also save the per-layer router/residual trace")
     parser.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16")
     parser.add_argument("--budget", type=int, default=280)
     parser.add_argument("--gpu-gib", type=float, default=26.0)
