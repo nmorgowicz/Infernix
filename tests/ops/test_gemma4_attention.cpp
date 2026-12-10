@@ -334,6 +334,129 @@ int check_segment_width_invariance() {
     return failures;
 }
 
+// Call-offset invariance: query row p's output must not depend on where the call that computes it starts (the kernel's
+// 64-row query tiles count from the call's first row, and a tile's key range is the union over its rows). One reference
+// call covers positions [0, kv_len); calls starting at other offsets (at or before every span begin) must reproduce its
+// rows bit for bit. The sliding D=256 kernel holds this for any offset; the global D=512 kernel splits each tile's key
+// range into context segments, so it holds only for offsets on the 64-row tile grid (the scheduler keeps calls there).
+int check_call_offset_invariance(const char* label, int head_dim, int q_heads, int kv_heads, int kv_len, int window,
+                                 const std::vector<std::pair<int, int>>& spans, const std::vector<int>& starts) {
+    const int pages            = (kv_len + kPage - 1) / kPage;
+    const std::size_t row_elts = static_cast<std::size_t>(head_dim) * q_heads;
+    const std::size_t kv_count = static_cast<std::size_t>(head_dim) * kPage * kv_heads * pages;
+    std::vector<float> q(row_elts * kv_len), k(kv_count, 0.0f), v(kv_count, 0.0f);
+    fill_uniform(q, 170u, -1.0f, 1.0f);
+    round_to_bf16(q);
+    std::vector<float> k_logical(static_cast<std::size_t>(head_dim) * kv_heads * kv_len);
+    std::vector<float> v_logical = k_logical;
+    fill_uniform(k_logical, 171u, -1.0f, 1.0f);
+    fill_uniform(v_logical, 172u, -1.0f, 1.0f);
+    round_to_bf16(k_logical);
+    round_to_bf16(v_logical);
+    for (int position = 0; position < kv_len; ++position) {
+        for (int head = 0; head < kv_heads; ++head) {
+            for (int dim = 0; dim < head_dim; ++dim) {
+                const std::size_t logical = (static_cast<std::size_t>(position) * kv_heads + head) * head_dim + dim;
+                k[kv_index(head_dim, kv_heads, pages, head, position, dim)] = k_logical[logical];
+                v[kv_index(head_dim, kv_heads, pages, head, position, dim)] = v_logical[logical];
+            }
+        }
+    }
+    auto bits = [](const std::vector<float>& values) {
+        std::vector<std::uint16_t> out(values.size());
+        for (std::size_t i = 0; i < values.size(); ++i) { out[i] = f32_to_bf16(values[i]); }
+        return out;
+    };
+    const auto q_bits = bits(q), k_bits = bits(k), v_bits = bits(v);
+    GuardedDeviceBuffer dq(q_bits.size() * 2), dk(k_bits.size() * 2), dv(v_bits.size() * 2), dout(q_bits.size() * 2);
+    std::vector<std::int32_t> table(static_cast<std::size_t>(pages)), positions(static_cast<std::size_t>(kv_len));
+    for (int page = 0; page < pages; ++page) { table[static_cast<std::size_t>(page)] = pages - 1 - page; }
+    for (int i = 0; i < kv_len; ++i) { positions[static_cast<std::size_t>(i)] = i; }
+    GuardedDeviceBuffer dtable(table.size() * sizeof(std::int32_t)), dpos(positions.size() * sizeof(std::int32_t));
+    dq.copy_from_host(q_bits.data(), dq.bytes());
+    dk.copy_from_host(k_bits.data(), dk.bytes());
+    dv.copy_from_host(v_bits.data(), dv.bytes());
+    dtable.copy_from_host(table.data(), dtable.bytes());
+    dpos.copy_from_host(positions.data(), dpos.bytes());
+    Tensor k_tensor(dk.data(), DType::BF16, {head_dim, kPage, kv_heads, pages});
+    Tensor v_tensor(dv.data(), DType::BF16, {head_dim, kPage, kv_heads, pages});
+    Tensor table_tensor(dtable.data(), DType::I32, {pages});
+    const ops::Gemma4CacheView cache{ops::Gemma4KvFormat::BFloat16, &k_tensor, &v_tensor, nullptr, nullptr, &table_tensor};
+    ops::Gemma4AttentionSpans span_set;
+    for (const auto& span : spans) {
+        span_set.begin[span_set.count] = span.first;
+        span_set.end[span_set.count++] = span.second;
+    }
+    const ops::Gemma4AttentionSpans* span_ptr = spans.empty() ? nullptr : &span_set;
+    WorkspaceArena workspace(std::max<std::size_t>(
+        ops::gemma4_attention_workspace_capacity_bytes(head_dim, q_heads, kv_heads, kv_len), 256));
+    const auto run = [&](int start, std::vector<std::uint16_t>& host, bool with_spans = true) {
+        const int tokens = kv_len - start;
+        auto* q_at       = static_cast<std::uint8_t*>(dq.data()) + static_cast<std::size_t>(start) * row_elts * 2;
+        auto* out_at     = static_cast<std::uint8_t*>(dout.data()) + static_cast<std::size_t>(start) * row_elts * 2;
+        auto* pos_at     = static_cast<std::uint8_t*>(dpos.data()) + static_cast<std::size_t>(start) * 4;
+        Tensor q_tensor(q_at, DType::BF16, {head_dim, q_heads, tokens});
+        Tensor out_tensor(out_at, DType::BF16, {head_dim, q_heads, tokens});
+        Tensor pos_tensor(pos_at, DType::I32, {tokens});
+        ops::gemma4_attention(q_tensor, cache, pos_tensor, window, 1.0f, out_tensor, workspace, nullptr, 0,
+                              with_spans ? span_ptr : nullptr);
+        cuda_synchronize();
+        host.assign(row_elts * kv_len, 0);
+        dout.copy_to_host(host.data(), dout.bytes());
+    };
+    std::vector<std::uint16_t> reference, other;
+    run(0, reference);
+    int failures = 0;
+    for (const int start : starts) {
+        run(start, other);
+        int bad_rows = 0, first_bad = -1;
+        for (int row = start; row < kv_len; ++row) {
+            const std::size_t at = static_cast<std::size_t>(row) * row_elts;
+            if (!std::equal(other.begin() + at, other.begin() + at + row_elts, reference.begin() + at)) {
+                if (first_bad < 0) { first_bad = row; }
+                ++bad_rows;
+            }
+        }
+        std::cout << label << " | call start " << start << ": " << bad_rows << " rows differ from the start-0 call"
+                  << (bad_rows ? " (first " + std::to_string(first_bad) + ")" : std::string()) << '\n';
+        if (bad_rows != 0) { ++failures; }
+    }
+    if (!spans.empty()) {
+        // The rows no span touches (before a span, or past its end) are plain causal rows: a call that holds spans
+        // must give them the bits a span-free call gives, since the next chunking may split the call differently.
+        std::vector<std::uint16_t> plain;
+        run(0, plain, false);
+        int bad_rows = 0, first_bad = -1;
+        for (int row = 0; row < kv_len; ++row) {
+            bool in_span = false;
+            for (const auto& span : spans) { in_span = in_span || (row >= span.first && row < span.second); }
+            if (in_span) { continue; }
+            const std::size_t at = static_cast<std::size_t>(row) * row_elts;
+            if (!std::equal(plain.begin() + at, plain.begin() + at + row_elts, reference.begin() + at)) {
+                if (first_bad < 0) { first_bad = row; }
+                ++bad_rows;
+            }
+        }
+        std::cout << label << " | rows outside the spans, span-free call vs span call: " << bad_rows << " differ"
+                  << (bad_rows ? " (first " + std::to_string(first_bad) + ")" : std::string()) << '\n';
+        if (bad_rows != 0) { ++failures; }
+    }
+    return failures;
+}
+
+int check_call_offset_invariance_cases() {
+    int failures = 0;
+    failures += check_call_offset_invariance("offset text", 256, 32, 16, 1400, 1024, {}, {37, 350, 512, 881});
+    failures += check_call_offset_invariance("offset span", 256, 32, 16, 1400, 1024, {{350, 630}}, {350, 100, 349, 320});
+    failures += check_call_offset_invariance("offset span 2", 256, 32, 16, 1400, 1024, {{881, 1161}}, {881, 700, 630, 350, 832});
+    failures += check_call_offset_invariance("offset two spans", 256, 32, 16, 1400, 1024, {{200, 480}, {881, 1161}},
+                                             {37, 200, 130, 192});
+    failures += check_call_offset_invariance("offset narrow window", 256, 32, 16, 700, 70, {{250, 500}}, {250, 130, 63});
+    // Global layers: tile-aligned offsets only, and calls of at least 64 rows (a narrower call takes the decode kernel).
+    failures += check_call_offset_invariance("offset global", 512, 32, 4, 1400, 0, {}, {64, 512, 960, 1280});
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(gemma4_attention) {
@@ -349,6 +472,7 @@ INFERNIX_OP_TEST(gemma4_attention) {
     }
     int failures = run_cases();
     failures += check_segment_width_invariance();
+    failures += check_call_offset_invariance_cases();
     std::cout << (failures ? "FAIL" : "OK") << " gemma4_attention\n";
     return failures ? 1 : 0;
 }

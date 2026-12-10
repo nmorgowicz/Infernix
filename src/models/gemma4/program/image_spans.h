@@ -34,15 +34,27 @@ struct ImageIdentity {
     return out;
 }
 
-// The end of the prefill call that starts at `first` and would end at `end`, moved so that no image span straddles
-// the call's end: an image whose soft tokens the end would split is left to the next call (the end moves back to its
-// first soft token); a call that starts at the first soft token extends to the span's end (a span is a whole call's
-// worth of rows at most, `chunk`). A call never holds more than ops::kGemma4AttentionMaxSpans spans. Throws
-// std::logic_error for a call that starts inside a span (a restore or cut that splits one) or a span wider than a
-// call: both are refused earlier (frontend budget check, prefix filters), so reaching them is a bug.
+// The attention kernels tile a call's query rows in 64-row tiles counted from the call's first row and size their key
+// ranges per tile, so a row's bits depend on which rows share its tile. Calls that start and end on absolute multiples
+// of this many positions tile every row exactly as any other chunking of the same prompt does.
+inline constexpr std::uint32_t kCallTileRows = 64;
+
+// The end of the prefill call that starts at `first` and would end at `end` (at most `limit`, the prompt or plan end),
+// moved so that no image span straddles the call's end and so that the call stays on the 64-row tile grid:
+//  - an image the end would split is left to the next call: the end moves back to the tile boundary at or before its
+//    first soft token (to the first soft token itself when that boundary is not past `first`, or would split a span the
+//    call keeps); when that boundary is not past `first` and the call can hold the span from `first`, the call extends
+//    over the span instead;
+//  - a call that starts at (or must hold) a span extends to its end, then on to the next tile boundary as far as
+//    `limit` and `first + chunk` allow, so the next call starts on the grid too; when less than a tile would be left
+//    of the plan after that boundary, it runs to the plan's end (no narrow tail call).
+// A span is a whole call's worth of rows at most, `chunk`. A call never holds more than ops::kGemma4AttentionMaxSpans
+// spans. Throws std::logic_error for a call that starts inside a span (a restore or cut that splits one) or a span
+// wider than a call: both are refused earlier (frontend budget check, prefix filters), so reaching them is a bug.
 [[nodiscard]] inline std::uint32_t whole_span_call_end(const PromptMedia& media, std::uint32_t first, std::uint32_t end,
-                                                       std::uint32_t chunk) {
+                                                       std::uint32_t chunk, std::uint32_t limit) {
     std::int32_t inside = 0;
+    std::uint32_t kept = first; // the end of the last span the call keeps whole
     for (const PromptImageSpan& image : media.images) {
         const auto begin = static_cast<std::uint32_t>(image.token_begin);
         const auto stop  = static_cast<std::uint32_t>(image.token_end());
@@ -53,12 +65,23 @@ struct ImageIdentity {
         }
         if (stop <= end) {
             if (++inside > ops::kGemma4AttentionMaxSpans) { return begin; }
+            kept = stop;
             continue;
         }
         // begin < end < stop: the end splits the span.
-        if (begin > first) { return begin; }
-        if (stop - first > chunk) { throw std::logic_error("Gemma4 image span is wider than a prefill call"); }
-        end = stop;
+        if (begin > first) {
+            const std::uint32_t aligned = begin / kCallTileRows * kCallTileRows;
+            if (aligned > first && aligned >= kept) { return aligned; }
+            if (aligned > first || stop - first > chunk) { return begin; }
+        } else if (stop - first > chunk) {
+            throw std::logic_error("Gemma4 image span is wider than a prefill call");
+        }
+        std::uint32_t tile_end = (stop + kCallTileRows - 1) / kCallTileRows * kCallTileRows;
+        // A final call narrower than a tile would take the narrow-call attention kernel (another reduction order than
+        // the tile kernel its rows take inside a wider call), so the call runs on to the plan's end instead.
+        if (limit > tile_end && limit - tile_end < kCallTileRows) { tile_end = limit; }
+        end = std::max(stop, std::min({tile_end, limit, first + chunk}));
+        kept = stop;
         ++inside;
     }
     return end;

@@ -1753,10 +1753,19 @@ With `--vision` and an artifact carrying the `vision` component, a prompt's imag
   (`AND(sliding_window, OR(causal, blockwise))`). One tensor-core kernel serves the BF16 and the FP8 ring
   (`gemma4_attention_mma.cu`, template parameter `Spans`; calls without spans compile to the unchanged kernel). A call
   holding a span takes the tensor-core kernel whatever its width: an image can be narrower than 64 soft tokens (the
-  budget bounds it from above), and only that kernel carries the mask.
+  budget bounds it from above), and only that kernel carries the mask. A row's output does not depend on its call:
+  the online softmax of the sliding kernel keeps a row's state exactly (`alpha` = 1) through key tiles in which the
+  row sees nothing, so which tiles a row walks (the union over its 64-row tile's rows, counted from the call's first
+  row) no longer moves its bits; the op test `gemma4_attention` checks rows against calls starting at other offsets and
+  against span-free calls. The global D=512 kernel still splits each tile's keys by the tile's range, so it is
+  invariant only for calls starting on the 64-row grid, which the scheduler keeps (below).
 - **Whole spans.** `whole_span_call_end` (`program/image_spans.h`) moves a prefill call's end before a span it would
-  split (or extends a call that starts at a span over it); a call never holds more than 64 spans. The frontend already
-  refuses a budget that does not fit the chunk. A call that starts inside a span is a bug (`std::logic_error`).
+  split (or extends a call that must hold a span over it); a call never holds more than 64 spans, and a final tail
+  shorter than one 64-row tile is absorbed when needed. The kernels tile a call's query rows by 64 from its first row
+  and size key ranges (and the D=512 context split) per tile, so a row's bits depend on its tile mates; call ends
+  therefore stay on absolute multiples of 64 where the plan, chunk and neighbouring spans allow (cut at the tile
+  boundary before a span, extend to the boundary after it), so every chunking tiles a row alike. The frontend refuses
+  a budget that does not fit the chunk. A call that starts inside a span is a bug (`std::logic_error`).
 - **Identity.** Each image has a content key (grid + every patch word, `vision_image_key`). `PromptMedia::block_extra`
   chains the keys of the images that begin before a 64-token block's end into the block's prefix-cache extra key (and
   hash), so two prompts with the same placeholder ids but different images never share a block; the lane-resident

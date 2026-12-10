@@ -641,10 +641,11 @@ struct ProgramImpl {
         return request ? request->media.block_extra(block) : 0;
     }
     // The end of the prefill call [first, first + want) after no image span straddles it (image_spans.h).
-    [[nodiscard]] std::uint32_t call_width(std::uint32_t first, std::uint32_t want) const {
+    // `limit` is the last position the call may reach (its plan's end).
+    [[nodiscard]] std::uint32_t call_width(std::uint32_t first, std::uint32_t want, std::uint32_t limit) const {
         const PromptMedia* media = media_of_call();
         if (media == nullptr || media->empty()) { return want; }
-        return whole_span_call_end(*media, first, first + want, options.prefill_chunk) - first;
+        return whole_span_call_end(*media, first, first + want, options.prefill_chunk, limit) - first;
     }
     // Encodes the images whose spans lie in the call [first, first + width) into `vision->rows` and describes their
     // rows and spans for the layers. False (nothing to do) for a call without images.
@@ -2391,7 +2392,7 @@ ReplayProgress Program::advance_replay(SequenceHandle sequence, runtime::Executi
     if (!p.replaying || p.pending) { throw std::logic_error("Gemma4 sequence is not replaying"); }
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
     try {
-        const auto n = p.call_width(p.fed, std::min(p.options.prefill_chunk, p.replay_target - p.fed));
+        const auto n = p.call_width(p.fed, std::min(p.options.prefill_chunk, p.replay_target - p.fed), p.replay_target);
         const std::uint32_t first = p.fed;
         // The replay's last call leaves the carry the next round starts from; earlier ones only rebuild K/V.
         p.run_layers(std::span<const TokenId>(p.ledger).subspan(p.fed, n), p.fed, &timing, first + n == p.replay_target);
@@ -2407,7 +2408,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::Execu
     if (p.prefilled || p.replaying || p.pending || p.finishable) { throw std::logic_error("Gemma4 sequence is not prefilling"); }
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
     try {
-        const auto n = p.call_width(p.fed, std::min(p.options.prefill_chunk, p.next_call_end() - p.fed));
+        const auto n = p.call_width(p.fed, std::min(p.options.prefill_chunk, p.next_call_end() - p.fed), p.next_call_end());
         const std::uint32_t first = p.fed;
         // The prompt's last call is the only one whose final hidden state is read (head, readout, MTP carry).
         p.run_layers(std::span<const TokenId>(p.ledger).subspan(p.fed, n), p.fed, &timing,
@@ -2933,7 +2934,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first_t
             if (options.incremental) {
                 width = cursor < first_target ? std::min(width, first_target - cursor) : 1;
             }
-            width = p.call_width(cursor, width);
+            width = p.call_width(cursor, width, static_cast<std::uint32_t>(n - 1));
             // Only a chunk with a predictor reads its final hidden state; an earlier one only feeds K/V.
             const bool predicts = std::max(cursor, first_target - 1) < cursor + width;
             // The last input position scoring actually processes: tokens[n-1] is only a target, so
@@ -3038,7 +3039,7 @@ ScoreResult Program::diagnostic_score_bound(SequenceHandle sequence, std::uint32
         // Feed the full prompt, as serving does, including its final non-predictor input token.
         while (p.fed < n) {
             const auto cursor = p.fed;
-            const auto width = p.call_width(cursor, std::min(p.options.prefill_chunk, p.next_call_end() - cursor));
+            const auto width = p.call_width(cursor, std::min(p.options.prefill_chunk, p.next_call_end() - cursor), p.next_call_end());
             if (width == 0) { throw std::logic_error("Gemma4 diagnostic prefill made no progress"); }
             const bool predicts = std::max(cursor, first_target - 1) < std::min(cursor + width, n - 1);
             p.run_layers(std::span<const TokenId>(p.ledger).subspan(cursor, width), cursor, nullptr, predicts);

@@ -36,7 +36,7 @@ g4::PromptMedia media_of(std::initializer_list<std::pair<std::size_t, std::size_
 
 bool throws_logic(const g4::PromptMedia& media, std::uint32_t first, std::uint32_t end, std::uint32_t chunk) {
     try {
-        (void)g4::whole_span_call_end(media, first, end, chunk);
+        (void)g4::whole_span_call_end(media, first, end, chunk, 1U << 20);
     } catch (const std::logic_error&) {
         return true;
     }
@@ -44,26 +44,45 @@ bool throws_logic(const g4::PromptMedia& media, std::uint32_t first, std::uint32
 }
 
 void call_ends() {
-    // Chunk 512, one 280-token span at [400, 680): the grid call [0, 512) would split it.
+    constexpr std::uint32_t kFar = 1U << 20; // a plan end that never binds
+    // Chunk 512, one 280-token span at [400, 680): the grid call [0, 512) would split it, so it ends on the 64-row tile
+    // boundary before the span (384) and the next call starts there.
     const g4::PromptMedia one = media_of({{400, 280}});
-    check(g4::whole_span_call_end(one, 0, 512, 512) == 400, "a call that would split a span ends before it");
-    check(g4::whole_span_call_end(one, 400, 912, 512) == 912, "a call that starts at the span and holds it keeps its end");
-    check(g4::whole_span_call_end(one, 400, 450, 512) == 680, "a call that starts at the span extends over it");
-    check(g4::whole_span_call_end(one, 0, 300, 512) == 300, "a call that ends before the span is untouched");
-    check(g4::whole_span_call_end(one, 680, 1192, 512) == 1192, "a call after the span is untouched");
-    check(g4::whole_span_call_end(one, 0, 400, 512) == 400, "a call that ends exactly at the span begin is untouched");
-    check(g4::whole_span_call_end(one, 0, 680, 1024) == 680, "a call that holds the span whole is untouched");
+    check(g4::whole_span_call_end(one, 0, 512, 512, kFar) == 384, "a call that would split a span ends on the tile before it");
+    check(g4::whole_span_call_end(one, 384, 896, 512, kFar) == 896, "the call that starts before the span and holds it keeps its end");
+    check(g4::whole_span_call_end(one, 384, 450, 512, kFar) == 704, "a call that must hold the span extends over it, to the next tile boundary");
+    check(g4::whole_span_call_end(one, 400, 450, 512, kFar) == 704, "a call that starts at the span extends to the next tile boundary");
+    check(g4::whole_span_call_end(one, 400, 450, 512, 690) == 690, "the extension stops at the plan's end");
+    check(g4::whole_span_call_end(one, 400, 450, 512, 760) == 760, "less than a tile left after the boundary: run to the plan's end");
+    check(g4::whole_span_call_end(one, 400, 450, 512, 767) == 767, "a tail of 63 rows is absorbed");
+    check(g4::whole_span_call_end(one, 400, 450, 512, 768) == 704, "a tail of a whole tile stays a call of its own");
+    check(g4::whole_span_call_end(one, 400, 450, 330, 760) == 730, "the tail is absorbed only as far as the chunk allows");
+    check(g4::whole_span_call_end(one, 400, 450, 512, 680) == 680, "the extension never stops short of the span");
+    check(g4::whole_span_call_end(one, 400, 450, 300, kFar) == 700, "the extension stops at the chunk");
+    check(g4::whole_span_call_end(one, 400, 450, 280, kFar) == 680, "a span as wide as the chunk ends exactly at its end");
+    check(g4::whole_span_call_end(one, 0, 300, 512, kFar) == 300, "a call that ends before the span is untouched");
+    check(g4::whole_span_call_end(one, 680, 1192, 512, kFar) == 1192, "a call after the span is untouched");
+    check(g4::whole_span_call_end(one, 0, 400, 512, kFar) == 400, "a call that ends exactly at the span begin is untouched");
+    check(g4::whole_span_call_end(one, 0, 680, 1024, kFar) == 680, "a call that holds the span whole is untouched");
     check(throws_logic(one, 500, 700, 512), "a call that starts inside a span is a bug");
+    // The span begins inside the call's first tile: the call cannot end on a boundary past its start, so it extends.
+    const g4::PromptMedia early = media_of({{30, 280}});
+    check(g4::whole_span_call_end(early, 0, 512, 512, kFar) == 512, "a span inside the first tile is held by the call");
+    check(g4::whole_span_call_end(early, 0, 100, 512, kFar) == 320, "a short call over an early span extends to the tile boundary");
     // A span wider than a call can never run.
     check(throws_logic(media_of({{10, 600}}), 10, 20, 512), "a span wider than the chunk is refused");
+    check(g4::whole_span_call_end(media_of({{30, 530}}), 0, 100, 512, kFar) == 30, "a span that no call from the first row could hold cuts at the span");
 
     // Two spans: the first fits the call, the second is split by the end.
     const g4::PromptMedia two = media_of({{70, 280}, {400, 280}});
-    check(g4::whole_span_call_end(two, 0, 512, 512) == 400, "the second span is left to the next call");
-    check(g4::whole_span_call_end(two, 0, 1024, 1024) == 1024, "both whole spans fit one call");
+    check(g4::whole_span_call_end(two, 0, 512, 512, kFar) == 384, "the second span is left to the next call");
+    check(g4::whole_span_call_end(two, 0, 1024, 1024, kFar) == 1024, "both whole spans fit one call");
+    // The tile boundary before the second span would split the first: cut at the span itself.
+    const g4::PromptMedia tight = media_of({{10, 330}, {350, 280}});
+    check(g4::whole_span_call_end(tight, 0, 400, 512, kFar) == 350, "no tile boundary between two spans cuts at the second");
     // Extending over a span whose end then splits the next one.
     const g4::PromptMedia chained = media_of({{100, 300}, {410, 300}});
-    check(g4::whole_span_call_end(chained, 100, 150, 512) == 400, "extension over the first span stops short of a split second");
+    check(g4::whole_span_call_end(chained, 100, 150, 512, kFar) == 410, "extension over the first span never splits a second");
     // Many spans in one call stop at the span table's capacity.
     g4::PromptMedia many;
     for (std::size_t i = 0; i < 70; ++i) {
@@ -72,10 +91,10 @@ void call_ends() {
         span.soft_tokens = 70;
         many.images.push_back(span);
     }
-    const std::uint32_t capped = g4::whole_span_call_end(many, 0, 8192, 8192);
+    const std::uint32_t capped = g4::whole_span_call_end(many, 0, 8192, 8192, kFar);
     check(capped == 100 + 64 * 80, "a call holds at most 64 spans");
     // No media: the end is the plan's.
-    check(g4::whole_span_call_end(g4::PromptMedia{}, 5, 99, 128) == 99, "text calls are untouched");
+    check(g4::whole_span_call_end(g4::PromptMedia{}, 5, 99, 128, kFar) == 99, "text calls are untouched");
 }
 
 void inside() {

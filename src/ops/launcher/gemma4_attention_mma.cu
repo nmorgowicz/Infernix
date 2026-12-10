@@ -314,8 +314,16 @@ __launch_bounds__(kThreads, 1) __global__
         bm0 = warp_max<4>(bm0, FullMask);
         bm1 = warp_max<4>(bm1, FullMask);
 
-        const float alpha0 = state0.update<!FullTile>(bm0, scale_l2);
-        const float alpha1 = state1.update<!FullTile>(bm1, scale_l2);
+        // A row with no visible key in this tile keeps its state: alpha is exactly 1 (the FMA form below leaves
+        // 2^(rounding residual) when the maximum holds, so every extra masked tile a row walks would move its bits).
+        // Which tiles a row walks depends on its call's tile mates (the range is the union over the tile's rows), so
+        // without this a row's output would depend on where its call starts.
+        float alpha0 = state0.update<!FullTile>(bm0, scale_l2);
+        float alpha1 = state1.update<!FullTile>(bm1, scale_l2);
+        if constexpr (!FullTile) {
+            if (bm0 == -CUDART_INF_F) { alpha0 = 1.0f; }
+            if (bm1 == -CUDART_INF_F) { alpha1 = 1.0f; }
+        }
         const float m0     = state0.scaled_maximum;
         const float m1     = state1.scaled_maximum;
 
