@@ -344,8 +344,10 @@ std::size_t q4_bake_partial_bytes(std::int32_t tokens) {
 // Fused route: 128-row tiles of 32 or 64 tokens, four load stages feeding two rounded stages,
 // four converter warps, split-K over one wave. The MMA work is per tile, so the 32-token tile
 // halves it where the prompt fits.
-using Q4FusedSmall  = Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<32, 128, 128, 1, 8, 2, 1>, 188, 8, 8>;
-using Q4FusedNarrow = Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 1>, 188, 8, 8>;
+using Q4FusedSmallBase  = Fp8A8TmaMmaSchedule<32, 128, 128, 1, 8, 2, 1>;
+using Q4FusedNarrowBase = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 1>;
+using Q4FusedSmall      = Fp8A8TmaSplitKSchedule<Q4FusedSmallBase, 188, 8, 8>;
+using Q4FusedNarrow     = Fp8A8TmaSplitKSchedule<Q4FusedNarrowBase, 188, 8, 8>;
 constexpr int kQ4FusedLoadStages  = 4;
 constexpr int kQ4FusedRoundStages = 2;
 constexpr int kQ4FusedConverters  = 4;
@@ -368,10 +370,18 @@ void q4_fused(const Q4LinearOperands& operands, __nv_bfloat16* out, const std::u
                 operands.k, operands.tokens, stream);
         });
     };
-    if (operands.tokens <= kQ4FusedSmallTokens) {
-        launch.template operator()<Q4FusedSmall>();
+    // The split-K plan follows the call's token count, so a different width changed the K reduction order of the
+    // same row; the unsplit tiles reduce every element in one sequential K pass.
+    if (!q4_a8_unsplit()) {
+        if (operands.tokens <= kQ4FusedSmallTokens) {
+            launch.template operator()<Q4FusedSmall>();
+        } else {
+            launch.template operator()<Q4FusedNarrow>();
+        }
+    } else if (operands.tokens <= kQ4FusedSmallTokens) {
+        launch.template operator()<Q4FusedSmallBase>();
     } else {
-        launch.template operator()<Q4FusedNarrow>();
+        launch.template operator()<Q4FusedNarrowBase>();
     }
 }
 
@@ -664,6 +674,11 @@ bool q4_exact_prefill() {
     return exact;
 }
 
+bool q4_a8_unsplit() {
+    static const bool unsplit = temporary_switches::flag("INFERNIX_TMP_Q4_A8_UNSPLIT");
+    return unsplit;
+}
+
 void q4_g32_row_multipliers(const std::uint8_t* scales, void* row_scales, std::int32_t rows, std::int32_t k,
                             std::int32_t scale_mode, cudaStream_t stream) {
     launch_q4_row_multipliers(scales, static_cast<__nv_bfloat16*>(row_scales), rows, k, scale_mode, stream);
@@ -690,7 +705,11 @@ void q4_g32_w4a8_ready(const Q4LinearOperands& operands, __nv_bfloat16* out, std
     const Weight fp8    = q4_bake(operands, workspace, stream);
     Tensor x(const_cast<__nv_bfloat16*>(operands.x), DType::BF16, {operands.k, operands.tokens});
     Tensor y(out, DType::BF16, {operands.rows, operands.tokens});
-    gemma4_fp8::launch_down_ready(x, fp8, y, Fp8A8Workspace{codes, scales, partials}, stream);
+    if (!q4_a8_unsplit()) {
+        gemma4_fp8::launch_down_ready(x, fp8, y, Fp8A8Workspace{codes, scales, partials}, stream);
+    } else {
+        gemma4_fp8::launch_down_ready_unsplit(x, fp8, y, Fp8A8Workspace{codes, scales, partials}, stream);
+    }
 }
 
 std::size_t q4_g32_w4a8_workspace_bytes(std::int32_t rows, std::int32_t k, std::int32_t tokens) {
@@ -732,8 +751,14 @@ void q4_g32_w4a8_baked(const Q4LinearOperands& operands, __nv_bfloat16* out, Wor
     const Weight fp8 = q4_bake(operands, workspace, stream);
     Tensor x(const_cast<__nv_bfloat16*>(operands.x), DType::BF16, {operands.k, operands.tokens});
     Tensor y(out, DType::BF16, {operands.rows, operands.tokens});
-    with_gemma4_trunk(operands.rows, operands.k,
-                      [&]<int N, int K>() { gemma4_fp8::launch_a8<N, K>(x, fp8, y, scratch, stream); });
+    const bool split = !q4_a8_unsplit();
+    with_gemma4_trunk(operands.rows, operands.k, [&]<int N, int K>() {
+        if (split) {
+            gemma4_fp8::launch_a8<N, K>(x, fp8, y, scratch, stream);
+        } else {
+            gemma4_fp8::launch_a8_unsplit<N, K>(x, fp8, y, scratch, stream);
+        }
+    });
 }
 
 void q4_g32_w4a8(const Q4LinearOperands& operands, __nv_bfloat16* out, WorkspaceArena& workspace,

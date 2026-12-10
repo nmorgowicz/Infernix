@@ -88,6 +88,11 @@ constexpr Registration kSwitches[] = {
     // Gemma trunk shapes to the exact route (E4M3 codes, FP32 group scales; deterministic) from 128 tokens
     // instead of the fused/baked row-scaled routes. The scoring A/B arm; the default is unchanged.
     {"INFERNIX_TMP_Q4_EXACT", Scope::Gemma4, Kind::Flag},
+    // Gemma q4_g32 trunk A8 prefill (ops/linear/q4/q4_g32_w4a8.cu, q4_a8_unsplit): =1 runs the fused/baked trunk GEMMs
+    // with no split-K. The default split-K plan follows the call's token count (a K reduction order that depends on
+    // the prefill chunk width, so the 31B's chunk size changes the logits); unsplit makes every width bit-identical.
+    // Changes the 31B's prefill bits (rounding level); the 26B never takes this route.
+    {"INFERNIX_TMP_Q4_A8_UNSPLIT", Scope::Gemma4, Kind::Flag},
     // Gemma D512 prefill split-K diagnostic: 0 keeps wave-aware selection; 1..13
     // forces the segment count (ops/launcher/gemma4_attention_mma_d512.cu).
     {"INFERNIX_TMP_GEMMA4_ATTN_SPLIT_K", Scope::Gemma4, Kind::Value},
