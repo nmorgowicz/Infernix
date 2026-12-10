@@ -707,17 +707,106 @@ def _add_vision(builder: _Builder, config: dict) -> None:
         builder.group(stem + "mlp/gate", stem + "mlp/up")
 
 
+# The vision tower's stored encodings (design 4.4). `q8` is the shipped default: Q8_G32 RowSplit for every
+# matrix whose K is a multiple of 128, FP8 per-row for `mlp/down` (K = 4304 is not a multiple of 32), BF16
+# for the norms, standardize and the position lookup table. `fp8` stores the whole tower per-row; `bf16` is
+# the reference build the quantized-tower parity gate compares against.
+VISION_TOWERS = ("bf16", "q8", "fp8")
+
+
+def _vision_matrix_kind(name: str) -> str:
+    """`q8` or `fp8` for one vision matrix parameter id (the only class that cannot be Q8 is `mlp/down`)."""
+    if name.endswith("/mlp/down"):
+        return "fp8"
+    return "q8"
+
+
+def vision_tower_recipe(model, recipe, tower: str = "q8") -> None:
+    """Assign the vision tower's per-class encodings (`VISION_TOWERS`) to an otherwise composed recipe.
+
+    A grafted component has no logical parameters and is stored as its source artifact has it; `bf16`
+    leaves every vision parameter on its `direct_format` (the checkpoint's bits) and so is a no-op.
+    """
+    if tower not in VISION_TOWERS:
+        raise ValueError(f"--vision-tower must be one of {VISION_TOWERS}, got {tower!r}")
+    if tower == "bf16" or "vision" in model.grafted:
+        return
+    from .official_recipes import FP8, Q8, fp8_row_maxabs, grouped_absmax
+
+    for name, parameter in model.parameters.items():
+        if not name.startswith("vision/") or not parameter.projection or len(parameter.shape) != 2:
+            continue
+        kind = "fp8" if tower == "fp8" else _vision_matrix_kind(name)
+        if kind == "fp8":
+            recipe.assign(name, format=FP8, method=fp8_row_maxabs, activation_policy="A16Only")
+        else:
+            recipe.assign(name, format=Q8, method=grouped_absmax, activation_policy="A16Only")
+
+
+class _Unread:
+    """The store of parameters whose names, shapes and inputs are wanted but whose values are never read
+    (the builder's sources are lazy)."""
+
+    path = "(unread)"
+    config: dict = {}
+
+
+def vision_parameters(config: dict, text: dict | None = None) -> dict[str, Parameter]:
+    """The logical parameters (names, shapes and inputs) of the vision tower of `config`, without sources:
+    what a grafted component's bindings and Uses must cover."""
+    scratch = Model(
+        {"text": {"config": text or {"hidden_size": config["text_hidden_size"]}},
+         "vision": {"config": config}}
+    )
+    _add_vision(_Builder(scratch, _Unread()), config)
+    return scratch.parameters
+
+
+def build_vision_model(
+    base: SafetensorsSource, *, resource_overrides: Mapping[str, str | Path] | None = None
+) -> Model:
+    """The vision component alone, as a graft source (``tools.convert.graft``).
+
+    Built through the same ``_add_vision``/resource path as a full conversion, then the text parameters
+    and resources are dropped: no text weight is read and the micro-artifact stores no text bytes.
+    """
+    model = build_model(base, components=("text", "vision"), resource_overrides=resource_overrides)
+    model.parameters = {name: p for name, p in model.parameters.items() if name.startswith("vision/")}
+    model.packing_groups = [
+        group for group in model.packing_groups if all(name.startswith("vision/") for name in group)
+    ]
+    model.resources = {name: value for name, value in model.resources.items() if name.startswith("resource/vision/")}
+    model.components = {"vision": model.components["vision"]}
+    return model
+
+
+def _grafted_vision_record(record: dict, source_config: dict, text: dict) -> dict:
+    """A vision record copied from another artifact, checked against this checkpoint's `vision_config`."""
+    if not isinstance(record, dict) or "config" not in record or set(record) - {"config", "resources"}:
+        raise ValueError("grafted vision: expected a component record with its config and resources")
+    expected = vision_config(source_config, text)
+    if record["config"] != expected:
+        raise ValueError("grafted vision: its config is not the normalized tower of this checkpoint")
+    return {"config": record["config"], "resources": dict(record.get("resources", {}))}
+
+
 def build_model(
     base: SafetensorsSource,
     *,
     components: tuple[str, ...] = ("text",),
     companions: Mapping[str, SafetensorsSource] | None = None,
     resource_overrides: Mapping[str, str | Path] | None = None,
+    grafted: Mapping[str, dict] | None = None,
 ) -> Model:
+    """``grafted``: component records (vision) whose objects are copied from another artifact
+    (tools/convert/graft.py) instead of converted; the vision record carries its own resources."""
     selected = set(components)
     if "text" not in selected or selected - {"text", "mtp", "vision"}:
         raise ValueError("Gemma 4 supports the text, mtp, and vision components")
     companions = {} if companions is None else dict(companions)
+    grafted = {} if grafted is None else dict(grafted)
+    if set(grafted) - {"vision"} or set(grafted) & selected:
+        raise ValueError("Gemma 4 grafts only the vision component, and not one it also converts")
     if set(companions) - {"mtp"} or ("mtp" in selected) != ("mtp" in companions):
         raise ValueError("Gemma 4 mtp requires --source mtp=ASSISTANT and nothing else")
     config = text_config(base.config)
@@ -729,6 +818,8 @@ def build_model(
         }
     if "vision" in selected:
         records["vision"] = {"config": vision_config(base.config, config)}
+    elif "vision" in grafted:
+        records["vision"] = _grafted_vision_record(grafted["vision"], base.config, config)
     template = resource_paths(base.root, resource_overrides)["chat_template.jinja"]
     if not template.is_file():
         raise ValueError(f"chat template not found: {template}; pass --resource chat_template.jinja=PATH")
@@ -760,7 +851,11 @@ def build_model(
         records["vision"]["resources"] = {"processor_config.json": object_id}
         resources[object_id] = data
     model = Model(
-        records, resources=resources, token_count=count, special_token_ids=special
+        records,
+        resources=resources,
+        token_count=count,
+        special_token_ids=special,
+        grafted=tuple(component for component in ("vision",) if component in grafted),
     )
     builder = _Builder(model, base)
     hidden = config["hidden_size"]

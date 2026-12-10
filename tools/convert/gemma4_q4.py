@@ -311,10 +311,13 @@ class Q4Options:
     gguf_source: Path | None = None
     q5_gptq_source: Path | None = None
     q5_units: tuple[str, ...] = ()
+    vision_tower: str = "q8"
 
     def __post_init__(self):
         if self.weights not in Q4_WEIGHTS:
             raise ValueError(f"--weights must be one of {Q4_WEIGHTS}, got {self.weights!r}")
+        if self.vision_tower not in ("bf16", "q8", "fp8"):
+            raise ValueError(f"--vision-tower must be bf16, q8 or fp8, got {self.vision_tower!r}")
         if self.scale_search not in SCALE_SEARCHES:
             raise ValueError(f"--scale-search must be one of {SCALE_SEARCHES}, got {self.scale_search!r}")
         regions = parse_region_groups(list(self.region_groups))
@@ -621,6 +624,9 @@ def build_recipe(model, source, options: Q4Options, *, device: str, rows_per_chu
                 recipe.assign(name, **q4_table_assignment("q4_g32" if mtp_weights == "q4" else mtp_weights))
     if options.mtp_head != "fp8":
         recipe.assign("mtp/output_head", **q4_table_assignment(options.mtp_head))
+    from .gemma4 import vision_tower_recipe
+
+    vision_tower_recipe(model, recipe, options.vision_tower)
     if options.weights == "q4_g32":
         gemma4_q4_a8(model, recipe, {"base": source})
     name = {
@@ -648,6 +654,8 @@ def build_recipe(model, source, options: Q4Options, *, device: str, rows_per_chu
         name += "_mtp_" + mtp_weights
     if options.mtp_head != "fp8":
         name += "_mtp_head_" + options.mtp_head
+    if "vision" in model.components:
+        name += "_vision_" + options.vision_tower
     prepared = recipe.prepare(device=device, rows_per_chunk=rows_per_chunk)
     payload = sum(encoded_size(job.spec.layout, job.spec.format, job.spec.shape) for job in prepared.weights)
     vocabulary_job = next(job for job in prepared.weights if "text/output_head" in job.parameters)
@@ -689,6 +697,32 @@ def build_recipe(model, source, options: Q4Options, *, device: str, rows_per_chu
         q4_groups=q4_groups if groups else None,
         payload=payload,
         vocabulary=vocabulary,
+    )
+
+
+def build_vision_recipe(model, options: Q4Options, *, device: str, rows_per_chunk: int) -> Q4Build:
+    """Recipe and receipt facts of a vision-only micro-artifact (the graft source of `tools.convert.graft`).
+
+    It stores the tower and its ``processor_config.json`` only; it is not a deliverable, so the name says
+    which tower encoding it carries and the vocabulary/group fields are empty.
+    """
+    from tools.artifact.layouts import encoded_size
+
+    from .gemma4 import vision_tower_recipe
+    from .recipe import Recipe
+
+    recipe = Recipe(model)
+    vision_tower_recipe(model, recipe, options.vision_tower)
+    prepared = recipe.prepare(device=device, rows_per_chunk=rows_per_chunk)
+    payload = sum(encoded_size(job.spec.layout, job.spec.format, job.spec.shape) for job in prepared.weights)
+    return Q4Build(
+        recipe=recipe,
+        name="vision_" + options.vision_tower,
+        groups={},
+        scale_search=None,
+        q4_groups=None,
+        payload=payload,
+        vocabulary={},
     )
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from safetensors.torch import save_file
@@ -18,7 +19,7 @@ from tools.convert.sources.safetensors import SafetensorsSource
 DIMS = {"hidden": 128, "inter": 64, "dim": 128}
 
 
-def _config(hidden=16, inter=32, dim=8, vision=False):
+def _config(hidden=16, inter=32, dim=8, vision=False, vision_dims=None):
     config = {
         "architectures": ["Gemma4ForConditionalGeneration"],
         "model_type": "gemma4",
@@ -50,6 +51,7 @@ def _config(hidden=16, inter=32, dim=8, vision=False):
         },
     }
     if vision:
+        v_hidden, v_inter, v_dim, patch, pos = vision_dims or (8, 16, 4, 2, 8)
         config.update(
             {
                 "boi_token_id": 5,
@@ -57,15 +59,15 @@ def _config(hidden=16, inter=32, dim=8, vision=False):
                 "image_token_id": 7,
                 "vision_soft_tokens_per_image": 4,
                 "vision_config": {
-                    "hidden_size": 8,
-                    "intermediate_size": 16,
+                    "hidden_size": v_hidden,
+                    "intermediate_size": v_inter,
                     "num_hidden_layers": 1,
                     "num_attention_heads": 2,
                     "num_key_value_heads": 2,
-                    "head_dim": 4,
-                    "patch_size": 2,
+                    "head_dim": v_dim,
+                    "patch_size": patch,
                     "pooling_kernel_size": 3,
-                    "position_embedding_size": 8,
+                    "position_embedding_size": pos,
                     "hidden_activation": "gelu_pytorch_tanh",
                     "rms_norm_eps": 1e-6,
                     "standardize": True,
@@ -76,9 +78,9 @@ def _config(hidden=16, inter=32, dim=8, vision=False):
     return config
 
 
-def _checkpoint(path, hidden=16, inter=32, dim=8, vision=False):
+def _checkpoint(path, hidden=16, inter=32, dim=8, vision=False, vision_dims=None):
     path.mkdir()
-    (path / "config.json").write_text(json.dumps(_config(hidden, inter, dim, vision=vision)))
+    (path / "config.json").write_text(json.dumps(_config(hidden, inter, dim, vision=vision, vision_dims=vision_dims)))
     vocab = 8
     tensors = {
         "model.language_model.embed_tokens.weight": torch.arange(vocab * hidden)
@@ -126,7 +128,7 @@ def _checkpoint(path, hidden=16, inter=32, dim=8, vision=False):
             tensors[src + name + ".weight"] = torch.ones(hidden, dtype=torch.bfloat16)
         tensors[src + "layer_scalar"] = torch.tensor([0.25], dtype=torch.float32)
     if vision:
-        v_hidden, v_inter, v_dim, patch, pos = 8, 16, 4, 2, 8
+        v_hidden, v_inter, v_dim, patch, pos = vision_dims or (8, 16, 4, 2, 8)
         pixels = 3 * patch * patch
         q_rows = 2 * v_dim
         tensors["model.embed_vision.embedding_projection.weight"] = torch.arange(
@@ -184,7 +186,7 @@ def _checkpoint(path, hidden=16, inter=32, dim=8, vision=False):
             json.dumps(
                 {
                     "image_processor": {
-                        "patch_size": 2,
+                        "patch_size": patch,
                         "pooling_kernel_size": 3,
                         "image_seq_length": 4,
                         "image_processor_type": "Gemma4ImageProcessor",
@@ -609,3 +611,265 @@ def test_assistant_centroid_fields_follow_ordered_embedding_flag(tmp_path, order
                 _values(model, "mtp/output_head").reshape(-1),
                 assistant.read_flat("model.embed_tokens.weight", 0, 64),
             )
+
+
+# A tower whose hidden size is a Q8 group multiple: hidden 32 = 2 heads x head_dim 16, patch 16 (K = 768),
+# intermediate 64. The published tower's shapes are in `VISION_TOWER_DIMS`.
+VISION_Q8_DIMS = (32, 64, 16, 16, 8)
+VISION_TOWER_DIMS = {
+    "hidden_size": 1152,
+    "intermediate_size": 4304,
+    "num_hidden_layers": 27,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 16,
+    "head_dim": 72,
+    "patch_size": 16,
+    "pooling_kernel_size": 3,
+    "position_embedding_size": 10240,
+    "hidden_activation": "gelu_pytorch_tanh",
+    "rms_norm_eps": 1e-6,
+    "standardize": True,
+    "rope_parameters": {"rope_theta": 100.0, "rope_type": "default"},
+}
+
+
+def _text_artifact(tmp_path, source, name="text"):
+    model = build_model(source)
+    recipe = Recipe(model)
+    gemma4_31b_bf16(model, recipe, {"base": source})
+    out = tmp_path / f"{name}.ninfer"
+    convert(model, recipe, out, device="cpu", rows_per_chunk=4)
+    return out
+
+
+def _tower_artifact(tmp_path, source, tower):
+    from tools.convert.gemma4 import build_vision_model, vision_tower_recipe
+
+    model = build_vision_model(source)
+    recipe = Recipe(model)
+    vision_tower_recipe(model, recipe, tower)
+    out = tmp_path / f"tower-{tower}.ninfer"
+    convert(model, recipe, out, device="cpu", rows_per_chunk=4)
+    return out
+
+
+def test_vision_tower_q8_recipe_uses_the_documented_classes(tmp_path):
+    from tools.convert.gemma4 import vision_tower_recipe
+
+    with _checkpoint(tmp_path / "source", hidden=32, inter=64, dim=16, vision=True,
+                     vision_dims=VISION_Q8_DIMS) as source:
+        model = build_model(source, components=("text", "vision"))
+
+        def stored(recipe, name):
+            return recipe.selections[name][0].format
+
+        recipe = Recipe(model)
+        vision_tower_recipe(model, recipe, "q8")
+        for role in ("query", "key", "value", "output"):
+            assert stored(recipe, f"vision/layers/0/attention/{role}") == "q8_g32_fp16"
+        for role in ("gate", "up"):
+            assert stored(recipe, f"vision/layers/0/mlp/{role}") == "q8_g32_fp16"
+        assert stored(recipe, "vision/layers/0/mlp/down") == "fp8_e4m3fn_row_bf16"
+        assert stored(recipe, "vision/patch_projection") == "q8_g32_fp16"
+        assert stored(recipe, "vision/embedding_projection") == "q8_g32_fp16"
+        for name in ("vision/position_table", "vision/std_bias", "vision/std_scale",
+                     "vision/layers/0/input_norm", "vision/layers/0/attention/query_norm",
+                     "vision/layers/0/layer_scalar"):
+            assert stored(recipe, name) == model.parameters[name].direct_format
+        for name, parameter in model.parameters.items():
+            if name.startswith("vision/") and parameter.projection:
+                for input_name in parameter.inputs:
+                    assert recipe.policies[(name, input_name)] == "A16Only"
+
+        # bf16 is a no-op: every parameter keeps the checkpoint's stored format.
+        recipe = Recipe(model)
+        vision_tower_recipe(model, recipe, "bf16")
+        for name, parameter in model.parameters.items():
+            if name.startswith("vision/"):
+                assert stored(recipe, name) == parameter.direct_format
+
+        # fp8 stores every tower matrix per-row, `mlp/down` included.
+        recipe = Recipe(model)
+        vision_tower_recipe(model, recipe, "fp8")
+        for name, parameter in model.parameters.items():
+            if name.startswith("vision/") and parameter.projection:
+                assert stored(recipe, name) == "fp8_e4m3fn_row_bf16"
+
+        with pytest.raises(ValueError, match="--vision-tower"):
+            vision_tower_recipe(model, Recipe(model), "q4")
+
+
+def test_graft_appends_vision_without_touching_the_text_bytes(tmp_path):
+    from tools.artifact.schema import binding_parts
+    from tools.convert.graft import Graft, graft_artifacts
+
+    with _checkpoint(tmp_path / "source", hidden=32, inter=64, dim=16, vision=True,
+                     vision_dims=VISION_Q8_DIMS) as source:
+        text = _text_artifact(tmp_path, source)
+        tower = _tower_artifact(tmp_path, source, "q8")
+    grafted = tmp_path / "text-vision.ninfer"
+    with Artifact(text) as base, Artifact(tower) as tower_artifact:
+        graft_artifacts(base, [Graft.read(tower_artifact, "vision")], grafted)
+    with Artifact(text) as base, Artifact(tower) as tower_artifact, Artifact(grafted) as after:
+        assert set(after.directory.components) == {"text", "vision"}
+        assert after.directory.components["text"] == base.directory.components["text"]
+        assert after.directory.components["vision"] == tower_artifact.directory.components["vision"]
+        vision_ids = {
+            object_id
+            for name, binding in after.directory.bindings.items() if name.startswith("vision/")
+            for object_id, _, _ in binding_parts(binding, after.by_id, name)
+        }
+        resource_id = after.directory.components["vision"]["resources"]["processor_config.json"]
+        assert resource_id == "resource/vision/processor_config.json"
+        vision_ids.add(resource_id)
+        # Every pre-existing object's bytes and offset survive; the new objects follow them.
+        for obj in base.directory.objects:
+            assert obj.id not in vision_ids
+            assert after.read_object(obj.id) == base.read_object(obj.id)
+            assert after.by_id[obj.id].offset == obj.offset
+        assert after.read_object(resource_id) == tower_artifact.read_object(resource_id)
+        # The appended tower is the micro-artifact's stored bytes under fresh ids.
+        for name, binding in after.directory.bindings.items():
+            if not name.startswith("vision/"):
+                continue
+            got = [(after.read_object(o), b, e) for o, b, e in binding_parts(binding, after.by_id, name)]
+            want = [
+                (tower_artifact.read_object(o), b, e)
+                for o, b, e in binding_parts(tower_artifact.directory.bindings[name], tower_artifact.by_id, name)
+            ]
+            assert got == want
+        assert {after.by_id[o].format for o, _, _ in binding_parts(
+            after.directory.bindings["vision/layers/0/attention/query"], after.by_id, "q")} == {"q8_g32_fp16"}
+        assert {after.by_id[o].format for o, _, _ in binding_parts(
+            after.directory.bindings["vision/layers/0/mlp/down"], after.by_id, "d")} == {"fp8_e4m3fn_row_bf16"}
+        assert {after.by_id[o].format for o, _, _ in binding_parts(
+            after.directory.bindings["vision/position_table"], after.by_id, "p")} == {"bf16"}
+        # The text bindings, Uses and metadata are the source artifact's, byte for byte.
+        for name in base.directory.bindings:
+            assert after.directory.bindings[name] == base.directory.bindings[name]
+        assert [u for u in after.directory.uses if not u["parameter"].startswith("vision/")] == list(
+            base.directory.uses)
+        assert after.directory.metadata == base.directory.metadata
+        assert after.directory.payload_bytes > base.directory.payload_bytes
+
+
+def test_graft_refuses_a_tower_for_another_text_hidden(tmp_path):
+    from tools.convert.graft import Graft, graft_artifacts
+
+    with _checkpoint(tmp_path / "source", hidden=32, inter=64, dim=16, vision=True,
+                     vision_dims=VISION_Q8_DIMS) as source:
+        tower = _tower_artifact(tmp_path, source, "bf16")
+    with _checkpoint(tmp_path / "narrow", hidden=64, inter=64, dim=16) as source:
+        text = _text_artifact(tmp_path, source)
+    out = tmp_path / "refused.ninfer"
+    with Artifact(text) as base, Artifact(tower) as tower_artifact:
+        with pytest.raises(ValueError, match="projects to 32"):
+            graft_artifacts(base, [Graft.read(tower_artifact, "vision")], out)
+    assert not out.exists()
+
+
+def test_vision_only_micro_artifact_stores_one_component(tmp_path, monkeypatch):
+    from tools.convert import gemma4_q4_cli
+
+    # The CLI stamps the artifact with the checkout's HEAD and refuses tracked modifications; in-process
+    # there is no receipt to stamp, so the revision is stubbed.
+    monkeypatch.setattr(gemma4_q4_cli, "checkout_revision", lambda: "test")
+    with _checkpoint(tmp_path / "source", hidden=32, inter=64, dim=16, vision=True,
+                     vision_dims=VISION_Q8_DIMS):
+        out = tmp_path / "tower.ninfer"
+        args = gemma4_q4_cli.build_parser().parse_args([
+            "convert", "--model", str(tmp_path / "source"), "--out", str(out), "--no-mtp",
+            "--vision-only", "--vision-tower", "q8", "--device", "cpu", "--rows-per-chunk", "4",
+        ])
+        assert gemma4_q4_cli.convert_model(args) is None
+    with Artifact(out) as artifact:
+        assert set(artifact.directory.components) == {"vision"}
+        assert artifact.directory.components["vision"]["resources"]["processor_config.json"] == \
+            "resource/vision/processor_config.json"
+        assert {obj.id for obj in artifact.directory.objects if obj.id.startswith("resource/")} == {
+            "resource/vision/processor_config.json"}
+        # No text weight is read or stored.
+        assert not any(name.startswith("text/") for name in artifact.directory.bindings)
+        assert not any(name.startswith("weight/") for name in artifact.directory.bindings)
+
+
+def test_vision_tower_size_budget_matches_the_design():
+    from tools.artifact.layouts import encoded_size
+    from tools.convert.gemma4 import _Builder, _Unread, _add_vision, vision_tower_recipe
+    from tools.convert.model import Model
+    from tools.convert.recipe import Recipe, default_layout
+
+    def total(text_hidden, tower):
+        model = Model({"text": {"config": {"hidden_size": text_hidden}},
+                       "vision": {"config": {"model_type": "gemma4_vision", **VISION_TOWER_DIMS,
+                                             "text_hidden_size": text_hidden, "patch_pixels": 768,
+                                             "default_output_length": 280}}})
+        _add_vision(_Builder(model, _Unread()), model.components["vision"]["config"])
+        recipe = Recipe(model)
+        vision_tower_recipe(model, recipe, tower)
+        payload = 0
+        for name, parameter in model.parameters.items():
+            selection = recipe.selections[name][0]
+            layout = selection.layout or default_layout(selection.format)
+            payload += encoded_size(layout, selection.format, parameter.shape)
+        return payload
+
+    # Design 4.1: 0.626 / 0.599 / 1.151 GB on the 31B and 0.622 / 0.596 / 1.145 GB on the 26B. The Q8 tower
+    # is Q8_G32 words for everything but `mlp/down`, which is per-row FP8 because K = 4304 is not a multiple
+    # of 32; the position table stays BF16, so MiB are 596.7 / 572.4 / 1098.1 (and 593.7 / 569.6 / 1092.5).
+    q8, fp8, bf16 = total(5376, "q8"), total(5376, "fp8"), total(5376, "bf16")
+    assert (q8, fp8, bf16) == (625663692, 600256140, 1151487180)
+    assert (total(2816, "q8"), total(2816, "fp8"), total(2816, "bf16")) == (
+        622530252, 597301900, 1145588940)
+    assert round(q8 / 2**20) == 597 and round(fp8 / 2**20) == 572 and round(bf16 / 2**20) == 1098
+    assert fp8 < q8 < bf16
+
+
+def _convert_cli(arguments):
+    import os
+    import subprocess
+    import sys
+
+    return subprocess.run(
+        [sys.executable, "-B", "-m", "tools.convert", *arguments],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+
+
+def test_cli_grafts_the_vision_component_into_a_text_conversion(tmp_path):
+    from tools.artifact.schema import binding_parts
+    from tools.convert.graft import Graft
+
+    with _checkpoint(tmp_path / "source", hidden=32, inter=64, dim=16, vision=True,
+                     vision_dims=VISION_Q8_DIMS) as source:
+        tower = _tower_artifact(tmp_path, source, "bf16")
+        out = tmp_path / "grafted.ninfer"
+        result = _convert_cli([
+            "--model", str(source.root), "--recipe", "gemma4_31b_bf16", "--device", "cpu",
+            "--graft", f"vision={tower}", "--out", str(out),
+        ])
+        assert result.returncode == 0, result.stderr
+        refused = _convert_cli([
+            "--model", str(source.root), "--recipe", "gemma4_31b_bf16", "--device", "cpu",
+            "--components", "text,vision", "--graft", f"vision={tower}", "--out",
+            str(tmp_path / "both.ninfer"),
+        ])
+        assert refused.returncode != 0
+        assert "not also converted" in refused.stderr, refused.stderr
+    with Artifact(out) as artifact, Artifact(tower) as tower_artifact:
+        assert set(artifact.directory.components) == {"text", "vision"}
+        assert artifact.directory.components["vision"] == tower_artifact.directory.components["vision"]
+        assert artifact.read_object("resource/vision/processor_config.json") == \
+            tower_artifact.read_object("resource/vision/processor_config.json")
+        for name, binding in artifact.directory.bindings.items():
+            if not name.startswith("vision/"):
+                continue
+            got = [(artifact.read_object(o), b, e) for o, b, e in binding_parts(binding, artifact.by_id, name)]
+            want = [
+                (tower_artifact.read_object(o), b, e)
+                for o, b, e in binding_parts(tower_artifact.directory.bindings[name], tower_artifact.by_id, name)
+            ]
+            assert got == want
+        assert artifact.directory.provenance["grafts"]["vision"]["artifact_id"] == \
+            tower_artifact.artifact_id.hex()

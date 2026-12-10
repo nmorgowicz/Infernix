@@ -169,7 +169,7 @@ def test_cli_graft_copies_a_drafter_byte_for_byte(tmp_path):
          f"dflash2={reference}", "--out", str(tmp_path / "both.infernix")]
     )
     assert result.returncode != 0
-    assert "a grafted drafter is not also converted" in result.stderr, result.stderr
+    assert "a grafted component is not also converted" in result.stderr, result.stderr
 
 
 def _objects(artifact: Artifact, component: str) -> dict[str, bytes]:

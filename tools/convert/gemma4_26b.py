@@ -16,7 +16,8 @@ This is the first end-to-end 26B path, not a general recipe framework:
   default (``--mtp-weights``/``--mtp-head``), with ``bf16`` as the test-only opt-out and ``q4_g32`` as
   an opt-in. The assistant's outer projection and norms stay BF16. Without the assistant the artifact
   is text-only; ``--no-mtp`` states that choice explicitly.
-* no vision component.
+* optional ``--with-vision`` embeds the image tower (``--vision-tower q8|fp8|bf16``, default q8: Q8_G32
+  RowSplit with FP8 per-row ``mlp/down``, BF16 norms and position table).
 
 The source is read per expert through the safetensors header, so a 50 GB checkpoint is never
 materialized whole and no FP32 model copy exists.
@@ -30,7 +31,7 @@ import json
 from pathlib import Path
 import sys
 
-from .gemma4 import build_model
+from .gemma4 import VISION_TOWERS, build_model
 from .gemma4_expert_recipe import (
     DOWN_FORMATS,
     GATE_UP_FORMATS,
@@ -104,16 +105,23 @@ def resolve_mtp_encoding(
 
 
 def artifact_name(
-    has_assistant: bool, mtp_weights: str, mtp_head: str, expert_format: str = "q4_g64_fp16"
+    has_assistant: bool, mtp_weights: str, mtp_head: str, expert_format: str = "q4_g64_fp16",
+    vision_tower: str | None = None,
 ) -> str:
-    """The receipt name: it states the text recipe and, when present, the assistant's storage."""
+    """The receipt name: it states the text recipe and, when present, the assistant's storage and the
+    vision tower's encoding."""
     experts = expert_format.removesuffix("_fp16")
+    name = "Gemma 4 26B-A4B text"
     if not has_assistant:
-        return f"Gemma 4 26B-A4B text ({experts} experts, BF16 rest)"
-    return (
-        f"Gemma 4 26B-A4B text + MTP assistant (layers {mtp_weights}, head {mtp_head}; "
-        f"{experts} experts)"
-    )
+        name += f" ({experts} experts, BF16 rest)"
+    else:
+        name += (
+            f" + MTP assistant (layers {mtp_weights}, head {mtp_head}; "
+            f"{experts} experts)"
+        )
+    if vision_tower is not None:
+        name += f" + vision ({vision_tower})"
+    return name
 
 
 def build_recipe(
@@ -129,6 +137,7 @@ def build_recipe(
     expert_arm: str | None = None,
     text_projections: str = "bf16",
     text_head: str = "bf16",
+    vision_tower: str = "q8",
 ) -> Recipe:
     recipe = Recipe(model)
     config = model.config
@@ -192,6 +201,9 @@ def build_recipe(
         recipe.assign("mtp/output_head", format=FP8, method=fp8_row_maxabs)
     elif head != "bf16":
         recipe.assign("mtp/output_head", **q4_table_assignment(head))
+    from .gemma4 import vision_tower_recipe
+
+    vision_tower_recipe(model, recipe, vision_tower)
     return recipe
 
 
@@ -285,6 +297,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "q4_g32_fp16). Needs the assistant. Draft quality, not target output, is at risk",
     )
     parser.add_argument(
+        "--with-vision",
+        action="store_true",
+        help="embed the image tower (default: text only). It is opt-in at serve time like every other "
+        "model; the artifact only declares the capability",
+    )
+    parser.add_argument(
+        "--vision-tower",
+        choices=VISION_TOWERS,
+        default="q8",
+        help="stored encoding of the tower: q8 (default: Q8_G32 RowSplit, FP8 per-row for mlp/down, "
+        "BF16 norms and position table; ~0.58 GiB), bf16 (~1.07 GiB) or fp8 (~0.56 GiB)",
+    )
+    parser.add_argument(
         "--assistant-source",
         default="google/gemma-4-26B-A4B-it-assistant",
         help="provenance assistant source name (default: google/gemma-4-26B-A4B-it-assistant)",
@@ -340,9 +365,14 @@ def main(argv: list[str] | None = None) -> int:
     assistant_source = (
         SafetensorsSource(args.mtp_assistant) if args.mtp_assistant is not None else None
     )
+    components = ["text"]
+    if args.with_vision:
+        components.append("vision")
+    if assistant_source is not None:
+        components.append("mtp")
     model = build_model(
         source,
-        components=("text", "mtp") if assistant_source is not None else ("text",),
+        components=tuple(components),
         companions={"mtp": assistant_source} if assistant_source is not None else None,
     )
     config = model.config
@@ -379,6 +409,7 @@ def main(argv: list[str] | None = None) -> int:
         expert_arm=args.expert_arm,
         text_projections=args.text_projections,
         text_head=args.text_head,
+        vision_tower=args.vision_tower,
     )
     mtp_weights, mtp_head = resolve_mtp_encoding(
         assistant_source is not None, args.mtp_weights, args.mtp_head
@@ -411,11 +442,20 @@ def main(argv: list[str] | None = None) -> int:
         "text_head": args.text_head,
         "mtp_weights": mtp_weights if assistant_source is not None else None,
         "mtp_head": mtp_head if assistant_source is not None else None,
+        "vision_tower": args.vision_tower if args.with_vision else None,
+        "processor_config_sha256": (
+            sha256_file(args.checkpoint / "processor_config.json") if args.with_vision else None
+        ),
         "artifact": (
-            f"text + MTP assistant (layers {mtp_weights}, head {mtp_head}); "
-            "explicit global K==V; no vision"
+            (
+                f"text + MTP assistant (layers {mtp_weights}, head {mtp_head}); explicit global K==V; "
+                + (f"vision ({args.vision_tower})" if args.with_vision else "no vision")
+            )
             if assistant_source is not None
-            else "text-only; explicit global K==V; no vision; no MTP"
+            else (
+                "text-only; explicit global K==V; "
+                + (f"vision ({args.vision_tower})" if args.with_vision else "no vision; no MTP")
+            )
         ),
     }
     if assistant_source is not None:
@@ -428,7 +468,8 @@ def main(argv: list[str] | None = None) -> int:
         args.output,
         name=args.name
         or artifact_name(
-            assistant_source is not None, mtp_weights, mtp_head, expert_format
+            assistant_source is not None, mtp_weights, mtp_head, expert_format,
+            vision_tower=args.vision_tower if args.with_vision else None,
         ),
         provenance=provenance,
         device=args.device,

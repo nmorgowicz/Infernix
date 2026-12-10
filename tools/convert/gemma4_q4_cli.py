@@ -18,6 +18,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from .gemma4 import VISION_TOWERS
 from .gemma4_q4 import (
     ASSISTANT_HINT,
     MTP_HEADS,
@@ -30,6 +31,7 @@ from .gemma4_q4 import (
     SCALE_SEARCHES,
     Q4Options,
     build_recipe,
+    build_vision_recipe,
     check_assistant,
     normalize_config,
     render,
@@ -64,9 +66,11 @@ def verify_artifact(path: Path) -> dict:
 
     with Artifact(path) as artifact:
         summary = artifact_summary(artifact)
-        config = artifact.directory.components["text"]["config"]
-        if config.get("architectures") != ["Gemma4ForCausalLM"]:
+        text = artifact.directory.components.get("text")
+        if text is not None and text["config"].get("architectures") != ["Gemma4ForCausalLM"]:
             raise ValueError("Artifact is not a Gemma 4 text model")
+        if text is None and "vision" not in artifact.directory.components:
+            raise ValueError("Artifact is neither a Gemma 4 text nor a vision artifact")
         # Iterating every object checks continuation headers, lengths and encodings.
         for obj in artifact.objects:
             for _ in artifact.iter_object(obj.id):
@@ -95,6 +99,7 @@ def options_from(args: argparse.Namespace) -> Q4Options:
         gguf_source=args.gguf_source,
         q5_gptq_source=args.q5_gptq_source,
         q5_units=tuple(args.q5_unit),
+        vision_tower=args.vision_tower,
     )
 
 
@@ -131,6 +136,11 @@ def check_convert_arguments(args: argparse.Namespace) -> tuple[Q4Options, Path]:
         raise ValueError(f"Pass --mtp-assistant <dir> ({ASSISTANT_HINT}) or explicitly --no-mtp")
     if args.no_mtp and (args.mtp_weights is not None or args.mtp_head != "fp8"):
         raise ValueError("--mtp-weights/--mtp-head need the MTP assistant; they cannot be combined with --no-mtp")
+    if args.vision_only:
+        if args.mtp_assistant is not None:
+            raise ValueError("--vision-only writes the vision component alone; pass --no-mtp")
+        if args.text_only:
+            raise ValueError("--vision-only and --text-only are exclusive")
     options = options_from(args)
     resource_overrides(args)
     if args.mtp_assistant is not None:
@@ -155,24 +165,37 @@ def convert_model(args: argparse.Namespace) -> None:
             else None
         )
         original_config = source.config
-        source.config = normalize_config(original_config)
-        components = select_components(
-            bool(original_config.get("vision_config")), args.text_only, assistant is not None
+        if not args.vision_only:
+            # The 31B text recipe's normalization; a vision-only micro-artifact reads no text geometry.
+            source.config = normalize_config(original_config)
+        components = (
+            ("vision",)
+            if args.vision_only
+            else select_components(bool(original_config.get("vision_config")), args.text_only, assistant is not None)
         )
-        model = build_model(
-            source,
-            components=components,
-            companions={"mtp": assistant} if assistant else None,
-            resource_overrides=overrides,
-        )
+        if args.vision_only:
+            from tools.convert.gemma4 import build_vision_model
+
+            if not original_config.get("vision_config"):
+                raise ValueError("--vision-only needs a checkpoint with vision_config")
+            model = build_vision_model(source, resource_overrides=overrides)
+        else:
+            model = build_model(
+                source,
+                components=components,
+                companions={"mtp": assistant} if assistant else None,
+                resource_overrides=overrides,
+            )
         # A bounded read forces the adapter to check every selected source shape.
         for parameter in model.parameters.values():
             parameter.source.values(0, 1)
         sources = [source] + ([assistant] if assistant else [])
         if any(src.describe(name).dtype not in ("BF16", "F32") for src in sources for name in src.weight_map):
             raise ValueError("Expected BF16 weights (F32 scalars allowed)")
-        built = build_recipe(
-            model, source, options, device=args.device, rows_per_chunk=args.rows_per_chunk
+        built = (
+            build_vision_recipe(model, options, device=args.device, rows_per_chunk=args.rows_per_chunk)
+            if args.vision_only
+            else build_recipe(model, source, options, device=args.device, rows_per_chunk=args.rows_per_chunk)
         )
         print(
             json.dumps(
@@ -185,8 +208,8 @@ def convert_model(args: argparse.Namespace) -> None:
                     "weight_gib": built.payload / 2**30,
                     "q4_groups": built.q4_groups,
                     "vocabulary": built.vocabulary,
-                    "global_head_dim": model.config["global_head_dim"],
-                    "num_global_key_value_heads": model.config["num_global_key_value_heads"],
+                    "global_head_dim": None if args.vision_only else model.config["global_head_dim"],
+                    "num_global_key_value_heads": None if args.vision_only else model.config["num_global_key_value_heads"],
                 },
                 indent=2,
             ),
@@ -195,12 +218,25 @@ def convert_model(args: argparse.Namespace) -> None:
         if args.dry_run:
             return
         output.parent.mkdir(parents=True, exist_ok=True)
-        input_files = sorted(
-            set(source.weight_map.values())
-            | {args.model / "config.json", args.model / "model.safetensors.index.json"}
-        )
-        if "vision" in components:
+        if args.vision_only:
+            prefixes = ("model.vision_tower.", "model.embed_vision.")
+            metadata_files = {
+                path for path in (args.model / "config.json", args.model / "model.safetensors.index.json")
+                if path.is_file()
+            }
+            input_files = sorted(
+                {file for name, file in source.weight_map.items() if name.startswith(prefixes)}
+                | metadata_files
+            )
             input_files.append(args.model / "processor_config.json")
+        else:
+            metadata_files = {
+                path for path in (args.model / "config.json", args.model / "model.safetensors.index.json")
+                if path.is_file()
+            }
+            input_files = sorted(set(source.weight_map.values()) | metadata_files)
+            if "vision" in components:
+                input_files.append(args.model / "processor_config.json")
         print("Hashing source inputs (read-only)", flush=True)
         provenance = {
             "repository": "infernix",
@@ -208,10 +244,19 @@ def convert_model(args: argparse.Namespace) -> None:
             "tool_sha256": sha256_file(Path(__file__)),
             "source": str(args.model.resolve()),
             "source_sha256": {file.name: sha256_file(file) for file in input_files},
-            "resources": {
-                role: {"path": str(path.resolve()), "sha256": sha256_file(path)}
-                for role, path in sorted(resource_paths(args.model, overrides).items())
-            },
+            "resources": (
+                {
+                    "processor_config.json": {
+                        "path": str((args.model / "processor_config.json").resolve()),
+                        "sha256": sha256_file(args.model / "processor_config.json"),
+                    }
+                }
+                if args.vision_only
+                else {
+                    role: {"path": str(path.resolve()), "sha256": sha256_file(path)}
+                    for role, path in sorted(resource_paths(args.model, overrides).items())
+                }
+            ),
             "normalized_text_config": source.config["text_config"],
             "recipe": built.name,
             "q4_groups": built.q4_groups,
@@ -307,6 +352,20 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     build.add_argument("--rows-per-chunk", type=int, default=512)
     build.add_argument("--text-only", action="store_true", help="Omit source vision tower")
+    build.add_argument(
+        "--vision-tower",
+        choices=VISION_TOWERS,
+        default="q8",
+        help="Stored encoding of the vision tower: q8 (default: Q8_G32 RowSplit, FP8 per-row for mlp/down "
+        "whose K = 4304, BF16 norms/position table; ~0.58 GiB), bf16 (the reference build, ~1.07 GiB) or "
+        "fp8 (per-row FP8 for every matrix, ~0.56 GiB)",
+    )
+    build.add_argument(
+        "--vision-only",
+        action="store_true",
+        help="Write the vision component alone (a graft source for `python -m tools.convert.graft`); needs "
+        "--no-mtp and reads only the tower's tensors",
+    )
     build.add_argument(
         "--weights",
         choices=Q4_WEIGHTS,
