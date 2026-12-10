@@ -90,7 +90,7 @@ struct Options {
     infernix::KvCacheStorage gemma4_sliding_kv = infernix::KvCacheStorage::BFloat16;
     infernix::Gemma4Q5Prefill gemma4_q5_prefill = infernix::Gemma4Q5Prefill::A16;
     infernix::Gemma4MoePrefill gemma4_moe_prefill = infernix::Gemma4MoePrefill::Int8G64;
-    infernix::Gemma4MoeKernel gemma4_moe_kernel = infernix::Gemma4MoeKernel::Grouped;
+    infernix::Gemma4MoeKernel gemma4_moe_kernel = infernix::Gemma4MoeKernel::Wide;
     infernix::Gemma4DecodeInvariant gemma4_decode_invariant = infernix::Gemma4DecodeInvariant::Mtp;
     std::uint32_t gemma4_host_experts = 0;
     std::uint32_t gemma4_offload_frames = 0;

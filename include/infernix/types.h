@@ -964,8 +964,9 @@ struct EngineOptions {
     // exact grouped integer route (the opt-out). int8-g* quantize per 32/64 K values and run
     // the grouped s8 tensor-core GEMM. Lossy activation-only opt-ins; weights stay exact.
     Gemma4MoePrefill gemma4_moe_prefill = Gemma4MoePrefill::Int8G64;
-    // Gemma4 26B-A4B (--gemma4-moe-prefill-kernel): the INT8 gate/up prefill schedule.
-    Gemma4MoeKernel gemma4_moe_kernel = Gemma4MoeKernel::Grouped;
+    // Gemma4 26B-A4B (--gemma4-moe-prefill-kernel): the INT8 gate/up prefill schedule; wide
+    // (default) is bit-identical to grouped, which stays as the opt-out.
+    Gemma4MoeKernel gemma4_moe_kernel = Gemma4MoeKernel::Wide;
     // Gemma4 (--gemma4-decode-invariant off|on|mtp): width-invariant decode and verification (the
     // registered dense projection routes and the attention context split). mtp (default) applies it on
     // a Gemma 4 text artifact at hidden 2,816 (26B-A4B) or 5,376 (31B) that carries an MTP assistant,
