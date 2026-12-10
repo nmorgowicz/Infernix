@@ -41,5 +41,6 @@ constexpr Q4Route q4_g32_route(std::int32_t rows, std::int32_t k, std::int32_t t
 }
 
 bool q4_exact_prefill();
+bool q4_a8_unsplit();
 
 } // namespace infernix::ops::detail
