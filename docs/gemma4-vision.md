@@ -29,6 +29,11 @@ same parts on `/v1/chat/completions`, `/v1/responses` and the Anthropic route.
 The launcher's configure page exposes `--vision`, `--vision-offload`, `--vision-max-soft-tokens` and
 `--gemma4-fp8-prefill-split-k`.
 
+On the 26B, the default schedule and image-span fixes made six chunk/ring straddle cases
+bit-identical between chunk sizes 512 and 2048 (90/90 answer-position argmax matches). Selecting
+`on` restores the earlier FP8 K-split schedule and does not guarantee this identity. The 31B
+still has width-dependent numerical differences; do not assume cross-chunk bit identity there.
+
 A server-wide `--vision-max-soft-tokens` is the cap. A request may lower or raise the budget for its own prompt with
 the field `vision_max_soft_tokens` (same five values); a request above the server's cap is clamped to it.
 
