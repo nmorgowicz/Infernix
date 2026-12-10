@@ -87,12 +87,16 @@ int run_rope_case(const char* label, int tokens, std::uint32_t seed) {
                     for (int i = 0; i < kHalf; ++i) {
                         const std::size_t base =
                             (static_cast<std::size_t>(t) * kHeads + head) * kDim + axis * 36 + i;
-                        const double a    = source[base];
-                        const double b    = source[base + kHalf];
-                        const double c    = angles[axis * 36 + i];
-                        const double s    = angles[axis * 36 + kHalf + i];
-                        ideal[base]       = a * c - b * s;
-                        ideal[base + kHalf] = b * c + a * s;
+                        // The kernel rounds each product to bf16 (HF multiplies bf16 tensors) before the add.
+                        const auto product = [](float x, float y) {
+                            return static_cast<double>(bf16_to_f32(f32_to_bf16(x * y)));
+                        };
+                        const float a = source[base];
+                        const float b = source[base + kHalf];
+                        const float c = angles[axis * 36 + i];
+                        const float s = angles[axis * 36 + kHalf + i];
+                        ideal[base]         = product(a, c) - product(b, s);
+                        ideal[base + kHalf] = product(b, c) + product(a, s);
                     }
                 }
             }
