@@ -124,6 +124,10 @@ const CONTEXT: FormSection = {
         { value: "grouped", label: "Grouped (stock-grid reference)" },
       ],
       unsetLabel: "Wide (default)",
+      more: true,
+    },
+    {
+      kind: "select",
       flag: "--gemma4-fp8-prefill-split-k",
       label: "Gemma 4 FP8 prefill K split",
       help: "Controls the clustered K-split reduction for dense FP8 prefill. Off (default) uses the width-invariant A16 GEMM; on restores the previous K-split route.",
