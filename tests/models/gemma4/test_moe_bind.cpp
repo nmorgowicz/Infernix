@@ -404,11 +404,14 @@ Gemma4MoeLayerContract parse_layer(const Json& value) {
     const auto& bank = value.at("bank");
     contract.bank.object       = parse_object(bank);
     contract.bank.format       = parse_format(bank.at("format").get<std::string>());
+    contract.bank.down_format  = parse_format(bank.at("down_format").get<std::string>());
     contract.bank.experts      = bank.at("experts").get<std::uint64_t>();
     contract.bank.hidden       = bank.at("hidden").get<std::uint64_t>();
     contract.bank.intermediate = bank.at("intermediate").get<std::uint64_t>();
     contract.bank.group_size   = bank.at("group_size").get<std::uint64_t>();
     contract.bank.bits         = bank.at("bits").get<std::uint64_t>();
+    contract.bank.down_group_size = bank.at("down_group_size").get<std::uint64_t>();
+    contract.bank.down_bits       = bank.at("down_bits").get<std::uint64_t>();
     contract.bank.record_bytes = bank.at("record_bytes").get<std::uint64_t>();
     contract.bank.record_stride = bank.at("record_stride").get<std::uint64_t>();
     contract.bank.layer_bytes  = bank.at("layer_bytes").get<std::uint64_t>();
