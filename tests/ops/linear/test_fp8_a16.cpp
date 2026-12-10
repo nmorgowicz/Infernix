@@ -277,6 +277,68 @@ int fp8_a16_column_invariance() {
     return failures;
 }
 
+// The Gemma4 dense no-K-split prefill route (LinearRoutes::Gemma4Fp8NoKSplit, the default of
+// --gemma4-fp8-prefill-split-k off): a token's output row is one full-K dot product, so the bits
+// must not depend on the call's width. The widths below sit where the width-dispatched route's
+// clustered K reduction differs (T=64 keeps a base-CTA count under kSplitMaxBaseCtas and takes an
+// 8-way split; T=513 exceeds it and runs unsplit), so a dropped route fails this.
+int gemma4_no_ksplit_width_invariance() {
+    int failures = 0;
+    for (const auto& [n, k] : {std::pair{8192, 2816}, std::pair{2816, 4096}}) {
+        auto host = make_fp8_weight(n, k, 951U + static_cast<std::uint32_t>(n));
+        std::uint32_t state = static_cast<std::uint32_t>(k) ^ static_cast<std::uint32_t>(n);
+        const auto next = [&state] { return state = state * 1664525U + 1013904223U; };
+        for (std::uint64_t i = 0; i < host.code_plane_bytes; ++i) {
+            auto code = static_cast<std::uint8_t>(next() >> 24);
+            if ((code & 0x7FU) == 0x7FU) code ^= 1U; // not NaN
+            host.payload[i] = code;
+        }
+        constexpr int kTokens = 513;
+        std::vector<std::uint16_t> activation(static_cast<std::size_t>(k) * kTokens);
+        for (auto& bits : activation) {
+            const std::uint32_t r = next();
+            bits = static_cast<std::uint16_t>(((r >> 31) << 15) | ((107U + (r >> 8) % 25U) << 7) | (r & 0x7FU));
+        }
+        void *weight = nullptr, *x = nullptr, *y = nullptr;
+        infernix::test::cuda_check(cudaMalloc(&weight, host.payload.size()), "weight");
+        infernix::test::cuda_check(cudaMalloc(&x, activation.size() * 2), "activation");
+        infernix::test::cuda_check(cudaMalloc(&y, static_cast<std::size_t>(n) * kTokens * 2), "output");
+        infernix::test::cuda_check(cudaMemcpy(weight, host.payload.data(), host.payload.size(), cudaMemcpyHostToDevice),
+                                   "upload weight");
+        infernix::test::cuda_check(cudaMemcpy(x, activation.data(), activation.size() * 2, cudaMemcpyHostToDevice),
+                                   "upload activation");
+        const Weight w = host.device_weight(weight);
+        DeviceArena workspace(256);
+        const auto first_row = [&](int t, ops::LinearRoutes routes) {
+            Tensor input(x, DType::BF16, {k, t});
+            Tensor output(y, DType::BF16, {n, t});
+            ops::linear(input, w, output, ops::LinearPolicy::A16Only, workspace, nullptr, routes);
+            std::vector<std::uint16_t> row(static_cast<std::size_t>(n));
+            infernix::test::cuda_check(
+                cudaMemcpy(row.data(), y, static_cast<std::size_t>(n) * 2, cudaMemcpyDeviceToHost), "read row");
+            return row;
+        };
+        const auto narrow =
+            first_row(64, ops::LinearRoutes::Gemma4Fp8NoKSplit);
+        const auto wide = first_row(kTokens, ops::LinearRoutes::Gemma4Fp8NoKSplit);
+        if (narrow != wide) {
+            std::cerr << "FP8_A16 Gemma4 no-K-split [" << n << "," << k << "]: T=64 and T=" << kTokens
+                      << " disagree on the same token\n";
+            ++failures;
+        }
+        const auto wide_default = first_row(kTokens, ops::LinearRoutes::Exact);
+        if (wide != wide_default) {
+            std::cerr << "FP8_A16 Gemma4 no-K-split [" << n << "," << k << "]: the route differs from the unsplit "
+                      << "default dispatch at T=" << kTokens << "\n";
+            ++failures;
+        }
+        cudaFree(weight);
+        cudaFree(x);
+        cudaFree(y);
+    }
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(linear_fp8_a16) {
@@ -285,8 +347,8 @@ INFERNIX_OP_TEST(linear_fp8_a16) {
         return 77;
     }
     try {
-        const int failures =
-            run_fp8_a16() + run_flash_next_fp8_a16() + run_122b_fp8_f32_a16() + fp8_a16_column_invariance();
+        const int failures = run_fp8_a16() + run_flash_next_fp8_a16() + run_122b_fp8_f32_a16() +
+                             fp8_a16_column_invariance() + gemma4_no_ksplit_width_invariance();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " FP8 A16 Linear\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

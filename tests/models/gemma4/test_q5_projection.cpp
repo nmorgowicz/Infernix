@@ -6,6 +6,7 @@
 #include "ops/op_tester.h"
 #include "core/decode_graph.h"
 
+#include <algorithm>
 #include <array>
 #include <exception>
 #include <iostream>
@@ -228,6 +229,59 @@ int run_int8(int n, int k, std::uint32_t seed) {
     }
     return failures;
 }
+// The dense no-K-split route (LinearRoutes::Gemma4Fp8NoKSplit, the default of
+// --gemma4-fp8-prefill-split-k off) must survive project(): the model-level dispatch forwards the
+// per-engine route set into ops::linear, so a wide FP8 A16 call runs the ordinary non-clustered
+// GEMM. A dropped route falls back to the width-dispatched schedule, whose clustered K reduction
+// differs between the two widths below (T=64 stays under the base-CTA budget and splits; T=511
+// exceeds it), so row 0's bits then depend on the call's width.
+int run_no_ksplit(int n, int k, std::uint32_t seed) {
+    constexpr int kNarrow = 64;
+    constexpr int kWide = 511; // below kFp8CublasMinTokens: the FP8 A16 route stays in ops::linear
+    auto host = test::linear::make_fp8_weight(n, k, seed);
+    const auto activation = oracle::make_activation(k, kWide, seed + 1);
+    DeviceBuffer device_weight(host.payload.size()), device_x(activation.size() * 2);
+    device_weight.copy_from_host(host.payload.data(), device_weight.bytes);
+    device_x.copy_from_host(activation.data(), device_x.bytes);
+    const Weight weight = host.device_weight(device_weight.p);
+    DeviceContext context;
+    ops::Fp8RowCublasContext gemm(context.stream);
+    int failures = 0;
+    std::vector<std::uint16_t> narrow_row0(static_cast<std::size_t>(n));
+    std::vector<std::uint16_t> wide_row0(static_cast<std::size_t>(n));
+    for (int tokens : {kNarrow, kWide}) {
+        const std::string label = "Gemma FP8 no-K-split project [" + std::to_string(n) + ',' + std::to_string(k) +
+                                  "] T=" + std::to_string(tokens);
+        Tensor x(device_x.p, DType::BF16, {k, tokens});
+        test::GuardedDeviceBuffer model_out(static_cast<std::size_t>(n) * tokens * 2),
+            reference_out(static_cast<std::size_t>(n) * tokens * 2);
+        Tensor routed(model_out.data(), DType::BF16, {n, tokens}),
+            expected(reference_out.data(), DType::BF16, {n, tokens});
+        DeviceArena workspace(256);
+        g4::project(x, weight, ops::LinearPolicy::A16Only, routed, gemm, workspace, context.stream,
+                    ops::LinearRoutes::Gemma4Fp8NoKSplit);
+        ops::linear(x, weight, expected, ops::LinearPolicy::A16Only, workspace, context.stream,
+                    ops::LinearRoutes::Gemma4Fp8NoKSplit);
+        CUDA_CHECK(cudaStreamSynchronize(context.stream));
+        failures += model_out.verify_guards(label) + reference_out.verify_guards(label);
+        std::vector<std::uint16_t> a(static_cast<std::size_t>(n) * tokens), b(a.size());
+        model_out.copy_to_host(a.data(), a.size() * 2);
+        reference_out.copy_to_host(b.data(), b.size() * 2);
+        if (a != b) {
+            std::cerr << label << ": project() dropped the no-K-split route\n";
+            ++failures;
+        }
+        std::copy_n(a.begin(), static_cast<std::ptrdiff_t>(n), (tokens == kNarrow ? narrow_row0 : wide_row0).begin());
+    }
+    // Row 0 carries the same input token in both calls: the no-K-split route must make its bits
+    // width-independent.
+    if (narrow_row0 != wide_row0) {
+        std::cerr << "Gemma FP8 no-K-split project [" << n << ',' << k << "]: row 0 differs between T=" << kNarrow
+                  << " and T=" << kWide << "\n";
+        ++failures;
+    }
+    return failures;
+}
 } // namespace
 
 int main() {
@@ -242,6 +296,8 @@ int main() {
             if (n == 5376 && k == 8192) { failures += run_int8(n, k, seed++); }
             if (n == 43008) { failures += run_int8(n, k, seed++); }
         }
+        failures += run_no_ksplit(8192, 2816, seed++);
+        failures += run_no_ksplit(2816, 4096, seed++);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " Gemma native Q5 projection\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

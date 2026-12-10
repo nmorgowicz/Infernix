@@ -120,13 +120,13 @@ void project(const Tensor& x, const Weight& weight, ops::LinearPolicy policy, Te
         Tensor codes(const_cast<void*>(fp8.qdata), DType::U8, {weight.k, weight.n});
         Tensor scales(const_cast<void*>(fp8.scales), DType::BF16, {weight.n});
         ops::q5_widen_e4m3(weight, codes, scales, stream);
-        ops::linear(x, fp8, out, ops::LinearPolicy::AllowA8, workspace, stream);
+        ops::linear(x, fp8, out, ops::LinearPolicy::AllowA8, workspace, stream, q5_routes);
         return;
     }
     if (out.dtype == DType::BF16 && fp8_through_cublas(weight, policy, x.ne[1])) {
         ops::fp8_row_cublas(x, weight, out, gemm, workspace, stream);
     } else {
-        ops::linear(x, weight, out, policy, workspace, stream);
+        ops::linear(x, weight, out, policy, workspace, stream, q5_routes);
     }
 }
 
