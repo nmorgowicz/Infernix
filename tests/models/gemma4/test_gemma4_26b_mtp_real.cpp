@@ -90,18 +90,19 @@ struct Trace {
     infernix::SpeculativeStats stats;
 };
 
-Trace trace_program(const char* artifact, const Tokens& prompt, std::uint32_t drafts) {
+Trace trace_program(const char* artifact, const Tokens& prompt, std::uint32_t drafts,
+                    std::uint32_t chunk = 256, std::uint32_t context = 1024) {
     infernix::DeviceContext device(0);
     infernix::models::LoadOptions load;
     load.speculative = drafts ? infernix::SpeculativeBackend::Mtp : infernix::SpeculativeBackend::None;
     auto model = g4::load_model(artifact, load, device);
     g4::execution::Parameters parameters(*model, device.stream);
-    g4::Frontend frontend(model->resources(), {.max_context = 1024});
+    g4::Frontend frontend(model->resources(), {.max_context = context});
     std::vector<std::uint16_t> selecting;
     std::uint32_t predictor = 0, observed_width = 0;
     g4::ProgramOptions options;
-    options.max_context = 1024;
-    options.prefill_chunk = 256;
+    options.max_context = context;
+    options.prefill_chunk = chunk;
     options.kv_cache = infernix::KvCacheStorage::BFloat16;
     options.qk_mode = infernix::ops::Gemma4QkMode::BFloat16;
     options.draft_tokens = drafts;
@@ -239,6 +240,19 @@ void greedy_equality(const char* artifact) {
     const Trace mtp2 = trace_program(artifact, ids[1], 1);
     counters(mtp2.stats, 1, "26B d1 prompt 2");
     expect(mtp2.tokens.size() == kOutputs, "26B d1 prompt 2 produced every output");
+    Tokens long_prompt;
+    long_prompt.reserve(4096);
+    while (long_prompt.size() < 4096) {
+        const auto count = std::min(ids[0].size(), 4096 - long_prompt.size());
+        long_prompt.insert(long_prompt.end(), ids[0].begin(), ids[0].begin() + count);
+    }
+    const Trace mtp512 = trace_program(artifact, long_prompt, 1, 512, 8192);
+    const Trace mtp2048 = trace_program(artifact, long_prompt, 1, 2048, 8192);
+    counters(mtp512.stats, 1, "26B d1 chunk 512");
+    counters(mtp2048.stats, 1, "26B d1 chunk 2048");
+    require(mtp512.tokens == mtp2048.tokens,
+            "26B MTP output IDs differ between prefill chunks 512 and 2048");
+    std::printf("MTP-CHUNK-IDENTITY chunks=512/2048 tokens=%zu identical=1\n", mtp512.tokens.size());
 }
 
 void cache_follow_up(const char* artifact) {

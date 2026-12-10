@@ -24,8 +24,10 @@ same parts on `/v1/chat/completions`, `/v1/responses` and the Anthropic route.
 | `--vision` | load the tower and accept images; without it, a prompt with an image is refused (`vision_disabled`) |
 | `--vision-offload auto\|on\|off` | where the tower lives; see [VRAM](#vram) (default `auto`) |
 | `--vision-max-soft-tokens N` | the image token budget: 70, 140, 280, 560 or 1120 (default 280); must fit the prefill chunk |
+| `--gemma4-fp8-prefill-split-k off\|on` | Dense FP8 prefill schedule: `off` (default) avoids clustered K reduction, preserving output bits across call widths; `on` restores the previous K-split route |
 
-The launcher's configure page exposes `--vision`, `--vision-offload` and `--vision-max-soft-tokens`.
+The launcher's configure page exposes `--vision`, `--vision-offload`, `--vision-max-soft-tokens` and
+`--gemma4-fp8-prefill-split-k`.
 
 A server-wide `--vision-max-soft-tokens` is the cap. A request may lower or raise the budget for its own prompt with
 the field `vision_max_soft_tokens` (same five values); a request above the server's cap is clamped to it.

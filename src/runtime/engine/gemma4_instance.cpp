@@ -188,6 +188,11 @@ void validate_gemma4_options(const EngineOptions& options) {
     case Gemma4Q5Prefill::Int8G64: break;
     default: throw std::invalid_argument("invalid Gemma4 Q5 prefill mode");
     }
+    switch (options.gemma4_fp8_prefill_split_k) {
+    case Gemma4Fp8PrefillSplitK::Off:
+    case Gemma4Fp8PrefillSplitK::On: break;
+    default: throw std::invalid_argument("invalid Gemma4 FP8 prefill split-K mode");
+    }
     switch (options.gemma4_moe_prefill) {
     case Gemma4MoePrefill::A16:
     case Gemma4MoePrefill::Int8G32:

@@ -1238,8 +1238,9 @@ struct ProgramImpl {
         // keeps the artifact's A16 route (the width gate is inside project/gemma4_logits).
         const bool decode_invariant = !parameters.layers.empty() && parameters.layers.front().decode_invariant;
         gemma4_logits(hidden_columns(first, n), out, parameters.final_norm, parameters.output_head,
-            config().final_logit_softcapping, config().rms_norm_eps, gemm, workspace, stream,
-            decode_invariant);
+                      config().final_logit_softcapping, config().rms_norm_eps, gemm, workspace, stream,
+                      decode_invariant, parameters.layers.empty() ? ops::LinearRoutes::Exact
+                                                                  : parameters.layers.front().q5_routes);
     }
     void sample_body(std::int32_t purpose) {
         auto out = step.slice(0, 0, 1);

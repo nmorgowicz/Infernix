@@ -1,3 +1,4 @@
+#include "models/load_options.h"
 #include "core/temporary_switches.h"
 #include "runtime/engine/gemma4_instance.h"
 #include "models/gemma4/execution/layer_bank.h"
@@ -137,6 +138,28 @@ int run() {
         catch (const std::invalid_argument&) { parser_refused = true; }
         failures += check(parser_refused, "the Q5-prefill parser accepted an unknown mode");
     }
+    for (const auto mode : {infernix::Gemma4Fp8PrefillSplitK::Off, infernix::Gemma4Fp8PrefillSplitK::On}) {
+        auto options = mtp_options();
+        options.gemma4_fp8_prefill_split_k = mode;
+        const auto normalized = normalize(options);
+        failures += check(normalized.gemma4_fp8_prefill_split_k == mode,
+                          "normalization dropped a FP8 prefill split-K mode");
+        failures += check(infernix::models::load_options(normalized, infernix::models::Architecture::Gemma4)
+                                  .gemma4_fp8_prefill_split_k == mode,
+                          "Gemma4 load options dropped a FP8 prefill split-K mode");
+        failures += check(infernix::models::load_options(normalized, infernix::models::Architecture::Qwen3_5)
+                                  .gemma4_fp8_prefill_split_k == infernix::Gemma4Fp8PrefillSplitK::Off,
+                          "non-Gemma load options retained FP8 prefill split-K");
+    }
+    {
+        auto options = mtp_options();
+        options.gemma4_fp8_prefill_split_k = static_cast<infernix::Gemma4Fp8PrefillSplitK>(99);
+        failures += refuses(options, "an unknown FP8 prefill split-K mode validated");
+        bool parser_refused = false;
+        try { (void)infernix::parse_gemma4_fp8_prefill_split_k("maybe"); }
+        catch (const std::invalid_argument&) { parser_refused = true; }
+        failures += check(parser_refused, "the FP8 prefill split-K parser accepted an unknown mode");
+    }
     {
         auto options = mtp_options();
         options.artifact_path = "unused.infernix";
@@ -145,6 +168,15 @@ int run() {
         try { infernix::runtime::validate_engine_options(options, infernix::models::Architecture::Qwen3_5); }
         catch (const std::invalid_argument&) { refused = true; }
         failures += check(refused, "a non-Gemma family accepted a Q5-prefill opt-in");
+    }
+    {
+        auto options = mtp_options();
+        options.artifact_path = "unused.infernix";
+        options.gemma4_fp8_prefill_split_k = infernix::Gemma4Fp8PrefillSplitK::On;
+        bool refused = false;
+        try { infernix::runtime::validate_engine_options(options, infernix::models::Architecture::Qwen3_5); }
+        catch (const std::invalid_argument&) { refused = true; }
+        failures += check(refused, "a non-Gemma family accepted FP8 prefill split-K");
     }
     // Non-affine context-dependent reservation: workspace/table steps belong to each candidate,
     // not to one high-ceiling curve reused with a smaller KV count.

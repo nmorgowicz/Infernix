@@ -1759,6 +1759,12 @@ With `--vision` and an artifact carrying the `vision` component, a prompt's imag
   row) no longer moves its bits; the op test `gemma4_attention` checks rows against calls starting at other offsets and
   against span-free calls. The global D=512 kernel still splits each tile's keys by the tile's range, so it is
   invariant only for calls starting on the 64-row grid, which the scheduler keeps (below).
+- **Chunk invariance of image prompts.** The D256 sliding kernel forces `alpha = 1` when a row sees no keys in a
+  tile, avoiding an online-softmax rounding residual that otherwise depends on the tile walk. `whole_span_call_end`
+  keeps span calls on 64-row boundaries (below). The remaining 26B width dependence was in dense FP8 projections:
+  the clustered `prefill_k_split` schedule (for example, the 2816-wide `o_proj` at calls up to 384 columns) changes a
+  reduction's order with call width, including on text prompts. `--gemma4-fp8-prefill-split-k off` (default) uses the
+  non-clustered route; `on` restores the prior clustered K-split schedule.
 - **Whole spans.** `whole_span_call_end` (`program/image_spans.h`) moves a prefill call's end before a span it would
   split (or extends a call that must hold a span over it); a call never holds more than 64 spans, and a final tail
   shorter than one 64-row tile is absorbed when needed. The kernels tile a call's query rows by 64 from its first row

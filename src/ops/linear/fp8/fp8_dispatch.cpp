@@ -150,7 +150,14 @@ void fp8_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPoli
         const auto scratch = allocate_fp8_a8_pair_workspace(*workspace, x.ne[1], weight.k);
         return shape.pair(x, weight, out, scratch, stream);
     }
-    if (!takes_a8(shape, policy, x.ne[1], x.ne[1])) return shape.a16(x, weight, out, stream);
+    if (!takes_a8(shape, policy, x.ne[1], x.ne[1])) {
+        if (has_route(routes, LinearRoutes::Gemma4Fp8NoKSplit)) {
+            if (shape.a16_no_ksplit == nullptr)
+                throw std::invalid_argument("fp8 linear: shape has no Gemma4 non-split prefill route");
+            return shape.a16_no_ksplit(x, weight, out, stream);
+        }
+        return shape.a16(x, weight, out, stream);
+    }
     if (workspace == nullptr)
         throw std::invalid_argument("fp8 A8 linear requires caller workspace");
     auto scope         = workspace->scope();

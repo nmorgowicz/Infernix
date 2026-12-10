@@ -344,7 +344,7 @@ void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& tok
 void gemma4_logits(const Tensor& hidden, Tensor& logits, const void* final_norm,
                    const Weight& output_head, float softcap, float rms_eps,
                    ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
-                   bool decode_invariant) {
+                   bool decode_invariant, ops::LinearRoutes routes) {
     if (hidden.ne[1] != logits.ne[1]) {
         throw std::invalid_argument("gemma4_logits: one logits column per hidden column");
     }
@@ -355,7 +355,7 @@ void gemma4_logits(const Tensor& hidden, Tensor& logits, const void* final_norm,
     auto normed = workspace.alloc(DType::BF16, {hidden.ne[0], hidden.ne[1]});
     ops::rmsnorm(hidden, norm_weight(final_norm, hidden.ne[0]), rms_eps, false, normed, stream);
     project(normed, output_head, ops::LinearPolicy::A16Only, logits, gemm, workspace, stream,
-            ops::LinearRoutes::Exact, decode_invariant);
+            routes, decode_invariant);
     ops::logit_softcap(logits, softcap, stream);
 }
 

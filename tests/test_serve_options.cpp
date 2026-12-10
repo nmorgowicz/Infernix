@@ -677,6 +677,12 @@ int main() {
     failures += check(sliding_int8_rejected, "--gemma4-sliding-kv int8 was accepted");
     failures += check(parse({"infernix-serve", "model.ninfer"}).gemma4_q5_prefill == infernix::Gemma4Q5Prefill::A16,
                       "--gemma4-q5-prefill must default to a16");
+    failures += check(parse({"infernix-serve", "model.ninfer"}).gemma4_fp8_prefill_split_k ==
+                          infernix::Gemma4Fp8PrefillSplitK::Off,
+                      "--gemma4-fp8-prefill-split-k must default to off");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--gemma4-fp8-prefill-split-k", "on"})
+                          .gemma4_fp8_prefill_split_k == infernix::Gemma4Fp8PrefillSplitK::On,
+                      "--gemma4-fp8-prefill-split-k on was not parsed");
     failures += check(parse({"infernix-serve", "model.ninfer", "--gemma4-q5-prefill", "fp8"}).gemma4_q5_prefill ==
                           infernix::Gemma4Q5Prefill::Fp8,
                       "--gemma4-q5-prefill fp8 was not parsed");

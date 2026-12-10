@@ -47,6 +47,7 @@ constexpr std::array kRules = {
     Rule{"--gemma4-q5-prefill", kGemma},
     Rule{"--gemma4-moe-prefill", kGemma},
     Rule{"--gemma4-moe-prefill-kernel", kGemma},
+    Rule{"--gemma4-fp8-prefill-split-k", kGemma},
     Rule{"--gemma4-decode-invariant", kGemma},
     Rule{"--gemma4-q4-a8-split-k", kGemma},
     Rule{"--gemma4-offload-frames", kGemma},

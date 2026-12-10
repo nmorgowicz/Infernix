@@ -117,6 +117,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--gemma4-sliding-kv"},
     ServeOptionArity{"--gemma4-q5-prefill"},
     ServeOptionArity{"--gemma4-moe-prefill"},
+    ServeOptionArity{"--gemma4-fp8-prefill-split-k"},
     ServeOptionArity{"--gemma4-moe-prefill-kernel"},    ServeOptionArity{"--gemma4-decode-invariant"},
     ServeOptionArity{"--gemma4-q4-a8-split-k"},
 
@@ -648,6 +649,8 @@ std::string serve_usage_text(const char* argv0) {
            "                             calls of 64+ columns; a16 preserves artifact policy; fp8 bakes\n"
            "                             row-E4M3, int8-g* use groupwise INT8 activations (lossy opt-ins).\n"
            "                             Narrow decode/MTP verification stays A16; artifact unchanged.\n"
+           "  --gemma4-fp8-prefill-split-k M  off (default) | on: dense FP8 prefill K-split; off\n"
+           "                             preserves call-width-invariant outputs; on restores old route.\n"
            "  --gemma4-offload-frames N  experimental 26B-A4B only: N device expert frames in the\n"
            "                             shared ExpertResidency tier; framed experts run on the GPU,\n"
            "                             the rest on the CPU host tier from the mapped artifact.\n"
@@ -1455,6 +1458,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.gemma4_sliding_kv = parse_gemma4_sliding_kv(require_value("--gemma4-sliding-kv"));
         } else if (arg == "--gemma4-q5-prefill") {
             options.gemma4_q5_prefill = parse_gemma4_q5_prefill(require_value("--gemma4-q5-prefill"));
+        } else if (arg == "--gemma4-fp8-prefill-split-k") {
+            options.gemma4_fp8_prefill_split_k =
+                parse_gemma4_fp8_prefill_split_k(require_value("--gemma4-fp8-prefill-split-k"));
         } else if (arg == "--gemma4-moe-prefill") {
             options.gemma4_moe_prefill = parse_gemma4_moe_prefill(require_value("--gemma4-moe-prefill"));
         } else if (arg == "--gemma4-moe-prefill-kernel") {

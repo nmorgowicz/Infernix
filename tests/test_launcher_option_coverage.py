@@ -128,6 +128,9 @@ def test_the_generated_cm2_profile_commands_use_only_options_the_desktop_launche
     for flag in ("--gemma4-sliding-kv", "--gemma4-q5-prefill", "--gemma4-qk", "--gemma4-key-only-kv", "--prefill-chunk",
                  "--vram-headroom-mib", "--top-k", "--spec", "--draft-tokens", "--max-context"):
         assert flag in emitted, f"the cm2 profiles no longer emit {flag}"
+    split_k_flag = "--gemma4-fp8-prefill-split-k"
+    assert split_k_flag in form, f"{split_k_flag} has no Configure control"
+    assert "kGemma" in gates.get(split_k_flag, ""), f"{split_k_flag} is not supported by Gemma 4"
     for flag in sorted(emitted):
         assert flag in serve, f"{flag} is not an infernix-serve option"
         assert flag in form or flag in launcher_set, f"{flag} has no Configure control and is not launcher-set"

@@ -68,6 +68,8 @@ inline constexpr int kQ5DenseMinTokens = 64;
 // resources and per-call widening in the arena. An active GgmlProjection runs its routes below
 // (weight then only describes [N,K]); all other calls use ops::linear. `q5_routes` (q5_prefill_routes) selects the
 // opt-in INT8-activation route of a native Q5 trunk projection of 64 or more columns, whose scratch is the arena's.
+// The same per-engine route set carries Gemma4Fp8NoKSplit: wide dense FP8 A16 projections use
+// the ordinary non-clustered GEMM unless `--gemma4-fp8-prefill-split-k on` keeps the former route.
 // `column_invariant` (--gemma4-decode-invariant) puts a call of at most kDecodeInvariantMaxColumns
 // columns of a row-scaled FP8 projection on its registered column-invariant A16 route, so a verify
 // round computes a column exactly as a one-column decode does; every other call keeps `policy`.

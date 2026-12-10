@@ -296,7 +296,11 @@ ParameterGeometry Parameters::geometry(const Model& source) {
     }
     out.output_head = prepare.linear({weights.output_head}, head_use.input).weight;
     out.layers.reserve(weights.layers.size());
-    const auto q5_routes = q5_prefill_routes(source.options().gemma4_q5_prefill);
+    const auto q5_routes =
+        q5_prefill_routes(source.options().gemma4_q5_prefill) |
+        (source.options().gemma4_fp8_prefill_split_k == Gemma4Fp8PrefillSplitK::Off
+             ? ops::LinearRoutes::Gemma4Fp8NoKSplit
+             : ops::LinearRoutes::Exact);
     const auto q5_mode = source.options().gemma4_q5_prefill;
     // --gemma4-decode-invariant: on selects the width-invariant decode/verification routes; mtp (the
     // engine default) selects them on an artifact that carries an MTP assistant (the 26B-A4B text

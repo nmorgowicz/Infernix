@@ -9,4 +9,6 @@
 namespace infernix::ops::detail::gemma4_fp8 {
 template <int N, int K>
 void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream);
+template <int N, int K>
+void launch_a16_no_ksplit(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream);
 } // namespace infernix::ops::detail::gemma4_fp8

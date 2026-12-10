@@ -121,6 +121,7 @@ constexpr std::array kCliOptions{
     CliOption{"--gemma4-qk"},
     CliOption{"--gemma4-key-only-kv", false},
     CliOption{"--gemma4-sliding-kv"},
+    CliOption{"--gemma4-fp8-prefill-split-k"},
     CliOption{"--gemma4-q5-prefill"},
     CliOption{"--gemma4-moe-prefill"},
     CliOption{"--gemma4-decode-invariant"},
@@ -338,7 +339,8 @@ std::string usage_text(const char* argv0) {
            "                           calls of 64+ columns; a16 preserves artifact policy; fp8 bakes\n"
            "                           row-E4M3, int8-g* use groupwise INT8 activations (lossy opt-ins).\n"
            "                           Narrow decode/MTP verification stays A16; artifact unchanged.\n"
-           "                           Narrow decode/MTP verification stays A16; artifact unchanged.\n"
+           "  --gemma4-fp8-prefill-split-k M  off (default) | on: dense FP8 prefill K-split; off\n"
+           "                           preserves call-width-invariant outputs, on restores the old route.\n"
            "  --gemma4-moe-prefill M   int8-g64 (default) | a16 | int8-g32: 26B-A4B routed experts at\n"
            "                           64+ columns; a16 is the exact grouped integer route (opt-out), int8-g*\n"
            "                           quantize the activation per 32/64 values of K and use the s8\n"
@@ -737,6 +739,8 @@ Options parse_options(int argc, char** argv) {
             options.gemma4_sliding_kv = parse_gemma4_sliding_kv(value(arg));
         } else if (arg == "--gemma4-q5-prefill") {
             options.gemma4_q5_prefill = parse_gemma4_q5_prefill(value(arg));
+        } else if (arg == "--gemma4-fp8-prefill-split-k") {
+            options.gemma4_fp8_prefill_split_k = parse_gemma4_fp8_prefill_split_k(value(arg));
         } else if (arg == "--gemma4-moe-prefill") {
             options.gemma4_moe_prefill = parse_gemma4_moe_prefill(value(arg));
         } else if (arg == "--gemma4-decode-invariant") {

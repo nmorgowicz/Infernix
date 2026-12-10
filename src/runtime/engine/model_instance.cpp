@@ -72,6 +72,9 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
         if (options.gemma4_q5_prefill != Gemma4Q5Prefill::A16) {
             throw std::invalid_argument("--gemma4-q5-prefill fp8|int8-g32|int8-g64 is supported only for Gemma4");
         }
+        if (options.gemma4_fp8_prefill_split_k != Gemma4Fp8PrefillSplitK::Off) {
+            throw std::invalid_argument("--gemma4-fp8-prefill-split-k is supported only for Gemma4");
+        }
         // Int8G64 is the 26B-A4B routed-expert prefill's default (apps/cli, apps/perplexity and the
         // launcher profiles carry it; the launcher omits the flag because it equals it), so every
         // non-Gemma start inherits that value without asking for it. LoadOptions forces A16 for a

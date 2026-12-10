@@ -88,6 +88,8 @@ struct LoadOptions {
     bool hc_q8_repack = false;
     // Gemma4 (EngineOptions::gemma4_q5_prefill): the native Q5 trunk projections' compute at 64 or more columns.
     Gemma4Q5Prefill gemma4_q5_prefill = Gemma4Q5Prefill::A16;
+    // Gemma4 (EngineOptions::gemma4_fp8_prefill_split_k): clustered K-split on dense FP8 prefill.
+    Gemma4Fp8PrefillSplitK gemma4_fp8_prefill_split_k = Gemma4Fp8PrefillSplitK::Off;
     // Gemma4 26B-A4B (EngineOptions::gemma4_moe_prefill): the routed experts' wide-call activation precision.
     Gemma4MoePrefill gemma4_moe_prefill = Gemma4MoePrefill::Int8G64;
     // Gemma4 26B-A4B (--gemma4-moe-prefill-kernel): the INT8 gate/up prefill schedule.
@@ -240,6 +242,9 @@ struct LoadOptions {
             .hc_q8_repack    = architecture == Architecture::Qwen4 && options.a8_activations && !options.lossless &&
                             options.fast_paths,
             .gemma4_q5_prefill = architecture == Architecture::Gemma4 ? options.gemma4_q5_prefill : Gemma4Q5Prefill::A16,
+            .gemma4_fp8_prefill_split_k =
+                architecture == Architecture::Gemma4 ? options.gemma4_fp8_prefill_split_k
+                                                     : Gemma4Fp8PrefillSplitK::Off,
             .gemma4_moe_prefill =
                 architecture == Architecture::Gemma4 ? options.gemma4_moe_prefill : Gemma4MoePrefill::A16,
             .gemma4_moe_kernel =

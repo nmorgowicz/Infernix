@@ -137,11 +137,10 @@ void launch_prefill_split(const Tensor& x, const Weight& weight, Tensor& out,
 template <class Geometry, int Split>
 inline constexpr bool kSplitFits = ((Geometry::kInputRows / Prefill::kBlockK) % Split) == 0;
 
-// Largest fitting cluster split that keeps the launch within about two CTAs per SM.
 template <class Geometry>
-int prefill_k_split(int row_tiles, int token_tiles) {
+int prefill_k_split(int row_tiles, int token_tiles, bool enable_k_split = true) {
     const int ctas = row_tiles * token_tiles;
-    if (ctas > kSplitMaxBaseCtas) return 1;
+    if (ctas > kSplitMaxBaseCtas || !enable_k_split) return 1;
     constexpr bool kFits[] = {kSplitFits<Geometry, 8>, kSplitFits<Geometry, 4>,
                               kSplitFits<Geometry, 2>};
     constexpr int kSplits[] = {8, 4, 2};
@@ -179,9 +178,10 @@ bool uses_long_prefill(int tokens, int split) {
 }
 
 template <class Geometry, bool FullTokens>
-void launch_prefill(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+void launch_prefill(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream,
+                    bool enable_k_split = true) {
     const int split = prefill_k_split<Geometry>(Geometry::kOutputRows / Prefill::kBlockRows,
-                                                div_up(x.ne[1], Prefill::kBlockTokens));
+                                                div_up(x.ne[1], Prefill::kBlockTokens), enable_k_split);
     if constexpr (kSplitFits<Geometry, 8>) {
         if (split == 8) return launch_prefill_split<Geometry, FullTokens, 8>(x, weight, out, stream);
     }
@@ -193,9 +193,10 @@ void launch_prefill(const Tensor& x, const Weight& weight, Tensor& out, cudaStre
     }
     launch_prefill_slice<Geometry, FullTokens>(x, weight, out, stream);
 }
-
 template <class Geometry>
-void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+void launch_a16_impl(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream,
+                     bool enable_k_split) {
+
     constexpr int kWarps = kKSplitWarps<Geometry>;
     const int tokens     = x.ne[1];
     if (tokens == 1) return launch_gemv<Geometry>(x, weight, out, stream);
@@ -212,7 +213,7 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t
     }
     if constexpr ((Geometry::kOutputRows % LongPrefill::kBlockRows) == 0) {
         const int split = prefill_k_split<Geometry>(Geometry::kOutputRows / Prefill::kBlockRows,
-                                                    div_up(tokens, Prefill::kBlockTokens));
+                                                    div_up(tokens, Prefill::kBlockTokens), enable_k_split);
         if (uses_long_prefill<Geometry>(tokens, split)) {
             for_each_token_slice(
                 tokens, LongPrefill::kBlockTokens, [&](std::int32_t offset, std::int32_t count) {
@@ -231,11 +232,20 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t
         const Tensor input = x.slice(1, offset, count);
         Tensor output      = out.slice(1, offset, count);
         if ((count % Prefill::kBlockTokens) == 0) {
-            launch_prefill<Geometry, true>(input, weight, output, stream);
+            launch_prefill<Geometry, true>(input, weight, output, stream, enable_k_split);
         } else {
-            launch_prefill<Geometry, false>(input, weight, output, stream);
+            launch_prefill<Geometry, false>(input, weight, output, stream, enable_k_split);
         }
     });
+}
+template <class Geometry>
+void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    launch_a16_impl<Geometry>(x, weight, out, stream, true);
+}
+
+template <class Geometry>
+void launch_a16_no_ksplit(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    launch_a16_impl<Geometry>(x, weight, out, stream, false);
 }
 
 inline bool uses_a8(std::int32_t, std::int32_t) { return false; }
@@ -259,7 +269,9 @@ void launch_invariant(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
 
 template <int N, int K>
 constexpr Fp8LinearShape shape() {
-    return {N, K, launch_a16<Fp8Geometry<N, K>>, nullptr, uses_a8};
+    Fp8LinearShape result{N, K, launch_a16<Fp8Geometry<N, K>>, nullptr, uses_a8};
+    result.a16_no_ksplit = launch_a16_no_ksplit<Fp8Geometry<N, K>>;
+    return result;
 }
 
 } // namespace infernix::ops::detail::fp8_dense

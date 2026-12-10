@@ -173,7 +173,7 @@ void gemma4_layers(const Tensor& ids, Tensor& hidden, const Gemma4Embedding& tok
 void gemma4_logits(const Tensor& hidden, Tensor& logits, const void* final_norm,
                    const Weight& output_head, float softcap, float rms_eps,
                    ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
-                   bool decode_invariant = false);
+                   bool decode_invariant = false, ops::LinearRoutes routes = ops::LinearRoutes::Exact);
 
 // Embed, run every layer, final norm, output head, then logit softcap.
 // hidden and logits are caller storage, [hidden,T] and [vocab,T].

@@ -30,6 +30,8 @@ struct Fp8LinearShape {
     // where the problem registers none.
     Fp8F16Launch f16 = nullptr;
     std::int32_t f16_min_tokens = 0;
+    // Gemma4's default dense FP8 A16 prefill path, selected with LinearRoutes::Gemma4Fp8NoKSplit.
+    Fp8Launch a16_no_ksplit = nullptr;
 };
 
 // The f16-accumulate route's admission on every problem that registers it: prefill widths, where the

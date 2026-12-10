@@ -11,6 +11,7 @@ template <int N, int K>
 constexpr Fp8LinearShape trunk() {
     Fp8LinearShape shape         = fp8_dense::shape<N, K>();
     shape.a16                    = gemma4_fp8::launch_a16<N, K>;
+    shape.a16_no_ksplit          = gemma4_fp8::launch_a16_no_ksplit<N, K>;
     shape.a8                     = gemma4_fp8::launch_a8<N, K>;
     shape.uses_a8                = gemma4_fp8::uses_a8;
     shape.partial_capacity_bytes = gemma4_fp8::partial_capacity_bytes;

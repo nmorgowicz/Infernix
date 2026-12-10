@@ -515,6 +515,17 @@ int run_tests() {
     failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello"}).gemma4_q5_prefill ==
                           infernix::Gemma4Q5Prefill::A16,
                       "--gemma4-q5-prefill must default to a16");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello"})
+                          .gemma4_fp8_prefill_split_k == infernix::Gemma4Fp8PrefillSplitK::Off,
+                      "--gemma4-fp8-prefill-split-k must default to off");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
+                             "--gemma4-fp8-prefill-split-k", "on"})
+                          .gemma4_fp8_prefill_split_k == infernix::Gemma4Fp8PrefillSplitK::On,
+                      "--gemma4-fp8-prefill-split-k on was not parsed");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x",
+                                       "--gemma4-fp8-prefill-split-k", "maybe"});
+                      }), "--gemma4-fp8-prefill-split-k must refuse unknown modes");
     failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--gemma4-q5-prefill", "fp8"})
                               .gemma4_q5_prefill == infernix::Gemma4Q5Prefill::Fp8,
                       "--gemma4-q5-prefill fp8 was not parsed");

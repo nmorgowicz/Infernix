@@ -89,6 +89,7 @@ struct Options {
     bool gemma4_key_only_kv = false;
     infernix::KvCacheStorage gemma4_sliding_kv = infernix::KvCacheStorage::BFloat16;
     infernix::Gemma4Q5Prefill gemma4_q5_prefill = infernix::Gemma4Q5Prefill::A16;
+    infernix::Gemma4Fp8PrefillSplitK gemma4_fp8_prefill_split_k = infernix::Gemma4Fp8PrefillSplitK::Off;
     infernix::Gemma4MoePrefill gemma4_moe_prefill = infernix::Gemma4MoePrefill::Int8G64;
     infernix::Gemma4MoeKernel gemma4_moe_kernel = infernix::Gemma4MoeKernel::Wide;
     infernix::Gemma4DecodeInvariant gemma4_decode_invariant = infernix::Gemma4DecodeInvariant::Mtp;
@@ -136,6 +137,8 @@ std::string usage_text() {
            "        cache with one scale per row; needs --kv-dtype fp8)\n"
            "       [--gemma4-q5-prefill a16|fp8|int8-g32|int8-g64] (Gemma4 native Q5 trunk projections of 64+\n"
            "        columns; fp8 row-E4M3 bake, int8-g* exact codes with groupwise INT8 activations; lossy opt-ins)\n"
+           "       [--gemma4-fp8-prefill-split-k off|on] (dense FP8 prefill K-split; default off for\n"
+           "        call-width-invariant outputs; on restores the previous route)\n"
            "       [--gemma4-moe-prefill int8-g64|a16|int8-g32] (Gemma4 26B routed experts at 64+ columns;\n"
            "        int8-g64 the default, a16 exact grouped integers = the opt-out; lossy activation only)\n"
            "       [--gemma4-decode-invariant off|on|mtp] (Gemma4 decode/verification calls of at most 8\n"
@@ -344,6 +347,13 @@ Options parse_options(int argc, char** argv) {
         } else if (option == "--gemma4-q5-prefill") {
             try {
                 out.gemma4_q5_prefill = infernix::parse_gemma4_q5_prefill(value("--gemma4-q5-prefill"));
+            } catch (const std::invalid_argument& error) {
+                usage_error(error.what());
+            }
+        } else if (option == "--gemma4-fp8-prefill-split-k") {
+            try {
+                out.gemma4_fp8_prefill_split_k =
+                    infernix::parse_gemma4_fp8_prefill_split_k(value("--gemma4-fp8-prefill-split-k"));
             } catch (const std::invalid_argument& error) {
                 usage_error(error.what());
             }
@@ -1012,6 +1022,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.gemma4_key_only_kv = options.gemma4_key_only_kv;
     engine_options.gemma4_sliding_kv = options.gemma4_sliding_kv;
     engine_options.gemma4_q5_prefill = options.gemma4_q5_prefill;
+    engine_options.gemma4_fp8_prefill_split_k = options.gemma4_fp8_prefill_split_k;
     engine_options.gemma4_moe_prefill = options.gemma4_moe_prefill;
     engine_options.gemma4_moe_kernel = options.gemma4_moe_kernel;
     engine_options.gemma4_decode_invariant = options.gemma4_decode_invariant;
@@ -1397,6 +1408,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"gemma4_key_only_kv", options.gemma4_key_only_kv},
           {"gemma4_sliding_kv", options.gemma4_sliding_kv == infernix::KvCacheStorage::Fp8E4M3Row256 ? "fp8" : "bf16"},
           {"gemma4_q5_prefill", infernix::gemma4_q5_prefill_name(options.gemma4_q5_prefill)},
+          {"gemma4_fp8_prefill_split_k",
+           infernix::gemma4_fp8_prefill_split_k_name(options.gemma4_fp8_prefill_split_k)},
           {"gemma4_moe_prefill", infernix::gemma4_moe_prefill_name(options.gemma4_moe_prefill)},
           {"gemma4_decode_invariant", infernix::gemma4_decode_invariant_name(options.gemma4_decode_invariant)},
           {"kv_window_dtype", infernix::product::kv_window_dtype_name(options.kv_window)},

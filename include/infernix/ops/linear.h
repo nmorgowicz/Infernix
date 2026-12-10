@@ -118,6 +118,7 @@ enum class LinearRoutes : std::uint16_t {
     /// under a power-of-two scale). LOSSY and opt-in, never on the reproducible route; it takes precedence over
     /// Q8DualInt8 where both are set.
     Q8Int8 = 2048,
+    Gemma4Fp8NoKSplit = 16384, ///< Gemma4 dense FP8 A16 prefill without the former clustered K split.
 };
 
 [[nodiscard]] constexpr LinearRoutes operator|(LinearRoutes a, LinearRoutes b) noexcept {
@@ -132,7 +133,7 @@ enum class LinearRoutes : std::uint16_t {
     constexpr std::uint16_t kBoth = static_cast<std::uint16_t>(LinearRoutes::Q5Int8G32) |
                                     static_cast<std::uint16_t>(LinearRoutes::Q5Int8G64);
     const auto bits = static_cast<std::uint16_t>(routes);
-    return (bits & ~std::uint16_t{16383}) == 0 && (bits & kBoth) != kBoth;
+    return (bits & ~std::uint16_t{32767}) == 0 && (bits & kBoth) != kBoth;
 }
 
 [[nodiscard]] constexpr bool valid_linear_policy(LinearPolicy policy) noexcept {

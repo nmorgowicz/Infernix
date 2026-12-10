@@ -107,6 +107,22 @@ enum class Gemma4MoeKernel : std::uint8_t { Grouped, Wide };
     }
     return "a16";
 }
+// --gemma4-fp8-prefill-split-k: controls the clustered K reduction for wide FP8 A16 prefill.
+// off (default) uses the ordinary A16 GEMM; on preserves the previous faster K-split route where
+// the launch grid benefits from it.
+enum class Gemma4Fp8PrefillSplitK : std::uint8_t { Off, On };
+
+[[nodiscard]] inline Gemma4Fp8PrefillSplitK parse_gemma4_fp8_prefill_split_k(std::string_view value) {
+    if (value == "off") { return Gemma4Fp8PrefillSplitK::Off; }
+    if (value == "on") { return Gemma4Fp8PrefillSplitK::On; }
+    throw std::invalid_argument("--gemma4-fp8-prefill-split-k must be off or on");
+}
+
+[[nodiscard]] inline const char* gemma4_fp8_prefill_split_k_name(Gemma4Fp8PrefillSplitK mode) {
+    return mode == Gemma4Fp8PrefillSplitK::On ? "on" : "off";
+}
+
+
 
 // --gemma4-decode-invariant: whether the Gemma 4 decode and MTP-verification calls (at most eight
 // columns) compute a column exactly as a one-column decode of the same prefix does. A projection
@@ -973,6 +989,9 @@ struct EngineOptions {
     // Gemma4 native Q5 trunk: default preserves artifact routing; fp8 enables the row-E4M3 bake,
     // int8-g* select groupwise INT8 activations. Lossy opt-ins; other families/lossless refuse them.
     Gemma4Q5Prefill gemma4_q5_prefill = Gemma4Q5Prefill::A16;
+    // Gemma4 (--gemma4-fp8-prefill-split-k on|off): opt in to clustered K-split prefill;
+    // off (default) keeps the A16 GEMM route stable across call widths.
+    Gemma4Fp8PrefillSplitK gemma4_fp8_prefill_split_k = Gemma4Fp8PrefillSplitK::Off;
     // Gemma4 26B-A4B routed experts (--gemma4-moe-prefill): the wide-call activation precision.
     // int8-g64 (default) quantizes per 64 K values and runs the grouped s8 tensor cores; a16 is the
     // exact grouped integer route (the opt-out). int8-g* quantize per 32/64 K values and run

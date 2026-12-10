@@ -444,6 +444,7 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     engine_options.gemma4_key_only_kv        = options.gemma4_key_only_kv;
     engine_options.gemma4_sliding_kv         = options.gemma4_sliding_kv;
     engine_options.gemma4_q5_prefill         = options.gemma4_q5_prefill;
+    engine_options.gemma4_fp8_prefill_split_k = options.gemma4_fp8_prefill_split_k;
     engine_options.gemma4_moe_prefill        = options.gemma4_moe_prefill;
     engine_options.gemma4_moe_kernel         = options.gemma4_moe_kernel;
     engine_options.gemma4_decode_invariant   = options.gemma4_decode_invariant;

@@ -498,6 +498,7 @@ int main(int argc, char** argv) {
         engine_options.gemma4_key_only_kv        = cli.gemma4_key_only_kv;
         engine_options.gemma4_sliding_kv        = cli.gemma4_sliding_kv;
         engine_options.gemma4_q5_prefill        = cli.gemma4_q5_prefill;
+        engine_options.gemma4_fp8_prefill_split_k = cli.gemma4_fp8_prefill_split_k;
         engine_options.gemma4_moe_prefill       = cli.gemma4_moe_prefill;
         engine_options.gemma4_decode_invariant  = cli.gemma4_decode_invariant;
         engine_options.gemma4_q4_a8_split_k = cli.gemma4_q4_a8_split_k;

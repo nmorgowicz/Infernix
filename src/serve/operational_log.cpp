@@ -695,6 +695,8 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                           : "routed experts at 64+ columns run INT8 activations on exact stored codes "
                             "(lossy activation only, opt-in); narrow decode/MTP calls stay A16");
         logger_->info("Gemma decode invariant | {}", infernix::gemma4_decode_invariant_name(engine.gemma4_decode_invariant));
+        logger_->info("Gemma FP8 prefill split-K | {}",
+                      infernix::gemma4_fp8_prefill_split_k_name(engine.gemma4_fp8_prefill_split_k));
         logger_->info("Gemma KV | requested {} | global {}{} ({}) | sliding {} ({})",
                       infernix::kv_cache_cli_name(kv.requested), infernix::kv_cache_cli_name(kv.global),
                       kv.global_key_only ? " key-only" : "", product::format_pretty_bytes(kv.global_payload_bytes),

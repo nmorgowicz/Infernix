@@ -47,6 +47,8 @@ struct Options {
     std::uint32_t max_new = 24;
     std::uint32_t context = 4096;
     std::uint32_t chunk2 = 2048; // straddle: the second chunk size
+    std::uint32_t begin = 350;   // diffstage: the image's first token
+    bool bit_identical = false;  // straddle: require bit-identical logits across the two chunk sizes (the 26B)
 };
 
 void require(bool ok, const std::string& what) {
@@ -404,8 +406,8 @@ void phase_deep(const char* artifact, const fs::path& fixtures, const Options& o
     std::cout << "PASS deep\n";
 }
 
-// straddle: the image span placed across a prefill-chunk / sliding-ring boundary; logits must be bit-identical for
-// chunk 512 and 2048 (and when no boundary is crossed).
+// straddle: the image span placed across a prefill-chunk / sliding-ring boundary; the answer's argmax must agree for
+// chunk 512 and 2048, and `--bit-identical` enforces exact logits on the default no-K-split route.
 void phase_straddle(const char* artifact, const fs::path& fixtures, const Options& o) {
     const std::vector<std::uint8_t> image = read_bytes(fixtures / "images" / "03_bars_640x480.png");
     const std::string question = "Describe this image in one sentence.";
@@ -440,6 +442,14 @@ void phase_straddle(const char* artifact, const fs::path& fixtures, const Option
             for (const float value : result.logits) { require(std::isfinite(value), "a logit is not finite"); }
             std::printf("straddle chunk=%u span=[%u,%u) first_target=%zu nll_pos0_top=%d\n", chunks[c], span_begin, span_end,
                         first_target, static_cast<int>(result.top_ids[0]));
+            if (const char* out_dir = std::getenv("INFERNIX_VISION_OUT"); out_dir != nullptr && *out_dir != '\0') {
+                // The raw logits of every case, for byte comparison across builds (INFERNIX_VISION_OUT=<dir>).
+                const fs::path dir = out_dir;
+                fs::create_directories(dir);
+                write_file(dir / (std::string("straddle_") + (o.text_only ? "text" : "image") + "_c" + std::to_string(chunks[c]) +
+                                  "_b" + std::to_string(begins[k]) + ".logits.bin"),
+                           result.logits.data(), result.logits.size() * sizeof(float));
+            }
             logits[c].push_back(result.logits);
             logprobs[c].push_back(result.logprobs);
             tops[c].emplace_back(result.top_ids.begin(), result.top_ids.end());
@@ -470,14 +480,101 @@ void phase_straddle(const char* artifact, const fs::path& fixtures, const Option
         top_count += tops[0][k].size();
         mismatched += same ? 0 : 1;
     }
-    // Bit identity across chunk sizes is not a property of the engine: a call's row blocks are aligned to the call's
-    // first row, so calls that start at different offsets reorder the attention sums (the 31B text-only control, which
-    // has no image, differs too); the 26B router amplifies that. The span-whole rule is held to the argmax: the answer's
-    // top-1 must agree at (nearly) every position whichever way the image is split.
+    // Prefill calls start and end on the 64-row tile grid around a span (image_spans.h) and the sliding kernel's rows
+    // do not depend on their tile mates. On 26B the default FP8 dense route disables K splitting, making the logits
+    // bit-identical whichever way the image is split; on the 31B, whose text path is not chunk-invariant, the answer's
+    // top-1 must agree at (nearly) every position.
     std::printf("METRIC straddle bit_identical_cases=%zu/%zu top1_same=%zu/%zu\n", std::size(begins) - mismatched,
                 std::size(begins), top_total, top_count);
     require(top_total * 10 >= top_count * 9, "the answer's argmax differs between chunk sizes for an image near a chunk boundary");
+    if (o.bit_identical) { require(mismatched == 0, "the logits differ between chunk sizes for an image near a chunk boundary"); }
     std::cout << "PASS straddle\n";
+}
+
+// diffstage: where two chunk sizes first part ways. Scores the straddle prompt at `--begin` under both chunk sizes with the
+// stage observer (the call holding the last input position hands over every column of every layer's stages) and prints,
+// in emission order, the stages whose columns differ between the two runs over the positions both calls hold.
+void phase_diffstage(const char* artifact, const fs::path& fixtures, const Options& o) {
+    const std::vector<std::uint8_t> image = read_bytes(fixtures / "images" / "03_bars_640x480.png");
+    const std::uint32_t chunks[2] = {o.chunk, o.chunk2};
+    struct Stage { std::uint32_t layer; std::string name; std::vector<std::uint64_t> columns; };
+    std::vector<Stage> stages[2];
+    std::size_t last_input[2] = {0, 0};
+    std::size_t words = 0;
+    for (int c = 0; c < 2; ++c) {
+        Options co = o;
+        co.chunk = chunks[c];
+        Engine scorer(engine_options(artifact, co, EnginePurpose::CausalScoring, false));
+        if (c == 0) { words = words_for_begin(scorer, image, o.begin); }
+        PromptInput lead = filler_prompt(words, image, "Describe this image in one sentence.", !o.text_only);
+        PromptInput full = lead;
+        ChatMessage assistant;
+        assistant.role = ChatRole::Assistant;
+        assistant.parts.push_back(text_part(o.answer));
+        full.messages.push_back(std::move(assistant));
+        const std::size_t first_target = scorer.prepare(lead).token_ids().size();
+        const auto prepared = scorer.prepare(full);
+        last_input[c] = prepared.token_ids().size() - 1;
+        std::size_t columns = 0;
+        std::vector<std::pair<std::uint32_t, std::pair<std::string, std::vector<float>>>> pending;
+        const auto flush = [&](std::uint32_t layer, const std::string& name, const std::vector<float>& values) {
+            const std::size_t rows = values.size() / columns;
+            std::vector<std::uint64_t> hashes(columns, 1469598103934665603ULL);
+            for (std::size_t col = 0; col < columns; ++col) {
+                for (std::size_t r = 0; r < rows; ++r) {
+                    std::uint32_t bits;
+                    std::memcpy(&bits, &values[col * rows + r], sizeof(bits));
+                    hashes[col] = (hashes[col] ^ bits) * 1099511628211ULL;
+                }
+            }
+            stages[c].push_back({layer, name, std::move(hashes)});
+        };
+        ScoreOptions request;
+        request.stage_full_columns = true;
+        request.stage_observer = [&](std::uint32_t layer, std::string_view stage, std::span<const float> values) {
+            const std::string name(stage);
+            if (columns == 0) {
+                if (name != "router_ids") {
+                    pending.push_back({layer, {name, std::vector<float>(values.begin(), values.end())}});
+                    return;
+                }
+                columns = values.size() / 8;
+                for (auto& item : pending) { flush(item.first, item.second.first, item.second.second); }
+                pending.clear();
+            }
+            flush(layer, name, std::vector<float>(values.begin(), values.end()));
+        };
+        (void)scorer.score_prompt(scorer.prepare(full), static_cast<std::uint32_t>(first_target), request);
+        std::printf("diffstage chunk=%u prompt %zu tokens, last call holds %zu columns, %zu stage tensors\n", chunks[c],
+                    prepared.token_ids().size(), columns, stages[c].size());
+    }
+    require(last_input[0] == last_input[1], "the prompts differ");
+    require(stages[0].size() == stages[1].size(), "the stage lists differ");
+    std::size_t shown = 0, differing = 0;
+    for (std::size_t i = 0; i < stages[0].size(); ++i) {
+        const Stage& a = stages[0][i];
+        const Stage& b = stages[1][i];
+        // Both calls end at the last input position (exclusive), so columns align from the end.
+        const std::size_t common = std::min(a.columns.size(), b.columns.size());
+        std::size_t bad = 0;
+        std::size_t first_bad = 0;
+        for (std::size_t k = 0; k < common; ++k) {
+            const std::size_t ia = a.columns.size() - common + k;
+            const std::size_t ib = b.columns.size() - common + k;
+            if (a.columns[ia] != b.columns[ib]) {
+                if (bad == 0) { first_bad = last_input[0] - common + k; }
+                ++bad;
+            }
+        }
+        if (bad == 0) { continue; }
+        ++differing;
+        if (shown++ < 60) {
+            std::printf("diffstage layer %u %s: %zu of %zu common columns differ, first at position %zu\n", a.layer,
+                        a.name.c_str(), bad, common, first_bad);
+        }
+    }
+    std::printf("METRIC diffstage begin=%u differing_stage_tensors=%zu of %zu\n", o.begin, differing, stages[0].size());
+    std::cout << "PASS diffstage\n";
 }
 
 // prefix2: two images in the prompt; same images reuse, a swapped or different image misses, every result equals a
@@ -564,6 +661,8 @@ int main(int argc, char** argv) {
         else if (arg == "--image") { options.image_file = next(); }
         else if (arg == "--answer") { options.answer = next(); }
         else if (arg == "--label") { options.label = next(); }
+        else if (arg == "--begin") { options.begin = static_cast<std::uint32_t>(std::stoul(next())); }
+        else if (arg == "--bit-identical") { options.bit_identical = true; }
         else if (arg == "--chunk2") { options.chunk2 = static_cast<std::uint32_t>(std::stoul(next())); }
         else if (arg == "--context") { options.context = static_cast<std::uint32_t>(std::stoul(next())); }
         else if (arg.rfind("--", 0) != 0) { options.phase = arg; }
@@ -576,6 +675,7 @@ int main(int argc, char** argv) {
         if (options.phase == "prefix" || options.phase == "all") { phase_prefix(artifact, options); }
         if (options.phase == "prefix2" || options.phase == "all") { phase_prefix2(artifact, options); }
         if (options.phase == "straddle" || options.phase == "all") { phase_straddle(artifact, fixtures, options); }
+        if (options.phase == "diffstage") { phase_diffstage(artifact, fixtures, options); }
         if (options.phase == "deep") { phase_deep(artifact, fixtures, options); }
         if (options.phase == "mtp" || options.phase == "all") { phase_mtp(artifact, fixtures, options); }
         std::cout << "OK gemma4 vision prefill\n";
