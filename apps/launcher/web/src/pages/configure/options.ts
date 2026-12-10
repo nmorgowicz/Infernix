@@ -116,6 +116,18 @@ const CONTEXT: FormSection = {
     },
     {
       kind: "select",
+      flag: "--gemma4-moe-prefill-kernel",
+      label: "Gemma 4 INT8 expert prefill kernel",
+      help: "INT8-g32/g64 gate/up prefill scheduling: wide (default) is faster; grouped is the reference schedule. Only affects the 26B-A4B INT8 expert route.",
+      options: [
+        { value: "wide", label: "Wide (default)" },
+        { value: "grouped", label: "Grouped (reference)" },
+      ],
+      unsetLabel: "Wide (default)",
+      more: true,
+    },
+    {
+      kind: "select",
       flag: "--gemma4-decode-invariant",
       label: "Gemma 4 decode/verify invariance",
       help: "Decode and MTP-verification calls of at most 8 columns run the column-invariant route of each registered projection (the 26B-A4B's FP8 shapes, the 31B's Q4 trunk and FP8 head) and the one-column attention split, so a greedy verify round reproduces plain decode's ids. mtp (the engine default) applies it on a Gemma 4 text artifact at hidden 2,816 (26B-A4B) or 5,376 (31B) that carries an MTP assistant, plain decode included. Exact (no lossy step), but it changes decode's bits from the width-dispatched default.",
