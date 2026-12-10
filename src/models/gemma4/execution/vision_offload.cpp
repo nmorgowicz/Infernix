@@ -104,7 +104,7 @@ VisionOffloadedTower::VisionOffloadedTower(DeviceContext& device, const VisionPa
         if (source == nullptr || bytes == 0) {
             throw std::invalid_argument("vision offload: a staged weight has no device bytes");
         }
-        phase.push_back(Staged{static_cast<const std::byte*>(source), bytes, nullptr});
+        phase.push_back(Staged{static_cast<const std::byte*>(source), bytes, nullptr, name});
         host_bytes += align_up(bytes);
     };
     add(prelude_, resident.patch_projection.storage, resident.patch_projection.storage_bytes, "patch_projection");
@@ -151,15 +151,30 @@ VisionOffloadedTower::VisionOffloadedTower(DeviceContext& device, const VisionPa
                                       : attributes.type == cudaMemoryTypeHost      ? "host"
                                       : attributes.type == cudaMemoryTypeManaged   ? "managed"
                                                                                    : "unregistered");
-            check(cudaMemcpyAsync(host_block_ + offset, staged.source, staged.bytes,
-                                  cudaMemcpyDeviceToHost, copy),
-                  ("device-to-host copy of " + std::string(staged.name) + " at offset " +
-                   std::to_string(offset) + " bytes " +
-                   std::to_string(staged.bytes) + " src=" + kind + " host=" +
-                   std::to_string(reinterpret_cast<std::uintptr_t>(host_block_ + offset)) +
-                   " device=" +
-                   std::to_string(reinterpret_cast<std::uintptr_t>(staged.source)))
-                      .c_str());
+            const cudaError_t pulled = cudaMemcpyAsync(host_block_ + offset, staged.source, staged.bytes,
+                                                       cudaMemcpyDeviceToHost, copy);
+            if (pulled != cudaSuccess) {
+                // Bisect the failing byte range in 64 KiB chunks for the report.
+                (void)cudaGetLastError();
+                std::string where;
+                constexpr std::size_t kChunk = 65536;
+                for (std::size_t at = 0; at < staged.bytes && where.size() < 400; at += kChunk) {
+                    const std::size_t n = std::min(kChunk, staged.bytes - at);
+                    const cudaError_t chunk = cudaMemcpy(host_block_ + offset + at, staged.source + at, n,
+                                                         cudaMemcpyDeviceToHost);
+                    if (chunk != cudaSuccess) {
+                        where += " chunk@" + std::to_string(at) + "=" + cudaGetErrorString(chunk);
+                        (void)cudaGetLastError();
+                    }
+                }
+                throw std::runtime_error(
+                    std::string("vision offload: device-to-host copy of ") + staged.name + " at offset " +
+                    std::to_string(offset) + " bytes " + std::to_string(staged.bytes) + " src=" + kind +
+                    " host=" + std::to_string(reinterpret_cast<std::uintptr_t>(host_block_ + offset)) +
+                    " device=" + std::to_string(reinterpret_cast<std::uintptr_t>(staged.source)) +
+                    " host_block_bytes=" + std::to_string(host_bytes) + ": " +
+                    cudaGetErrorString(pulled) + ";" + (where.empty() ? " all chunks ok" : where));
+            }
             check(cudaStreamSynchronize(copy),
                   ("device-to-host sync of " + std::string(staged.name) + " at offset " +
                    std::to_string(offset))
@@ -255,6 +270,9 @@ void VisionOffloadedTower::begin(cudaStream_t compute) {
         upload(staged, prelude_stage_ + offset, transfer);
         offset += align_up(staged.bytes);
     }
+    // The patch projection and position table read the prelude straight away: compute waits for it.
+    record(fence_, transfer);
+    wait(fence_, compute);
     for (std::size_t first = 0; first < 2 && first < layers_.size(); ++first) {
         std::size_t at = 0;
         for (const Staged& staged : layers_[first]) {

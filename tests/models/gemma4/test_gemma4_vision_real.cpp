@@ -365,7 +365,7 @@ int main(int argc, char** argv) {
         double min_cosine = 0.9995, max_nrmse = 0.02, tap_cosine = 0.999;
         VisionOffload offload_mode = VisionOffload::Off;
         std::int32_t synthetic_cols = 84, synthetic_rows = 30;
-        std::string dump_dir;
+        std::string dump_dir, taps_dir;
         for (int i = 1; i < argc; ++i) {
             const std::string arg(argv[i]);
             const auto value = [&]() -> std::string {
@@ -397,6 +397,8 @@ int main(int argc, char** argv) {
                 }
             } else if (arg == "--dump-stages") {
                 dump_dir = value();
+            } else if (arg == "--dump-taps") {
+                taps_dir = value();
             } else if (arg == "--synthetic") {
                 const std::string grid = value();
                 const auto x = grid.find('x');
@@ -460,6 +462,18 @@ int main(int argc, char** argv) {
         for (std::size_t i = 0; i < items.size(); ++i) {
             const Case& item = items[i];
             const Result& result = results[i];
+            if (!taps_dir.empty()) {
+                const std::string stem = taps_dir + "/case" + std::to_string(i);
+                std::ofstream rows_out(stem + "_rows.f32", std::ios::binary);
+                rows_out.write(reinterpret_cast<const char*>(result.rows.data()),
+                               static_cast<std::streamsize>(result.rows.size() * sizeof(float)));
+                for (std::size_t t = 0; t < result.taps.size(); ++t) {
+                    std::ofstream tap_out(stem + "_layer" + std::to_string(result.layers[t]) + ".bf16",
+                                          std::ios::binary);
+                    tap_out.write(reinterpret_cast<const char*>(result.taps[t].data()),
+                                  static_cast<std::streamsize>(result.taps[t].size() * 2));
+                }
+            }
             std::uint64_t nonfinite = 0;
             for (const float value : result.rows) { nonfinite += std::isfinite(value) ? 0 : 1; }
             require(nonfinite == 0, "the tower produced a non-finite row value");

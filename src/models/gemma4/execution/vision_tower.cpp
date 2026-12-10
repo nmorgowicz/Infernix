@@ -374,6 +374,9 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
                       "pool members");
         }
 
+        // Each image is one pass over the slots: begin() re-queues the prelude (patch projection,
+        // position table, std pair) and the first layers; compute waits for the prelude only.
+        if (offload != nullptr) { offload->begin(stream); }
         // The patch projection's input scale is its own first Op, in place.
         Tensor item_patches = patches.slice(1, 0, T);
         ops::gemma4_vision_scale_patches(item_patches, item_patches, stream);
@@ -394,9 +397,6 @@ void vision_encode(DeviceExecutionView execution, const VisionConfig& config,
         Tensor k = heads_view(head_plane(1), D, T, H);
         Tensor v = heads_view(head_plane(2), D, T, H);
 
-        // Each image is one pass over the slots: the uploads of its first layers re-queue here
-        // (the slots hold the previous pass's tail until these replace them).
-        if (offload != nullptr) { offload->begin(stream); }
         for (std::size_t layer = 0; layer < parameters.layers.size(); ++layer) {
             if (offload != nullptr) { offload->arrive(layer, stream); }
             const VisionBlockParameters& block = parameters.layers[layer];

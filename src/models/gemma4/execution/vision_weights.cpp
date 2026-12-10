@@ -3,6 +3,7 @@
 #include "core/weight_view.h"
 #include "infernix/ops/weight_input.h"
 
+#include <algorithm>
 #include <initializer_list>
 #include <limits>
 #include <span>
@@ -30,20 +31,45 @@ ops::LinearPolicy policy_of(const BoundWeight& bound) {
 }
 
 // Codec and extent metadata of one logical matrix view, without a device read.
-VisionLinearGeometry linear_geometry(const BoundWeight& bound) {
-    const auto region = contiguous_weight_region(bound.view);
+VisionLinearGeometry linear_geometry(const WeightView& view, const BoundWeight& bound) {
+    const auto region = contiguous_weight_region(view);
     const auto& g     = region.parent->geometry;
-    if (bound.view.shape.size() != 2 ||
-        (g.layout != QuantLayout::Contiguous && (g.shape.size() != 2 || bound.view.shape[1] != g.shape[1])) ||
-        (g.layout == QuantLayout::RowScale && !is_complete_weight(bound.view))) {
+    // A row-scaled FP8 matrix addresses only its complete parent: a fused q/k/v or gate/up group
+    // is checked as the joined view (all members, in order), never one member alone.
+    if (view.shape.size() != 2 ||
+        (g.layout != QuantLayout::Contiguous && (g.shape.size() != 2 || view.shape[1] != g.shape[1])) ||
+        (g.layout == QuantLayout::RowScale && !is_complete_weight(view))) {
         throw std::invalid_argument(bound.name + ": unsupported vision matrix geometry");
     }
     VisionLinearGeometry out;
     out.qtype  = g.format;
-    out.n      = dimension(bound.view.shape[0]);
-    out.k      = dimension(bound.view.shape[1]);
+    out.n      = dimension(view.shape[0]);
+    out.k      = dimension(view.shape[1]);
     out.policy = policy_of(bound);
     return out;
+}
+
+VisionLinearGeometry linear_geometry(const BoundWeight& bound) {
+    return linear_geometry(bound.view, bound);
+}
+
+// One fused projection (q/k/v or gate/up): the members' common K, format and policy, rows summed.
+VisionLinearGeometry group_geometry(const Model& model, std::initializer_list<WeightId> ids) {
+    const BoundWeight& first = model.weight(*ids.begin());
+    WeightView joined;
+    joined.shape = {0, first.view.shape.size() == 2 ? first.view.shape[1] : 0};
+    for (const WeightId id : ids) {
+        const BoundWeight& member = model.weight(id);
+        if (member.view.shape.size() != 2 || member.view.shape[1] != joined.shape[1] ||
+            policy_of(member) != policy_of(first) ||
+            contiguous_weight_region(member.view).parent->geometry.format !=
+                contiguous_weight_region(first.view).parent->geometry.format) {
+            throw std::invalid_argument(first.name + ": a fused group must share one K, format and policy");
+        }
+        joined.shape[0] += member.view.shape[0];
+        joined.parts.insert(joined.parts.end(), member.view.parts.begin(), member.view.parts.end());
+    }
+    return linear_geometry(joined, first);
 }
 
 // A device-resident contiguous BF16 direct tensor with `width` words on its fastest axis.
@@ -76,20 +102,32 @@ Tensor direct_tensor(const BoundWeight& bound, std::int32_t width) {
 VisionLinear prepare(const Model& model, std::initializer_list<WeightId> ids) {
     std::vector<ops::WeightInput> rows;
     rows.reserve(ids.size());
-    // One parent region per matrix (vision_weights requires exactly that form); its bytes are the
-    // device extent an offload window stages.
+    // The device extent an offload window stages: a contiguous BF16 matrix (or fused group) is the
+    // words from its first member's begin to its last member's end; every other layout addresses its
+    // codes, high plane and scales by parent offsets, so its extent is the whole parent's bytes.
     const auto& bound = model.weight(*ids.begin());
     const auto region = contiguous_weight_region(bound.view);
     constexpr std::uint64_t kWord = sizeof(std::uint16_t);
+    std::uint64_t last_end = region.end;
     for (const WeightId id : ids) {
         const auto& entry = model.weight(id);
         rows.push_back({entry.view, policy_of(entry)});
+        const auto member = contiguous_weight_region(entry.view);
+        if (member.parent != region.parent) {
+            throw std::invalid_argument(entry.name + ": a fused vision group must share one parent");
+        }
+        last_end = std::max(last_end, member.end);
     }
     VisionLinear out;
-    out.weight        = ops::prepare_linear_weight(std::span<const ops::WeightInput>(rows)).weight;
-    out.policy        = policy_of(bound);
-    out.storage       = region.parent->device + region.begin * kWord;
-    out.storage_bytes = static_cast<std::size_t>((region.end - region.begin) * kWord);
+    out.weight = ops::prepare_linear_weight(std::span<const ops::WeightInput>(rows)).weight;
+    out.policy = policy_of(bound);
+    if (region.parent->geometry.layout == QuantLayout::Contiguous) {
+        out.storage       = region.parent->device + region.begin * kWord;
+        out.storage_bytes = static_cast<std::size_t>((last_end - region.begin) * kWord);
+    } else {
+        out.storage       = region.parent->device;
+        out.storage_bytes = static_cast<std::size_t>(region.parent->geometry.bytes);
+    }
     return out;
 }
 
@@ -156,19 +194,8 @@ VisionTowerGeometry vision_tower_geometry(const Model& model) {
     out.layers.reserve(w.layers.size());
     for (const VisionLayerWeights& layer : w.layers) {
         VisionBlockGeometry block;
-        const VisionLinearGeometry q = linear_geometry(model.weight(layer.query));
-        const VisionLinearGeometry k = linear_geometry(model.weight(layer.key));
-        const VisionLinearGeometry v = linear_geometry(model.weight(layer.value));
-        const VisionLinearGeometry g = linear_geometry(model.weight(layer.gate));
-        const VisionLinearGeometry u = linear_geometry(model.weight(layer.up));
-        if (k.k != q.k || v.k != q.k || k.n != q.n || v.n != q.n || g.n != u.n || g.k != q.k ||
-            u.k != q.k || k.qtype != q.qtype || v.qtype != q.qtype || u.qtype != q.qtype ||
-            g.qtype != q.qtype) {
-            throw std::invalid_argument(model.weight(layer.query).name +
-                                        ": q/k/v and gate/up must share one geometry and format");
-        }
-        block.qkv     = {q.qtype, q.n + k.n + v.n, q.k, q.policy};
-        block.gate_up = {g.qtype, g.n + u.n, g.k, g.policy};
+        block.qkv     = group_geometry(model, {layer.query, layer.key, layer.value});
+        block.gate_up = group_geometry(model, {layer.gate, layer.up});
         block.output  = linear_geometry(model.weight(layer.output));
         block.down    = linear_geometry(model.weight(layer.down));
         out.layers.push_back(block);
