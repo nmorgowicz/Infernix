@@ -278,14 +278,78 @@ AssistantConfig assistant(const Json& value, const TextConfig& target) {
 
 } // namespace
 
+namespace {
+// The `vision` component's config (tools/convert/gemma4.py vision_config). Every arithmetic
+// assumption the tower makes is checked here, before any weight is bound or allocated.
+VisionConfig vision_config(const artifact::Json& config, const TextConfig& text) {
+    require_string(config, "model_type", "gemma4_vision");
+    if (!config.contains("hidden_activation")) { throw ArtifactError("vision.hidden_activation is required"); }
+    require_string(config, "hidden_activation", "gelu_pytorch_tanh");
+    VisionConfig out;
+    out.hidden_size         = dimension(config, "hidden_size");
+    out.text_hidden_size    = dimension(config, "text_hidden_size");
+    out.intermediate_size   = dimension(config, "intermediate_size");
+    out.num_hidden_layers   = dimension(config, "num_hidden_layers");
+    out.num_attention_heads = dimension(config, "num_attention_heads");
+    out.num_key_value_heads = dimension(config, "num_key_value_heads");
+    out.head_dim            = dimension(config, "head_dim");
+    out.patch_size          = dimension(config, "patch_size");
+    out.patch_pixels        = dimension(config, "patch_pixels");
+    out.pooling_kernel_size = dimension(config, "pooling_kernel_size");
+    out.position_embedding_size = dimension(config, "position_embedding_size");
+    out.default_output_length   = dimension(config, "default_output_length");
+    out.rms_norm_eps            = real(config, "rms_norm_eps");
+    out.rope_theta              = real(config, "rope_theta");
+    if (out.text_hidden_size != text.hidden_size) {
+        throw ArtifactError("vision.text_hidden_size differs from the text hidden size");
+    }
+    // MHA, no GQA, and the whole head rotates: 36 channels per spatial axis.
+    if (out.num_key_value_heads != out.num_attention_heads ||
+        out.hidden_size != out.num_attention_heads * out.head_dim) {
+        throw ArtifactError("vision heads, head_dim and hidden_size must describe MHA");
+    }
+    if (out.head_dim % 4 != 0) { throw ArtifactError("vision.head_dim must be divisible by 4 for 2-D RoPE"); }
+    // The ported attention and axial-RoPE Ops are specialized for this geometry (V1): 72 channels,
+    // 36 per spatial axis, 16 heads.
+    if (out.head_dim != 72 || out.num_attention_heads != 16) {
+        throw ArtifactError("the vision Ops require head_dim 72 and 16 heads");
+    }
+    if (out.patch_pixels != 3 * out.patch_size * out.patch_size) {
+        throw ArtifactError("vision.patch_pixels must be 3 * patch_size^2");
+    }
+    // The frontend plans 16x16 patches and the tower's patch Op reads that row width.
+    if (out.patch_size != 16) { throw ArtifactError("vision.patch_size must be 16"); }
+    if (!config.contains("standardize") || !config.at("standardize").is_boolean() ||
+        !config.at("standardize").get<bool>()) {
+        throw ArtifactError("vision.standardize must be true (the post-pool standardize)");
+    }
+    // The frontend plans an exact patch grid on the 3x3 bins this tower pools.
+    if (out.pooling_kernel_size != 3) { throw ArtifactError("vision.pooling_kernel_size must be 3"); }
+    // The 1120 budget puts 10,080 patches on one row of the widest plan: the table must hold it.
+    if (out.position_embedding_size < 10080) {
+        throw ArtifactError("vision.position_embedding_size cannot address a 1120-token image");
+    }
+    if (out.default_output_length != 70 && out.default_output_length != 140 &&
+        out.default_output_length != 280 && out.default_output_length != 560 &&
+        out.default_output_length != 1120) {
+        throw ArtifactError("vision.default_output_length must be 70, 140, 280, 560 or 1120");
+    }
+    if (config.contains("attention_scale")) {
+        if (!config.at("attention_scale").is_number() ||
+            config.at("attention_scale").get<double>() != 1.0) {
+            throw ArtifactError("vision.attention_scale must be 1.0 (the encoder is unscaled)");
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
     try {
         if (options.purpose != EnginePurpose::Generation &&
             options.purpose != EnginePurpose::CausalScoring) {
             throw ArtifactError("unknown loading purpose");
-        }
-        if (options.vision) {
-            throw ArtifactError("vision is not supported");
         }
         if (options.speculative != SpeculativeBackend::None && !options.mtp()) {
             throw ArtifactError("speculative decoding uses the MTP assistant (--spec mtp)");
@@ -307,6 +371,19 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         Config out;
         out.text = text(directory.component("text").config);
         out.has_mtp_component = directory.components.contains("mtp");
+        if (options.vision_offload && !options.vision) {
+            throw ArtifactError("--vision-offload needs --vision");
+        }
+        if (options.vision) {
+            if (!directory.components.contains("vision")) {
+                throw ArtifactError("the artifact has no vision component");
+            }
+            const auto& component = directory.component("vision");
+            if (component.target && *component.target != "text") {
+                throw ArtifactError("the vision component must target the text component");
+            }
+            out.vision = vision_config(component.config, out.text);
+        }
         if (options.gemma4_host_experts != 0 && options.gemma4_offload_frames != 0) {
             throw ArtifactError("--gemma4-host-experts and --gemma4-offload-frames are mutually exclusive");
         }

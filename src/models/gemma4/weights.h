@@ -102,10 +102,30 @@ struct MtpWeights {
     std::vector<MtpLayerWeights> layers;
 };
 
+// The vision tower's parameters (tools/convert/gemma4.py _add_vision). q/k/v are the consecutive
+// row ranges of one stored parent and so are gate/up; each parent's format is the artifact's
+// (q8_g32_fp16 RowSplit, fp8_e4m3fn_row_bf16 or BF16). The table, the standardize pair and every
+// norm are direct BF16 tensors; layer_scalar is the checkpoint's absent constant, read but unused.
+struct VisionLayerWeights {
+    WeightId query, key, value, output;
+    WeightId query_norm, key_norm;
+    WeightId gate, up, down;
+    WeightId input_norm, post_attention_norm, pre_feedforward_norm, post_feedforward_norm;
+    WeightId layer_scalar;
+    float layer_scalar_value = 1.0F;
+};
+
+struct VisionWeights {
+    WeightId patch_projection, position_table, std_bias, std_scale, embedding_projection;
+    std::vector<VisionLayerWeights> layers;
+};
+
 // Handles refer to the frozen model's weight array. No artifact ID lookup is needed in execution.
 struct ModelWeights {
     TextWeights text;
     std::optional<MtpWeights> mtp;
+    // Present when the load selected vision (LoadOptions::vision).
+    std::optional<VisionWeights> vision;
 };
 
 } // namespace infernix::models::gemma4

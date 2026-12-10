@@ -451,3 +451,19 @@ infernix_add_test(infernix_gemma4_chunk_tail_real_test
   LIBRARIES infernix_engine infernix_model_runtime)
 set_tests_properties(infernix_gemma4_chunk_tail_real_test
   PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+
+# The vision tower on a real artifact with the `vision` component (design §7 V2): HF's per-layer
+# taps and projected rows for synthetic images, and the §4.4 quantized-tower gate against a BF16
+# artifact. INFERNIX_GEMMA4_VISION_ARTIFACT selects it, INFERNIX_GEMMA4_VISION_CASES (semicolon
+# separated) the case files, INFERNIX_GEMMA4_VISION_BF16 the reference artifact; missing skips (77).
+infernix_add_test(infernix_gemma4_vision_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma4_vision_real.cpp"
+  LIBRARIES infernix_model_runtime)
+set_tests_properties(infernix_gemma4_vision_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 1800)
+
+# The vision component's binding, config arithmetic and workspace sizing on a synthetic artifact; host
+# only (no device, no real weights).
+infernix_add_test(infernix_gemma4_vision_loading_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma4_vision_loading.cpp"
+  LIBRARIES infernix_model_loading infernix_model_runtime)
