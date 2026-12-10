@@ -131,6 +131,85 @@ ColdProfile read_cold_profile(const std::filesystem::path& path, std::uint32_t l
     return profile;
 }
 
+namespace {
+
+// The routed-layer line count and the first line's cold count of a profile file, without a geometry.
+ColdCandidate peek_cold_profile(const std::filesystem::path& path) {
+    std::ifstream input(path);
+    if (!input) { reject(path.string() + ": cannot open the cold-expert profile"); }
+    ColdCandidate out;
+    out.path = path;
+    bool first = true;
+    for (std::string text; std::getline(input, text);) {
+        const auto hash = text.find('#');
+        if (hash != std::string::npos) { text.resize(hash); }
+        std::istringstream stream(text);
+        std::string word, index, count;
+        if (!(stream >> word) || word != "layer") { continue; }
+        if (!(stream >> index >> count)) { reject(path.string() + ": a 'layer' line without a count"); }
+        if (first) {
+            try {
+                out.cold = static_cast<std::uint32_t>(std::stoul(count));
+            } catch (const std::exception&) { reject(path.string() + ": bad cold count '" + count + "'"); }
+            first = false;
+        }
+        ++out.layers;
+    }
+    if (out.layers == 0 || out.cold == 0) { reject(path.string() + ": the profile names no cold experts"); }
+    return out;
+}
+
+// The rung a directory file name carries: `<anything>cold-<N>.txt` with N one of the 16 GB ladder's levels.
+bool ladder_file_level(const std::filesystem::path& path) {
+    const std::string name = path.filename().string();
+    for (const char* level : {"64", "72", "80"}) {
+        const std::string tail = std::string("cold-") + level + ".txt";
+        if (name.size() >= tail.size() && name.compare(name.size() - tail.size(), tail.size(), tail) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+std::vector<ColdCandidate> resolve_cold_candidates(const std::string& spec) {
+    std::vector<std::filesystem::path> files;
+    std::size_t begin = 0;
+    while (begin <= spec.size()) {
+        const std::size_t end = std::min(spec.find(',', begin), spec.size());
+        const std::filesystem::path item = spec.substr(begin, end - begin);
+        begin = end + 1;
+        if (item.empty()) { continue; }
+        std::error_code error;
+        if (std::filesystem::is_directory(item, error)) {
+            std::vector<std::filesystem::path> found;
+            for (const auto& entry : std::filesystem::directory_iterator(item)) {
+                if (entry.is_regular_file() && ladder_file_level(entry.path())) { found.push_back(entry.path()); }
+            }
+            std::sort(found.begin(), found.end());
+            files.insert(files.end(), found.begin(), found.end());
+        } else {
+            files.push_back(item);
+        }
+    }
+    if (files.empty()) { reject("--gemma4-prefill-cold auto names no cold-expert profile (expected a directory of cold-64/72/80 lists or a file list)"); }
+    std::vector<ColdCandidate> out;
+    for (const auto& file : files) { out.push_back(peek_cold_profile(file)); }
+    std::sort(out.begin(), out.end(), [](const ColdCandidate& a, const ColdCandidate& b) { return a.cold < b.cold; });
+    for (std::size_t i = 1; i < out.size(); ++i) {
+        if (out[i].cold == out[i - 1].cold) {
+            reject(out[i].path.string() + " and " + out[i - 1].path.string() + " both name " +
+                   std::to_string(out[i].cold) + " cold experts per layer");
+        }
+        if (out[i].layers != out[0].layers) {
+            reject(out[i].path.string() + " names " + std::to_string(out[i].layers) + " routed layers, " +
+                   out[0].path.string() + " names " + std::to_string(out[0].layers));
+        }
+    }
+    return out;
+}
+
 LayerBank::LayerBank(Config config, std::vector<const std::uint8_t*> banks, ColdProfile profile) {
     if (config.layers == 0 || config.experts == 0) {
         reject("a zero layer or expert axis");

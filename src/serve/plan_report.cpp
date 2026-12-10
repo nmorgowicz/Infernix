@@ -66,6 +66,7 @@ std::string render_plan_json(const infernix::EnginePlan& plan) {
               {"graph_allowance_bytes", optional_json(vram.graph_allowance_bytes)},
               {"expert_cache_bytes", optional_json(vram.expert_cache_bytes)},
               {"expert_frames", optional_json(vram.expert_frames)},
+              {"prefill_cold_per_layer", optional_json(vram.prefill_cold_per_layer)},
               {"draft_screen_bytes", optional_json(vram.draft_screen_bytes)},
               {"adapter_bytes", optional_json(vram.adapter_bytes)},
               {"headroom_bytes", vram.headroom_bytes},

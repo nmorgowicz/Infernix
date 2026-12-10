@@ -449,6 +449,7 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     engine_options.gemma4_decode_invariant   = options.gemma4_decode_invariant;
     engine_options.gemma4_offload_frames     = options.gemma4_offload_frames;
     engine_options.gemma4_prefill_cold       = options.gemma4_prefill_cold;
+    engine_options.gemma4_prefill_cold_auto  = options.gemma4_prefill_cold_auto;
     engine_options.embedding_host            = options.embedding_host;
     engine_options.allow_shared_memory       = options.allow_shared_memory;
     engine_options.shared_memory_placement   = options.shared_memory_placement;

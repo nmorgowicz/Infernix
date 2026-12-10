@@ -1072,6 +1072,18 @@ the route-count cold experts and runs the rest from device frames. The cold prof
 `tools/convert/gemma4-cold-profiles/` (cold 64 → 1,920 frames, cold 56 → 2,160); the launcher derives
 the frame count from whichever profile `--gemma4-prefill-cold` names.
 
+`--gemma4-prefill-cold auto:<dir|file,file,...>` (engine, `construct_gemma4` in
+`src/runtime/engine/gemma4_instance.cpp`) makes the cold level the start's decision. After the vision choice (resident
+tower, else offloaded, decided at the lightest rung) it tries the ladder's rungs fewest-cold-first, cold 64 → 72 → 80
+for a directory of `*cold-<N>.txt` lists: each rung sets its list and frames (`layers × (experts − cold)`), plans the
+Program at `--max-context` and the effective chunk (2048 while the chunk is auto), and keeps the first whose
+`left_bytes` (free after weights and the vision charge, minus the reservation and the headroom) reaches the margin: 1 GiB
+at chunk 2048 above 131,072 tokens, else 500 MiB. When none does, cold 80 starts if the 500 MiB floor holds, else the
+ordinary "KV capacity cannot hold --max-context" refusal. The pick is in `EnginePlan` (`vram.expert_frames`,
+`vram.prefill_cold_per_layer`), `LoadSummary::gemma4_cold_auto` (the `cold auto` startup line) and `Engine::options()`
+(which then names the resolved list and frames). Explicit lists, frames, `--gemma4-host-experts` and the 31B are refused
+beside it; on Windows it needs the DXGI budget reading. The `dc26b-16gb` launcher emits it with the shipped directory.
+
 * **Shared pieces used.** Only the record-neutral parts of the tier: frame pools, per-layer frame
   tables, the round route log, the LFRU/adaptive policy, `resize`/`GrowthLimit` admission and the
   promotion copy. `ExpertResidency` receives the bank bases and `record_stride`; every record is

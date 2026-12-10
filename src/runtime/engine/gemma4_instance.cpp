@@ -8,6 +8,7 @@
 #include "core/vram_budget.h"
 #include "models/load_options.h"
 #include "models/gemma4/frontend/image.h"
+#include "models/gemma4/execution/layer_bank.h"
 #include "models/gemma4/program/kv_layout.h"
 #include "runtime/engine/engine_plan.h"
 #include "runtime/engine/expert_memory.h"
@@ -162,6 +163,23 @@ std::size_t gemma4_shared_memory_room(const SequenceCapacityCurve& curve, std::s
     return std::max(free, curve.reservation_bytes(groups) + headroom);
 }
 
+std::uint64_t gemma4_auto_cold_margin(std::uint32_t max_context, std::uint32_t prefill_chunk) noexcept {
+    return prefill_chunk == 2048 && max_context > 131072 ? (1024ULL << 20) : (500ULL << 20);
+}
+
+Gemma4AutoColdPick pick_gemma4_auto_cold(
+    std::size_t rungs, const std::function<std::optional<std::uint64_t>(std::size_t)>& left_bytes,
+    std::uint64_t margin) {
+    constexpr std::uint64_t kFloor = 500ULL << 20;
+    if (rungs == 0) { throw std::invalid_argument("--gemma4-prefill-cold auto has no cold-expert rung to pick"); }
+    for (std::size_t i = 0; i < rungs; ++i) {
+        const auto left = left_bytes(i);
+        if (left && *left >= margin) { return {i, true, false, *left}; }
+    }
+    const auto last = left_bytes(rungs - 1);
+    return {rungs - 1, false, last && *last >= kFloor, last.value_or(0)};
+}
+
 void validate_gemma4_options(const EngineOptions& options) {
     switch (options.gemma4_q5_prefill) {
     case Gemma4Q5Prefill::A16:
@@ -229,6 +247,13 @@ void validate_gemma4_options(const EngineOptions& options) {
     if (options.vision_offload == VisionOffload::On && !options.enable_vision) {
         throw std::invalid_argument("Gemma4 --vision-offload on needs --vision");
     }
+    if (!options.gemma4_prefill_cold_auto.empty() &&
+        (!options.gemma4_prefill_cold.empty() || options.gemma4_offload_frames != 0 ||
+         options.gemma4_host_experts != 0)) {
+        throw std::invalid_argument(
+            "--gemma4-prefill-cold auto: derives the cold list and --gemma4-offload-frames itself; it excludes an "
+            "explicit cold file, --gemma4-offload-frames and --gemma4-host-experts");
+    }
     if (options.vision_max_soft_tokens != 0) {
         if (!options.enable_vision) {
             throw std::invalid_argument("Gemma4 --vision-max-soft-tokens needs --vision");
@@ -270,6 +295,16 @@ Gemma4Instance::~Gemma4Instance() = default;
 ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext& device, EnginePlan* planned) {
     EngineOptions options = supplied;
     validate_gemma4_options(options);
+    // --gemma4-prefill-cold auto: the rungs this start picks among. Frames are provisional (one per layer, the
+    // frame tier's minimum) until the geometry is planned; the weights do not depend on the count.
+    std::vector<models::gemma4::execution::ColdCandidate> cold_ladder;
+    if (!options.gemma4_prefill_cold_auto.empty()) {
+        cold_ladder = models::gemma4::execution::resolve_cold_candidates(options.gemma4_prefill_cold_auto);
+        options.gemma4_prefill_cold_auto.clear();
+        options.gemma4_offload_frames = cold_ladder.front().layers;
+        options.gemma4_prefill_cold   = cold_ladder.front().path;
+    }
+    std::string cold_note;
     const auto start = Clock::now();
     const artifact::Reader reader(options.artifact_path);
     auto load_options = models::load_options(options, models::Architecture::Gemma4);
@@ -298,9 +333,46 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
         return options.allow_shared_memory ? gemma4_shared_memory_room(curve, free, options.max_context, headroom) : free;
     };
 
-    auto cold_plan = models::gemma4::plan_load(reader, load_options);
+    auto cold_plan = [&] {
+        try {
+            return models::gemma4::plan_load(reader, load_options);
+        } catch (const std::exception& error) {
+            if (cold_ladder.empty()) { throw; }
+            throw std::invalid_argument(std::string("--gemma4-prefill-cold auto needs the 26B-A4B expert-frame tier: ") +
+                                        error.what());
+        }
+    }();
     std::uint64_t weight_bytes = cold_plan.device_bytes();
     auto geometry = models::gemma4::plan_model(std::move(cold_plan));
+    // Rung i of the auto ladder: its file and the frames it implies (layers * (experts - cold)), in the start's
+    // options and in the load options a later materialization reads.
+    const auto set_cold_rung = [&](std::size_t i) {
+        const auto& text = geometry->config().text;
+        const auto frames = static_cast<std::uint32_t>(
+            static_cast<std::uint64_t>(text.num_hidden_layers) *
+            (static_cast<std::uint32_t>(text.num_experts) - cold_ladder[i].cold));
+        options.gemma4_prefill_cold   = cold_ladder[i].path;
+        options.gemma4_offload_frames = frames;
+        load_options.gemma4_prefill_cold   = cold_ladder[i].path;
+        load_options.gemma4_offload_frames = frames;
+    };
+    for (std::size_t i = 0; i < cold_ladder.size(); ++i) {
+        const auto& text = geometry->config().text;
+        if (cold_ladder[i].layers != static_cast<std::uint32_t>(text.num_hidden_layers)) {
+            throw std::invalid_argument("--gemma4-prefill-cold auto: " + cold_ladder[i].path.string() + " names " +
+                                        std::to_string(cold_ladder[i].layers) + " routed layers, the artifact has " +
+                                        std::to_string(text.num_hidden_layers));
+        }
+        const auto profile = models::gemma4::execution::read_cold_profile(
+            cold_ladder[i].path, static_cast<std::uint32_t>(text.num_hidden_layers),
+            static_cast<std::uint32_t>(text.num_experts));
+        if (profile.per_layer() != cold_ladder[i].cold) {
+            throw std::invalid_argument("--gemma4-prefill-cold auto: " + cold_ladder[i].path.string() +
+                                        " changed while it was read");
+        }
+    }
+    // The vision choice below is made at the lightest rung, as the fixed cold-64 launcher always made it.
+    if (!cold_ladder.empty()) { set_cold_rung(0); }
     // --vision: the tower (resident unless offloaded) and the encoder's workspace enter every memory check below.
     const std::uint32_t image_budget = options.enable_vision ? vision_soft_tokens(options, geometry->config()) : 0;
     if (options.enable_vision) { options.vision_max_soft_tokens = image_budget; }
@@ -412,6 +484,50 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
             return {};
         }
     }
+    // --gemma4-prefill-cold auto: the fewest cold experts whose plan leaves the margin beside the weights, the
+    // vision choice made above and the KV for --max-context (the plan's left_bytes; the vision auto rule's test).
+    const auto resolve_auto_cold = [&]() {
+        if (cold_ladder.empty()) { return; }
+#ifdef _WIN32
+        if (!before.has_budget) {
+            throw std::runtime_error(
+                "Gemma4 --gemma4-prefill-cold auto needs the Windows per-process VRAM budget from DXGI; cannot size "
+                "the offloaded experts to the free VRAM without it");
+        }
+#endif
+        const std::uint32_t chunk = options.prefill_chunk_auto ? 2048U : options.prefill_chunk;
+        const std::uint64_t margin = gemma4_auto_cold_margin(options.max_context, chunk);
+        const std::size_t room = planned_free_after_weights(before.device_free, weight_bytes + vision_charge);
+        const auto left = [&](std::size_t i) -> std::optional<std::uint64_t> {
+            set_cold_rung(i);
+            auto probe = program_options(options, prefix_bytes);
+            probe.max_context = options.max_context;
+            probe.prefill_chunk = chunk;
+            probe.kv_capacity_tokens = std::max(((options.max_context + 63U) / 64U) * 64U, probe.kv_capacity_tokens);
+            const auto curve = Program::plan_device(*geometry, probe, geometry->config().text.vocab_size).capacity_curve();
+            try {
+                const std::size_t need =
+                    curve.reservation_bytes(probe.kv_capacity_tokens / curve.main_page_tokens) + headroom;
+                if (room < need) { return std::nullopt; }
+                return static_cast<std::uint64_t>(room - need);
+            } catch (const std::exception&) {
+                return std::nullopt;
+            }
+        };
+        const auto pick = pick_gemma4_auto_cold(cold_ladder.size(), left, margin);
+        set_cold_rung(pick.index);
+        const auto mib = [](std::uint64_t bytes) { return std::to_string(bytes >> 20); };
+        cold_note = std::to_string(cold_ladder[pick.index].cold) + " per layer, " +
+                    std::to_string(options.gemma4_offload_frames) + " frames (" + mib(pick.left_bytes) +
+                    " MiB left, margin " + mib(margin) + " MiB" +
+                    (pick.margin_met ? ")"
+                     : pick.floor_met ? "; the deepest list is the last rung, the 500 MiB floor holds)"
+                                      : "; nothing fits the floor, the start will refuse if the KV cannot be held)");
+        if (planned) {
+            planned->vram.expert_frames         = options.gemma4_offload_frames;
+            planned->vram.prefill_cold_per_layer = cold_ladder[pick.index].cold;
+        }
+    };
     const auto resolve_options = [&](const models::gemma4::Model& model, std::size_t available) {
         const auto reservation = [&](std::uint32_t context, std::uint32_t chunk) {
             auto candidate = program_options(options, prefix_bytes);
@@ -454,6 +570,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
         const auto available = planned_free_after_weights(before.device_free, weight_bytes + vision_charge);
         try {
             require_auto_readings(before);
+            resolve_auto_cold();
             const auto request_plan = resolve_options(*geometry, available);
             planned->vram.workspace_bytes = request_plan.workspace;
             planned->vram.graph_allowance_bytes = request_plan.graph_allowance;
@@ -476,6 +593,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
         return {};
     }
     require_auto_readings(before);
+    resolve_auto_cold();
     // Cold feasibility refuses a startup that cannot keep even the weights/minimum context
     // resident, but never freezes auto's ceiling: resolve again after the actual upload.
     const auto ceiling = options.max_context;
@@ -617,6 +735,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& supplied, DeviceContext&
     }
     summary.weight_formats.assign(formats.begin(), formats.end());
     summary.prefill_chunk = options.prefill_chunk;
+    summary.gemma4_cold_auto = cold_note;
     summary.request_invariant = false;
     summary.load_seconds = std::chrono::duration<double>(Clock::now() - start).count();
     summary.upload_seconds = stats.upload_seconds;

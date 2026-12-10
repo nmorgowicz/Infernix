@@ -1,5 +1,11 @@
 #include "core/temporary_switches.h"
 #include "runtime/engine/gemma4_instance.h"
+#include "models/gemma4/execution/layer_bank.h"
+
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <vector>
 #include "runtime/engine/model_instance.h"
 
 #include <cstdint>
@@ -204,6 +210,94 @@ int run() {
         failures += check(infernix::runtime::gemma4_shared_memory_room(curve, 0, 1U << 30, 0) ==
                               curve.reservation_bytes(4096),
                           "shared-memory room did not clamp to the curve's maximum");
+    }
+
+    // --gemma4-prefill-cold auto: the margin rule, the picker over fake per-rung room, and the option refusals.
+    {
+        constexpr std::uint64_t mib = 1ULL << 20;
+        using infernix::runtime::gemma4_auto_cold_margin;
+        failures += check(gemma4_auto_cold_margin(262144, 2048) == 1024 * mib &&
+                              gemma4_auto_cold_margin(131073, 2048) == 1024 * mib,
+                          "auto cold margin above 131k at chunk 2048 must be 1 GiB");
+        failures += check(gemma4_auto_cold_margin(131072, 2048) == 500 * mib &&
+                              gemma4_auto_cold_margin(262144, 512) == 500 * mib,
+                          "auto cold margin otherwise must be the 500 MiB floor");
+        using Room = std::vector<std::optional<std::uint64_t>>;
+        const auto pick = [&](const Room& room, std::uint64_t margin) {
+            return infernix::runtime::pick_gemma4_auto_cold(
+                room.size(), [&](std::size_t i) { return room[i]; }, margin);
+        };
+        auto result = pick({2000 * mib, 3000 * mib, 4000 * mib}, 1024 * mib);
+        failures += check(result.index == 0 && result.margin_met && result.left_bytes == 2000 * mib,
+                          "auto cold did not take the lightest rung that leaves the margin");
+        result = pick({345 * mib, 1058 * mib, 1833 * mib}, 1024 * mib);
+        failures += check(result.index == 1 && result.margin_met, "auto cold did not step to the second rung");
+        result = pick({std::nullopt, 900 * mib, 1833 * mib}, 1024 * mib);
+        failures += check(result.index == 2 && result.margin_met && result.left_bytes == 1833 * mib,
+                          "auto cold did not step to the deepest rung");
+        result = pick({100 * mib, 400 * mib, 700 * mib}, 1024 * mib);
+        failures += check(result.index == 2 && !result.margin_met && result.floor_met && result.left_bytes == 700 * mib,
+                          "auto cold did not fall back to the deepest rung with the floor held");
+        result = pick({std::nullopt, std::nullopt, 300 * mib}, 500 * mib);
+        failures += check(result.index == 2 && !result.margin_met && !result.floor_met,
+                          "auto cold must flag a deepest rung below the floor");
+        result = pick({std::nullopt, std::nullopt, std::nullopt}, 500 * mib);
+        failures += check(result.index == 2 && !result.floor_met && result.left_bytes == 0,
+                          "auto cold must fall to the deepest rung when nothing fits");
+        bool refused = false;
+        try { (void)infernix::runtime::pick_gemma4_auto_cold(0, [](std::size_t) { return std::nullopt; }, 0); }
+        catch (const std::invalid_argument&) { refused = true; }
+        failures += check(refused, "auto cold picked from an empty ladder");
+
+        auto options = mtp_options();
+        options.gemma4_prefill_cold_auto = "profiles";
+        failures += check(normalize(options).gemma4_prefill_cold_auto == "profiles",
+                          "auto cold alone must be accepted");
+        auto with_file = options;
+        with_file.gemma4_prefill_cold = "cold-64.txt";
+        failures += refuses(with_file, "auto cold accepted an explicit cold file");
+        auto with_frames = options;
+        with_frames.gemma4_offload_frames = 1920;
+        failures += refuses(with_frames, "auto cold accepted explicit offload frames");
+        auto with_host = options;
+        with_host.gemma4_host_experts = 8;
+        failures += refuses(with_host, "auto cold accepted host experts");
+
+        // The ladder: a directory's cold-64/72/80 lists (a cold-56 list there is explicit-only), or a file list.
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / "infernix-auto-cold-ladder-test";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        const auto write_profile = [&](const char* name, int cold) {
+            std::ofstream out(dir / name);
+            out << "# test\ngemma4-prefill-cold 1\n";
+            for (int layer = 0; layer < 2; ++layer) {
+                out << "layer " << layer << ' ' << cold;
+                for (int e = 0; e < cold; ++e) { out << ' ' << e; }
+                out << '\n';
+            }
+        };
+        write_profile("dc26b-cold-80.txt", 5);
+        write_profile("dc26b-cold-64.txt", 3);
+        write_profile("dc26b-cold-72.txt", 4);
+        write_profile("dc26b-cold-56.txt", 2);
+        using infernix::models::gemma4::execution::resolve_cold_candidates;
+        const auto ladder = resolve_cold_candidates(dir.string());
+        failures += check(ladder.size() == 3 && ladder[0].cold == 3 && ladder[1].cold == 4 && ladder[2].cold == 5 &&
+                              ladder[0].layers == 2 && ladder[0].path.filename() == "dc26b-cold-64.txt",
+                          "the auto ladder is not the directory's cold-64/72/80 lists, lightest first");
+        const auto listed = resolve_cold_candidates((dir / "dc26b-cold-80.txt").string() + "," +
+                                                    (dir / "dc26b-cold-56.txt").string());
+        failures += check(listed.size() == 2 && listed[0].cold == 2 && listed[1].cold == 5,
+                          "an auto file list must be ordered by its cold counts");
+        for (const auto& bad : {(dir / "missing").string(), dir.string() + "-empty",
+                                (dir / "dc26b-cold-64.txt").string() + "," + (dir / "dc26b-cold-64.txt").string()}) {
+            bool rejected = false;
+            try { (void)resolve_cold_candidates(bad); }
+            catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "an unusable auto ladder was accepted");
+        }
+        fs::remove_all(dir);
     }
 
     for (std::uint32_t width = 1; width <= 7; ++width) {

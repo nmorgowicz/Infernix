@@ -53,6 +53,21 @@ struct ColdProfile {
 // line, at least one home expert per layer. Throws std::invalid_argument naming the rule.
 [[nodiscard]] ColdProfile read_cold_profile(const std::filesystem::path& path, std::uint32_t layers,
                                             std::uint32_t experts);
+// One rung of the auto ladder (--gemma4-prefill-cold auto:<dir|file,file,...>): a profile file and the
+// cold experts per layer it names; `layers` is its routed-layer line count (the frame tier's `layers`).
+struct ColdCandidate {
+    std::filesystem::path path;
+    std::uint32_t cold   = 0;
+    std::uint32_t layers = 0;
+};
+
+// The ladder `spec` names, fewest cold experts first. A directory contributes its `*cold-<N>.txt` files
+// with N in {64, 72, 80} (the dc26b-16gb rungs; other files there are explicit-only lists), a file
+// contributes itself. Peeks each file's shape only; read_cold_profile validates against the artifact.
+// Throws std::invalid_argument when nothing is named, a file is unreadable, shapes disagree, or two
+// files name the same cold count.
+[[nodiscard]] std::vector<ColdCandidate> resolve_cold_candidates(const std::string& spec);
+
 
 class LayerBank final : public gpu::PrefillBank {
 public:

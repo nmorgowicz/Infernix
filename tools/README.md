@@ -142,9 +142,11 @@ the BF16 sliding ring (the FP8 ring saves only ~70-150 MiB on the 26B and no pro
 keeping 131,072 context (262,144 via `--context`); `dc26b-general` asks for 262,144; `dc26b-24gb` (262,144,
 ballast-emulated) and `dc26b-16gb` (auto-fitted context, the one tier that keeps the FP8 ring) store key-only global
 KV. `dc26b-16gb` additionally runs the dynamic expert-frame tier: it emits `--no-cuda-graph
---gemma4-offload-frames <N> --gemma4-prefill-cold <profile>` from a route-count cold profile (shipped:
-`tools/convert/gemma4-cold-profiles/dc26b-cold-64.txt`, 1,920 frames; cold 72 → 1,680, which the launcher takes
-above 131,072 tokens; cold 56 → 2,160) plus
+--gemma4-prefill-cold auto:<tools/convert/gemma4-cold-profiles>`, and the engine picks the fewest offloaded experts
+at startup (cold 64, else 72, else 80 of the shipped `dc26b-cold-{64,72,80}.txt` lists; frames 1,920 / 1,680 / 1,440
+are derived, not emitted) that leave the free-VRAM margin at the requested context and vision setting (1 GiB at chunk
+2048 above 131,072 tokens, else 500 MiB); `--plan` and the startup log report the pick. A plain
+`--gemma4-prefill-cold <profile>` (with its frames, e.g. cold 56 → 2,160) replaces auto; the launcher also emits
 `--embedding-host`, because the routed experts alone exceed a 16 GB card; `--gemma4-prefill-cold` and
 `--embedding-host` on the launcher CLI override the default. Measured short KL general/RP/fresh: FP8
 0.0034/0.0033/0.0033, key-only 0.0039/0.0032/0.0033, FP8 ring

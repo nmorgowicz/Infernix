@@ -76,7 +76,8 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
 Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& model, const Args& args,
                              const EnvVars& env, std::chrono::milliseconds timeout) const {
     Json out = {{"supported", true},    {"fits", nullptr},       {"summary", ""},      {"vram", nullptr},
-                {"ram", nullptr},       {"max_context", nullptr}, {"kv_tokens", nullptr}, {"error", nullptr},
+                {"ram", nullptr},       {"max_context", nullptr}, {"kv_tokens", nullptr}, {"prefill_cold_per_layer", nullptr},
+                {"error", nullptr},
                 {"suggestions", Json::array()}, {"report", nullptr}};
     const ServeOptions serve = serve_options();
     if (!serve.options.empty() && !serve.known("--plan")) {
@@ -149,6 +150,9 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
     }
     if (plan.contains("max_context") && plan["max_context"].is_number()) { out["max_context"] = plan["max_context"]; }
     if (vram.contains("kv_tokens") && vram["kv_tokens"].is_number()) { out["kv_tokens"] = vram["kv_tokens"]; }
+    if (vram.contains("prefill_cold_per_layer") && vram["prefill_cold_per_layer"].is_number()) {
+        out["prefill_cold_per_layer"] = vram["prefill_cold_per_layer"];
+    }
 
     const auto gib = [](std::uint64_t value) {
         char text_buffer[32];

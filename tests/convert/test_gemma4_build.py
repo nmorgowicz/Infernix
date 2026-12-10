@@ -2667,63 +2667,72 @@ def test_dc26b_launcher_notes_the_width_invariant_decode_default():
 
 
 def test_dc26b_16gb_launcher_emits_the_expert_frame_offload_route():
-    """A 16 GB start needs the frame tier: cold profile + derived frames + eager route + embedding in RAM."""
+    """A 16 GB start needs the frame tier: the engine's cold auto + eager route + embedding in RAM, no fixed frames."""
     profile = launcher.ServeProfile(profile="dc26b-16gb")
-    assert (profile.gemma4_offload_frames, profile.gemma4_embedding_host) == (1920, True)
-    assert profile.gemma4_prefill_cold == launcher.DC26B_COLD_PROFILE_DIR / "dc26b-cold-64.txt"
+    assert profile.gemma4_embedding_host is True
+    assert profile.gemma4_prefill_cold is None and profile.gemma4_offload_frames is None
+    assert profile.gemma4_prefill_cold_auto == launcher.DC26B_COLD_PROFILE_DIR
     flags = serve_flags(profile)
-    assert flags[flags.index("--gemma4-offload-frames") + 1] == "1920"
-    assert flags[flags.index("--gemma4-prefill-cold") + 1].endswith("dc26b-cold-64.txt")
+    assert flags[flags.index("--gemma4-prefill-cold") + 1] == "auto:" + str(launcher.DC26B_COLD_PROFILE_DIR)
+    assert "--gemma4-offload-frames" not in flags
     assert "--no-cuda-graph" in flags and "--embedding-host" in flags
-    # The shipped cold-56 profile asks for 2,160 frames and is derived, not written by hand.
+    text = "\n".join(launcher.launcher_lines("S", "A", profile, mtp=True, vision=False))
+    assert "auto:" + str(launcher.DC26B_COLD_PROFILE_DIR) in text and "--gemma4-offload-frames" not in text
+    # The shipped ladder is the generator's cold-64/72/80 rungs: 30 layers, N cold experts each.
+    for cold in (64, 72, 80):
+        assert launcher.cold_profile_shape(launcher.DC26B_COLD_PROFILE_DIR / f"dc26b-cold-{cold}.txt") == (30, cold)
+    # An explicit cold file replaces auto; the shipped cold-56 profile asks for 2,160 frames, derived not hand-written.
     cold56 = launcher.DC26B_COLD_PROFILE_DIR / "dc26b-cold-56.txt"
     faster = launcher.ServeProfile(profile="dc26b-16gb", gemma4_prefill_cold=cold56)
-    assert faster.gemma4_offload_frames == 2160
+    assert faster.gemma4_offload_frames == 2160 and faster.gemma4_prefill_cold_auto is None
     assert serve_flags(faster)[serve_flags(faster).index("--gemma4-offload-frames") + 1] == "2160"
+    assert "auto:" not in " ".join(serve_flags(faster))
     with pytest.raises(ValueError, match="does not match"):
         launcher.ServeProfile(profile="dc26b-16gb", gemma4_offload_frames=1920, gemma4_prefill_cold=cold56)
+    # Explicit frames alone keep the old cold-64 pairing (and must match it); auto never mixes with either.
+    pinned = launcher.ServeProfile(profile="dc26b-16gb", gemma4_offload_frames=1920)
+    assert pinned.gemma4_prefill_cold == launcher.DC26B_DEFAULT_COLD_PROFILE and pinned.gemma4_prefill_cold_auto is None
+    with pytest.raises(ValueError, match="does not match"):
+        launcher.ServeProfile(profile="dc26b-16gb", gemma4_offload_frames=1680)
+    with pytest.raises(ValueError, match="derives the cold list"):
+        launcher.ServeProfile(profile="dc26b-16gb", gemma4_prefill_cold_auto=launcher.DC26B_COLD_PROFILE_DIR,
+                              gemma4_offload_frames=1920)
     # Only dc26b-16gb defaults the route; the resident 26B tiers stay byte-identical.
     for name in ("dc26b-general", "dc26b-rp-quality", "dc26b-24gb"):
         resident = launcher.ServeProfile(profile=name)
         assert resident.gemma4_offload_frames is None and resident.gemma4_prefill_cold is None
-        assert resident.gemma4_embedding_host is False
+        assert resident.gemma4_prefill_cold_auto is None and resident.gemma4_embedding_host is False
         text = "\n".join(launcher.launcher_lines("S", "A", resident, mtp=True, vision=False))
         assert "--gemma4-offload-frames" not in text and "--embedding-host" not in text
-        assert "--no-cuda-graph" not in text
+        assert "--no-cuda-graph" not in text and "--gemma4-prefill-cold" not in text
 
 
-def test_dc26b_16gb_long_context_keeps_chunk_2048_by_moving_to_cold_72():
-    """Operator 2026-12-09 (ledger DC22): above 131,072 tokens the 16 GB tier runs chunk 2048 with cold 72, which
-    returns the 715 MiB chunk 2048 costs there; at or below the line it stays chunk 2048 with cold 64."""
-    for context in (32768, 131072, "auto"):
+def test_dc26b_16gb_cold_level_is_the_engines_choice_at_every_context():
+    """Operator 2026-12-10 (ledger DC23): the 16 GB tier names the cold ladder and chunk 2048 at every context; the
+    engine picks cold 64/72/80 from the free VRAM, so the launcher emits no context-dependent cold list or frames."""
+    lines = {}
+    for context in (32768, 131072, 131073, 262144, "auto"):
         profile = launcher.ServeProfile(profile="dc26b-16gb", context=context)
-        assert profile.gemma4_prefill_cold == launcher.DC26B_DEFAULT_COLD_PROFILE, context
-        assert profile.gemma4_offload_frames == 1920 and profile.prefill_chunk == "2048"
-    for context in (131073, 262144):
-        profile = launcher.ServeProfile(profile="dc26b-16gb", context=context)
-        assert profile.gemma4_prefill_cold == launcher.DC26B_COLD72_PROFILE, context
-        assert (profile.gemma4_offload_frames, profile.prefill_chunk) == (1680, "2048")
+        assert profile.gemma4_prefill_cold is None and profile.gemma4_offload_frames is None, context
+        assert profile.gemma4_prefill_cold_auto == launcher.DC26B_COLD_PROFILE_DIR and profile.prefill_chunk == "2048"
         flags = serve_flags(profile)
-        assert flags[flags.index("--gemma4-prefill-cold") + 1].endswith("dc26b-cold-72.txt")
-        assert flags[flags.index("--gemma4-offload-frames") + 1] == "1680"
-        assert flags[flags.index("--prefill-chunk") + 1] == "2048"
-        text = "\n".join(launcher.launcher_lines("S", "A", profile, mtp=True, vision=False))
-        assert "dc26b-cold-72.txt (frames 1,680)" in text and "ledger DC22" in text
-    # The shipped list is the generator's cold-72 rung, not hand-written: 30 layers, 72 experts each.
-    assert launcher.cold_profile_shape(launcher.DC26B_COLD72_PROFILE) == (30, 72)
-    assert launcher.dc26b_16gb_cold(131072) == launcher.DC26B_DEFAULT_COLD_PROFILE
-    assert launcher.dc26b_16gb_cold(131073) == launcher.DC26B_COLD72_PROFILE
-    # An explicit cold list wins on both sides of the line; its frames still have to match.
+        assert flags[flags.index("--gemma4-prefill-cold") + 1] == "auto:" + str(launcher.DC26B_COLD_PROFILE_DIR)
+        assert flags[flags.index("--prefill-chunk") + 1] == "2048" and "--gemma4-offload-frames" not in flags
+        lines[context] = [line for line in launcher.launcher_lines("S", "A", profile, mtp=True, vision=True)
+                          if "--max-context" not in line and "--model-id" not in line]
+    # Nothing but the context line differs between contexts (auto adds its own fitted-at-startup note), so the web UI
+    # and every other launcher get the same pick.
+    assert all(value == lines[32768] for context, value in lines.items() if context != "auto")
+    # An explicit cold list wins; its frames still have to match.
     explicit = launcher.ServeProfile(profile="dc26b-16gb", context=262144,
-                                     gemma4_prefill_cold=launcher.DC26B_DEFAULT_COLD_PROFILE)
-    assert explicit.gemma4_offload_frames == 1920
-    assert serve_flags(explicit)[serve_flags(explicit).index("--gemma4-prefill-cold") + 1].endswith("dc26b-cold-64.txt")
-    with pytest.raises(ValueError, match="does not match"):
-        launcher.ServeProfile(profile="dc26b-16gb", context=262144, gemma4_offload_frames=1920)
+                                     gemma4_prefill_cold=launcher.DC26B_COLD_PROFILE_DIR / "dc26b-cold-72.txt")
+    assert explicit.gemma4_offload_frames == 1680
+    assert serve_flags(explicit)[serve_flags(explicit).index("--gemma4-prefill-cold") + 1].endswith("dc26b-cold-72.txt")
     # Every resident 26B tier keeps its cold route off at 262,144.
     for name in ("dc26b-general", "dc26b-rp-quality", "dc26b-24gb"):
         resident = launcher.ServeProfile(profile=name, context=262144)
         assert resident.gemma4_prefill_cold is None and resident.gemma4_offload_frames is None
+        assert resident.gemma4_prefill_cold_auto is None
 
 
 def test_dc26b_profiles_are_detected_on_a_routed_artifact_and_refused_elsewhere():

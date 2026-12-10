@@ -328,6 +328,9 @@ void StartupLogRenderer::engine_ready(const LoadSummary& load) {
         format_pretty_bytes(load.host_to_device_bytes),
         format_pretty_bytes(load.peak_staging_bytes), format_pretty_count(load.device_object_count),
         format_pretty_count(load.host_object_count), load.cuda_sync_mode);
+    if (!load.gemma4_cold_auto.empty()) {
+        impl_->logger->info("cold auto | picked {}", load.gemma4_cold_auto);
+    }
     // Whether fast paths run and what that means for a request's output; the paths themselves and
     // the configuration they are qualified for are engine detail.
     if (!load.fast_path_configuration.empty()) {

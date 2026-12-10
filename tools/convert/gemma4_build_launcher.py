@@ -67,12 +67,13 @@ SERVE_PROFILES = ("default", "memory-16gb", "q5-quality", "q5-long-context", "cm
 # divergence was the partial-chunk tail bug fixed in 5c6d02b3, and greedy ids are now identical to chunk 512
 # (docs/plans/20261209-dc26b-chunk-fit-vision.md); the 24 GB tier takes it at or below 131,072 tokens and keeps 512
 # above that, where 262,144 leaves only 636 MiB free at chunk 2048 (operator 2026-12-09). The 16 GB tier takes chunk
-# 2048 at every context: above 131,072 it pairs it with the 72-expert cold list, which buys the 715 MiB chunk 2048
-# costs there back for -3 % TG (docs/plans/20261209-dc26b-offload-vs-chunk.md, ledger DC22, operator 2026-12-09).
+# 2048 at every context and lets the engine pick the cold level (--gemma4-prefill-cold auto:<dir>, cold 64 -> 72 -> 80: the
+# fewest offloaded experts that leave the free-VRAM margin at the requested context and vision setting; the 715 MiB
+# chunk 2048 costs at 262,144 costs -3 % TG per 8-expert step; docs/plans/20261209-dc26b-offload-vs-chunk.md, DC22).
 # These profiles are opt-in on a 26B artifact and refused on other artifacts; the 26B route has no build preset.
 DC26B_PROFILES = ("dc26b-general", "dc26b-rp-quality", "dc26b-24gb", "dc26b-16gb")
 # The 24 GB tier takes chunk 2048 at or below DC26B_CHUNK_2048_MAX_CONTEXT and 512 above it; the 16 GB tier takes
-# 2048 at every context and pairs it with DC26B_COLD72_PROFILE above the line (ledger DC22).
+# 2048 at every context and lets the engine size the cold level (ledger DC22).
 DC26B_TIGHT_PROFILES = ("dc26b-24gb", "dc26b-16gb")
 DC26B_CHUNK_2048_MAX_CONTEXT = 131072
 # The one 26B tier that keeps the FP8 ring (operator decision 2026-12-07 follow-up): the ring saves only ~70-150 MiB
@@ -81,16 +82,15 @@ DC26B_CHUNK_2048_MAX_CONTEXT = 131072
 DC26B_FP8_RING_PROFILES = ("dc26b-16gb",)
 DC26B_MAX_CONTEXT = 262144
 # The 16 GB route: the 26B-A4B routed experts do not fit a 16 GB card, so dc26b-16gb runs the dynamic
-# expert-frame tier (--gemma4-offload-frames N --gemma4-prefill-cold FILE, required to be eager with
-# --no-cuda-graph) and keeps the token embedding in pinned host RAM (--embedding-host). The cold profile
-# lists each routed layer's least-routed experts (generated from the pinned general+roleplay route-count
-# passes; the files ship beside this module, and any profile with the engine's documented format works).
-# frames = routed layers * (experts - cold experts), e.g. 1,920 for cold 64, 2,160 for cold 56, 1,680 for cold 72.
+# expert-frame tier (--gemma4-prefill-cold auto:DIR, eager with --no-cuda-graph) and keeps the token embedding in
+# pinned host RAM (--embedding-host). The engine picks the fewest offloaded experts among DIR's cold-64/72/80 lists
+# that leave the free-VRAM margin (1 GiB at chunk 2048 above 131,072 tokens, else 500 MiB) at the requested context and
+# vision setting, and derives --gemma4-offload-frames = routed layers * (experts - cold experts) itself (1,920 for cold
+# 64, 1,680 for 72, 1,440 for 80). A cold profile lists each routed layer's least-routed experts (generated from the
+# pinned general+roleplay route-count passes; the files ship beside this module, and any profile with the engine's
+# documented format works). An explicit --gemma4-prefill-cold FILE (and its frames, e.g. 2,160 for cold 56) replaces auto.
 DC26B_COLD_PROFILE_DIR = Path(__file__).resolve().parent / "gemma4-cold-profiles"
 DC26B_DEFAULT_COLD_PROFILE = DC26B_COLD_PROFILE_DIR / "dc26b-cold-64.txt"
-# The 16 GB long-context cold list (ledger DC22, operator 2026-12-09): chunk 2048 at 262,144 costs 715 MiB, and one
-# 8-expert cold step returns 713 MiB for -3 % TG, so the two together match today's chunk 512 + cold 64 free VRAM.
-DC26B_COLD72_PROFILE = DC26B_COLD_PROFILE_DIR / "dc26b-cold-72.txt"
 DC26B_EXPERTS = 128
 # C-M2 (preset q4q5-cm2; docs/plans/20261130-gemma4-cm2-launcher-profile.md): opt-in profiles of the mixed Q4/Q5 artifact,
 # never selected by detection. cm2-32gb (class C) pins the BF16 sliding ring like q5-quality: on this tier it costs no
@@ -160,8 +160,8 @@ def dc26b_prefill_chunk(profile: str, context: int | str) -> str:
 
     Chunk 2048 is id-identical to 512 after the partial-chunk tail fix and buys +17-89 % prompt throughput, so the
     32 GB tiers take it at every context. The 24 GB tier takes it at or below 131,072 tokens and keeps 512 above,
-    where 262,144 leaves 636 MiB free at 2048. The 16 GB tier takes it at every context: above 131,072 it also
-    moves 8 more experts per layer to host (`dc26b_16gb_cold`), which returns the 715 MiB 2048 costs there. `auto`
+    where 262,144 leaves 636 MiB free at 2048. The 16 GB tier takes it at every context: the engine's
+    `--gemma4-prefill-cold auto:` moves as many more experts per layer to host as the free VRAM needs. `auto`
     counts as the measured startup fit: 131,072 on dc26b-16gb, while dc26b-24gb's auto can reach the key-only
     262,144 ceiling.
     """
@@ -172,19 +172,6 @@ def dc26b_prefill_chunk(profile: str, context: int | str) -> str:
     if context == "auto":
         return "512"
     return "2048" if context <= DC26B_CHUNK_2048_MAX_CONTEXT else "512"
-
-
-def dc26b_16gb_cold(context: int | str) -> Path:
-    """The dc26b-16gb cold list for a context (ledger DC22, operator 2026-12-09).
-
-    Above 131,072 tokens the tier keeps chunk 2048, which costs 715 MiB at 262,144; the next 8-expert cold step
-    (cold 64 -> 72, frames 1,920 -> 1,680) returns 713 MiB for -3 % TG, so 2048 + cold 72 lands on the free VRAM
-    of the old 512 + cold 64 cell with +50 % prompt throughput and TTFT 154 -> 103 s. At or below the line cold 64
-    already holds 2048 (1,116 MiB free at 131,072), so nothing changes there.
-    """
-    if context == "auto" or context <= DC26B_CHUNK_2048_MAX_CONTEXT:
-        return DC26B_DEFAULT_COLD_PROFILE
-    return DC26B_COLD72_PROFILE
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,11 +205,13 @@ class ServeProfile:
     gemma4_key_only_kv: bool | None = None
     gemma4_sliding_kv: str | None = None
     gemma4_q5_prefill: str | None = None
-    # The 26B-A4B dynamic expert-frame tier (dc26b-16gb defaults it on): --occupy device frames and the
-    # route-count cold profile, plus the embedding in pinned host RAM. `gemma4_offload_frames` is
-    # derived from the cold profile when omitted.
+    # The 26B-A4B dynamic expert-frame tier (dc26b-16gb defaults it on): the route-count cold profile, plus the
+    # embedding in pinned host RAM. dc26b-16gb names `gemma4_prefill_cold_auto` (a directory of cold-64/72/80 lists):
+    # the engine picks the level at startup and derives the frames. `gemma4_offload_frames` is derived from an
+    # explicit `gemma4_prefill_cold` when omitted; an explicit file or frames replace the auto ladder.
     gemma4_offload_frames: int | None = None
     gemma4_prefill_cold: Path | None = None
+    gemma4_prefill_cold_auto: Path | None = None
     gemma4_embedding_host: bool | None = None
     mtp_fallback: bool | None = None  # memory-16gb: start without MTP when only that fits
     allow_shared_memory: bool = False  # --allow-shared-memory: start with the shortfall in shared GPU memory (slow)
@@ -284,8 +273,15 @@ class ServeProfile:
         for name, value in defaults.items():
             if getattr(self, name) is None:
                 object.__setattr__(self, name, value)
-        if self.profile == "dc26b-16gb" and self.gemma4_prefill_cold is None:
-            object.__setattr__(self, "gemma4_prefill_cold", dc26b_16gb_cold(context))
+        if self.profile == "dc26b-16gb" and self.gemma4_prefill_cold is None and self.gemma4_prefill_cold_auto is None:
+            if self.gemma4_offload_frames is None:
+                object.__setattr__(self, "gemma4_prefill_cold_auto", DC26B_COLD_PROFILE_DIR)
+            else:
+                object.__setattr__(self, "gemma4_prefill_cold", DC26B_DEFAULT_COLD_PROFILE)
+        if self.gemma4_prefill_cold_auto is not None and (
+                self.gemma4_prefill_cold is not None or self.gemma4_offload_frames is not None):
+            raise ValueError("--gemma4-prefill-cold auto: derives the cold list and --gemma4-offload-frames itself; "
+                             "name an explicit cold file (and frames) instead of auto, not both")
         if self.gemma4_prefill_cold is not None:
             layers, cold = cold_profile_shape(Path(self.gemma4_prefill_cold))
             expected = layers * (DC26B_EXPERTS - cold)
@@ -446,9 +442,10 @@ def vision_offload_mode(profile: ServeProfile, vision: bool) -> str:
     Provisional (operator 2026-12-09, design §5/§7 V7): on the 24/16 GB 26B tiers the Q8 tower (~0.6 GiB) and its
     encoder workspace (~0.15-0.5 GiB) do not fit the profile's free-VRAM floor, so vision-on starts with the tower
     in pinned RAM and borrows device memory per encode (`--vision-offload auto`, Gemma's extension of upstream's
-    mechanism). The other profiles keep the caller's choice. V7's measured fit replaces these numbers; if it still
-    shows a shortfall on `dc26b-16gb`, the next cold level (80 instead of 72/64) is the step, not more expert
-    offload. The rule lives here alone so the measurement changes one function.
+    mechanism). The other profiles keep the caller's choice. V7's measured fit replaces these numbers. The cold level
+    needs no rule here: `--gemma4-prefill-cold auto:` (dc26b-16gb) takes the next cold level (72, then 80) when the
+    tower's encode workspace leaves less than the free-VRAM margin. The rule lives here alone so the measurement
+    changes one function.
     """
     if vision and profile.profile in DC26B_TIGHT_PROFILES:
         if profile.vision_offload == "off":
@@ -460,17 +457,20 @@ def vision_offload_mode(profile: ServeProfile, vision: bool) -> str:
 
 def serve_groups(
     profile: ServeProfile, *, mtp: bool, vision: bool, chat_template: str | None = None, shared_memory: bool = False,
-    prefill_cold: str | None = None,
+    prefill_cold: str | None = None, prefill_cold_auto: str | None = None,
 ) -> list[list[str]]:
     """The `infernix-serve` flags (after the artifact path), grouped one launcher line each.
 
-    `chat_template` and `prefill_cold` are the paths as they must appear in the command (a `cmd_path` string
-    for CMD lines); they default to `profile.chat_template` and `profile.gemma4_prefill_cold`.
+    `chat_template`, `prefill_cold` and `prefill_cold_auto` (the cold-list directory) are the paths as they must
+    appear in the command (a `cmd_path` string for CMD lines); they default to `profile.chat_template`,
+    `profile.gemma4_prefill_cold` and `profile.gemma4_prefill_cold_auto`.
     """
     if chat_template is None and profile.chat_template is not None:
         chat_template = str(profile.chat_template)
     if prefill_cold is None and profile.gemma4_prefill_cold is not None:
         prefill_cold = str(profile.gemma4_prefill_cold)
+    if prefill_cold_auto is None and profile.gemma4_prefill_cold_auto is not None:
+        prefill_cold_auto = str(profile.gemma4_prefill_cold_auto)
     groups = [
         ["--host", profile.host, "--port", str(profile.port), "--model-id", profile.model_id]
         + (["--any-model-name"] if profile.model_match == "any" else []),
@@ -486,7 +486,10 @@ def serve_groups(
         + (["--chat-template", chat_template] if chat_template else [])
         + (["--embedding-host"] if profile.gemma4_embedding_host else []),
     ]
-    if profile.gemma4_offload_frames is not None:
+    if prefill_cold_auto:
+        # The engine picks the cold level from the free VRAM and derives the frames itself; the tier is eager.
+        groups.append(["--no-cuda-graph", "--gemma4-prefill-cold", "auto:" + prefill_cold_auto])
+    elif profile.gemma4_offload_frames is not None:
         # The frame tier hands its router ids/inputs back to the CPU each block, which a CUDA graph cannot
         # capture: the engine requires the eager route, and frames = layers * (experts - cold experts) when
         # a prefill cold profile is present.
@@ -556,8 +559,10 @@ def launcher_lines(
     # The memory profile asks for shared GPU memory only after the resident starts (below) do not fit.
     staged = profile.allow_shared_memory and profile.mtp_fallback
     cold = cmd_path(profile.gemma4_prefill_cold) if profile.gemma4_prefill_cold is not None else None
+    cold_auto = cmd_path(profile.gemma4_prefill_cold_auto) if profile.gemma4_prefill_cold_auto is not None else None
     groups = serve_groups(profile, mtp=mtp, vision=vision, chat_template=chat_template,
-                          shared_memory=profile.allow_shared_memory and not staged, prefill_cold=cold)
+                          shared_memory=profile.allow_shared_memory and not staged, prefill_cold=cold,
+                          prefill_cold_auto=cold_auto)
     kv = "FP8" if profile.kv_dtype == "fp8" else "BF16"
     qk = "FP8" if profile.gemma4_qk == "fp8" else "BF16"
     lines = [
@@ -645,22 +650,23 @@ def launcher_lines(
     elif profile.profile == "dc26b-16gb":
         lines.append("rem dc26b-16gb (class A; measured only on a ballast-emulated 16 GB card, never a physical one): "
                      "the routed experts do not fit, so this profile runs the dynamic expert-frame tier "
-                     "(--gemma4-offload-frames --gemma4-prefill-cold, eager with --no-cuda-graph) with the token "
-                     "embedding in pinned host RAM. The cold profile is the route-count-derived list of each layer's "
-                     "least-routed experts; frames = 30 * (128 - cold). The shipped dc26b-cold-64.txt (cold 64, "
-                     "frames 1,920) is the default and reaches 65,536 tokens; --gemma4-prefill-cold with cold 56 "
-                     "(frames 2,160) keeps more experts on the GPU for a 32k deployment. Chunk " +
-                     profile.prefill_chunk + " here: " + (
-                         "2048 at every context, with cold 72 above 131,072 tokens: the shipped dc26b-cold-72.txt "
-                         "(frames 1,680) is the same generator's next rung, and at 262,144 it returns the whole "
-                         "715 MiB chunk 2048 costs (1,058 MiB free after load) for about 3 percent less decode "
-                         "throughput than cold 64, so this cell holds the old chunk 512 + cold 64 free VRAM at +50 "
-                         "percent prompt throughput and TTFT 154 -> 103 s "
-                         "(docs/plans/20261209-dc26b-offload-vs-chunk.md, ledger DC22, operator 2026-12-09)."
-                         if Path(profile.gemma4_prefill_cold) == DC26B_COLD72_PROFILE else
-                         "2048 at or below 131,072 tokens, 512 above it (262,144 leaves 352 MiB free at 2048 and "
-                         "TG goes erratic, operator 2026-12-09).") +
-                     " Key-only FP8 global KV and "
+                     "(--gemma4-prefill-cold, eager with --no-cuda-graph) with the token "
+                     "embedding in pinned host RAM. The cold lists are the route-count-derived lists of each layer's "
+                     "least-routed experts. " + (
+                         "--gemma4-prefill-cold auto: lets the server pick the fewest offloaded experts at startup: "
+                         "cold 64, else 72, else 80 of the shipped dc26b-cold-*.txt lists, the first whose plan leaves "
+                         "the margin (1 GiB at chunk 2048 above 131,072 tokens, else 500 MiB) of free VRAM beside the "
+                         "weights, the vision choice and the KV for this context; it derives the frames itself "
+                         "(30 * (128 - cold): 1,920 / 1,680 / 1,440). The step costs about 3 percent decode "
+                         "throughput per 8 experts (cold 72 returns the 715 MiB chunk 2048 costs at 262,144; "
+                         "docs/plans/20261209-dc26b-offload-vs-chunk.md, ledger DC22/DC23). "
+                         "An explicit cold FILE with its frame count replaces auto. "
+                         if profile.gemma4_prefill_cold_auto is not None else
+                         "This launcher names an explicit cold list: frames = 30 * (128 - cold), e.g. "
+                         "dc26b-cold-64.txt (cold 64, frames 1,920) reaches 65,536 tokens and cold 56 (frames 2,160) "
+                         "keeps more experts on the GPU for a 32k deployment. ") +
+                     "Chunk " + profile.prefill_chunk + " here, at every context (262,144 at chunk 2048 costs "
+                     "715 MiB that the cold level buys back). Key-only FP8 global KV and "
                      "the FP8 ring are the operator defaults; --no-gemma4-key-only-kv restores ordinary K/V, "
                      "--gemma4-sliding-kv bf16 the BF16 ring. MTP d1 runs on this tier; when the plan says only the "
                      "MTP-free start fits, the launcher retries without it.")
@@ -692,7 +698,8 @@ def launcher_lines(
             lines.extend(_command_lines(server, artifact, groups))
             lines.append("exit /b %errorlevel%")
             lines.append(":no_mtp")
-            groups = serve_groups(profile, mtp=False, vision=vision, chat_template=chat_template, prefill_cold=cold)
+            groups = serve_groups(profile, mtp=False, vision=vision, chat_template=chat_template, prefill_cold=cold,
+                                  prefill_cold_auto=cold_auto)
         lines.extend(_command_lines(server, artifact, groups, f" --plan {plan} >nul 2>nul"))
         lines.append("if errorlevel 1 goto :shared_memory")
         lines.extend(_command_lines(server, artifact, groups))
@@ -700,7 +707,7 @@ def launcher_lines(
         lines.append(":shared_memory")
         lines.append("echo WARNING: the model does not fit the free VRAM; starting with shared GPU memory (much slower). 1>&2")
         groups = serve_groups(profile, mtp=False, vision=vision, chat_template=chat_template, shared_memory=True,
-                              prefill_cold=cold)
+                              prefill_cold=cold, prefill_cold_auto=cold_auto)
     elif mtp and profile.mtp_fallback:
         plan = f'"%TEMP%\\infernix-memory-16gb-plan.json"'
         extra = "410 MiB" if profile.profile in DC26B_PROFILES else "464 MiB"
@@ -712,7 +719,8 @@ def launcher_lines(
         lines.append("exit /b %errorlevel%")
         lines.append(":no_mtp")
         lines.append("echo The MTP assistant does not fit in the free VRAM; starting without it. 1>&2")
-        groups = serve_groups(profile, mtp=False, vision=vision, chat_template=chat_template, prefill_cold=cold)
+        groups = serve_groups(profile, mtp=False, vision=vision, chat_template=chat_template, prefill_cold=cold,
+                              prefill_cold_auto=cold_auto)
     lines.extend(_command_lines(server, artifact, groups))
     lines.extend(["exit /b %errorlevel%", ""])
     return lines
@@ -801,6 +809,8 @@ def write_launcher(
         raise ValueError(f"--chat-template file not found: {profile.chat_template}")
     if profile.gemma4_prefill_cold is not None and not Path(profile.gemma4_prefill_cold).is_file():
         raise ValueError(f"--gemma4-prefill-cold file not found: {profile.gemma4_prefill_cold}")
+    if profile.gemma4_prefill_cold_auto is not None and not Path(profile.gemma4_prefill_cold_auto).is_dir():
+        raise ValueError(f"--gemma4-prefill-cold auto: directory not found: {profile.gemma4_prefill_cold_auto}")
     if profile.context != "auto" and profile.context > info.max_context:
         raise ValueError(f"--context {profile.context} exceeds the artifact's position limit {info.max_context}")
     if vision and not info.vision:

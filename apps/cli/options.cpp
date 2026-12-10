@@ -361,6 +361,9 @@ std::string usage_text(const char* argv0) {
            "                           prompt turn copies each layer's non-resident experts as one\n"
            "                           double-buffered device bank and runs them on the GPU. F lists\n"
            "                           each layer's cold experts; the rest seed the decode frames.\n"
+           "                           auto:<dir|F,F,...> picks the fewest cold experts (the dir's\n"
+           "                           cold-64/72/80 lists) that leave the VRAM margin and derives\n"
+           "                           --gemma4-offload-frames; give it neither a file nor frames.\n"
            "  --gemma4-decode-assist on|off  experimental 26B-A4B only, with --gemma4-offload-frames:\n"
            "                           a narrow call's missing experts split between the pinned CPU\n"
            "                           team and a shared device staging area read by the resident\n"
@@ -747,7 +750,16 @@ Options parse_options(int argc, char** argv) {
             }
             options.gemma4_offload_frames = static_cast<std::uint32_t>(frames);
         } else if (arg == "--gemma4-prefill-cold") {
-            options.gemma4_prefill_cold = std::filesystem::path(value(arg));
+            const std::string cold = value(arg);
+            if (cold.starts_with("auto:")) {
+                options.gemma4_prefill_cold_auto = cold.substr(5);
+                if (options.gemma4_prefill_cold_auto.empty()) {
+                    throw std::invalid_argument(
+                        "--gemma4-prefill-cold auto: needs a directory of cold lists or a comma-separated list of files");
+                }
+            } else {
+                options.gemma4_prefill_cold = std::filesystem::path(cold);
+            }
         } else if (arg == "--gemma4-decode-assist") {
             const std::string mode = value(arg);
             if (mode == "on" || mode == "auto") {

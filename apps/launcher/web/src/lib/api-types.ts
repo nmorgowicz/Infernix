@@ -433,6 +433,8 @@ export interface FitPlan {
   max_context: number | null;
   /** KV capacity in tokens across all requests, as sized. */
   kv_tokens: number | null;
+  /** The cold experts per layer `--gemma4-prefill-cold auto:` picked (Gemma 4 26B expert-frame tier). */
+  prefill_cold_per_layer: number | null;
   error: string | null;
   /** When it does not fit: changes to try (as for a failed load). */
   suggestions: LoadSuggestion[];

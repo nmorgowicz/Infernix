@@ -55,6 +55,25 @@ void validate_gemma4_options(const EngineOptions& options);
 [[nodiscard]] std::size_t gemma4_shared_memory_room(const SequenceCapacityCurve& curve, std::size_t free,
                                                     std::uint32_t context, std::size_t headroom);
 
+// --gemma4-prefill-cold auto: the free-VRAM margin a rung must leave beside everything the start plans (the
+// plan's left_bytes at --max-context): 1 GiB when the prefill chunk is 2048 and the context is above 131,072
+// tokens (the 715 MiB chunk 2048 costs there, ledger DC22), else the 500 MiB floor (DC9).
+[[nodiscard]] std::uint64_t gemma4_auto_cold_margin(std::uint32_t max_context, std::uint32_t prefill_chunk) noexcept;
+
+struct Gemma4AutoColdPick {
+    std::size_t index = 0;         // the rung picked (rungs are ordered fewest cold experts first)
+    bool margin_met   = false;     // the rung leaves the full margin
+    bool floor_met    = false;     // the deepest rung leaves at least the 500 MiB floor (only when !margin_met)
+    std::uint64_t left_bytes = 0;  // what the picked rung leaves; 0 when it does not fit at all
+};
+
+// The first rung whose left_bytes reaches `margin`; else the deepest rung (the start then proceeds when the
+// floor holds, or refuses with its ordinary KV message). `left_bytes(i)` is the room rung i leaves, or
+// nullopt when its plan cannot hold --max-context.
+[[nodiscard]] Gemma4AutoColdPick pick_gemma4_auto_cold(
+    std::size_t rungs, const std::function<std::optional<std::uint64_t>(std::size_t)>& left_bytes,
+    std::uint64_t margin);
+
 // Planning uses the same model-aware reservation curve without uploading weights or
 // constructing Parameters/Program. A memory refusal populates plan.fits/error.
 [[nodiscard]] ConstructedGemma4 construct_gemma4(const EngineOptions& options,

@@ -989,6 +989,12 @@ struct EngineOptions {
     // complement is the home (decode) set the frames are seeded with, and the frames must number
     // layers * (experts - cold). Empty (default) keeps the per-call host handoff. Requires --no-cuda-graph.
     std::filesystem::path gemma4_prefill_cold;
+    // Gemma4 26B-A4B only (--gemma4-prefill-cold auto:<dir|file,file,...>): the startup picks the fewest cold
+    // experts (a rung of the ladder named here: the directory's cold-64/72/80 lists or the listed files) whose
+    // plan leaves the margin free beside the weights, the vision choice and the KV for --max-context, and derives
+    // --gemma4-offload-frames from it. Mutually exclusive with gemma4_prefill_cold and gemma4_offload_frames; the
+    // resolved file and frames are in Engine::options(). Empty (default) is off.
+    std::string gemma4_prefill_cold_auto;
     // Gemma4 26B-A4B only, experimental (--gemma4-decode-assist off): the dynamic frame tier's decode and
     // verification miss assist. On, a narrow call's missing experts are split by a measured rule between a
     // pinned CPU team (bit-exact host arithmetic) and a shared device staging area read by the resident
@@ -2777,6 +2783,8 @@ struct EnginePlanVram {
     // Offloaded experts: the VRAM expert cache's frames and bytes.
     std::optional<std::uint64_t> expert_cache_bytes;
     std::optional<std::uint32_t> expert_frames;
+    // Gemma 4 --gemma4-prefill-cold auto: the cold experts per layer the startup picked.
+    std::optional<std::uint32_t> prefill_cold_per_layer;
     // Beside the weights' arena: the DFlash2 drafter's proposal-head screen (Qwen3.5 family), and the adapters, a
     // LoRA adapter's factors (--lora, Qwen3.5 dense) and an ablation sidecar's direction (--ablate, every model); their
     // per-call workspace is in workspace_bytes. Empty when the start has none.
@@ -3200,6 +3208,9 @@ struct LoadSummary {
     // EngineOptions::ablate_sidecar_path: the sidecar applied, as "<sidecar.json>: <format, direction, lanes cut,
     // provenance>" (the startup log's line); empty without one.
     std::string ablate_sidecar;
+    // EngineOptions::gemma4_prefill_cold_auto: the pick as "<cold> per layer, <frames> frames (<left> MiB left,
+    // margin <margin> MiB)" (the startup log's line); empty without auto.
+    std::string gemma4_cold_auto;
     // EngineOptions::dynamic_ablation: the sidecar's cut applies only to the requests its gate sends to it.
     bool dynamic_ablation = false;
     std::string cuda_sync_mode;

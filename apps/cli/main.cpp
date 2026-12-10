@@ -503,6 +503,7 @@ int main(int argc, char** argv) {
         engine_options.gemma4_host_experts      = cli.gemma4_host_experts;
         engine_options.gemma4_offload_frames    = cli.gemma4_offload_frames;
         engine_options.gemma4_prefill_cold      = cli.gemma4_prefill_cold;
+        engine_options.gemma4_prefill_cold_auto = cli.gemma4_prefill_cold_auto;
         engine_options.gemma4_decode_assist     = cli.gemma4_decode_assist;
         engine_options.gemma4_decode_stage      = cli.gemma4_decode_stage;
         engine_options.gemma4_decode_threads    = cli.gemma4_decode_threads;

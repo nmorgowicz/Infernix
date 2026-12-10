@@ -76,8 +76,19 @@ int main() {
                                                               "expert_frames", "graph_allowance_bytes",
                                                               "headroom_bytes", "kv_bytes", "kv_tokens", "left_bytes",
                                                               "minimum_reservation_bytes", "page_group_tokens",
-                                                              "planned_bytes", "weights_bytes", "workspace_bytes"},
+                                                              "planned_bytes", "prefill_cold_per_layer",
+                                                              "weights_bytes", "workspace_bytes"},
                       "vram keys");
+    failures += check(vram["prefill_cold_per_layer"].is_null(), "vram: no cold level without gemma4 auto");
+    {
+        infernix::EnginePlan gemma = resident;
+        gemma.architecture                     = "Gemma4ForCausalLM";
+        gemma.vram.expert_frames               = 1680U;
+        gemma.vram.prefill_cold_per_layer      = 72U;
+        const Json picked = Json::parse(render_plan_json(gemma));
+        failures += check(picked["vram"]["prefill_cold_per_layer"] == 72 && picked["vram"]["expert_frames"] == 1680,
+                          "vram: the cold level auto picked and the frames it implies");
+    }
     failures += check(vram["weights_bytes"].is_number_unsigned() && vram["kv_tokens"] == 262144 &&
                           vram["bytes_per_page_group"] == 2228224 && vram["page_group_tokens"] == 64 &&
                           vram["expert_frames"].is_null() && vram["expert_cache_bytes"].is_null(),

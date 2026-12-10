@@ -95,6 +95,7 @@ struct Options {
     std::uint32_t gemma4_host_experts = 0;
     std::uint32_t gemma4_offload_frames = 0;
     std::filesystem::path gemma4_prefill_cold;
+    std::string gemma4_prefill_cold_auto;
     std::optional<infernix::KvCacheStorage> kv_window; // EngineOptions::kv_window_cache (empty: auto)
     infernix::LogitsDtype logits_dtype    = infernix::LogitsDtype::FP32;
     bool quick                          = false;
@@ -365,7 +366,15 @@ Options parse_options(int argc, char** argv) {
         } else if (option == "--gemma4-offload-frames") {
             out.gemma4_offload_frames = parse_integer<std::uint32_t>(value("--gemma4-offload-frames"), "gemma4-offload-frames");
         } else if (option == "--gemma4-prefill-cold") {
-            out.gemma4_prefill_cold = std::filesystem::path(value("--gemma4-prefill-cold"));
+            const std::string cold{value("--gemma4-prefill-cold")};
+            if (cold.starts_with("auto:")) {
+                out.gemma4_prefill_cold_auto = cold.substr(5);
+                if (out.gemma4_prefill_cold_auto.empty()) {
+                    usage_error("--gemma4-prefill-cold auto: needs a directory of cold lists or a comma-separated list of files");
+                }
+            } else {
+                out.gemma4_prefill_cold = std::filesystem::path(cold);
+            }
         } else if (option == "--kv-window-dtype") {
             try {
                 out.kv_window = infernix::product::parse_kv_window_dtype(value("--kv-window-dtype"));
@@ -999,6 +1008,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.gemma4_host_experts = options.gemma4_host_experts;
     engine_options.gemma4_offload_frames = options.gemma4_offload_frames;
     engine_options.gemma4_prefill_cold = options.gemma4_prefill_cold;
+    engine_options.gemma4_prefill_cold_auto = options.gemma4_prefill_cold_auto;
     engine_options.kv_window_cache  = options.kv_window;
     engine_options.logits_dtype     = options.logits_dtype;
     engine_options.original_int8_prefill_kernel = options.original_int8_prefill_kernel;

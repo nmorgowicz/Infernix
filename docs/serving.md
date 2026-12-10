@@ -109,7 +109,7 @@ GPU, `gpu.free_bytes` is far below `gpu.total_bytes`.
  "vram": {"weights_bytes": 20826889216, "kv_bytes": 9703640064, "kv_tokens": 276544,
           "minimum_reservation_bytes": 9513152768, "bytes_per_page_group": 2245632, "page_group_tokens": 64,
           "workspace_bytes": 201055232, "graph_allowance_bytes": 83886080, "expert_cache_bytes": null,
-          "expert_frames": null, "headroom_bytes": 1073741824, "planned_bytes": 31622297856, "left_bytes": 1705728},
+          "expert_frames": null, "prefill_cold_per_layer": null, "headroom_bytes": 1073741824, "planned_bytes": 31622297856, "left_bytes": 1705728},
  "ram": {"total_bytes": 102827114496, "available_bytes": 78017282048, "ram_free_bytes": 8589934592,
          "experts_bytes": null, "pinned_bytes": null, "host_context_bytes": 8589934592, "ngram_bytes": null,
          "ngram_residency": null, "tier": null, "expert_ram_layout": null, "planned_bytes": 8589934592,
@@ -139,6 +139,7 @@ chunks and its RAM layout and n-gram residency options.
 | `vram.bytes_per_page_group`, `page_group_tokens` | Qwen3.5 family: each further 64-token KV page group's bytes, the capacity curve's slope |
 | `vram.workspace_bytes`, `graph_allowance_bytes` | the Program workspace and the CUDA Graph allowance (Qwen3.8-Flash-Next: the expert cache's reserve for graph executables) |
 | `vram.expert_frames`, `expert_cache_bytes` | offloaded experts: the VRAM expert cache's frames and bytes |
+| `vram.prefill_cold_per_layer` | Gemma 4 26B-A4B with `--gemma4-prefill-cold auto:`: the cold experts per layer the start picked (64, 72 or 80); `expert_frames` then holds the frames it implies; `null` otherwise |
 | `vram.draft_screen_bytes`, `adapter_bytes` | Beside the weights' arena: the Qwen3.5 family's DFlash2 proposal-head screen, and a LoRA adapter's factors (`--lora`, Qwen3.5 dense and Inkling 2), a loop adapter's factors, entry and mixers (`--loop-adapter`) and an ablation sidecar's direction (`--ablate`; their per-call workspace is in `workspace_bytes`); `null` when the start has none |
 | `vram.headroom_bytes` | VRAM left free for the display and other programs (`--vram-headroom-mib` or the automatic headroom) |
 | `vram.planned_bytes`, `left_bytes` | everything planned on the device (the weights, the draft screen and the adapter, the Program's reservation, the expert cache), and what free VRAM leaves beside it, the headroom and the expert cache's reserve |

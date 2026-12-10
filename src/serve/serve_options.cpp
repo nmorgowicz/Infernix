@@ -652,7 +652,11 @@ std::string serve_usage_text(const char* argv0) {
            "                             prompt turn copies each layer's non-resident experts as one\n"
            "                             double-buffered device bank and runs them on the GPU. F lists\n"
            "                             each layer's cold experts ('gemma4-prefill-cold 1' header, then\n"
-           "                             'layer <i> <count> <expert>...'); the rest seed the decode frames\n"
+           "                             'layer <i> <count> <expert>...'); the rest seed the decode frames.\n"
+           "                             auto:<dir|F,F,...> picks the fewest cold experts (the dir's\n"
+           "                             cold-64/72/80 lists) that leave the VRAM margin beside the\n"
+           "                             weights, vision and KV for --max-context, and derives\n"
+           "                             --gemma4-offload-frames; give it neither a file nor frames\n"
            "  --allow-shared-memory      Gemma4 only: when weights plus runtime do not fit the free\n"
            "                             VRAM start anyway, the shortfall in shared GPU memory\n"
            "                             (system RAM over PCIe: much slower; default off = refuse)\n"
@@ -1456,7 +1460,16 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.gemma4_offload_frames = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--gemma4-offload-frames"), "gemma4-offload-frames"));
         } else if (arg == "--gemma4-prefill-cold") {
-            options.gemma4_prefill_cold = require_value("--gemma4-prefill-cold");
+            const std::string cold = require_value("--gemma4-prefill-cold");
+            if (cold.starts_with("auto:")) {
+                options.gemma4_prefill_cold_auto = cold.substr(5);
+                if (options.gemma4_prefill_cold_auto.empty()) {
+                    throw std::invalid_argument(
+                        "--gemma4-prefill-cold auto: needs a directory of cold lists or a comma-separated list of files");
+                }
+            } else {
+                options.gemma4_prefill_cold = cold;
+            }
         } else if (arg == "--allow-shared-memory") {
             options.allow_shared_memory = true;
         } else if (arg == "--shared-memory-placement") {

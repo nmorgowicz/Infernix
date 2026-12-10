@@ -147,7 +147,7 @@ function PlanResult({
       </div>
       {plan.vram ? <BudgetBar label="GPU memory" icon={Gpu} budget={plan.vram} /> : null}
       {plan.ram ? <BudgetBar label="System RAM" icon={MemoryStick} budget={plan.ram} /> : null}
-      {plan.max_context !== null || plan.kv_tokens !== null ? (
+      {plan.max_context !== null || plan.kv_tokens !== null || plan.prefill_cold_per_layer !== null ? (
         <div className="flex flex-col gap-2 rounded-lg border px-3 py-2.5">
           {plan.max_context !== null ? (
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -181,6 +181,12 @@ function PlanResult({
             <div className="text-xs text-muted-foreground">
               KV capacity across all requests: <span className="text-foreground tabular-nums">{formatInt(plan.kv_tokens)}</span>{" "}
               tokens
+            </div>
+          ) : null}
+          {plan.prefill_cold_per_layer !== null ? (
+            <div className="text-xs text-muted-foreground">
+              Offloaded experts per layer (auto):{" "}
+              <span className="text-foreground tabular-nums">{plan.prefill_cold_per_layer}</span> of 128
             </div>
           ) : null}
         </div>
