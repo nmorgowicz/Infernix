@@ -759,6 +759,12 @@ exact - the weights, KV codecs and logits dtype are unchanged; on the 31B decode
 at all, on the 26B they move once onto the K-split route. `off` reproduces the width-dispatched bits.
 Gates, cost and the decision: tooling `docs/plans/20261209-dc26b-mtp-width-invariance.md`.
 
+**31B Q4 A8 prefill width invariance (operator decision, 2026-12-10).** The default `--gemma4-q4-a8-split-k off`
+uses the same fused/baked W4A8 math with an unsplit K schedule, so chunk width no longer changes the trunk GEMM's
+reduction order; `on` restores the old split-K route. This option is specific to the 31B Q4 trunk. The measured
+identity sweep, decode gates, prefill cost and reference comparison are recorded in the tooling repo's
+`docs/plans/20261208-gemma4-31b-chunk-route.md` §7 and `docs/GEMMA4-EXPERIMENT-LEDGER.md` DC25.
+
 No end-to-end d2 distribution
 equivalence is qualified by that algebra. The Google-source general-use battery also retained
 greedy off/d2 text differences; these do not isolate a cause or prove RP quality loss.

@@ -92,6 +92,8 @@ struct Options {
     infernix::Gemma4MoePrefill gemma4_moe_prefill = infernix::Gemma4MoePrefill::Int8G64;
     infernix::Gemma4MoeKernel gemma4_moe_kernel = infernix::Gemma4MoeKernel::Wide;
     infernix::Gemma4DecodeInvariant gemma4_decode_invariant = infernix::Gemma4DecodeInvariant::Mtp;
+    infernix::Gemma4Q4A8SplitK gemma4_q4_a8_split_k = infernix::Gemma4Q4A8SplitK::Off;
+
     std::uint32_t gemma4_host_experts = 0;
     std::uint32_t gemma4_offload_frames = 0;
     std::filesystem::path gemma4_prefill_cold;
@@ -139,6 +141,8 @@ std::string usage_text() {
            "       [--gemma4-decode-invariant off|on|mtp] (Gemma4 decode/verification calls of at most 8\n"
            "        columns take the column-invariant FP8 A16 route and one-column attention split; mtp\n"
            "        (default) applies it only with MTP on a 26B-A4B text artifact)\n"
+           "       [--gemma4-q4-a8-split-k on|off] (31B Q4 A8 prefill split-K; default off is width-invariant)\n"
+
            "       [--kv-window-dtype auto|bf16|bf16p|int8] (Inkling 2's sliding windows; default auto:\n"
            "        bf16 under --kv-dtype bf16, bf16p under bf16p, int8 under every other)\n"
            "       [--logits-dtype fp32|bf16] (the head's logits scoring reads; default fp32, bf16\n"
@@ -358,6 +362,12 @@ Options parse_options(int argc, char** argv) {
         } else if (option == "--gemma4-decode-invariant") {
             try {
                 out.gemma4_decode_invariant = infernix::parse_gemma4_decode_invariant(value("--gemma4-decode-invariant"));
+            } catch (const std::invalid_argument& error) {
+                usage_error(error.what());
+            }
+        } else if (option == "--gemma4-q4-a8-split-k") {
+            try {
+                out.gemma4_q4_a8_split_k = infernix::parse_gemma4_q4_a8_split_k(value("--gemma4-q4-a8-split-k"));
             } catch (const std::invalid_argument& error) {
                 usage_error(error.what());
             }
@@ -1005,6 +1015,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.gemma4_moe_prefill = options.gemma4_moe_prefill;
     engine_options.gemma4_moe_kernel = options.gemma4_moe_kernel;
     engine_options.gemma4_decode_invariant = options.gemma4_decode_invariant;
+    engine_options.gemma4_q4_a8_split_k = options.gemma4_q4_a8_split_k;
+
     engine_options.gemma4_host_experts = options.gemma4_host_experts;
     engine_options.gemma4_offload_frames = options.gemma4_offload_frames;
     engine_options.gemma4_prefill_cold = options.gemma4_prefill_cold;

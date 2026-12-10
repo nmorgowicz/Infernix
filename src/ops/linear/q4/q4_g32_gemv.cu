@@ -330,7 +330,7 @@ void q4_g32_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearP
         if (workspace == nullptr) {
             throw std::invalid_argument("q4_g32 W4A8 requires workspace");
         }
-        q4_g32_w4a8(operands, output, *workspace, stream);
+        q4_g32_w4a8(operands, output, *workspace, stream, policy == LinearPolicy::A8Unsplit);
         return;
     case Q4Route::TensorCore:
         // Two 8-token passes for 9..16 tokens.

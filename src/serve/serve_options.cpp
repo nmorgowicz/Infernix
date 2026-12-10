@@ -118,6 +118,8 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--gemma4-q5-prefill"},
     ServeOptionArity{"--gemma4-moe-prefill"},
     ServeOptionArity{"--gemma4-moe-prefill-kernel"},    ServeOptionArity{"--gemma4-decode-invariant"},
+    ServeOptionArity{"--gemma4-q4-a8-split-k"},
+
     ServeOptionArity{"--gemma4-offload-frames"},
     ServeOptionArity{"--gemma4-prefill-cold"},
     ServeOptionArity{"--allow-shared-memory", false},
@@ -639,6 +641,9 @@ std::string serve_usage_text(const char* argv0) {
            "                             a Gemma 4 text artifact at hidden 2,816 (26B-A4B) or 5,376\n"
            "                             (31B) that carries an MTP assistant (plain decode included);\n"
            "                             off is the width-dispatched route.\n"
+           "  --gemma4-q4-a8-split-k M  off (default): width-invariant unsplit 31B Q4 A8 prefill;\n"
+           "                             on restores the legacy split-K route.\n"
+
            "  --gemma4-q5-prefill M      a16 (default) | fp8 | int8-g32 | int8-g64: native Q5 trunk\n"
            "                             calls of 64+ columns; a16 preserves artifact policy; fp8 bakes\n"
            "                             row-E4M3, int8-g* use groupwise INT8 activations (lossy opt-ins).\n"
@@ -1456,6 +1461,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.gemma4_moe_kernel = parse_gemma4_moe_kernel(require_value("--gemma4-moe-prefill-kernel"));
         } else if (arg == "--gemma4-decode-invariant") {
             options.gemma4_decode_invariant = parse_gemma4_decode_invariant(require_value("--gemma4-decode-invariant"));
+        } else if (arg == "--gemma4-q4-a8-split-k") {
+            options.gemma4_q4_a8_split_k = parse_gemma4_q4_a8_split_k(require_value("--gemma4-q4-a8-split-k"));
+
         } else if (arg == "--gemma4-offload-frames") {
             options.gemma4_offload_frames = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--gemma4-offload-frames"), "gemma4-offload-frames"));

@@ -141,7 +141,7 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
     auto qn = workspace.alloc(DType::BF16, {q_rows, tokens});
 
     project(hidden_n, weights.qkv, weights.qkv_ggml, weights.qkv_policy, qkv, gemm, workspace, stream,
-            weights.q5_routes, weights.decode_invariant);
+            weights.q5_routes, weights.decode_invariant, weights.q4_a8_unsplit);
     emit("qkv_projection", qkv);
     Tensor qn_heads(qn.data, DType::BF16, {dim, weights.q_heads, tokens});
     // A prompt call too wide for the persistent ring runs on the staging ring: window rows in, the call's
@@ -176,7 +176,7 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
                           !weights.global_layer && spans != nullptr && spans->count != 0 ? spans : nullptr);
     emit("attention", attn);
     project(attn, weights.o_proj, weights.o_ggml, weights.o_policy, projected, gemm, workspace, stream,
-            weights.q5_routes, weights.decode_invariant);
+            weights.q5_routes, weights.decode_invariant, weights.q4_a8_unsplit);
     emit("o_proj", projected);
     if (weights.moe) {
         if (moe_workspace == nullptr || !moe_workspace->prepared()) {
@@ -238,7 +238,7 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
 
     auto gate_up = workspace.alloc(DType::BF16, {2 * inter, tokens});
     project(hidden_n, weights.gate_up, weights.gate_up_ggml, weights.gate_up_policy, gate_up, gemm, workspace,
-            stream, weights.q5_routes, weights.decode_invariant);
+            stream, weights.q5_routes, weights.decode_invariant, weights.q4_a8_unsplit);
     const Tensor gate = gate_up.slice(0, 0, inter);
     const Tensor up = gate_up.slice(0, inter, inter);
     auto activated = workspace.alloc(DType::BF16, {inter, tokens});
@@ -253,10 +253,10 @@ void layer_body(Tensor& x, Tensor& hidden_n, const Gemma4LayerWeights& weights,
                hf_two_round_geglu ? ops::GegluVariant::kHfTwoRound : ops::GegluVariant::kTanh);
     if (fused_down) {
         project_down_ready(activated, weights.down, weights.down_policy, projected, down_codes,
-                           gemm, workspace, stream);
+                           gemm, workspace, stream, weights.q4_a8_unsplit);
     } else {
         project(activated, weights.down, weights.down_ggml, weights.down_policy, projected, gemm, workspace,
-                stream, weights.q5_routes, weights.decode_invariant);
+                stream, weights.q5_routes, weights.decode_invariant, weights.q4_a8_unsplit);
     }
     const Tensor next_norm = norm_weight(next_input_norm, hidden);
     ops::gemma4_residual_norm(projected, norm_weight(weights.post_ff_norm, hidden),

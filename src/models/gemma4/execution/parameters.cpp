@@ -311,6 +311,9 @@ ParameterGeometry Parameters::geometry(const Model& source) {
         invariant_mode == Gemma4DecodeInvariant::On ||
         (invariant_mode == Gemma4DecodeInvariant::Mtp && source.config().has_mtp_component &&
          (config.hidden_size == 2816 || config.hidden_size == 5376));
+    const bool q4_a8_unsplit = source.options().gemma4_q4_a8_split_k == Gemma4Q4A8SplitK::Off &&
+                               config.hidden_size == 5376;
+
     for (std::size_t i = 0; i < weights.layers.size(); ++i) {
         const auto& stored = weights.layers[i];
         const auto kind = config.layer_types[i];
@@ -329,6 +332,8 @@ ParameterGeometry Parameters::geometry(const Model& source) {
         layer.global_layer = kind == LayerKind::Global;
         layer.q5_routes = q5_routes;
         layer.decode_invariant = decode_invariant;
+        layer.q4_a8_unsplit = q4_a8_unsplit;
+
         PreparedProjection qkv;
         WeightId q_norm, k_norm, output;
         if (layer.global_layer) {

@@ -117,11 +117,11 @@ const CONTEXT: FormSection = {
     {
       kind: "select",
       flag: "--gemma4-moe-prefill-kernel",
-      label: "Gemma 4 INT8 expert prefill kernel",
-      help: "INT8-g32/g64 gate/up prefill scheduling: wide (default) is faster; grouped is the reference schedule. Only affects the 26B-A4B INT8 expert route.",
+      label: "Gemma 4 26B INT8 expert prefill schedule",
+      help: "Wide is the faster persistent dynamic-tile schedule for INT8-g32/g64 routed-expert gate/up prefill; grouped restores the stock grid. Both use the same bit-identical arithmetic. Only affects the 26B-A4B INT8 expert route.",
       options: [
         { value: "wide", label: "Wide (default)" },
-        { value: "grouped", label: "Grouped (reference)" },
+        { value: "grouped", label: "Grouped (stock-grid reference)" },
       ],
       unsetLabel: "Wide (default)",
       more: true,
@@ -137,6 +137,18 @@ const CONTEXT: FormSection = {
         { value: "mtp", label: "MTP only (default)" },
       ],
       unsetLabel: "mtp (default)",
+      more: true,
+    },
+    {
+      kind: "select",
+      flag: "--gemma4-q4-a8-split-k",
+      label: "Gemma 4 31B Q4 A8 prefill split-K",
+      help: "Off keeps the 31B Q4 trunk A8 prefill K reduction order independent of prompt chunk width; on restores the legacy split-K route.",
+      options: [
+        { value: "off", label: "Off (width-invariant, default)" },
+        { value: "on", label: "On (legacy split-K)" },
+      ],
+      unsetLabel: "off (default)",
       more: true,
     },
     {

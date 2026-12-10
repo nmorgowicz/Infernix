@@ -33,7 +33,8 @@ std::vector<TokenId> tokens(std::size_t n) {
     return out;
 }
 
-std::unique_ptr<Engine> engine(const char* artifact, std::uint32_t chunk, std::uint32_t context) {
+std::unique_ptr<Engine> engine(const char* artifact, std::uint32_t chunk, std::uint32_t context,
+                               bool split_k = false) {
     EngineOptions out;
     out.artifact_path = artifact;
     out.max_context = (context + 63) / 64 * 64;
@@ -45,6 +46,8 @@ std::unique_ptr<Engine> engine(const char* artifact, std::uint32_t chunk, std::u
     out.gemma4_sliding_kv = KvCacheStorage::BFloat16;
     out.logits_dtype = LogitsDtype::BF16;
     out.gemma4_moe_prefill = Gemma4MoePrefill::Int8G64;
+    out.gemma4_q4_a8_split_k = split_k ? Gemma4Q4A8SplitK::On : Gemma4Q4A8SplitK::Off;
+
     out.speculative.backend_auto = false;
     out.speculative.backend = SpeculativeBackend::None;
     out.purpose = EnginePurpose::CausalScoring;
@@ -122,7 +125,7 @@ struct Slice {
     Slice(std::uint32_t prefill) : toks(tokens(prefill + 1)), first_target(prefill + 1 - 1024) {}
 };
 
-int identity(const char* artifact) {
+int identity(const char* artifact, bool split_k = false) {
     constexpr std::uint32_t kBase = 4096;  // a multiple of every tested chunk
     const std::uint32_t tails[] = {0, 1, 63, 64, 185, 441, 511};
     const std::uint32_t chunks[] = {512, 1024, 2048, 4096};
@@ -132,7 +135,7 @@ int identity(const char* artifact) {
     // tail's scored window, then compare the chunks against each other.
     std::vector<std::vector<Run>> runs(kChunks);
     for (std::size_t c = 0; c < kChunks; ++c) {
-        auto e = engine(artifact, chunks[c], kBase + tails[kTails - 1] + 1);
+        auto e = engine(artifact, chunks[c], kBase + tails[kTails - 1] + 1, split_k);
         for (const auto tail : tails) {
             const Slice slice(kBase + tail);
             runs[c].push_back(score(*e, slice.toks, slice.first_target, 1024));
@@ -170,6 +173,10 @@ int identity(const char* artifact) {
                     kBase + tails[t], tails[t], ok ? "PASS" : "FAIL", first_target,
                     bad_rows, runs[0][t].logits.size() * (kChunks - 1), first_row, max_kl, kMaxKl);
         std::fflush(stdout);
+    }
+    if (split_k) {
+        std::printf("legacy split-K identity: %d of %zu tails differ (expected %zu)\n", failures, kTails, kTails);
+        return failures == static_cast<int>(kTails) ? 0 : 1;
     }
     std::printf("identity: %d of %zu sweeps failed\n", failures, kTails);
     return failures == 0 ? 0 : 1;
@@ -242,6 +249,7 @@ int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "identity";
     try {
         if (mode == "identity") { return identity(artifact); }
+        if (mode == "identity-split") { return identity(artifact, true); }
         if (mode == "probe" && argc >= 5) {
             return probe(artifact, static_cast<std::uint32_t>(std::stoul(argv[2])),
                          static_cast<std::uint32_t>(std::stoul(argv[3])),

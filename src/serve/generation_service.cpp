@@ -447,6 +447,8 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     engine_options.gemma4_moe_prefill        = options.gemma4_moe_prefill;
     engine_options.gemma4_moe_kernel         = options.gemma4_moe_kernel;
     engine_options.gemma4_decode_invariant   = options.gemma4_decode_invariant;
+    engine_options.gemma4_q4_a8_split_k = options.gemma4_q4_a8_split_k;
+
     engine_options.gemma4_offload_frames     = options.gemma4_offload_frames;
     engine_options.gemma4_prefill_cold       = options.gemma4_prefill_cold;
     engine_options.gemma4_prefill_cold_auto  = options.gemma4_prefill_cold_auto;

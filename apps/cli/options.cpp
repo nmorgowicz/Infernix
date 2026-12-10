@@ -124,6 +124,7 @@ constexpr std::array kCliOptions{
     CliOption{"--gemma4-q5-prefill"},
     CliOption{"--gemma4-moe-prefill"},
     CliOption{"--gemma4-decode-invariant"},
+    CliOption{"--gemma4-q4-a8-split-k"},
     CliOption{"--gemma4-host-experts"},
     CliOption{"--gemma4-offload-frames"},
     CliOption{"--gemma4-prefill-cold"},
@@ -349,6 +350,9 @@ std::string usage_text(const char* argv0) {
            "                           artifact at hidden 2,816 (26B-A4B) or 5,376 (31B) that carries an\n"
            "                           MTP assistant (plain decode included); off is the width-dispatched\n"
            "                           route.\n"
+           "  --gemma4-q4-a8-split-k M  off (default): width-invariant unsplit 31B Q4 A8 prefill;\n"
+           "                             on restores the legacy split-K route.\n"
+
            "  --gemma4-host-experts N  experimental 26B-A4B only: execute the lowest N experts of\n"
            "                           every routed bank on the CPU from the artifact's mapped bytes;\n"
            "                           the device keeps a compact bank of experts [N,128). Requires\n"
@@ -737,6 +741,9 @@ Options parse_options(int argc, char** argv) {
             options.gemma4_moe_prefill = parse_gemma4_moe_prefill(value(arg));
         } else if (arg == "--gemma4-decode-invariant") {
             options.gemma4_decode_invariant = parse_gemma4_decode_invariant(value(arg));
+        } else if (arg == "--gemma4-q4-a8-split-k") {
+            options.gemma4_q4_a8_split_k = parse_gemma4_q4_a8_split_k(value(arg));
+
         } else if (arg == "--gemma4-host-experts") {
             const std::uint64_t count = parse_u64(value(arg), "gemma4-host-experts");
             if (count > std::numeric_limits<std::uint32_t>::max()) {

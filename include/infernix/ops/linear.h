@@ -43,6 +43,8 @@ enum class LinearPolicy : std::uint8_t {
     /// E4M3 route (the parent's static scale, else one per token). A projection that does not register such a
     /// route rejects this policy.
     A8Only,
+    /// Gemma 4 31B Q4 A8 trunk only: same AllowA8 route with a fixed, unsplit K accumulation schedule.
+    A8Unsplit,
 };
 
 /**
@@ -137,7 +139,7 @@ enum class LinearRoutes : std::uint16_t {
     return policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8 ||
            policy == LinearPolicy::AllowA4 || policy == LinearPolicy::A16ColumnInvariant ||
            policy == LinearPolicy::AllowA4Residual || policy == LinearPolicy::AllowA8Residual ||
-           policy == LinearPolicy::A8Only;
+           policy == LinearPolicy::A8Only || policy == LinearPolicy::A8Unsplit;
 }
 
 // 8-bit activations at every width (the projection's A8 route, whatever the call's width).
@@ -161,7 +163,8 @@ enum class LinearRoutes : std::uint16_t {
 }
 
 [[nodiscard]] constexpr bool allows_a8(LinearPolicy policy) noexcept {
-    return policy == LinearPolicy::AllowA8 || policy == LinearPolicy::AllowA4;
+    return policy == LinearPolicy::AllowA8 || policy == LinearPolicy::AllowA4 ||
+           policy == LinearPolicy::A8Unsplit;
 }
 
 [[nodiscard]] constexpr bool allows_a4(LinearPolicy policy) noexcept {

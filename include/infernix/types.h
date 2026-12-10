@@ -135,6 +135,20 @@ enum class Gemma4DecodeInvariant : std::uint8_t { Off, On, Mtp };
     }
     return "off";
 }
+// --gemma4-q4-a8-split-k: selects the legacy token-count-dependent split-K schedule for the 31B
+// Q4 trunk's A8 prefill GEMMs. off (default) keeps one fixed K reduction order at every width.
+enum class Gemma4Q4A8SplitK : std::uint8_t { Off, On };
+
+[[nodiscard]] inline Gemma4Q4A8SplitK parse_gemma4_q4_a8_split_k(std::string_view value) {
+    if (value == "off") { return Gemma4Q4A8SplitK::Off; }
+    if (value == "on") { return Gemma4Q4A8SplitK::On; }
+    throw std::invalid_argument("--gemma4-q4-a8-split-k must be on or off");
+}
+
+[[nodiscard]] inline const char* gemma4_q4_a8_split_k_name(Gemma4Q4A8SplitK mode) {
+    return mode == Gemma4Q4A8SplitK::On ? "on" : "off";
+}
+
 
 inline void validate_gemma4_qk(ops::Gemma4QkMode mode, bool gemma4, KvCacheStorage storage) {
     if (mode != ops::Gemma4QkMode::BFloat16 && mode != ops::Gemma4QkMode::Fp8) {
@@ -972,6 +986,10 @@ struct EngineOptions {
     // a Gemma 4 text artifact at hidden 2,816 (26B-A4B) or 5,376 (31B) that carries an MTP assistant,
     // plain decode included so both schedules of that artifact share one route.
     Gemma4DecodeInvariant gemma4_decode_invariant = Gemma4DecodeInvariant::Mtp;
+    // Gemma4 31B Q4 A8 prefill: off (default) uses the width-invariant unsplit K schedule; on
+    // restores the artifact's split-K schedule.
+    Gemma4Q4A8SplitK gemma4_q4_a8_split_k = Gemma4Q4A8SplitK::Off;
+
     // Gemma4 26B-A4B only, experimental (--gemma4-host-experts N): the lowest N experts of every routed
     // bank execute on the CPU host tier (the bank bytes remain read-only in the artifact) and the device
     // holds only the resident [N, 128) records. 0 is the resident route, unchanged.

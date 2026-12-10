@@ -74,10 +74,12 @@ inline constexpr int kQ5DenseMinTokens = 64;
 [[nodiscard]] constexpr int kDecodeInvariantMaxColumns = 8;
 void project(const Tensor& x, const Weight& weight, ops::LinearPolicy policy, Tensor& out,
              ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
-             ops::LinearRoutes q5_routes = ops::LinearRoutes::Exact, bool column_invariant = false);
+             ops::LinearRoutes q5_routes = ops::LinearRoutes::Exact, bool column_invariant = false,
+             bool q4_a8_unsplit = false);
 void project(const Tensor& x, const Weight& weight, const GgmlProjection& ggml, ops::LinearPolicy policy,
              Tensor& out, ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
-             ops::LinearRoutes q5_routes = ops::LinearRoutes::Exact, bool column_invariant = false);
+             ops::LinearRoutes q5_routes = ops::LinearRoutes::Exact, bool column_invariant = false,
+             bool q4_a8_unsplit = false);
 
 // Producer-owned ready E4M3 activation [rows,tokens] and one FP32 scale per column.
 struct DownA8 {
@@ -90,7 +92,7 @@ struct DownA8 {
 
 void project_down_ready(const Tensor& x, const Weight& weight, ops::LinearPolicy policy, Tensor& out,
                         DownA8 ready, ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace,
-                        cudaStream_t stream);
+                        cudaStream_t stream, bool q4_a8_unsplit = false);
 
 // Complete arena capacity project can take for any positive column count up to tokens.
 [[nodiscard]] std::size_t projection_bytes(const Weight& weight, ops::LinearPolicy policy, int tokens,

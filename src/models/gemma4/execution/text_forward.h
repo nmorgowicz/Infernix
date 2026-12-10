@@ -56,6 +56,9 @@ struct Gemma4LayerWeights {
     // narrow attention calls pin the one-column context split, so a K-column verification computes
     // a column exactly as a one-column decode does.
     bool decode_invariant = false;
+    // The width-invariant unsplit Q4 A8 trunk prefill schedule (false only with --gemma4-q4-a8-split-k on).
+    bool q4_a8_unsplit = false;
+
     GgmlProjection qkv_ggml;
     GgmlProjection o_ggml;
     GgmlProjection gate_up_ggml;

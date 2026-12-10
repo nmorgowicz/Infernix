@@ -48,6 +48,7 @@ constexpr std::array kRules = {
     Rule{"--gemma4-moe-prefill", kGemma},
     Rule{"--gemma4-moe-prefill-kernel", kGemma},
     Rule{"--gemma4-decode-invariant", kGemma},
+    Rule{"--gemma4-q4-a8-split-k", kGemma},
     Rule{"--gemma4-offload-frames", kGemma},
     Rule{"--gemma4-prefill-cold", kGemma},
     Rule{"--allow-shared-memory", kGemma},

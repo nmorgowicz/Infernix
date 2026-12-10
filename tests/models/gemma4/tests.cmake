@@ -497,11 +497,12 @@ infernix_add_test(infernix_gemma4_chunk_tail_real_test
 set_tests_properties(infernix_gemma4_chunk_tail_real_test
   PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
-# The same sweep with the 31B Q4 trunk's split-K off (INFERNIX_TMP_Q4_A8_UNSPLIT): every chunk width identical.
-add_test(NAME infernix_gemma4_chunk_tail_q4_unsplit_real_test COMMAND infernix_gemma4_chunk_tail_real_test)
-set_tests_properties(infernix_gemma4_chunk_tail_q4_unsplit_real_test
-  PROPERTIES ENVIRONMENT "INFERNIX_TMP_Q4_A8_UNSPLIT=1" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real"
-             TIMEOUT 3600)
+# The explicit `on` arm restores legacy token-count-dependent split-K and passes only if all seven
+# identity sweeps show the expected width dependence.
+add_test(NAME infernix_gemma4_chunk_tail_q4_split_k_real_test
+  COMMAND infernix_gemma4_chunk_tail_real_test identity-split)
+set_tests_properties(infernix_gemma4_chunk_tail_q4_split_k_real_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
 # The vision tower on a real artifact with the `vision` component (design §7 V2): HF's per-layer
 # taps and projected rows for synthetic images, and the §4.4 quantized-tower gate against a BF16

@@ -2,6 +2,10 @@
 
 #include "infernix/ops/cast.h"
 
+#include "ops/common/q4_scale_mode.h"
+
+#include "ops/linear/q4/q4_g32_route.h"
+
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -95,8 +99,13 @@ Weight fp8_row_weight(void* payload, int rows, int k) {
 
 void project(const Tensor& x, const Weight& weight, ops::LinearPolicy policy, Tensor& out,
              ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
-             ops::LinearRoutes q5_routes, bool column_invariant) {
+             ops::LinearRoutes q5_routes, bool column_invariant, bool q4_a8_unsplit) {
     policy = decode_invariant_policy(weight, policy, x.ne[1], column_invariant);
+    if (q4_a8_unsplit && ops::allows_a8(policy) && ops::detail::is_q4_fp16_family(weight.qtype) &&
+        ops::detail::q4_trunk_shape(weight.n, weight.k)) {
+        policy = ops::LinearPolicy::A8Unsplit;
+    }
+
     if (out.dtype == DType::BF16 && ops::linear_q5_int8_prefill_selected(weight, x.ne[1], q5_routes)) {
         // The explicit opt-in: exact stored codes x INT8 activations, whatever the Use's policy says.
         ops::linear(x, weight, out, policy, workspace, stream, q5_routes);
@@ -123,11 +132,12 @@ void project(const Tensor& x, const Weight& weight, ops::LinearPolicy policy, Te
 
 void project(const Tensor& x, const Weight& weight, const GgmlProjection& ggml, ops::LinearPolicy policy,
              Tensor& out, ops::Fp8RowCublasContext& gemm, WorkspaceArena& workspace, cudaStream_t stream,
-             ops::LinearRoutes q5_routes, bool column_invariant) {
+             ops::LinearRoutes q5_routes, bool column_invariant, bool q4_a8_unsplit) {
     if (!ggml.active()) {
-        project(x, weight, policy, out, gemm, workspace, stream, q5_routes, column_invariant);
+        project(x, weight, policy, out, gemm, workspace, stream, q5_routes, column_invariant, q4_a8_unsplit);
         return;
     }
+
     // GGUF blocks have no registered FP8 column-invariant route: the width-dispatched routes stay.
     (void)column_invariant;
     require_ggml_policy(policy);
@@ -176,7 +186,11 @@ std::size_t down_a8_bytes(int rows, int tokens) {
 
 void project_down_ready(const Tensor& x, const Weight& weight, ops::LinearPolicy policy, Tensor& out,
                         DownA8 ready, ops::Fp8RowCublasContext&, WorkspaceArena& workspace,
-                        cudaStream_t stream) {
+                        cudaStream_t stream, bool q4_a8_unsplit) {
+    if (q4_a8_unsplit && ops::detail::is_q4_fp16_family(weight.qtype) &&
+        ops::detail::q4_trunk_shape(weight.n, weight.k)) {
+        policy = ops::LinearPolicy::A8Unsplit;
+    }
     ops::linear_a8_ready(x, weight, out, policy, ready.codes, ready.scales, workspace, stream);
 }
 

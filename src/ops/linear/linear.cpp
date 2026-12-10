@@ -60,6 +60,7 @@ void validate_linear_policy(LinearPolicy policy) {
     case LinearPolicy::AllowA4Residual:
     case LinearPolicy::AllowA8Residual:
     case LinearPolicy::A8Only:
+    case LinearPolicy::A8Unsplit:
         return;
     }
     throw std::invalid_argument("linear: invalid compute policy");
@@ -388,7 +389,7 @@ void linear_a8_ready(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         }
         const detail::Q4LinearOperands operands = detail::q4_linear_operands(x, w);
         detail::q4_g32_w4a8_ready(operands, static_cast<__nv_bfloat16*>(out.data), codes, scales, workspace,
-                                  stream);
+                                  stream, policy == LinearPolicy::A8Unsplit);
         return;
     }
     detail::fp8_dispatch_ready(x, w, out, policy, codes, scales, &workspace, stream);

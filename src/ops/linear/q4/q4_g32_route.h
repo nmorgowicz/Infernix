@@ -26,6 +26,8 @@ constexpr bool q4_trunk_shape(std::int32_t rows, std::int32_t k) {
     return rows == 5376 && (k == 8192 || k == 16384 || k == 21504);
 }
 
+bool q4_exact_prefill();
+
 // `exact_prefill` is INFERNIX_Q4_EXACT, read by the caller.
 constexpr Q4Route q4_g32_route(std::int32_t rows, std::int32_t k, std::int32_t tokens, LinearPolicy policy,
                                bool exact_prefill) {
@@ -40,7 +42,5 @@ constexpr Q4Route q4_g32_route(std::int32_t rows, std::int32_t k, std::int32_t t
     return Q4Route::Gemv;
 }
 
-bool q4_exact_prefill();
-bool q4_a8_unsplit();
 
 } // namespace infernix::ops::detail

@@ -88,6 +88,8 @@ struct ServeOptions {
     Gemma4MoePrefill gemma4_moe_prefill = Gemma4MoePrefill::Int8G64; // Gemma4 26B routed experts: A16 or INT8 activation prefill
     Gemma4MoeKernel gemma4_moe_kernel = Gemma4MoeKernel::Wide; // Gemma4 26B INT8 prefill gate/up schedule: wide (persistent, default) or grouped
     Gemma4DecodeInvariant gemma4_decode_invariant = Gemma4DecodeInvariant::Mtp; // Gemma4: width-invariant decode/verify
+    Gemma4Q4A8SplitK gemma4_q4_a8_split_k = Gemma4Q4A8SplitK::Off;
+
     bool allow_shared_memory = false; // Gemma4 only: start with the shortfall in shared GPU memory
     SharedMemoryPlacement shared_memory_placement = SharedMemoryPlacement::RuntimeResident;
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(8192);

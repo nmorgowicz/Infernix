@@ -355,7 +355,8 @@ constexpr std::int32_t kQ4FusedSmallTokens = 32;
 constexpr std::size_t kQ4FusedPartialBytes = std::max(Q4FusedSmall::kPartialBytes, Q4FusedNarrow::kPartialBytes);
 
 void q4_fused(const Q4LinearOperands& operands, __nv_bfloat16* out, const std::uint8_t* codes,
-              const float* code_scales, float* partials, WorkspaceArena& workspace, cudaStream_t stream) {
+              const float* code_scales, float* partials, WorkspaceArena& workspace, cudaStream_t stream,
+              bool unsplit) {
     const __nv_bfloat16* row_scales = operands.row_scales;
     if (row_scales == nullptr) {
         auto* derived = static_cast<__nv_bfloat16*>(
@@ -372,7 +373,7 @@ void q4_fused(const Q4LinearOperands& operands, __nv_bfloat16* out, const std::u
     };
     // The split-K plan follows the call's token count, so a different width changed the K reduction order of the
     // same row; the unsplit tiles reduce every element in one sequential K pass.
-    if (!q4_a8_unsplit()) {
+    if (!unsplit) {
         if (operands.tokens <= kQ4FusedSmallTokens) {
             launch.template operator()<Q4FusedSmall>();
         } else {
@@ -674,10 +675,6 @@ bool q4_exact_prefill() {
     return exact;
 }
 
-bool q4_a8_unsplit() {
-    static const bool unsplit = temporary_switches::flag("INFERNIX_TMP_Q4_A8_UNSPLIT");
-    return unsplit;
-}
 
 void q4_g32_row_multipliers(const std::uint8_t* scales, void* row_scales, std::int32_t rows, std::int32_t k,
                             std::int32_t scale_mode, cudaStream_t stream) {
@@ -690,14 +687,14 @@ bool q4_g32_takes_ready_codes(std::int32_t rows, std::int32_t k, std::int32_t to
 }
 
 void q4_g32_w4a8_ready(const Q4LinearOperands& operands, __nv_bfloat16* out, std::uint8_t* codes,
-                       float* scales, WorkspaceArena& workspace, cudaStream_t stream) {
+                       float* scales, WorkspaceArena& workspace, cudaStream_t stream, bool unsplit) {
     if (!q4_g32_takes_ready_codes(operands.rows, operands.k, operands.tokens)) {
         throw std::invalid_argument("q4_g32 ready: only the baked Gemma down projection takes ready codes");
     }
     const auto scope    = workspace.scope();
     if (operands.tokens <= kQ4FusedMaxTokens) {
         float* partials = static_cast<float*>(workspace.alloc_bytes(kQ4FusedPartialBytes, 256).data);
-        q4_fused(operands, out, codes, scales, partials, workspace, stream);
+        q4_fused(operands, out, codes, scales, partials, workspace, stream, unsplit);
         return;
     }
     const auto partial  = q4_bake_partial_bytes(operands.tokens);
@@ -705,7 +702,7 @@ void q4_g32_w4a8_ready(const Q4LinearOperands& operands, __nv_bfloat16* out, std
     const Weight fp8    = q4_bake(operands, workspace, stream);
     Tensor x(const_cast<__nv_bfloat16*>(operands.x), DType::BF16, {operands.k, operands.tokens});
     Tensor y(out, DType::BF16, {operands.rows, operands.tokens});
-    if (!q4_a8_unsplit()) {
+    if (!unsplit) {
         gemma4_fp8::launch_down_ready(x, fp8, y, Fp8A8Workspace{codes, scales, partials}, stream);
     } else {
         gemma4_fp8::launch_down_ready_unsplit(x, fp8, y, Fp8A8Workspace{codes, scales, partials}, stream);
@@ -741,7 +738,7 @@ std::size_t q4_g32_baked_workspace_bytes(std::int32_t rows, std::int32_t k, std:
 }
 
 void q4_g32_w4a8_baked(const Q4LinearOperands& operands, __nv_bfloat16* out, WorkspaceArena& workspace,
-                       cudaStream_t stream) {
+                       cudaStream_t stream, bool unsplit) {
     if (operands.tokens < kQ4A8MinTokens || !q4_trunk_shape(operands.rows, operands.k)) {
         throw std::invalid_argument("q4_g32 baked: only Gemma trunk shapes from 9 tokens");
     }
@@ -751,7 +748,7 @@ void q4_g32_w4a8_baked(const Q4LinearOperands& operands, __nv_bfloat16* out, Wor
     const Weight fp8 = q4_bake(operands, workspace, stream);
     Tensor x(const_cast<__nv_bfloat16*>(operands.x), DType::BF16, {operands.k, operands.tokens});
     Tensor y(out, DType::BF16, {operands.rows, operands.tokens});
-    const bool split = !q4_a8_unsplit();
+    const bool split = !unsplit;
     with_gemma4_trunk(operands.rows, operands.k, [&]<int N, int K>() {
         if (split) {
             gemma4_fp8::launch_a8<N, K>(x, fp8, y, scratch, stream);
@@ -762,10 +759,10 @@ void q4_g32_w4a8_baked(const Q4LinearOperands& operands, __nv_bfloat16* out, Wor
 }
 
 void q4_g32_w4a8(const Q4LinearOperands& operands, __nv_bfloat16* out, WorkspaceArena& workspace,
-                 cudaStream_t stream) {
+                 cudaStream_t stream, bool unsplit) {
     const Q4Route route =
         q4_g32_route(operands.rows, operands.k, operands.tokens, LinearPolicy::AllowA8, q4_exact_prefill());
-    if (route == Q4Route::Baked) { return q4_g32_w4a8_baked(operands, out, workspace, stream); }
+    if (route == Q4Route::Baked) { return q4_g32_w4a8_baked(operands, out, workspace, stream, unsplit); }
     if (route == Q4Route::Fused) {
         const auto scope = workspace.scope();
         const Fp8A8Workspace scratch =
@@ -774,7 +771,7 @@ void q4_g32_w4a8(const Q4LinearOperands& operands, __nv_bfloat16* out, Workspace
         Weight shape{};
         shape.k = operands.k;
         launch_fp8_a8_quantize(x, shape, scratch, stream);
-        q4_fused(operands, out, scratch.codes, scratch.scales, scratch.partials, workspace, stream);
+        q4_fused(operands, out, scratch.codes, scratch.scales, scratch.partials, workspace, stream, unsplit);
         return;
     }
     const auto scope = workspace.scope();
