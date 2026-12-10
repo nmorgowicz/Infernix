@@ -8,6 +8,7 @@ run the CLI or HTTP server.
 | Document | Purpose |
 |---|---|
 | [Gemma 4 selection, profiles and general-use start](gemma4-selection-guide.md) | per-family capabilities, all six launcher profiles/override precedence, conversion versus qualification, card-class evidence and limits |
+| [Gemma 4 image input](gemma4-vision.md) | `--vision`, building or grafting a vision file (`--vision-tower q8\|fp8\|bf16`), `--vision-offload`, the 70–1120 image token budget (measured latency, KV and the prefill-chunk rule), VRAM per tier, known limits (26B-A4B routing sensitivity on image prompts) |
 | [Launcher](launcher.md) | the web interface and model-switching endpoint: downloads, model folders, model configurations, dashboard, chat, usage, updates, connecting coding tools |
 | [CLI](cli.md) | text, chat-history, image/video input, output streams, sampling, MTP, and common runtime options |
 | [HTTP serving](serving.md) | OpenAI Responses/Chat Completions, Anthropic Messages, state, streaming, token counting, authentication, and tool calls |

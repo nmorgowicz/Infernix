@@ -11,7 +11,7 @@ server-side PDF/image acquisition is not a separate model modality.
 
 | Family / actual backend | Text and drafting | Runtime media | Limits relevant to a Gemma reader |
 |---|---|---|---|
-| Gemma 4 **31B dense**, `gemma4` | Generation, causal scoring; separate assistant MTP, one lane | **None**: image/video/audio refused | Conversion can retain source vision tensors/config/processor, but `--vision` is refused. No native Gemma NVFP4, host-weight route, runtime LoRA/ablation, lossless route or disk prefix persistence |
+| Gemma 4 **31B dense**, `gemma4` | Generation, causal scoring; separate assistant MTP, one lane | **Images** with a vision-carrying artifact and `--vision` ([Gemma 4 image input](gemma4-vision.md)); video/audio refused | Without `--vision` (the default) images are refused. No native Gemma NVFP4, host-weight route, runtime LoRA/ablation, lossless route or disk prefix persistence |
 | Gemma 4 **26B-A4B** | **Planning only**, not a loadable MoE model | No runtime route | Needs router, parallel dense+expert GeGLU, geometry/format/load/execution integration; shared Qwen MoE infrastructure is not Gemma support |
 | Qwen3.5 dense (including supported Qwen3.6/3.8 27B instances), `qwen3_5` | Native text; bundled MTP/DFlash/DFlash2, supported DSpine companion | Image/video with compatible vision component and `--vision` | Not every published artifact includes every drafter/tower; family/config checks apply |
 | Qwen3.5 MoE (35B-A3B / 122B-A10B instances), `qwen3_5` | Native text/MTP and compatible bundled drafters | Image/video with matching component | Resident/offloaded expert routes and artifact-specific support differ; 122B guide owns its host/SSD requirements |
