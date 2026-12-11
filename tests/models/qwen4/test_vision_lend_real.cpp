@@ -113,12 +113,15 @@ struct Outcome {
     std::optional<std::vector<infernix::TokenId>> ids;
     std::optional<infernix::RequestErrorKind> error;
     std::string what;
+    double vision_seconds = 0.0;
 };
 
 Outcome outcome_of(infernix::GenerationHandle& handle) {
     Outcome out;
     try {
-        out.ids = handle.wait().generated_token_ids;
+        const auto result = handle.wait();
+        out.ids            = result.generated_token_ids;
+        out.vision_seconds = result.timings.vision_seconds;
     } catch (const infernix::RequestError& error) {
         out.error = error.kind();
         out.what  = error.what();
@@ -176,7 +179,10 @@ INFERNIX_REAL_TEST(vision_lend) {
         const Outcome text_solo  = solo(submit_text());
         const Outcome long_solo  = solo(submit_long());
         failures += check(image_solo.ids && image_solo.ids->size() == kTokens, "the image request runs solo " + image_solo.what);
+        failures += check(image_solo.vision_seconds > 0.0, "the image request reports a positive vision phase (" +
+                                                               std::to_string(image_solo.vision_seconds) + " s)");
         failures += check(text_solo.ids.has_value(), "the text request runs solo " + text_solo.what);
+        failures += check(text_solo.vision_seconds == 0.0, "a text-only request reports no vision phase");
         failures += check(long_solo.ids.has_value(), "the long text request runs solo " + long_solo.what);
         if (!image_solo.ids || !text_solo.ids || !long_solo.ids) { return 1; }
 
@@ -223,6 +229,7 @@ INFERNIX_REAL_TEST(vision_lend) {
         failures += check(contended, "beside a long prefill both requests complete with their solo ids (3 rounds)");
         const Outcome image_after = solo(submit_image());
         failures += check(image_after.ids == image_solo.ids, "the image request again equals its solo run");
+        failures += check(image_after.vision_seconds > 0.0, "the repeated image request also reports a positive vision phase");
 
         std::printf("== two images\n");
         {
