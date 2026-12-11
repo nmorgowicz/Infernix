@@ -10,6 +10,12 @@
 //   trace   (26B-A4B) the per-layer router ids/weights/logits, post-attention residual and layer output of every column of
 //           the `score` prompt as float32 files under INFERNIX_VISION_OUT, for gemma4_vision_logit_reference.py --route-trace.
 //   mtp     greedy generation on an image prompt with MTP (1 and 2 drafts) equals plain decode.
+//   timings the vision-phase accounting: one/two images report a positive vision window inside the prefill
+//           device wait and state it nested (vision_in_prefill), text-only reports exactly zero and no
+//           nesting, a repeated request re-reports its own window, the same prompt's token accounting is
+//           exact (span insertion, not a different-text comparison), the red/blue contrast changes the
+//           greedy ids (the encoded rows reach the language model), and an offloaded tower reports its
+//           window the same way.
 //
 // Options after the phase: --ring bf16|fp8, --chunk N, --budget N, --text-only, --max-new N.
 #include "infernix/engine.h"
@@ -243,7 +249,7 @@ void phase_trace(const char* artifact, const fs::path& fixtures, const Options& 
 GenerationResult generate(Engine& engine, PromptInput input, std::uint32_t tokens) {
     RequestOptions request;
     request.execution.requested_output_tokens = tokens;
-    request.execution.sampling.temperature = 0;
+    request.execution.sampling.temperature = 0.0F;
     request.execution.sampling.top_k = 1;
     request.stop.include_model_defaults = true;
     return engine.generate(engine.prepare(std::move(input)), request);
@@ -638,6 +644,121 @@ void phase_prefix2(const char* artifact, const Options& o) {
     std::cout << "PASS prefix2\n";
 }
 
+// ---- timings --------------------------------------------------------------------------------------------------------
+// The vision-phase accounting of GenerationTimings on real image prompts: the tower's GPU window is
+// reported as vision_seconds (positive, one and two images), text-only prompts report exactly zero, a
+// repeated request re-reports its own window (the tower re-encodes every request), and the window is a
+// strict subset of the prefill call's device wait, stated as such by the request itself
+// (vision_in_prefill): the encode runs inside prefill_timer's interval, so prefill keeps its existing
+// whole-call meaning and consumers that total the phases must not add the window twice. The token
+// accounting is exact against the frontend's real span layout (boi + soft_tokens x <|image|> + eoi at
+// the media slot: the image prompt's ids are the text-only prompt's ids with that span inserted, prefix
+// and suffix equal token for token), and the red/blue contrast changes the greedy ids (the encoded rows
+// reach the language model, not just the timer). An offloaded tower (vision_offload on) reports its
+// window the same way.
+void phase_timings(const char* artifact, const Options& o) {
+    const auto red   = solid_png(480, 480, 200, 30, 30);
+    const auto blue  = solid_png(480, 480, 30, 30, 200);
+    const std::string question = "What colour is this image? Answer in one word.";
+    Engine engine(engine_options(artifact, o, EnginePurpose::Generation, false));
+    // Exact token accounting on the same prompt: the image prompt's ids are the text-only prompt's ids
+    // with the image's span (boi + soft_tokens x <|image|> + eoi, frontend.cpp's expansion) inserted at
+    // its media slot -- the difference is computed, not compared across different texts (the 32,751 vs
+    // 32,768 fallacy: two different prompt files are not a same-prompt comparison). media_items'
+    // first_token is the span's first soft token, so boi sits at first_token - 1 and eoi at first_token
+    // + soft (prompt.h's layout comment).
+    const auto text_prompt = engine.prepare(user_prompt(nullptr, question));
+    const auto image_prompt = engine.prepare(user_prompt(&red, question));
+    const auto items = image_prompt.media_items();
+    require(items.size() == 1, "timings: the image prompt has one image");
+    const std::size_t soft = static_cast<std::size_t>(image_prompt.preparation_stats().vision_tokens);
+    require(soft > 0, "timings: the image yields no soft tokens");
+    require(image_prompt.token_ids().size() == text_prompt.token_ids().size() + soft + 2,
+            "timings: the image prompt's token count is not the text prompt's plus the span");
+    const std::span<const TokenId> text_ids = text_prompt.token_ids();
+    const std::span<const TokenId> image_ids = image_prompt.token_ids();
+    const std::size_t begin = items[0].first_token; // the first soft token; boi is at begin - 1
+    require(begin >= 1 && begin + soft + 1 < image_ids.size(), "timings: the span is out of range");
+    for (std::size_t i = 0; i < begin - 1; ++i) {
+        require(image_ids[i] == text_ids[i], "timings: the prefix before the image span changed");
+    }
+    require(image_ids[begin - 1] != text_ids[begin - 1], "timings: the boi token is not the span's first");
+    for (std::size_t i = begin; i < begin + soft; ++i) {
+        require(image_ids[i] == image_ids[begin], "timings: the soft tokens are not one repeated id");
+    }
+    require(image_ids[begin + soft] != text_ids[begin + soft], "timings: the eoi token is not the span's last");
+    for (std::size_t i = begin + soft + 1; i < image_ids.size(); ++i) {
+        require(image_ids[i] == text_ids[i - soft - 2], "timings: the suffix after the image span changed");
+    }
+    std::printf("METRIC timings token_accounting text=%zu image=%zu soft=%zu delta=%zu\n",
+                text_ids.size(), image_ids.size(), soft, image_ids.size() - text_ids.size());
+    // One image: the window is positive and inside the prefill device wait.
+    const GenerationResult one = generate(engine, user_prompt(&red, question), 4);
+    require(!one.generated_token_ids.empty(), "timings: the image prompt generated nothing");
+    require(one.timings.vision_seconds > 0.0, "timings: one image reports no vision seconds");
+    require(one.timings.prefill_seconds >= one.timings.vision_seconds,
+            "timings: the vision window is not inside the prefill call");
+    require(one.timings.vision_in_prefill, "timings: the request does not state the vision nesting");
+    std::printf("METRIC timings one_image vision_s=%.6f prefill_s=%.6f nested=%d\n",
+                one.timings.vision_seconds, one.timings.prefill_seconds,
+                one.timings.vision_in_prefill ? 1 : 0);
+    // Two images: the window covers both encodes and stays inside the prefill device wait.
+    PromptInput two = user_prompt(&red, question);
+    two.messages[0].parts.insert(two.messages[0].parts.begin() + 1, image_part(blue));
+    const GenerationResult pair = generate(engine, std::move(two), 4);
+    require(pair.timings.vision_seconds > 0.0 && pair.timings.vision_in_prefill,
+            "timings: the two-image window is not positive and nested");
+    require(pair.timings.prefill_seconds >= pair.timings.vision_seconds,
+            "timings: the two-image vision window is not inside the prefill call");
+    // Both windows are positive; which is larger is GPU noise, not asserted (the two-image prompt also
+    // prefills more, so its prefill window grows with it).
+    std::printf("METRIC timings two_images vision_s=%.6f prefill_s=%.6f\n", pair.timings.vision_seconds,
+                pair.timings.prefill_seconds);
+    // Text only: exactly zero, the negative control.
+    const GenerationResult text = generate(engine, user_prompt(nullptr, question), 4);
+    require(text.timings.vision_seconds == 0.0 && !text.timings.vision_in_prefill,
+            "timings: a text-only prompt reports vision seconds or a nesting");
+    std::printf("METRIC timings text_only vision_s=%.6f nested=%d\n", text.timings.vision_seconds,
+                text.timings.vision_in_prefill ? 1 : 0);
+    // Repeated request: the same prompt re-encodes and re-reports its own window (no cache in this Engine).
+    const GenerationResult again = generate(engine, user_prompt(&red, question), 4);
+    require(again.timings.vision_seconds > 0.0 && again.timings.vision_in_prefill,
+            "timings: a repeated image request reports no positive nested vision window");
+    require(again.generated_token_ids == one.generated_token_ids,
+            "timings: a repeated image request changed the greedy ids");
+    std::printf("METRIC timings repeated vision_s=%.6f ids_equal=%d\n", again.timings.vision_seconds,
+                again.generated_token_ids == one.generated_token_ids ? 1 : 0);
+    // Red vs blue: the same prompt with a different image must produce a different greedy answer (the
+    // encoded rows differ, so the model's next token differs) -- the tower's output really reaches the
+    // language model, not just the timer.
+    const GenerationResult other = generate(engine, user_prompt(&blue, question), 4);
+    require(other.generated_token_ids != one.generated_token_ids,
+            "timings: the red and blue images produced the same greedy ids");
+    std::printf("METRIC timings contrast red_ids=%d blue_ids=%d\n",
+                static_cast<int>(one.generated_token_ids.front()),
+                static_cast<int>(other.generated_token_ids.front()));
+    // An offloaded tower (vision_offload on) reports its window the same way: positive, inside the
+    // prefill device wait, zero for text.
+    EngineOptions offloaded_options = engine_options(artifact, o, EnginePurpose::Generation, false);
+    // The offloaded tower streams its weights from pinned host RAM, so the device keeps only the encode
+    // workspace; on a card that cannot also hold the full KV reservation the startup spills the runtime
+    // into shared memory (--allow-shared-memory), the same placement the CLI uses for tight cards.
+    offloaded_options.vision_offload      = VisionOffload::On;
+    offloaded_options.allow_shared_memory = true;
+    Engine offloaded(std::move(offloaded_options));
+    const GenerationResult streamed = generate(offloaded, user_prompt(&red, question), 4);
+    require(streamed.timings.vision_seconds > 0.0 && streamed.timings.vision_in_prefill,
+            "timings: an offloaded tower reports no positive nested vision window");
+    require(streamed.timings.prefill_seconds >= streamed.timings.vision_seconds,
+            "timings: the offloaded vision window is not inside the prefill call");
+    const GenerationResult streamed_text = generate(offloaded, user_prompt(nullptr, question), 4);
+    require(streamed_text.timings.vision_seconds == 0.0 && !streamed_text.timings.vision_in_prefill,
+            "timings: an offloaded tower reports vision seconds or a nesting for text");
+    std::printf("METRIC timings offloaded vision_s=%.6f prefill_s=%.6f text_vision_s=%.6f\n",
+                streamed.timings.vision_seconds, streamed.timings.prefill_seconds,
+                streamed_text.timings.vision_seconds);
+    std::cout << "PASS timings\n";
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -678,6 +799,7 @@ int main(int argc, char** argv) {
         if (options.phase == "diffstage") { phase_diffstage(artifact, fixtures, options); }
         if (options.phase == "deep") { phase_deep(artifact, fixtures, options); }
         if (options.phase == "mtp" || options.phase == "all") { phase_mtp(artifact, fixtures, options); }
+        if (options.phase == "timings") { phase_timings(artifact, options); }
         std::cout << "OK gemma4 vision prefill\n";
         return 0;
     } catch (const std::exception& error) {

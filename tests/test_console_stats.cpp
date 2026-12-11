@@ -1,3 +1,6 @@
+#include "model_elapsed.h"
+#include <cstring>
+
 #include "product/logging/logging.h"
 #include "serve/console_stats.h"
 #include "serve/server_tools.h"
@@ -44,6 +47,38 @@ GenerationOutcome outcome(int prompt, std::uint32_t cache_hit, int completion, d
 
 int main() {
     int failures = 0;
+
+// The CLI result report's model elapsed (apps/cli/main.cpp) totals the phases the producer states: a
+// disjoint vision window is added (the old behaviour, for arbitrary positive vision/prefill/decode),
+// and a window the owning family marks as nested inside prefill (GenerationTimings::vision_in_prefill,
+// set by Gemma 4's Program only) is not added twice. The arithmetic is pinned here through the CLI's
+// own helper, both directions, with nonzero values.
+{
+    GenerationOutcome disjoint = outcome(100, 0, 5, 0.3, 1.0, 0.2);
+    disjoint.timings.vision_seconds = 0.05; // a disjoint phase: added
+    const double disjoint_seconds = infernix::cli::model_elapsed_seconds(disjoint.timings);
+    failures += check(std::abs(disjoint_seconds - 1.25) < 1e-12,
+                      "a disjoint vision window must be added: 0.05 + 1.0 + 0.2 = 1.25");
+    failures += check(std::strcmp(infernix::cli::vision_stage_label(disjoint.timings), "vision") == 0,
+                      "a disjoint window's stage label must not claim a nesting");
+    GenerationOutcome nested = outcome(100, 0, 5, 0.3, 1.0, 0.2);
+    nested.timings.vision_seconds    = 0.05; // a subset of prefill_seconds, never added to it
+    nested.timings.vision_in_prefill = true; // Gemma 4's Program states it at the producer
+    const double nested_seconds = infernix::cli::model_elapsed_seconds(nested.timings);
+    failures += check(std::abs(nested_seconds - 1.2) < 1e-12,
+                      "a nested vision window must not be added: 1.0 + 0.2 = 1.2");
+    failures += check(nested_seconds < nested.timings.vision_seconds + nested.timings.prefill_seconds +
+                          nested.timings.decode_seconds,
+                      "the nested vision window must not inflate model elapsed");
+    failures += check(std::strcmp(infernix::cli::vision_stage_label(nested.timings), "vision (in prefill)") == 0,
+                      "a nested window's stage label must say so");
+    // A text-only request on the same family: no window, no nesting stated, the same 1.2.
+    GenerationOutcome text = outcome(100, 0, 5, 0.3, 1.0, 0.2);
+    const double text_seconds = infernix::cli::model_elapsed_seconds(text.timings);
+    failures += check(std::abs(text_seconds - 1.2) < 1e-12 &&
+                          !text.timings.vision_in_prefill,
+                      "a text-only request reports no vision window and no nesting");
+}
 
     // Engine speculative totals include n-gram rounds; the model drafter gets only the remainder.
     GenerationOutcome mixed                     = outcome(1000, 600, 101, 0.25, 0.2, 2.0);

@@ -468,6 +468,13 @@ struct ProgramImpl {
     cudaStream_t stream;
     ops::Fp8RowCublasContext gemm;
     CudaEventTimer prefill_timer;
+    // The tower encode window's GPU events (design §1.5): started and stopped by prepare_images around the
+    // vision_encode calls of one prefill call, consumed by run_layers after its stream synchronize. Absent
+    // without a vision tower. Its interval is a subset of prefill_timer's: reported beside prefill_seconds,
+    // never subtracted from it, and stated as nested (GenerationTimings::vision_in_prefill) so consumers
+    // that total the phases do not count the overlap twice.
+    std::optional<CudaEventTimer> vision_timer;
+    bool vision_pending = false; // this call recorded a vision stop the consumer has not read yet
     DeviceArena workspace;
     DeviceArena io;
     DeviceBuffer global_table_storage, ring_table_storage;
@@ -655,6 +662,10 @@ struct ProgramImpl {
         image_runs.clear();
         const auto hidden_size = static_cast<std::size_t>(config().hidden_size);
         std::uint32_t used = 0;
+        // The tower window: the events bracket exactly the vision_encode calls (and the offloaded tower's
+        // begin/finish inside them), so the interval is the tower's GPU time alone -- host-side planning
+        // between the records does not extend it. run_layers reads it after its stream synchronize.
+        if (vision_timer) { vision_timer->start(); }
         for (const PromptImageSpan& image : media->images) {
             const auto begin = static_cast<std::uint32_t>(image.token_begin);
             const auto end   = static_cast<std::uint32_t>(image.token_end());
@@ -692,6 +703,7 @@ struct ProgramImpl {
             used += static_cast<std::uint32_t>(image.soft_tokens);
         }
         if (image_runs.empty()) { return false; }
+        if (vision_timer) { vision_timer->record_stop(); vision_pending = true; }
         out.runs = image_runs;
         return true;
     }
@@ -790,6 +802,7 @@ struct ProgramImpl {
                 }
             }
             vision = std::move(runtime);
+            vision_timer.emplace(device);
         }
         // Every reserve() above is complete; the descriptors now point at stable Tensor storage.
         for (std::size_t i = 0; i < layers; ++i) {
@@ -1092,6 +1105,7 @@ struct ProgramImpl {
         ledger.clear(); request.reset(); binding_resume.reset(); paused.reset();
         pending_failure = runtime::PendingRowFailure::None;
         timings = {};
+        vision_pending = false; // a dropped call's unread window is not this request's time
         carry_column.reset(); pending_round = false; speculative = {};
         ++epoch; ++transaction;
         return release_error;
@@ -1970,6 +1984,17 @@ struct ProgramImpl {
             runtime::ExecutionTiming gpu;
             gpu.gpu_elapsed_ns = static_cast<std::uint64_t>(prefill_timer.elapsed_ms() * 1e6);
             timing->include(gpu);
+        }
+        // The tower window's stop completed with the synchronize above: read it without waiting again and
+        // accumulate it into the request's vision_seconds. Its interval lies inside prefill_timer's (the
+        // encode runs on this stream between the two records), so the request states the nesting once,
+        // here at the only producer: prefill_seconds keeps its existing whole-call meaning untouched.
+        if (vision_pending) {
+            vision_pending = false;
+            if (const auto ms = vision_timer->try_elapsed_ms()) {
+                timings.vision_seconds += *ms * 1e-3;
+                timings.vision_in_prefill = true;
+            }
         }
         fed = physical_written;
         if (tail_skipped) { carry_column.reset(); }

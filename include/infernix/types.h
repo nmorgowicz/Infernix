@@ -2180,6 +2180,12 @@ struct PreparationControl {
 struct GenerationTimings {
     double prepare_seconds     = 0.0;
     double first_token_seconds = 0.0;
+    // The vision tower's GPU window (Gemma 4, Qwen 3.5, Qwen 4, Inkling 2). Whether it is a disjoint
+    // phase or a subset of prefill_seconds is a per-family property the owning Program states here
+    // (Gemma 4 nests the encode inside its prefill call's measured span; Qwen 3.5 subtracts its window
+    // from the wall it reports; Qwen 4 and Inkling 2 keep the default and their windows are disjoint).
+    // Consumers that total the phases must not add vision_seconds to prefill_seconds when it is set.
+    bool vision_in_prefill       = false;
     double vision_seconds      = 0.0;
     double prefill_seconds     = 0.0;
     double decode_seconds      = 0.0;

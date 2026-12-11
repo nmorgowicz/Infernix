@@ -1,4 +1,5 @@
 #include "infernix_build_id.h"
+#include "model_elapsed.h"
 #include "options.h"
 #include "product/config/config_file.h"
 #include "product/logging/logging.h"
@@ -195,15 +196,17 @@ void print_generation_summary(const infernix::GenerationResult& result,
                               const infernix::MemorySummary& memory,
                               const infernix::RuntimeStats& stats) {
     print_stage("prepare", "request preparation", result.timings.prepare_seconds);
-    print_stage("generate", "vision", result.timings.vision_seconds);
+    // The tower window's relation to prefill is the producer's statement (GenerationTimings::
+    // vision_in_prefill), never inferred from the numbers: Gemma 4 nests its encode inside the prefill
+    // call's measured span, the other families' windows are disjoint phases.
+    print_stage("generate", infernix::cli::vision_stage_label(result.timings), result.timings.vision_seconds);
     print_stage("generate", "text prefill", result.timings.prefill_seconds);
     print_stage("generate", "decode", result.timings.decode_seconds);
     print_stage("generate", "total", result.timings.total_seconds);
 
     const std::size_t generated = result.generated_token_ids.size();
     const std::size_t decoded   = generated == 0 ? 0 : generated - 1;
-    const double model_seconds  = result.timings.vision_seconds + result.timings.prefill_seconds +
-                                 result.timings.decode_seconds;
+    const double model_seconds  = infernix::cli::model_elapsed_seconds(result.timings);
     print_metric("sampling", format_sampling(sampling));
     print_metric("finish reason", format_finish(result.finish_reason));
     print_metric("prompt tokens", std::to_string(result.prompt.prompt_tokens));
