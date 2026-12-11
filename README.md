@@ -821,7 +821,9 @@ Measure a Gemma quantization on unseen roleplay-forum prose with the reproducibl
 
 **Serve it.** Q4/IQ3 (or explicit `--profile default`) generated launchers use the profile below (`0.0.0.0:8001`, alias `131k`, any model name accepted); Q5 uses the defaults above with alias `gemma4-q5`:
 `--max-context 131072 --kv-dtype fp8 --gemma4-qk fp8 --prefill-chunk auto --logits-dtype bf16 --max-concurrency 1
---spec mtp --draft-tokens 2 --device-snapshot-slots 0 --host-context-mib 8192`. Generated 31B profiles use d2;
+`--spec mtp --draft-tokens 2 --device-snapshot-slots 0 --host-context-mib 8192` (26B d2 default, operator 2026-12-11;
+ledger DC30 measured it >= d1 on resident 32 GB, 16 GB-emulated frames and 262k with identical ids and no fit
+change; final frozen qualification pending). Generated 31B profiles use d2;
 `memory-16gb` and GUI automatic depth remain d1, explicit overrides win. This is a descriptive RP/prose
 throughput choice, not plain-decode text/distribution equivalence. Bound beyond loopback with no API key,
 so on Windows the serving executable needs an inbound firewall rule for its path.

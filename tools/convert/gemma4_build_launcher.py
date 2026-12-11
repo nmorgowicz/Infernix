@@ -16,7 +16,9 @@ roleplay default with the same ring; `dc26b-24gb` stores 262,144 with key-only g
 expert-frame tier (`--gemma4-offload-frames --gemma4-prefill-cold`, eager with `--no-cuda-graph`) with the token
 embedding in pinned host RAM. Chunk 2048 is the adopted 26B plan (operator 2026-12-09); the 24 GB tier takes it at
 every context and enables embedding-host above 131,072 to restore startup margin (operator 2026-12-10). The 16 GB tier
-keeps 2048 at every context with automatic cold-expert selection; explicit settings still win.
+keeps 2048 at every context with automatic cold-expert selection; explicit settings still win. MTP d2 is the 26B
+launcher default too (operator 2026-12-11, ledger DC30); `--draft-tokens 1` restores the d1 control, and
+`memory-16gb` stays d1.
 This module imports nothing from the other `gemma4_build*` modules.
 """
 
@@ -60,8 +62,8 @@ SERVE_PROFILES = ("default", "memory-16gb", "q5-quality", "q5-long-context", "cm
 # (measured 0.0039 / 0.0032 / 0.0033, never worse than ordinary FP8; --no-gemma4-key-only-kv restores ordinary
 # K/V). The general tier asks for the artifact's 262,144-token ceiling (all five measured KV arms reached it on the
 # 32 GB card); roleplay keeps 131,072 with 262,144 as the --context opt-in; 16 GB auto-fits context because the
-# ceiling cannot fit there (24 GB reaches 262,144 with key-only, measured emulated). MTP d1 is the only measured
-# draft depth on the 26B. Chunk 2048 is the adopted 32 GB plan (operator 2026-12-09): the Dec-3 chunk-2048 id
+# ceiling cannot fit there (24 GB reaches 262,144 with key-only, measured emulated). MTP d2 is the 26B launcher
+# default (operator 2026-12-11, ledger DC30); an explicit --draft-tokens 1 restores the d1 control. Chunk 2048 is the adopted 32 GB plan (operator 2026-12-09): the Dec-3 chunk-2048 id
 # divergence was the partial-chunk tail bug fixed in 5c6d02b3, and greedy ids are now identical to chunk 512
 # (docs/plans/20261209-dc26b-chunk-fit-vision.md); the 24 GB tier takes chunk 2048 at every context and uses
 # `--embedding-host` above 131,072 to preserve its VRAM margin (operator 2026-12-10; docs/plans/
@@ -229,9 +231,12 @@ class ServeProfile:
             # fit there at chunk 2048 (the server sizes the largest context whose smallest reservation fits; it
             # never refuses for that reason). 24 GB reaches 262,144 with key-only on the emulated class.
             "context": context,
-            # MTP depth 2 is the adopted 31B default (2026-12-01 candidate-local Gate 1 re-run); the 16 GB
-            # layout is qualified and validated for d1 only, and d1 is the only depth measured on the 26B.
-            "draft_tokens": "1" if small or dc26b else DEFAULT_DRAFT_TOKENS,
+            # MTP depth 2 is the adopted 31B default (2026-12-01 candidate-local Gate 1 re-run) and, since the
+            # operator's 2026-12-11 decision, the 26B default (ledger DC30: d2/d1 TG +9.0-12.3 % overall across
+            # the resident 32 GB, 16 GB-emulated frames and 262k qualification runs, generated ids identical,
+            # workspace and fit unchanged). memory-16gb is qualified and validated for d1 only; an explicit
+            # --draft-tokens 1 restores the d1 control on every profile.
+            "draft_tokens": "1" if small else DEFAULT_DRAFT_TOKENS,
             # Chunk 2048 is adopted at every 26B context; the 24 GB profile enables embedding-host above 131,072
             # to recover startup margin, and the 16 GB tier uses automatic cold-expert selection.
             "prefill_chunk": dc26b_prefill_chunk(self.profile, context) if dc26b else "128" if small

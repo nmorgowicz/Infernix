@@ -98,10 +98,11 @@ Args default_args(const LibraryScan& scan, const ScannedModel& model) {
         add("--prefill-chunk", "auto");
         add("--logits-dtype", "bf16");
         add("--no-prefix-reuse");
-        // The assistant's one-draft rounds (the operator profile); without it, plain decode.
+        // The assistant's operator profile: the 26B MoE (its artifact carries num_experts) drafts two per
+        // round (ledger DC30), the dense 31B keeps one-draft rounds; without it, plain decode.
         if (model.has_mtp) {
             add("--spec", "mtp");
-            add("--draft-tokens", "1");
+            add("--draft-tokens", model.num_experts ? "2" : "1");
         } else {
             add("--spec", "off");
         }
@@ -115,7 +116,7 @@ Args default_args(const LibraryScan& scan, const ScannedModel& model) {
                                         ? best_drafter(scan, model)
                                         : nullptr;
     // Inkling 2: auto drafts with DSpark when the artifact bundles it, else with a companion, else plainly.
-    // Gemma keeps its explicit one-draft MTP profile.
+    // Gemma keeps its explicit MTP profile (two drafts on the 26B MoE, one on the dense 31B).
     if (!gemma4 && (has_drafter_component || drafter != nullptr || inkling)) {
         add("--spec", "auto");
         add("--draft-tokens", "auto");

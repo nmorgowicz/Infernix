@@ -650,7 +650,13 @@ void test_library() {
     const Args gemma_mtp_args = default_args(scan, gemma_mtp);
     check(contains(gemma_mtp_args, {"--spec", "mtp"}) && contains(gemma_mtp_args, {"--draft-tokens", "1"}) &&
               !contains(gemma_mtp_args, {"--spec", "off"}),
-          "a Gemma artifact with its assistant drafts one token per round");
+          "a dense Gemma artifact with its assistant drafts one token per round");
+    // The 26B MoE (its artifact names num_experts) drafts two: the DC30 launcher default.
+    ScannedModel gemma_26b_mtp = gemma_mtp;
+    gemma_26b_mtp.num_experts = 128;
+    const Args gemma_26b_args = default_args(scan, gemma_26b_mtp);
+    check(contains(gemma_26b_args, {"--spec", "mtp"}) && contains(gemma_26b_args, {"--draft-tokens", "2"}),
+          "the 26B MoE launcher default drafts two tokens per round");
     // Every KV page stays on the GPU: the server sizes the context to what its KV cache holds.
     check(contains(dense_args, {"--max-context", "auto"}), "the 27B context is the server's to size");
 
