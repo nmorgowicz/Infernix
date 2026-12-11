@@ -387,6 +387,14 @@ void print_generation_summary(const infernix::GenerationResult& result,
             }
             print_metric(backend + " rounds by length", lengths.str());
         }
+        if (!speculative.round_steps.empty()) {
+            std::ostringstream steps;
+            for (std::size_t i = 0; i < speculative.round_steps.size(); ++i) {
+                if (i != 0) { steps << ','; }
+                steps << speculative.round_steps[i].drafted << ':' << speculative.round_steps[i].accepted;
+            }
+            print_metric(backend + " round steps (drafted:accepted)", steps.str());
+        }
         if (speculative.tree_rounds != 0) {
             print_metric(backend + " tree rounds", std::to_string(speculative.tree_rounds));
             print_metric(backend + " tree side rounds",
