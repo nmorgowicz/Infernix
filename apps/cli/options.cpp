@@ -126,6 +126,7 @@ constexpr std::array kCliOptions{
     CliOption{"--gemma4-moe-prefill"},
     CliOption{"--gemma4-decode-invariant"},
     CliOption{"--gemma4-q4-a8-split-k"},
+    CliOption{"--gemma4-decode-expert"},
     CliOption{"--gemma4-host-experts"},
     CliOption{"--gemma4-offload-frames"},
     CliOption{"--gemma4-prefill-cold"},
@@ -354,6 +355,9 @@ std::string usage_text(const char* argv0) {
            "                           route.\n"
            "  --gemma4-q4-a8-split-k M  off (default): width-invariant unsplit 31B Q4 A8 prefill;\n"
            "                             on restores the legacy split-K route.\n"
+           "  --gemma4-decode-expert M  mma (default) | stock: the narrow decode/MTP routed-expert gate/up\n"
+           "                             kernel; mma runs group-64 Q4/Q5 banks on int8 tensor cores (same\n"
+           "                             output bits), other layouts stay stock; stock is the opt-out.\n"
 
            "  --gemma4-host-experts N  experimental 26B-A4B only: execute the lowest N experts of\n"
            "                           every routed bank on the CPU from the artifact's mapped bytes;\n"
@@ -490,7 +494,8 @@ std::string usage_text(const char* argv0) {
            "                           --draft-model, verified as dflash2's drafts\n"
            "  --draft-tokens N|auto    drafts per round: mtp 1-7 (Qwen3.5/3.6 1-5),\n"
            "                           dflash/dflash2/dspine 1-15 (Qwen3.8-Flash-Next dflash2\n"
-           "                           1-7)\n"
+           "                           1-7). Gemma 4 with --spec mtp and no N drafts its\n"
+           "                           qualified default: two on the 26B MoE, one on the 31B\n"
            "                             N     every round drafts and verifies N\n"
            "                             auto  mtp: each round picks 0-7 from recent\n"
            "                                   acceptance; dflash/dflash2: each round drafts\n"
@@ -754,6 +759,8 @@ Options parse_options(int argc, char** argv) {
             options.gemma4_decode_invariant = parse_gemma4_decode_invariant(value(arg));
         } else if (arg == "--gemma4-q4-a8-split-k") {
             options.gemma4_q4_a8_split_k = parse_gemma4_q4_a8_split_k(value(arg));
+        } else if (arg == "--gemma4-decode-expert") {
+            options.gemma4_decode_expert = parse_gemma4_decode_expert(value(arg));
 
         } else if (arg == "--gemma4-host-experts") {
             const std::uint64_t count = parse_u64(value(arg), "gemma4-host-experts");

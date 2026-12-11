@@ -466,7 +466,8 @@ struct DecodeMissAssist::Impl {
             gpuops::dispatch_launch(expert0, call.frame_pitch, config.experts, call.ids_device,
                                     call.errors_device, call.input_device, call.columns, call.slots,
                                     *call.scratch, call.gate, call.traversal, call.stream, 0,
-                                    call.frame_table_device, staged != 0 ? &bank : nullptr);
+                                    call.frame_table_device, staged != 0 ? &bank : nullptr,
+                                    call.decode_mma);
         } catch (const std::exception& error) {
             const auto& gate = call.geometry->gate;
             throw std::invalid_argument(

@@ -67,7 +67,10 @@ All six implemented launcher profiles are below. Defaults assume global FP8 KV, 
 concurrency1, host-prefix budget8192 MiB, MTP d2 when the artifact contains an assistant (`memory-16gb`
 stays d1); `--no-mtp` disables loading/using it. Ring storage is independent of QK compute. The 2026-12-01
 candidate-local Gate 1 re-run passed for d1/d2/d5, so **d2 is the default on every 31B MTP profile except
-`memory-16gb`**; it is a throughput choice with no fidelity claim (tooling ledger C18).
+`memory-16gb`** (tooling ledger C18), and since the operator's 2026-12-11 decision also on every 26B `dc26b-*`
+profile (ledger DC30: resident 32 GB, 16 GB-emulated frames and 262k qualification all measured d2 >= d1 with
+identical generated ids and no fit change; final frozen qualification is still pending); it is a throughput
+choice with no fidelity claim. An explicit `--draft-tokens 1` restores the d1 control everywhere.
 The GUI's own automatic Gemma depth remains d1; explicit overrides win. A d2 round can
 commit three outputs (two accepted drafts plus a bonus), not a fixed two-token block.
 

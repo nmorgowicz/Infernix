@@ -225,12 +225,14 @@ preview names it. A model type the launcher does not know is not restricted. Ink
 `--max-context auto` and `--spec auto --draft-tokens auto` (DSpark when the artifact bundles it), with `--lm-head-draft`
 when the artifact holds its `proposal/token_rank` parameter and DSpark drafter. The form offers **Sliding-window KV format**
 (`--kv-window-dtype`) beside **KV cache format** for Inkling 2 only. Gemma 4's defaults are one lane, FP8 KV,
-`--prefill-chunk auto`, BF16 logits, no prefix reuse and its assistant as `--spec mtp --draft-tokens 1` (plain decode
-without one); its own controls (FP8 QK, key-only global KV, sliding-ring format, Q5 prefill, shared memory) show only
+`--prefill-chunk auto`, BF16 logits, no prefix reuse and its assistant as `--spec mtp --draft-tokens 2` on the 26B MoE
+and `--draft-tokens 1` on the dense 31B (plain decode without one); its own controls (FP8 QK, key-only global KV,
+sliding-ring format, Q5 prefill, shared memory) show only
 for it, and adapters, ablation, expert tiers, n-gram drafting and the SSD cache stay out of its command line. The
-draft depth remains a per-launch control: the launcher form's own detected-model Gemma default stays
-`--draft-tokens 1`, while generated `ServeProfile` launchers emit **d2** after the 2026-12-01
-candidate-local correctness re-run (tooling ledger C18); `--draft-tokens 2` is a throughput choice with no
+draft depth remains a per-launch control: generated `ServeProfile` launchers emit **d2** on every MTP profile but
+`memory-16gb` (the 31B since the 2026-12-01 candidate-local correctness re-run, tooling ledger C18; the 26B since
+the operator's 2026-12-11 decision, ledger DC30), an explicit `--draft-tokens 1` wins everywhere, and `--draft-tokens 2`
+is a throughput choice with no
 fidelity claim. The **DFlash2 drafter** and **N-gram volume**
 pickers (Qwen3.8-Flash-Next) list the compatible
 files found and write `--draft-model` and `--ngram-volume`. On the Qwen3.8-27B the drafter picker is the **DSpine
@@ -317,8 +319,9 @@ emits (`--default-thinking-budget 8192`, `--default-max-tokens 16384`) import in
 profile concept of its own. A sampled, thinking-on roleplay screen measured `--draft-tokens 2` +3.22 % at
 131,072 configured capacity and +9.73 % at 65,536 on C-M2 (descriptive; no default changed by that screen),
 and the later candidate-local correctness re-run passed d1/d2/d5 and made **d2 the generated-profile
-default** (tooling ledger C18). **Draft tokens** remains an editable per-request/launch choice; the form's
-own detected-model default stays 1.
+default** (tooling ledger C18; the 26B followed on 2026-12-11, ledger DC30). **Draft tokens** remains an editable
+per-request/launch choice; the form's own detected-model default is the engine launcher default (two drafts on the
+26B MoE, one on the dense 31B).
 
 **Will it fit?** asks the installed `infernix-serve` to size the configuration without loading it
 (`infernix-serve --plan`): the VRAM it would take (weights, DFlash2's draft screen, the adapters (a LoRA adapter's

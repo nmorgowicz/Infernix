@@ -50,6 +50,7 @@ constexpr std::array kRules = {
     Rule{"--gemma4-fp8-prefill-split-k", kGemma},
     Rule{"--gemma4-decode-invariant", kGemma},
     Rule{"--gemma4-q4-a8-split-k", kGemma},
+    Rule{"--gemma4-decode-expert", kGemma},
     Rule{"--gemma4-offload-frames", kGemma},
     Rule{"--gemma4-prefill-cold", kGemma},
     Rule{"--allow-shared-memory", kGemma},

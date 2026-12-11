@@ -88,10 +88,16 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     std::exception_ptr unreadable;
     bool inkling2 = false, inkling2_drafter = false;
     std::vector<std::filesystem::path> inkling2_companions;
+    bool gemma4_moe = false; // the 26B-A4B route (the artifact's text config carries enable_moe_block)
     try {
         const artifact::Reader reader(engine_options.artifact_path);
         inkling2         = runtime::artifact_is_inkling2(reader);
         inkling2_drafter = inkling2 && runtime::artifact_has_inkling2_drafter(reader);
+        if (models::gemma4::is_gemma4(reader)) {
+            const auto& text = reader.directory().component("text").config;
+            gemma4_moe = text.contains("enable_moe_block") && text.at("enable_moe_block").is_boolean() &&
+                         text.at("enable_moe_block").get<bool>();
+        }
         const SpeculativeOptions& speculative = engine_options.speculative;
         if (inkling2 && speculative.backend_auto && speculative.draft_model.empty() && !engine_options.lossless &&
             engine_options.purpose == EnginePurpose::Generation) {
@@ -135,6 +141,16 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
             engine_options.speculative.proposal_head = ProposalHead::Full;
             runtime::publish_diagnostic(engine_options.diagnostic_observer, DiagnosticLevel::Info,
                                         "--spec auto: Gemma4 decodes plainly; --spec mtp drafts with its assistant");
+        }
+        if (engine_options.speculative.backend == SpeculativeBackend::Mtp &&
+            !engine_options.speculative.draft_tokens_auto && engine_options.speculative.draft_tokens == 0) {
+            // An omitted --draft-tokens takes the artifact's qualified default: the 26B MoE drafts two per
+            // round (ledger DC30), the dense 31B one (its text config's enable_moe_block tells the routes
+            // apart). An explicit --draft-tokens wins; --draft-tokens auto stays the Engine's fixed six.
+            engine_options.speculative.draft_tokens = gemma4_moe ? 2U : 1U;
+            runtime::publish_diagnostic(engine_options.diagnostic_observer, DiagnosticLevel::Info,
+                                        "--draft-tokens omitted: Gemma4 MTP defaults to %u draft%s per round",
+                                        gemma4_moe ? 2U : 1U, gemma4_moe ? "s" : "");
         }
         if (engine_options.prefill_chunk == 0) { engine_options.prefill_chunk = 128; }
     }

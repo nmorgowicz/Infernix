@@ -2521,7 +2521,7 @@ def test_dc26b_general_profile_asks_for_the_model_ceiling_with_the_bf16_ring():
     assert (profile.context, profile.kv_dtype, profile.gemma4_sliding_kv, profile.gemma4_key_only_kv) == (
         262144, "fp8", "bf16", False)
     assert (profile.prefill_chunk, profile.draft_tokens, profile.vram_headroom_mib, profile.alias) == (
-        "2048", "1", 1024, "gemma4-26b")
+        "2048", "2", 1024, "gemma4-26b")
     flags = serve_flags(profile)
     assert flags[flags.index("--max-context") + 1] == "262144"
     assert flags[flags.index("--prefill-chunk") + 1] == "2048"
@@ -2590,7 +2590,7 @@ def test_dc26b_tight_profiles_store_key_only_global_kv_and_revert_on_request():
         assert (profile.context, profile.kv_dtype, profile.gemma4_sliding_kv, profile.gemma4_key_only_kv) == (
             context, "fp8", expected_ring[name], True)
         assert (profile.prefill_chunk, profile.draft_tokens, profile.vram_headroom_mib) == (
-            expected_chunk[name], "1", 64)
+            expected_chunk[name], "2", 64)
         flags = serve_flags(profile)
         assert "--gemma4-key-only-kv" in flags and flags[flags.index("--kv-dtype") + 1] == "fp8"
         assert flags[flags.index("--gemma4-sliding-kv") + 1] == expected_ring[name]
@@ -2761,7 +2761,7 @@ def test_dc26b_launcher_cmd_names_the_26b_artifact_and_its_flags(tmp_path):
         assert (parsed.context, parsed.kv_dtype, parsed.gemma4_sliding_kv, parsed.gemma4_key_only_kv) == (
             context, "fp8", ring, key_only)
         assert parsed.prefill_chunk == chunk
-        assert parsed.alias == "gemma4-26b" and parsed.draft_tokens == "1"
+        assert parsed.alias == "gemma4-26b" and parsed.draft_tokens == "2"
         text = out.read_text(encoding="utf-8")
         assert "Gemma 4 26B-A4B profile" in text and "Gemma 4 31B profile" not in text
 

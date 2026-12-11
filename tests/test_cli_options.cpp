@@ -300,6 +300,10 @@ int run_tests() {
                                  "--draft-tokens", "auto"});
     failures += check(mtp_auto.speculative.draft_tokens_auto && mtp_auto.speculative.draft_tokens == 0,
                       "CLI did not select the automatic MTP draft length");
+    // An omitted count is the Engine's too: Gemma 4 defaults it from the artifact (26B MoE two, 31B one).
+    const auto mtp_omitted = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "mtp"});
+    failures += check(!mtp_omitted.speculative.draft_tokens_auto && mtp_omitted.speculative.draft_tokens == 0,
+                      "CLI did not leave an omitted MTP draft count to the Engine");
     const auto mtp_fixed = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "mtp",
                                   "--draft-tokens", "7"});
     failures += check(!mtp_fixed.speculative.draft_tokens_auto && mtp_fixed.speculative.draft_tokens == 7,

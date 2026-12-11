@@ -269,9 +269,11 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         return;
     case SpeculativeBackend::Mtp:
         // Qwen3.8-Flash-Next verifies up to 8 columns with column-invariant kernels (1..7); the
-        // Qwen3.5/3.6 MTP planner accepts 1..5 itself. auto leaves the count to the Engine.
+        // Qwen3.5/3.6 MTP planner accepts 1..5 itself. auto leaves the count to the Engine, and so
+        // does an omitted count: Gemma 4 defaults it from the artifact (the 26B MoE drafts two, the
+        // dense 31B one), a Qwen planner refuses an omitted count at startup.
         if (options.draft_tokens_auto) { return; }
-        if (options.draft_tokens == 0 || options.draft_tokens > 7) {
+        if (options.draft_tokens > 7) {
             throw std::invalid_argument("--spec mtp requires --draft-tokens in [1,7] or auto");
         }
         return;

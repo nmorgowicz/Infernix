@@ -90,6 +90,7 @@ struct ServeOptions {
     Gemma4MoeKernel gemma4_moe_kernel = Gemma4MoeKernel::Wide; // Gemma4 26B INT8 prefill gate/up schedule: wide (persistent, default) or grouped
     Gemma4DecodeInvariant gemma4_decode_invariant = Gemma4DecodeInvariant::Mtp; // Gemma4: width-invariant decode/verify
     Gemma4Q4A8SplitK gemma4_q4_a8_split_k = Gemma4Q4A8SplitK::Off;
+    Gemma4DecodeExpert gemma4_decode_expert = Gemma4DecodeExpert::Mma; // Gemma4 26B narrow-call expert gate/up kernel
 
     bool allow_shared_memory = false; // Gemma4 only: start with the shortfall in shared GPU memory
     SharedMemoryPlacement shared_memory_placement = SharedMemoryPlacement::RuntimeResident;

@@ -640,6 +640,60 @@ void require_dispatch(const Expert& expert0, std::uint64_t record_stride, std::u
     }
 }
 
+namespace mma_candidate {
+void gate_up_launch(const Expert& expert0, const Expert& bank0, std::uint64_t record_stride,
+                    std::uint32_t experts, std::uint32_t resident_begin, const std::uint32_t* ids,
+                    std::int32_t* column_error, const std::uint16_t* expert_input,
+                    std::int32_t columns, std::int32_t slots, const DispatchScratch& scratch,
+                    GateFunction gate, cudaStream_t stream, const std::int32_t* frame_table,
+                    const std::int32_t* bank_slots);
+constexpr int kDecodeMmaMaxGroups = 48; // asserted equal to kMaxGroups in rowsplit_a16_expert_mma.cuh
+constexpr int kDecodeMmaTileRows  = 16; // asserted equal to kTileRows there
+} // namespace mma_candidate
+
+// One RowSplit gate/up matrix the decode tensor-core kernel can read: group 64, Q4/Q5, 64-aligned K
+// within the shared contribution table, 16-row tiles and the 8/2-byte vector loads of its fragments.
+[[nodiscard]] bool decode_mma_matrix_ok(const RowSplitMatrix& m, std::uint64_t record_stride) noexcept {
+    const auto aligned = [](const void* p, std::uintptr_t a) {
+        return reinterpret_cast<std::uintptr_t>(p) % a == 0;
+    };
+    if (m.group_size != 64 || (m.bits != 4 && m.bits != 5)) { return false; }
+    if (m.k <= 0 || m.k % 64 != 0 || m.k / 64 > mma_candidate::kDecodeMmaMaxGroups) { return false; }
+    if (m.rows <= 0 || m.rows % mma_candidate::kDecodeMmaTileRows != 0) { return false; }
+    if (m.base_row_bytes % 8 != 0 || m.scale_row_bytes % 2 != 0 || record_stride % 8 != 0) { return false; }
+    if (!aligned(m.codes, 8) || !aligned(m.scales, 2)) { return false; }
+    if (m.bits == 5 && (m.high == nullptr || m.high_row_bytes % 2 != 0 || !aligned(m.high, 2))) {
+        return false;
+    }
+    return true;
+}
+
+// Whether this call may use the decode tensor-core gate/up kernel: narrow width (1..8 columns), the limb
+// scratch present, and every record it can resolve (frames/resident `expert0`, streamed `bank0`) in the
+// supported layout. Anything else keeps the stock kernel, which stays the route for g32/g128/g256 and
+// unaligned or wide layouts.
+[[nodiscard]] bool decode_mma_supported(const Expert& expert0, const Expert& bank0, bool has_bank,
+                                        std::uint64_t record_stride, std::int32_t columns,
+                                        const DispatchScratch& scratch) noexcept {
+    if (scratch.x_limbs == nullptr || columns < 1 || columns > 8) { return false; }
+    const auto ok = [&](const Expert& e) {
+        return decode_mma_matrix_ok(e.gate, record_stride) && decode_mma_matrix_ok(e.up, record_stride) &&
+               e.gate.bits == e.up.bits && e.gate.k == e.up.k && e.gate.rows == e.up.rows;
+    };
+    if (!ok(expert0)) { return false; }
+    if (has_bank) {
+        return ok(bank0) && bank0.gate.bits == expert0.gate.bits && bank0.gate.k == expert0.gate.k &&
+               bank0.gate.rows == expert0.gate.rows &&
+               bank0.gate.base_row_bytes == expert0.gate.base_row_bytes &&
+               bank0.gate.high_row_bytes == expert0.gate.high_row_bytes &&
+               bank0.gate.scale_row_bytes == expert0.gate.scale_row_bytes &&
+               bank0.up.base_row_bytes == expert0.up.base_row_bytes &&
+               bank0.up.high_row_bytes == expert0.up.high_row_bytes &&
+               bank0.up.scale_row_bytes == expert0.up.scale_row_bytes;
+    }
+    return true;
+}
+
 namespace {
 
 template <GateFunction Gate, Traversal Tr>
@@ -648,7 +702,12 @@ void dispatch_pair(const Expert& expert0, const Expert& bank0, std::uint64_t rec
                    std::int32_t* column_error, const std::uint16_t* expert_input,
                    std::int32_t columns, std::int32_t slots, const DispatchScratch& scratch,
                    cudaStream_t stream, const std::int32_t* frame_table,
-                   const std::int32_t* bank_slots) {
+                   const std::int32_t* bank_slots, bool use_mma) {
+    if (use_mma) {
+        mma_candidate::gate_up_launch(expert0, bank0, record_stride, experts, resident_begin, ids,
+                                      column_error, expert_input, columns, slots, scratch, Gate,
+                                      stream, frame_table, bank_slots);
+    } else {
     encode_a16_slots_launch(expert_input, expert0.gate.k, columns, scratch.x_encoded,
                             scratch.x_exponent, stream);
     const unsigned gate_blocks =
@@ -675,6 +734,7 @@ void dispatch_pair(const Expert& expert0, const Expert& bank0, std::uint64_t rec
         gate_launch.template operator()<32, 5>();
     }
     CUDA_CHECK(cudaGetLastError());
+    }
     encode_a16_slots_launch(scratch.middle, expert0.gate.rows, columns * slots,
                             scratch.middle_encoded, scratch.middle_exponent, stream);
     const unsigned down_blocks =
@@ -704,11 +764,11 @@ void dispatch_gate(const Expert& expert0, const Expert& bank0, std::uint64_t rec
                    std::int32_t* column_error, const std::uint16_t* expert_input,
                    std::int32_t columns, std::int32_t slots, const DispatchScratch& scratch,
                    GateFunction gate, cudaStream_t stream, const std::int32_t* frame_table,
-                   const std::int32_t* bank_slots) {
+                   const std::int32_t* bank_slots, bool use_mma) {
     const auto launch = [&]<GateFunction Gate>() {
         dispatch_pair<Gate, Tr>(expert0, bank0, record_stride, experts, resident_begin, ids,
                                 column_error, expert_input, columns, slots, scratch, stream,
-                                frame_table, bank_slots);
+                                frame_table, bank_slots, use_mma);
     };
     switch (gate) {
     case GateFunction::kGegluTanh: launch.template operator()<GateFunction::kGegluTanh>(); break;
@@ -726,7 +786,7 @@ void dispatch_launch(const Expert& expert0, std::uint64_t record_stride, std::ui
                      const std::uint16_t* expert_input, std::int32_t columns, std::int32_t slots,
                      const DispatchScratch& scratch, GateFunction gate, Traversal traversal,
                      cudaStream_t stream, std::uint32_t resident_begin,
-                     const std::int32_t* frame_table, const StreamedBank* bank) {
+                     const std::int32_t* frame_table, const StreamedBank* bank, bool decode_mma) {
     if (ids == nullptr || column_error == nullptr || expert_input == nullptr) {
         reject("dispatch received a null device routing pointer");
     }
@@ -744,13 +804,18 @@ void dispatch_launch(const Expert& expert0, std::uint64_t record_stride, std::ui
     }
     const Expert bank0 = bank != nullptr ? *bank->expert0 : expert0;
     const std::int32_t* bank_slots = bank != nullptr ? bank->slots : nullptr;
+    const bool use_mma = decode_mma && decode_mma_supported(expert0, bank0, bank != nullptr,
+                                                            record_stride, columns, scratch);
     const auto run = [&]<Traversal Tr>() {
         dispatch_gate<Tr>(expert0, bank0, record_stride, experts, resident_begin, ids,
                           column_error, expert_input, columns, slots, scratch, gate, stream,
-                          frame_table, bank_slots);
+                          frame_table, bank_slots, use_mma);
     };
     if (traversal == Traversal::k64) { run.template operator()<Traversal::k64>(); }
     else { run.template operator()<Traversal::k128>(); }
 }
 
 } // namespace infernix::ops::gemma4_moe
+
+// The decode gate/up tensor-core route (kernels, limb encode and launcher). Last so it sees the helpers above.
+#include "ops/gemma4_moe/rowsplit_a16_expert_mma.cuh"
