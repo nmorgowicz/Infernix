@@ -153,6 +153,18 @@ const CONTEXT: FormSection = {
     },
     {
       kind: "select",
+      flag: "--gemma4-decode-expert",
+      label: "Gemma 4 26B decode expert kernel",
+      help: "The 26B-A4B narrow routed-expert gate/up calls (decode and MTP verification, 1..8 columns): mma (the engine default) evaluates group-64 Q4/Q5 banks on the int8 tensor cores; stock is the opt-out. Output bits are identical; other bank layouts, wide prefill, the down projection and non-Gemma models are unchanged.",
+      options: [
+        { value: "mma", label: "MMA (default)" },
+        { value: "stock", label: "Stock" },
+      ],
+      unsetLabel: "mma (default)",
+      more: true,
+    },
+    {
+      kind: "select",
       flag: "--gemma4-q4-a8-split-k",
       label: "Gemma 4 31B Q4 A8 prefill split-K",
       help: "Off keeps the 31B Q4 trunk A8 prefill K reduction order independent of prompt chunk width; on restores the legacy split-K route.",
