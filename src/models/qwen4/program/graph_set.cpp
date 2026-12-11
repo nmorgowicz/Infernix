@@ -52,6 +52,8 @@ std::string ProgramImpl::graph_label(const DecodeGraph& graph) const {
         {"screened decode", screened_graphs_, 1},
         {"verify", verify_graphs_, max_width_},
         {"screened verify", screened_verify_graphs_, max_width_},
+        {"tree", tree_graphs_, max_width_},
+        {"screened tree", screened_tree_graphs_, max_width_},
         {"commit", commit_graphs_, max_width_},
         {"MTP draft", mtp_draft_graphs_, mtp_k_},
         {"sampled MTP draft", mtp_sampled_graphs_, mtp_k_},
@@ -82,10 +84,10 @@ void ProgramImpl::capture_graph_set() {
 
     const std::int32_t lanes = plan_.lanes;
     // The rounds that verify, by rows, with their widest verification (decode()): one row up to max_width_
-    // (its drafts, or a longer n-gram copy); with dflash2-rows two to verify_rows rows at up to rows_ceiling drafts
-    // a row (the rounds pair speculation would otherwise take); else with pair speculation and a neural drafter two
-    // rows, at one shared draft length of at most kPairMaxDrafts (n-gram copies included). Every other round decodes
-    // plain.
+    // (its drafts, or a longer n-gram copy); with dflash2-rows or mtp-rows two to verify_rows rows at up to
+    // rows_ceiling drafts a row (the rounds pair speculation would otherwise take); else with pair speculation and a
+    // neural drafter two rows, at one shared draft length of at most kPairMaxDrafts (n-gram copies included). Every
+    // other round decodes plain.
     std::vector<std::pair<std::int32_t, std::int32_t>> verified;
     if (max_width_ > 1) {
         // A one-row round's widths past its drafter's are n-gram copies', which copy_choice takes only where they beat
@@ -142,12 +144,25 @@ void ProgramImpl::capture_graph_set() {
                 }
             }
         }
+        // A tree option's forwards on resident experts (verify_paths): every paths x width its rounds may take.
+        if (!tree_graphs_.empty()) {
+            for (std::int32_t paths = 2; paths <= plan_.tree_paths; ++paths) {
+                for (std::int32_t W = 2; paths * W <= max_width_; ++W) {
+                    take(tree_graph(paths, W, false), [&] { tree_graph_body(paths, W, false); });
+                    if (screened_head_ && paths * W <= ops::kScreenedHeadMaxColumns) {
+                        take(tree_graph(paths, W, true), [&] { tree_graph_body(paths, W, true); });
+                    }
+                }
+            }
+        }
         // The drafters: MTP's draft steps per verifying row count and length (a one-row argmax round's gated
         // chain, a sampled round's own graph), or DFlash2's proposal per verifying row count.
         for (const auto& shape : verified) {
             const std::int32_t batch = shape.first;
             if (mtp_) {
-                const std::int32_t longest = batch == 1 ? mtp_k_ : std::min(kPairMaxDrafts, mtp_k_);
+                const std::int32_t longest = batch == 1          ? mtp_k_
+                                             : row_speculation_ ? rows_ceiling(batch)
+                                                                : std::min(kPairMaxDrafts, mtp_k_);
                 for (std::int32_t steps = 1; steps <= longest; ++steps) {
                     for (const bool sampled : {false, true}) {
                         if (sampled && !sampled_drafts_) { continue; }

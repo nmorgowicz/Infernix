@@ -1388,10 +1388,56 @@ and battery.
     (0.1-1.8 %) and 10 level cells are therefore no effect, and the auto configuration is unchanged. The refitted
     bins beat the current ones at one lane in all six cells (+0.7 to +3.8 %), a real gain for `--spec mtp
     --draft-tokens auto` at one request; at two lanes they were 2 faster and 3 slower (by 0.4-3.6 %) of 6, and at
-    four and eight lanes MTP decodes plain. The table is shared with Qwen3.8-Flash-Next's MTP, which was not
-    measured, so it stays until a table per artifact or a Flash-Next measurement. Greedy output at one lane equalled
+    four and eight lanes MTP decodes plain. The table is shared with Qwen3.8-Flash-Next's MTP; it was adopted
+    after the held-out and Flash-Next measurement below. Greedy output at one lane equalled
     plain decode on all 16 segments for every arm (stage 1b, 21 runs). C = 3 and 5-7 were not measured. On the CLI's
     chat prompts (one lane, 2026-12-08, [the guide](../qwen4-35b-a3b.md)) DFlash2 decodes 1.5-2.3 times as fast as MTP.
+  - **The refitted bins and `mtp-rows` (2026-12-08).** Same harness, held-out text for the bins (Project Gutenberg
+    and NInfer passages the table was not fitted on), arms alternating, two runs each. The refitted table (now the one
+    `kMtpCumulativeBins`, shared with Qwen3.8-Flash-Next, whose heads measured alike without the cut: 0.29 / 0.41 /
+    0.60 / 0.65 / 0.79 / 0.84 / 0.87 / 0.99 over 2,962 drafts on QAD Dense8) against Basalt's at one lane: Dense8
+    greedy 527-529 against 515-527 tok/s (+1.4 %, ranges overlapping; the first two runs void, a peer's build ran
+    beside them, rerun), sampled -0.7 %; FP8 greedy +2.0 %, sampled -0.4 %, all level; Flash-Next greedy +2.9 % with
+    the ranges apart (+1.8 % for a table fitted to Flash-Next's own heads; on the fitting text +0.4 % and +0.9 %,
+    level). `mtp-rows` (MTP rounds of two or more rows within `dflash2-rows`' caps, the drafts per row from the cut's
+    calibrated acceptance against the measured round costs; model-quality 6.7's row) against MTP auto without it:
+
+    | Artifact | MTP auto greedy / sampled, C = 2 / 3 / 4 / 6 / 8 | with `mtp-rows`, against it | DFlash2 auto, against `mtp-rows` |
+    |---|---|---|---|
+    | Dense8 greedy | 729-734 / 623-628 / 756-759 / 870-872 / 1,076-1,093 | +9.1 / +34.5 / +26.4 / +7.7 / -0.8 % (level) | -5.3 / -3.7 / -2.9 / +1.3 / +1.0 % |
+    | Dense8 sampled | 627 / 592-604 / 715-717 / 839-840 / 1,042-1,046 | +5.5 / +28.5 / +22.6 / +8.1 / +1.1 % | +2.6 / -1.6 / -0.8 / +0.1 / -0.1 % |
+    | bit-exact greedy | 623 / - / 633-636 / - / 936-946 | +9.2 / - / +32.8 / - / -1.1 % | -4.2 / - / -2.4 / - / +1.3 % |
+    | bit-exact sampled | 511-513 / - / 575-584 / - / 878-882 | +4.6 / - / +27.6 / - / -0.3 % (level) | +2.7 / - / +0.9 / - / +0.7 % |
+    | FP8 greedy | 370-371 / - / 361-363 / - / 419-421 | +4.9 / - / +21.3 / - / +14.8 % | -0.8 / - / +0.6 / - / -0.1 % |
+    | FP8 sampled | 313-314 / - / 343 / - / 409-411 | +4.0 / - / +20.1 / - / +12.4 % | +6.0 / - / -0.5 / - / -0.2 % |
+
+    At eight resident lanes rounds of eight rows decode plain under the 4-row cap (16-17 rounds of ~4,060); the
+    bit-exact artifact's -1.1 % there has its ranges apart (926-935 against 936-946); a rerun (same build, 2026-12-08
+    17:56, two runs an arm) gave 924-925 against 922-926, level, the whole cell 1.5-2 % below the first run's, and the
+    same with the rounds kept from drafting (924-940) and with the rows shapes left out of the startup capture (84 ->
+    59 graphs: 922-923), all with plain decoding's tokens on 16 of 16 segments: within the spread. A temporary switch
+    lifting the resident cap to 8 rows (BQ-01's ceiling) gave at six lanes +12.0 / +8.6 % (Dense8) and at eight -0.9 /
+    -1.2 % (Dense8) and +5.2 / +2.8 % (bit-exact), greedy / sampled; it is BQ-01's to land. Greedy tokens against MTP
+    auto (16 segments): Dense8 14 / 14 / 15 equal at C = 2 / 3 / 4, bit-exact 12 / 15 at C = 2 / 4, first apart
+    between the 11th and 175th token; MTP auto's own two runs parted on one segment at C = 2, and DFlash2 parted from
+    MTP auto at C = 4 on the same segment and token as `mtp-rows`. Qwen3.8-Flash-Next (QAD Dense8, its n-gram table):
+    C = 2 +1.4 % / level, C = 4 +8.0 / +11.5 %, C = 8 -3.0 % greedy (102 of ~4,000 rounds drafted) and +2.1 % sampled;
+    C = 6 level (three runs each), C = 8 greedy -3.0 % again (three runs each) and sampled +2.7 %: registered there
+    all the same by the owner's decision (2026-12-08), with these results in front of them. On Flash-Next at C = 2
+    (pair rounds, greedy, held-out text) the refitted rates were level with Basalt's (196.6 against 196.6-197.8
+    tok/s). `--reproducible` (Dense8, MTP auto) gave the same tokens at C = 1, 4 and 8 greedy and C = 1 and 4 sampled.
+    Where Flash-Next's C = 8 greedy loss comes from (2026-12-08 17:56-18:10, two runs an arm, timing not resolved: the
+    runs drifted 130 -> 138 tok/s): with `mtp-rows`' rounds kept from drafting (its 114 startup graphs against 78,
+    8,836 expert-cache frames against 8,859) the tokens equalled decoding without it on 16 of 16 segments and the
+    cache hit 61.3-61.4 % of routed experts against 61.4 %; with its rounds drafting (~110 rounds, ~90 drafts
+    accepted) the tokens differed on 13-14 of 16 and the cache hit 60.6-60.7 %, with ~1-2 % more misses served on the
+    CPU. The path's fixed parts leave the cache as it was; the loss comes with the drafted rounds and the text they
+    lead to (sampled, where both arms' text is random, +2.7 %). **`--spec auto` stays DFlash2 at every lane count
+    (owner, 2026-12-08), though the drafters now cross:** MTP with `mtp-rows` is 2-6 % faster greedy at C = 2-4 on the
+    NVFP4 artifacts and 1-2 % faster sampled at C = 3-4 on Dense8; DFlash2 is 3-6 % faster sampled at C = 2, 4-5 %
+    faster sampled at one lane on the NVFP4 artifacts (3 % slower on FP8) and 1.5-2.3 times as fast on the CLI's chat
+    prompts at one lane (chat prompts at C >= 2 not measured); the cells left are within 2 %. The owner kept one
+    drafter on general experience rather than give MTP a lane-count range of its own at C = 3-4.
   - **Still owed:** the served corpus (B3); C = 5-8 once rounds of five to eight rows draft at resident experts
     (BQ-01).
   - **One drafter.** The winner per lane count becomes the registered choice; if the two cross, each lane-count range
@@ -1668,8 +1714,8 @@ Follows `docs/maintainer/op-development.md`:
 ### 15A.1 Static `--ablate` (reuse)
 
 - **Lanes and geometry.** Lanes `attn` (the attention or GDN block output) and `mlp` (the MoE output) on each of the
-  40 layers, cut before the hyper-connection inject. `direction_dim` 2,048. The sidecar format is
-  `ablate-direction-v2`, unchanged.
+  40 layers, cut before the hyper-connection inject. direction 2,048 wide. The sidecar format is
+  the common one ([docs/ablate.md](../ablate.md#the-sidecar-file)), unchanged.
 - **The cut is fused into the inject today** (`hyper_connection_cut_inject`, `moe_combine_cut_inject`). A cut lane
   removes the direction from what all four streams receive.
 - **Refusals.** Refused with `--lossless`, as everywhere. Drafters are not cut.
@@ -1765,11 +1811,11 @@ Status: **reuse** (works once the forward does), **build** (new work here), **N/
 | 8a | Expert activations by the owner's rule per route class (§9.4; A16 prompts and decode on both artifacts since 2026-12-05). Opt-ins: `--a8-activations` (int8 A8 in both classes, dense Q8 problems included), `--a16-activations` (A16 in both classes, as the reproducible route: exact limbs in decode and verification, BF16 tensor cores in prompts since 2026-12-05; the lossless route keeps its own kernels), `--expert-a4-activations` (canonical W4A4 on the checkpoint's static scales, in prompt calls since 2026-12-05; decode and verification stay A16). Dense activations stay 16-bit by default, as in Qwen's FP8 release | build the four expert arithmetics at 2048/512 and the K 2,048 dense A8 problems. **Prompt class decided (2026-12-05): A16 on both artifacts** (BF16 tensor cores with FP32 sums; the owner moved the bit-exact artifact, then Dense8, whose dense prompt projections take `q8-dual-int8`'s 16-bit limbs). **2026-12-06: both NVFP4 artifacts' prompt experts on three A4 terms** (`expert-a4-residual-3`, registered by the owner's rule: on Dense8 KL 0.019360 against the 16-bit route's 0.019344 from the lossless route, prompts +7.43 % at ~8K tokens, level at ~300; on the bit-exact artifact +7.72 % at ~8K; §9.4; `expert-a4-residual-3h2` an opt-in); the A4 routes take prompt calls only. The two-term FP4 route (`expert-a4-residual`, Dense8's default from 2026-12-04 to 2026-12-05) is `--a8-activations`' on both: on the bit-exact artifact +13.6 % / +12.8 % there with the BF16 tiles of 2026-12-05 (bit-exact default pp4096 18,734-18,741, pp16384 18,240-18,264, +59.8 % / +58.0 % over the runtime-shape mixers); Dense8: pp4096 15,888 -> 21,400-21,419 tok/s, pp16384 15,737 -> 20,680-20,696, Dense8 INT8 KV; three terms slower; registered by the owner's fast-path rule, no certification run; 2026-12-05: still 13.9 % / 12.7 % faster than A16's fastest prompt route, BF16 tensor cores, which `--a16-activations` and `--reproducible` now take for prompts: pp4096 +18.2 % and pp16384 +16.5 % over the limbs, indicative). **Decode class decided: exact A16** (op bench, §9.4: int8 A8 never faster, two-term decode kernels 64-71 % slower at Flash-Next's geometry, not ported). **`--expert-a4-activations` built (2026-12-05):** canonical W4A4 at 2048/512 on resident banks, Flash-Next's narrow, one-column and wide kernels templated on the geometry, qualified against the FP64 oracle (§9.4), offered by the launcher as an opt-in; no model-level quality run yet. `--a8-activations` (2026-12-05): both artifacts' experts' prompt calls on two A4 terms, and Dense8's wide Q8 dense projections of prompt calls on int8 tensor cores, one int8 code per value under a power-of-two scale per 32; the experts' int8 W4A8 kernels are not used (qualified at Flash-Next's width only and slower here); the launcher offers it for both artifacts. **Dense prompt projections (2026-12-05): `q8-dual-int8` registered on Dense8** (two int8 limbs per value, a 16-bit fixed point per 32 values on int8 tensor cores; more precise than the BF16 route and prompts +2.4-3.6 %) | route oracle tests per arithmetic; resumed-equals-cold and chunk-width tests; KLD per arithmetic (§14.5) |
 | 9 | `--spec auto / mtp / dflash2 / off`, `--draft-tokens N / auto`, `--spec-min-p` | build (calibration, auto choice) | `spec_auto` startup test; B3 |
 | 10 | `--spec dflash` (v1), `--spec dspine` | N/A: no DFlash v1 or DSpine drafter exists for Qwen4 (built when one exists) | – |
-| 11 | Tree verification (`--draft-tree-nodes`, `--draft-tree-paths`) | build in P3, after tracing trees through QSA | `dflash2_tree_greedy_real` on the 35B |
+| 11 | Tree verification (`--draft-tree-nodes`, `--draft-tree-paths`) | built 2026-12-07: DFlash2 trees in one-request rounds as path rows, since QSA has no tree form ([tree verification](tree-verification.md#qwen4-dflash2-trees)), each shape's verification a CUDA Graph captured at startup on resident experts; offloaded experts verify at most 8 columns a tree round, uncaptured (2026-12-08: Flash-Next's 16-column trees failed the tree test's quality bounds, 7.2 nats against the chains' 3.2; its dense routes are column-invariant only up to 8 columns); `--draft-tree-nodes auto` gives each tree what its branches hold in those columns; MTP trees refused (leaves only, each a whole path row) | `infernix_qwen4_ngram_tree_real_test` with `INFERNIX_QWEN4_DFLASH2` |
 | 12 | N-gram copy proposals incl. `auto` | build `auto` by measurement | `ngram_*_real` |
 | 13 | `--lm-head-draft` | build (Q4 proposal head at K 2,048) | proposal-head test; acceptance unchanged in output |
 | 14 | Decode screen (screened full head), `--screen-heads` | built (written 2026-12-04, measured 2026-12-05): the screen kernels are templated on the head width (`ScreenWidth<2560>` and `<2048>`, `ops::screened_head_width`), so the MTP drafter's proposal head binds its screen at 2,048 with `--lm-head-draft`, a `screened-lm-head` candidate applies (registered on Dense8 since 2026-12-05: greedy decode -1.5 % at one lane and -3 % at eight, the same tokens, model-quality.md §6.7; elsewhere it runs only when asked for, and the LM head's screen stays unbound otherwise: 143 MB of VRAM), and `--screen-heads` takes `Qwen4MoeForCausalLM`. Measured against the unscreened heads on Dense8 (above) | `screened_head` op test at both widths; drafting A/B |
-| 15 | Ablation sidecars (`--ablate`, attention and MLP lanes, 40 layers, `direction_dim` 2,048) | reuse; check `tools/ablate` at hidden 2,048 [U] | `ablate_real` on the 35B |
+| 15 | Ablation sidecars (`--ablate`, attention and MLP lanes, 40 layers, a direction 2,048 wide) | reuse; check `tools/ablate` at hidden 2,048 [U] | `ablate_real` on the 35B |
 | 16 | Dynamic ablation (`--dynamic-ablation on`, gate in the sidecar) | built 2026-12-05 (§15A.3): engine port and `tools/ablate` support; a fitted sidecar with a gate is owed (owner) | a stock request under the option equals the no-sidecar run bit for bit (reproducible); a cut request equals the always-on run from its first token; sticky conversation; prefix-cache separation; restart with saved scores |
 | 17 | Constrained decoding (GBNF, choice, regex, JSON object or schema, all HTTP forms) | reuse | `constraint_real`, `grammar_real` |
 | 18 | Tools (`tool_choice` forms, parallel, strict, custom and deferred tools, tolerant parsing) | reuse (owner, 2026-12-05): Infernix's parser, as for the other Qwen models; `--tolerant-tool-calls on|off` means what it means there, on for this model by default for now. A port of the release's `qwen4_detector.py` read the calls with `off` from 2026-12-04 (never in a release) and is removed: the release's reading is a parity check, its differences listed (serving.md) | `infernix_qwen4_tool_calls_test`: Infernix's parser (strict, tolerant, constrained) against 28 golden turns of the detector (`generate_qwen4_tool_call_golden.py`); `tools_real` |

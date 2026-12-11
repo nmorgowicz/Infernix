@@ -49,6 +49,31 @@ namespace {
 
 unsigned long long mib(std::uint64_t bytes) { return static_cast<unsigned long long>(bytes >> 20); }
 
+// The device's readings with a Model the EngineHost kept counted as free (ModelShelf::peek_qwen4): its weights' device
+// memory, and its page-locked host memory in the shared system memory use, until clear(). The plan a start makes with
+// it is the plan of a start without the kept Model.
+class CreditedVramSource final : public VramBudgetSource {
+public:
+    CreditedVramSource(std::unique_ptr<VramBudgetSource> source, const KeptMemory& kept)
+        : source_(std::move(source)), kept_(kept) {}
+    VramSnapshot query() override {
+        VramSnapshot reading = source_->query();
+        const auto less      = [](std::uint64_t value, std::uint64_t bytes) { return value - std::min(value, bytes); };
+        reading.device_free += kept_.device_bytes;
+        reading.local_usage    = less(reading.local_usage, kept_.device_bytes);
+        reading.physical_used  = less(reading.physical_used, kept_.device_bytes);
+        if (reading.physical_free && *reading.physical_free != 0) { *reading.physical_free += kept_.device_bytes; }
+        reading.nonlocal_usage = less(reading.nonlocal_usage, kept_.pinned_bytes);
+        return reading;
+    }
+    void* change_event() override { return source_->change_event(); }
+    void clear() noexcept { kept_ = {}; }
+
+private:
+    std::unique_ptr<VramBudgetSource> source_;
+    KeptMemory kept_;
+};
+
 // The fixed device allocations, largest first in the order a user can act on them.
 std::string device_contributors(std::uint64_t dense, const models::qwen4::ProgramDevicePlan& plan) {
     char kv[64];
@@ -214,6 +239,26 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
     });
 }
 
+// Why DFlash2 trees (--draft-tree-nodes) cannot run on this start, or nullptr. A tree round is chosen from measured
+// round times, so the reproducible route, whose output may not depend on them, verifies chains; side rows write
+// their KV into copy-on-write pages, which the vector-quantized storages' per-lane exact window and the packed BF16
+// storage's per-row flags do not follow.
+const char* dflash2_tree_obstacle(const EngineOptions& options) {
+    if (options.purpose != EnginePurpose::Generation) { return "causal scoring runs no speculation"; }
+    if (options.speculative.backend != SpeculativeBackend::DFlash2) {
+        return "trees verify DFlash2's drafts only (--spec dflash2); MTP's drafts and plain decoding verify chains";
+    }
+    if (options.lossless) { return "the lossless route verifies no trees"; }
+    if (!options.fast_paths) {
+        return "a tree round is chosen from measured round times, and the reproducible route verifies chains";
+    }
+    if (options.kv_cache == KvCacheStorage::Vq2 || options.kv_cache == KvCacheStorage::Q4KeyVq2Value ||
+        options.kv_cache == KvCacheStorage::Bf16Packed) {
+        return "trees need a KV storage without per-lane windows or packed rows (bf16, int8, fp8, nvfp4 or k8v4)";
+    }
+    return nullptr;
+}
+
 void validate(const EngineOptions& options, const std::string& label) {
     if (options.purpose != EnginePurpose::Generation && options.purpose != EnginePurpose::CausalScoring) {
         throw std::invalid_argument(label + " serves generation and causal scoring");
@@ -228,11 +273,31 @@ void validate(const EngineOptions& options, const std::string& label) {
         (options.speculative.draft_tokens == 0 || options.speculative.draft_tokens > 7)) {
         throw std::invalid_argument(label + " DFlash2 drafts 1-7 tokens per round (--draft-tokens)");
     }
-    if (options.speculative.draft_tree_auto ||
-        std::any_of(options.speculative.draft_tree_nodes.begin(), options.speculative.draft_tree_nodes.end(),
-                    [](std::uint32_t nodes) { return nodes != 0; })) {
-        throw std::invalid_argument(label + " verifies neural drafts as chains: --draft-tree-nodes is not "
-                                    "supported (--ngram-tree-nodes verifies n-gram copies as trees)");
+    // DFlash2 trees (docs/maintainer/tree-verification.md, "Qwen4 DFlash2 trees"): a one-row DFlash2 round may
+    // verify its drafter's tree as path rows (the n-gram trees' verification below, with the same storages); the
+    // first --draft-tree-nodes entry sizes them and rounds of several rows verify chains. Where they cannot run a
+    // table is refused here; --draft-tree-nodes auto verifies chains there instead (construct_qwen4).
+    if (std::any_of(options.speculative.draft_tree_nodes.begin(), options.speculative.draft_tree_nodes.end(),
+                    [](std::uint32_t n) { return n != 0; })) {
+        const std::uint32_t nodes = options.speculative.draft_tree_nodes[0];
+        if (nodes == 0) {
+            throw std::invalid_argument(label + " verifies DFlash2 trees in one-row rounds only: the first "
+                                        "--draft-tree-nodes entry sizes them");
+        }
+        if (const char* why = dflash2_tree_obstacle(options); why != nullptr) {
+            throw std::invalid_argument(label + " --draft-tree-nodes: " + why);
+        }
+        const std::uint32_t drafts = options.speculative.draft_tokens;
+        if (nodes < drafts + 2U || nodes > 32U) {
+            throw std::invalid_argument(label + " --draft-tree-nodes must be draft tokens + 2 (" +
+                                        std::to_string(drafts + 2U) + ") to 32");
+        }
+        if (options.speculative.draft_tree_paths < 2) {
+            throw std::invalid_argument("--draft-tree-paths must be 2..8");
+        }
+    }
+    if (options.speculative.draft_tree_auto && options.speculative.draft_tree_paths < 2) {
+        throw std::invalid_argument("--draft-tree-paths must be 2..8");
     }
     // N-gram trees verify each root-to-leaf path as its own row over the lane's state: side rows write their KV
     // into copy-on-write pages, which the vector-quantized storages' per-lane exact window and the packed BF16
@@ -331,7 +396,11 @@ Qwen4Instance::Qwen4Instance(std::unique_ptr<models::qwen4::Model> source, const
           model->resources(), frontend_options(options, model->loop() != nullptr ? model->loop()->config.passes : 0))),
       capacity(options.max_context) {}
 
-Qwen4Instance::~Qwen4Instance() = default;
+Qwen4Instance::~Qwen4Instance() {
+    // The Program first (it reads the Model's weights until it ends), then the Model back to the host's shelf.
+    program.reset();
+    if (shelf && shelf_key && model) { shelf->keep(std::move(*shelf_key), std::move(model)); }
+}
 
 // Whether a Qwen4 artifact's routed expert banks stay resident (LoadOptions::resident_experts): they fit the card
 // beside the dense weights and kResidentExpertMarginBytes for the KV pool, workspace and graphs, and no offload option
@@ -365,7 +434,8 @@ std::uint64_t resident_vision_window(const models::qwen4::LoadPlan& plan, std::u
 } // namespace
 
 ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& device, EnginePlan* planned,
-                                        std::shared_ptr<expert_offload::HostSlotPool> slot_pool) {
+                                        std::shared_ptr<expert_offload::HostSlotPool> slot_pool,
+                                        const std::shared_ptr<ModelShelf>& shelf) {
     EngineOptions options = requested; // --max-context auto resolves below (resident experts)
     const bool plan_only  = planned != nullptr;
     // An EngineHost's idle page-locked chunks are this start's to take: the plan counts them as free and pinnable.
@@ -404,6 +474,47 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // nothing to act on there, so asking for one keeps the offloaded mode.
     const bool resident_experts = resident_expert_banks(options, plan, device);
     if (resident_experts) { plan = models::qwen4::plan_load(reader, qwen4_load(false, true)); }
+    // DFlash2 trees: with the experts resident a tree round's paths verify up to 16 columns together and replay CUDA
+    // Graphs captured at startup; on offloaded banks (Flash-Next; a Qwen4-35B-A3B kept off the card) up to 8, DFlash2's
+    // widest chain verification (models::qwen4::kOffloadedTreeColumns), launched eagerly, so a second path fits only
+    // beside a chain of at most 3 drafts. --draft-tree-nodes auto (SpeculativeOptions::draft_tree_auto) gives each
+    // tree as many nodes as its paths hold within those columns where trees run, and verifies chains elsewhere; the
+    // resolved options (Engine::options()) keep auto where trees run.
+    // A fixed draft length past that (no --spec-min-p cut shortens a chain) leaves no tree round room for a second
+    // path: a table is refused and auto verifies chains.
+    const char* const offloaded_obstacle =
+        !resident_experts && options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                !options.speculative.draft_tokens_auto && options.speculative.draft_min_p.value_or(0.0F) <= 0.0F &&
+                options.speculative.draft_tokens > static_cast<std::uint32_t>(models::qwen4::kOffloadedTreeColumns / 2 - 1)
+            ? "offloaded experts verify a tree round in at most 8 columns, so a second path fits only beside a chain of "
+              "at most 3 drafts, and a fixed --draft-tokens past 3 verifies all of its drafts (--draft-tokens auto or "
+              "--spec-min-p shortens them)"
+            : nullptr;
+    if (options.speculative.draft_tree_nodes[0] != 0 && offloaded_obstacle != nullptr) {
+        throw std::invalid_argument(label + " --draft-tree-nodes: " + offloaded_obstacle);
+    }
+    if (options.speculative.draft_tree_auto) {
+        const char* why = dflash2_tree_obstacle(options);
+        if (why == nullptr) { why = offloaded_obstacle; }
+        if (why != nullptr) {
+            options.speculative.draft_tree_auto = false;
+            report(options, DiagnosticLevel::Warning,
+                   "--draft-tree-nodes auto: " + label + " verifies chains here (" + why + ")");
+        }
+    }
+    const bool dflash2_trees = options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                               (options.speculative.draft_tree_auto || options.speculative.draft_tree_nodes[0] != 0);
+    if (dflash2_trees) {
+        const std::uint32_t paths = std::min<std::uint32_t>(options.speculative.draft_tree_paths,
+                                                            models::qwen4::kNgramTreeMaximumPaths);
+        report(options, DiagnosticLevel::Info,
+               std::string("DFlash2 trees") + (options.speculative.draft_tree_auto ? " (--draft-tree-nodes auto)" : "") +
+                   ": a one-row round may verify its drafter's tree, up to " + std::to_string(paths) + " paths of " +
+                   (resident_experts ? "at most 16 columns together (CUDA Graphs captured at startup)"
+                                     : "at most 8 columns together (offloaded experts: a second path fits beside a "
+                                       "chain of at most 3 drafts)") +
+                   ", when its measured cost per expected token is lower than the chain's");
+    }
     // W4A4 prompt calls at Qwen4-35B-A3B's 2,048 x 512 (--expert-a4-activations) have the GPU's routes only: the CPU
     // engine that serves an offloaded bank's misses computes W4A4 at Flash-Next's 2,560 x 640 alone.
     if (const auto& moe = plan.config().text.moe; !resident_experts && moe.a4_prompts) {
@@ -433,6 +544,19 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                                 : resident_experts                                                   ? 4096U
                                                                                                      : 16384U;
     }
+    // A start on an EngineHost (model_shelf.h): a Model kept for these weights counts as free memory until the plan
+    // has chosen the experts' placement (stream_experts), which decides below whether the start takes it; a Model of
+    // other weights is freed here, before any reading. A loop adapter's Model is never kept.
+    std::optional<ModelKey> shelf_key;
+    KeptMemory kept_memory;
+    if (shelf && !plan_only) {
+        if (plan.loop() == nullptr) {
+            shelf_key   = model_key(models::Architecture::Qwen4, options, qwen4_load(false, resident_experts), reader);
+            kept_memory = shelf->peek_qwen4(*shelf_key);
+        } else {
+            shelf->release();
+        }
+    }
     // The fast paths qualified for this configuration (docs/maintainer/model-quality.md section 6.7) and
     // --a8-activations' routes (LOSSY, opt-in; design §19.3.31; models::qwen4::A8Routes), from the stored
     // formats: a --fast-path candidate or an --a8-activations that does not apply is refused before any weight
@@ -451,7 +575,10 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     }
     // The RAM ledger (design §19.3.7): the experts take what the reserve and every other planned
     // allocation leave, before anything is pinned or read. It is planned below with the Program's options.
-    auto vram = open_vram_budget_source(device.device, options.vram_past_budget);
+    auto credited = std::make_unique<CreditedVramSource>(open_vram_budget_source(device.device, options.vram_past_budget),
+                                                         kept_memory);
+    CreditedVramSource& credit             = *credited;
+    std::unique_ptr<VramBudgetSource> vram = std::move(credited);
     // Engine::plan: the readings a start plans against, before anything is planned, and the dense weights
     // (which a refusal below still reports).
     if (plan_only) {
@@ -467,7 +594,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     auto demand = expert_ram_demand(
         options, {.expert_banks = plan.pinned_expert_bytes(), .other_pinned = plan.pinned_other_bytes()}, prefix_bytes,
         vram->query());
-    if (demand.pin_room) { *demand.pin_room += pooled; }
+    if (demand.pin_room) { *demand.pin_room += pooled + kept_memory.pinned_bytes; }
     // Resident experts keep no RAM bank (an MTP drafter's pooled bank at most), so the full layout's margin has nothing
     // to cover.
     if (resident_experts) { demand.full_margin = 0; }
@@ -528,11 +655,11 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         program_options.resident_vision_window_bytes = resident_vision_window(plan, options.max_context);
     }
     // The speculative rounds of several rows size the verification buffers (verify_rows, verify_columns), so the
-    // device plan below sees them: two-row rounds (MTP's adaptive-speculation, DFlash2's dflash2-pairs) and DFlash2's
-    // rounds of several rows (dflash2-rows: up to four rows with resident experts, seven with offloaded ones, or eight
-    // where the bank's 16-column narrow calls keep the fork route: DeviceLayout::fork_columns).
+    // device plan below sees them: two-row rounds (MTP's adaptive-speculation, DFlash2's dflash2-pairs) and rounds of
+    // several rows (DFlash2's dflash2-rows, MTP's mtp-rows: up to four rows with resident experts, seven with offloaded
+    // ones, or eight where the bank's 16-column narrow calls keep the fork route: DeviceLayout::fork_columns).
     program_options.pair_speculation = fast.selected(FastPath::AdaptiveSpeculation) || fast.selected(FastPath::DFlash2Pairs);
-    program_options.row_speculation  = fast.selected(FastPath::DFlash2Rows);
+    program_options.row_speculation  = fast.selected(FastPath::DFlash2Rows) || fast.selected(FastPath::MtpRows);
     // The selected fast paths and the 8- and 4-bit prompt routes, which the device plan below sizes with the Program's
     // own rule: the routed experts' wide route sizes the workspace (wide_a16), as do the prefill routes' encoded inputs,
     // and BF16 logits, the free-cache-resume chunk grid, sampled MTP drafts' and the screened head's graphs and the
@@ -588,6 +715,15 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     program_options.dflash2_draft_tokens = options.speculative.backend == SpeculativeBackend::DFlash2
                                                ? options.speculative.draft_tokens
                                                : 0U;
+    // DFlash2 trees (validate): the first --draft-tree-nodes entry, one-row rounds' trees; auto the most the option
+    // takes, of which the plan keeps what its paths hold within a tree round's columns (Qwen4-35B-A3B's 7-draft block
+    // in VRAM: 15, as an entry of 16; offloaded: 7).
+    if (program_options.dflash2_draft_tokens != 0 && dflash2_trees) {
+        program_options.draft_tree_nodes =
+            options.speculative.draft_tree_auto ? 32U : options.speculative.draft_tree_nodes[0];
+        program_options.draft_tree_paths = std::min<std::uint32_t>(options.speculative.draft_tree_paths,
+                                                                    models::qwen4::kNgramTreeMaximumPaths);
+    }
     // A fixed draft length verifies every draft unless --spec-min-p asks for the cut.
     program_options.auto_draft_length = options.speculative.draft_tokens_auto;
     // MTP's automatic length cuts by its drafts' cumulative acceptance (MtpCumulative) and DFlash2's
@@ -685,8 +821,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // shrink evict shadowed experts first (ExpertResidency::lend), so nothing leaves both tiers. What it frees stays
     // for the n-gram table (its auto rule) and the Host tier.
     auto snapshot = host_memory_snapshot();
-    snapshot.available_physical += pooled;
-    snapshot.available_commit += pooled;
+    snapshot.available_physical += pooled + kept_memory.host_bytes;
+    snapshot.available_commit += pooled + kept_memory.host_bytes;
     bool exclusive = false;
     if (!resident_experts && options.expert_ram_layout.value_or(ExpertRamLayout::Exclusive) == ExpertRamLayout::Exclusive &&
         !options.expert_ram_bytes) {
@@ -998,20 +1134,47 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                                 elastic_frames, device_contributors(dense, device_plan));
     }
 
+    // The Model the EngineHost kept, when the plan chose its placement too (a kept Model of another placement is freed
+    // here, before the weights are read). From here the readings are the device's own: a kept Model in use holds this
+    // start's weights, as a loaded one does.
+    std::unique_ptr<models::qwen4::Model> model;
+    if (shelf_key) {
+        shelf_key->load.stream_experts = tier;
+        model                          = shelf->take_qwen4(*shelf_key);
+    }
+    credit.clear();
+    const bool reused = model != nullptr;
+    struct GiveBack { // a kept Model goes back to the shelf if the start fails before its instance holds it
+        const std::shared_ptr<ModelShelf>& shelf;
+        std::optional<ModelKey>& key;
+        std::unique_ptr<models::qwen4::Model>& model;
+        bool reused;
+        ~GiveBack() {
+            if (reused && model) { shelf->keep(*key, std::move(model)); }
+        }
+    } give_back{shelf, shelf_key, model, reused};
     // The kernel images load beside the weights: the RAM plan above counted them as the process's growth.
     ops::KernelImagesLoad kernel_images(device.device);
     // The dense arena must land in device memory (WDDM can place it in system memory silently).
     SpillGuard guard(*vram);
-    guard.begin();
-    auto model = models::qwen4::materialize_model(std::move(plan), device, &options.startup_observer);
+    if (reused) {
+        char line[160];
+        std::snprintf(line, sizeof(line), "weights kept on the EngineHost by an earlier Engine (%.1f GiB), not read again",
+                      static_cast<double>(model->device_weight_bytes()) / (1024.0 * 1024.0 * 1024.0));
+        report(options, DiagnosticLevel::Debug, line);
+    } else {
+        guard.begin();
+        model = models::qwen4::materialize_model(std::move(plan), device, &options.startup_observer);
+    }
     device.synchronize();
     report_kernel_images(options, kernel_images.finish());
     // What the weights hold once loaded: packed projections replace the estimate with their size.
     const std::uint64_t loaded = model->device_weight_bytes();
     // The load page-locks tens of GiB inside the guarded step (the pinned block with the expert banks, a packed
     // embedding's own block, the CSF tables, the upload staging of the artifact and of a DFlash2 companion), which
-    // the guard takes off the shared system memory use it reads (Model::load_pinned_bytes).
-    if (const std::uint64_t spilled = guard.end(loaded, model->load_pinned_bytes()); spilled != 0) {
+    // the guard takes off the shared system memory use it reads (Model::load_pinned_bytes). A kept Model was checked
+    // by the start that loaded it.
+    if (const std::uint64_t spilled = reused ? 0 : guard.end(loaded, model->load_pinned_bytes()); spilled != 0) {
         throw std::runtime_error(std::to_string(mib(spilled)) +
                                  " MiB of the dense weights were placed in shared system memory by the driver's "
                                  "sysmem fallback: free VRAM and start again (" + guard.readings(loaded) + ")");
@@ -1033,6 +1196,10 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
 
     StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Qwen4Instance>(std::move(model), options);
+    if (shelf_key) {
+        instance->shelf     = shelf;
+        instance->shelf_key = shelf_key;
+    }
     frontend.complete();
     // The VRAM checks above counted the prompt copies the plan predicted (LoadPlan::prompt_q8_bytes); a difference is
     // a planning defect, which this start reports rather than hides.
@@ -1323,10 +1490,11 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         summary.loop_adapter = loop->source.string() + ": " + loop->describe();
     }
     summary.load_seconds        = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    summary.upload_seconds       = stats.upload_seconds;
-    summary.artifact_bytes_read  = stats.read_bytes;
-    summary.host_to_device_bytes = stats.h2d_bytes;
-    summary.peak_staging_bytes   = stats.peak_staging_bytes;
+    summary.weights_reused       = reused;
+    summary.upload_seconds       = reused ? 0.0 : stats.upload_seconds;
+    summary.artifact_bytes_read  = reused ? 0U : stats.read_bytes;
+    summary.host_to_device_bytes = reused ? 0U : stats.h2d_bytes;
+    summary.peak_staging_bytes   = reused ? 0U : stats.peak_staging_bytes;
     summary.device_object_count  = stats.device_object_count;
     summary.host_object_count    = stats.host_object_count;
     summary.weight_formats       = {"bf16", "fp32", "nvfp4_mul"};

@@ -236,13 +236,15 @@ run after the update relearning the expert cache at 224 tok/s and left out):
 
 On Dense8 the new heads accept 3.36-4.96 tokens a round where the old ones accepted 2.38-2.87 (part of the speed gain
 is the decode-width fix). DFlash2 still decodes 1.5-2.3 times as fast as MTP on every prompt and artifact, so
-`--spec auto` keeps taking it. Continuing reference text and code (16 passages of 512 + 256 tokens), DFlash2 is as
-fast as MTP or faster on all three artifacts at one, two, four and eight requests at once, greedy and sampled: within
-2 % at one request greedy, sampled 7 % faster on the NVFP4 artifacts and level on FP8, and 2-8 % faster at two. MTP
-drafts for at most two requests at a time, so from four requests on it decodes plain while DFlash2 still drafts
-(16-25 % faster at four); at eight, DFlash2 drafts on FP8 (11-13 % faster) and, like MTP, decodes plain on the NVFP4
-artifacts. A `--spec-min-p` cut on DFlash2 gave no gain; MTP's draft cut refitted to the new heads was up to 4 %
-faster at one request and not at two
+`--spec auto` keeps taking it. Continuing reference text and code (16 passages of 512 + 256 tokens) the two are
+closer: at one request DFlash2 is within 3 % of MTP greedy, 4-5 % faster sampled on the NVFP4 artifacts and 3 %
+slower sampled on FP8. Since 2026-12-08 MTP drafts for two or more requests at a time too (the `mtp-rows` fast path, [Routes and
+precision](#routes-and-precision)), where it used to decode plain from three requests on: against DFlash2 it is 2-6 %
+faster greedy at two to four requests on the NVFP4 artifacts and level on FP8, and sampled 3-6 % slower at two and
+within 2 % from three; at eight both decode plain on the NVFP4 artifacts and draft level on FP8. MTP's draft cut now
+uses rates refitted to the new heads, which Qwen3.8-Flash-Next's heads match: up to 4 % faster at one request, and on
+text it was not fitted to 1-2 % greedy (level sampled) on this model and 3 % on Flash-Next. A `--spec-min-p` cut on
+DFlash2 gave no gain
 ([measurements](maintainer/qwen4_35b_a3b-design.md#121-the-optimised-auto-configuration-r14-the-fastest-toks)).
 
 On Dense8 with its head screens, greedy rounds score the LM head through its 2-bit screen and rescore the closest rows
@@ -338,6 +340,28 @@ requests as the batch drains, at the seven-lane saving a round (0.6-0.9 ms over 
 and the cost check at one and four requests with 113 slots (eight lanes take 128). The time of every step in one A/B
 against the engine before 2026-12-06 was not measured.
 
+N-gram copies (`--ngram-draft-tokens`, alone or beside DFlash2) and their trees (`--ngram-tree-nodes`) run as on
+Qwen3.8-Flash-Next ([n-gram trees](ngram.md#n-gram-trees)); with the experts in VRAM their tree rounds replay CUDA
+Graphs captured at startup, as DFlash2 trees' do. `--draft-tree-nodes N` (with `--spec dflash2`, `N` from
+`draft tokens + 2` to 32) or `auto` lets a one-request round verify a tree of DFlash2 drafts in place of its chain: the
+chain is the tree's main chain, and up to `--draft-tree-paths` (at most 3) branches from the drafter's candidate lattice
+each run as their own row over the request's state, 16 columns together with the routed experts in VRAM (the NVFP4
+artifacts on a 32 GB card) and 8 with them offloaded (the FP8 artifact; uncaptured, and a second branch fits only beside
+a chain of at most 3 drafts, so a fixed `--draft-tokens` above 3 refuses `N` and `auto` verifies chains there). `auto` gives each tree as many tokens as its branches hold in those columns: 15 for the
+7-draft block in VRAM, the tree an `N` of 16 gives, so its plan and rounds are that option's; where trees cannot run
+(`--reproducible`, `--lossless`, `vq2`, `k4v2` or `bf16p` KV, the MTP drafter) it verifies chains with a startup warning,
+where an `N` is refused. A round takes the tree only when the request's learned tree gain and the measured round times
+make it faster than the chain ([DFlash2 trees](maintainer/tree-verification.md#qwen4-dflash2-trees)); rounds of several
+requests verify chains.
+On Dense8 at a 32K context the option plans 34 MiB more VRAM at one lane (`--plan`; 56 MiB at four lanes, measured
+before the plan stopped reserving a node a tree's columns cannot hold, which saved 2 MiB at one lane), and its graph
+allowance grows 20 MiB to 276 MiB for the CUDA Graphs of its tree rounds' 22 shapes, captured at startup (one lane: 54
+MiB less left free, the largest context 423,296 tokens against 426,048; the startup graphs took 102 MiB against the
+chains' 40, inside the allowance); `auto` plans the same bytes as `16`. Without the option the plan and every round are unchanged. On
+copy-heavy prompts and prose continuations (2026-12-08, one greedy request) no tree beat the chain: the option's probes
+verified 4 trees in about 900 rounds, decode 0.35 % slower on the copies with the chain's text, and 5.2 % slower on
+prose, whose greedy text differed from the chain's in 3 of 8 segments, which accepted fewer drafts.
+
 ## Routes and precision
 
 - The default route runs the four request-coupling paths Qwen3.8-Flash-Next runs: two-row drafting rounds with
@@ -387,6 +411,22 @@ against the engine before 2026-12-06 was not measured.
 
   Greedy output equalled plain decode on all 16 measured segments at two, three and four lanes (a request's output can
   still depend on the requests beside it: see the next point).
+- A sixth, `mtp-rows` (since 2026-12-08), forms the same rounds with the MTP drafter, within the same caps: every
+  row's MTP chain verified in one call, the drafts per request chosen each round from the draft cut's calibrated
+  acceptance against the rounds' measured cost, and a plain round where drafting would not pay. Before it MTP drafted
+  in rounds of one or two requests only. Against MTP without it (16 requests of 512 + 256 tokens, INT8 KV, generated
+  tok/s, two runs each): Dense8 greedy 9 % faster at two lanes, 34 % at three, 26 % at four, 8 % at six, level at
+  eight (rounds of eight requests decode plain at resident experts); sampled 6 %, 28 %, 23 %, 8 % and 1 %; the
+  bit-exact artifact greedy 9 % and 33 % at two and four, at eight 1.1 % slower in one session and level in a rerun
+  (all but 16 of its rounds there plain), sampled 5 %, 28 % and level; FP8 (rounds of up to eight requests) greedy
+  5 %, 21 % and 15 % at two, four and eight, sampled 4 %, 20 % and 12 %. Greedy output is not always plain decoding's:
+  against MTP without it, 14 or 15 of 16 segments equal at two to four lanes on Dense8 and FP8, 12 and 15 on the
+  bit-exact artifact at two and four, all 16 at six and eight resident lanes, and 2 on FP8 at eight (as with
+  `dflash2-rows`: rounds of five to eight requests verify past 8 columns on other kernels). Of the 12 segments parting
+  at two to four lanes, 7 give one-lane decoding's tokens (MTP's batched rounds without the path were the ones apart)
+  and 5 their own, all coherent near-tie word choices. `--reproducible` keeps a request's output independent of the
+  others. Qwen3.8-Flash-Next takes it too since 2026-12-08 (+8-12 % at four lanes there, level at six, and at eight 3 %
+  slower greedy, 3 % faster sampled; the owner's decision).
 - Three kernel paths. `router-mma`: a prompt's router on BF16 tensor cores (another FP32 summation order; prompts
   2.5-2.7 % faster). `qsa-prepare-fused`: the QSA decode prepare in one kernel (BF16, INT8, FP8, NVFP4 and K8V4 KV;
   plain decode 1.9 % faster). `q8-dual-int8` (Dense8): the wide Q8 dense projections of prompt calls (the GDN input
@@ -538,14 +578,19 @@ becomes `<t seconds><|vision_start|>...<|vision_end|>` inside the template's own
 The artifact renders Qwen's compat chat template, which encodes conversations as the release's reference encoder
 (`encoding_qwen4.py`) does: the same text and ids for every thinking control, preserved reasoning, tools and tool
 results. Reasoning effort maps none to thinking off, minimal and low to low, medium and high to high, and xhigh and max
-to xhigh. Tool calls are Qwen3-Coder XML, read by Infernix's parser as for the other Qwen models: by default
+to xhigh. The template closes reasoning tightly, `<think>reasoning</think>answer` with no line breaks around the marker
+(the encoder trims both sides), and Infernix reads that close from the template when it loads: a reached thinking budget
+commits Qwen's early-close guidance, or `--thinking-budget-message`, followed by `</think>` alone (a message that ends
+with `</think>`, with or without line breaks around it, has it replaced by the bare marker), and a constrained turn
+(tools or a JSON answer) begins its answer right after the close token, where the Qwen3.5-family models require
+`\n\n`. Tool calls are Qwen3-Coder XML, read by Infernix's parser as for the other Qwen models: by default
 (`--tolerant-tool-calls on`, this model's default for now) with its normalization and recovery, and with
 `--tolerant-tool-calls off` in its strict all-or-nothing form. Where it reads output differently from the release's
 reference parser (`qwen4_detector.py`) is listed in [serving](serving.md#openai-chat-completions).
 
 ## Ablation sidecars
 
-`--ablate FILE` cuts a direction out of the `attn` and `mlp` lanes of any of the 40 layers (`direction_dim` 2,048)
+`--ablate FILE` cuts a direction out of the `attn` and `mlp` lanes of any of the 40 layers (a direction 2,048 wide)
 inside the hyper-connection injects, and `--dynamic-ablation on` applies a sidecar's cut only to the requests its gate
 sends to it, read at the end of each user message ([Ablation sidecars](ablate.md#dynamic-ablation)). `tools/ablate`
 fits both for this model ([Fitting an ablation sidecar](ablate-fitting.md)). A refusal-cut sidecar with its gate
@@ -576,7 +621,7 @@ measured perplexity and speed are in [Looped Qwen4-35B-A3B](looped-qwen.md#loope
   start refuses it). No such route was built: on the RTX 5090 the block-scaled E2M1 x E4M3 MMA issues at the rate of
   E4M3 x E4M3 (16 clocks an instruction, measured; the FP4 rate needs both operands in FP4, and these weights are
   8-bit), so 4-bit activations would compute no faster than `--a8-activations`' one term.
-- LoRA adapters, tree verification of neural drafts (`--draft-tree-nodes`; the start refuses it) and GGUF imports.
+- LoRA adapters, tree verification of MTP drafts (the start refuses both) and GGUF imports.
 
 ## Performance
 

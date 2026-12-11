@@ -28,6 +28,7 @@ add_library(infernix_engine STATIC
   engine/qwen4_instance.cpp
   engine/gemma4_instance.cpp
   engine/inkling2_instance.cpp
+  engine/model_shelf.cpp
   contract/sampling.cpp
   engine/engine.cpp
 )

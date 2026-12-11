@@ -19,6 +19,7 @@
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/inkling2_instance.h"
+#include "runtime/engine/model_shelf.h"
 #include "runtime/engine/qwen4_instance.h"
 #include "runtime/engine/gemma4_instance.h"
 #include "runtime/expert_offload/host_slot_pool.h"
@@ -425,7 +426,8 @@ public:
     }
 
     explicit Impl(EngineOptions engine_options,
-                  std::shared_ptr<runtime::expert_offload::HostSlotPool> slot_pool = nullptr)
+                  std::shared_ptr<runtime::expert_offload::HostSlotPool> slot_pool = nullptr,
+                  const std::shared_ptr<runtime::ModelShelf>& shelf                = nullptr)
         : options(normalize(std::move(engine_options))),
           device(initialize_device(options)) {
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
@@ -454,11 +456,11 @@ public:
             return;
         }
         if (architecture == models::Architecture::Inkling2Loop) {
-            auto constructed = runtime::construct_inkling2(options, device);
-            options = std::move(constructed.options);
-            inkling = std::move(constructed.instance);
-            load = std::move(constructed.load);
-            model_metadata = std::move(constructed.model_metadata);
+            auto constructed    = runtime::construct_inkling2(options, device, nullptr, shelf);
+            options             = std::move(constructed.options);
+            inkling             = std::move(constructed.instance);
+            load                = std::move(constructed.load);
+            model_metadata      = std::move(constructed.model_metadata);
             load.cuda_sync_mode = device.sync_mode();
             load.temporary_switches = temporary_switches::describe(temporary_switches::Scope::Inkling2);
             sampling_defaults = inkling->frontend.sampling_defaults();
@@ -472,7 +474,7 @@ public:
             return;
         }
         if (architecture == models::Architecture::Qwen4) {
-            auto constructed  = runtime::construct_qwen4(options, device, nullptr, std::move(slot_pool));
+            auto constructed  = runtime::construct_qwen4(options, device, nullptr, std::move(slot_pool), shelf);
             options           = std::move(constructed.options);
             qwen4             = std::move(constructed.instance);
             load              = std::move(constructed.load);
@@ -490,7 +492,7 @@ public:
             return;
         }
         const bool tree_auto_requested = options.speculative.draft_tree_auto;
-        auto constructed               = runtime::construct_model(options, device);
+        auto constructed               = runtime::construct_model(options, device, nullptr, shelf);
         active                         = std::move(constructed.instance);
         load                           = std::move(constructed.load);
         model_metadata                 = std::move(constructed.model_metadata);
@@ -626,6 +628,9 @@ public:
     // cudaFreeHost), shared with every Program started on the host.
     std::shared_ptr<runtime::expert_offload::HostSlotPool> slots =
         std::make_shared<runtime::expert_offload::HostSlotPool>([](void* p) { (void)cudaFreeHost(p); });
+    // The resident model (Inkling 2, the Qwen3.5 family's) the last Engine on the host kept, for the next start of the
+    // same weights (runtime/engine/model_shelf.h).
+    std::shared_ptr<runtime::ModelShelf> models = std::make_shared<runtime::ModelShelf>();
 };
 
 EngineHost::EngineHost() : impl_(std::make_shared<Impl>()) {}
@@ -634,7 +639,10 @@ EngineHost::EngineHost(EngineHost&&) noexcept            = default;
 EngineHost& EngineHost::operator=(EngineHost&&) noexcept = default;
 
 void EngineHost::release() noexcept {
-    if (impl_) { impl_->slots->release_idle(); }
+    if (impl_) {
+        impl_->slots->release_idle();
+        impl_->models->release();
+    }
 }
 
 std::uint64_t EngineHost::kept_bytes() const noexcept {
@@ -700,7 +708,7 @@ Engine::Engine(EngineOptions options, EngineHost& host) {
     StartupPhaseScope startup_phase(startup_observer, StartupPhase::EngineStartup);
     // The Program shares the host's slot pool (ProgramOptions::expert_slot_pool): its tier gives the chunks back
     // when it ends, even after the host itself is gone.
-    impl_ = std::make_shared<Impl>(std::move(options), host.impl_->slots);
+    impl_ = std::make_shared<Impl>(std::move(options), host.impl_->slots, host.impl_->models);
     startup_phase.complete();
 }
 

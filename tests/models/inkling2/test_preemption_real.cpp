@@ -16,6 +16,10 @@
 // 8. Two requests cancelled once one is paused (the paused one never resumes), then a third request: the Program keeps
 //    no capture result after it (testing::known_captures), so neither a cancelled pause's captures nor a released
 //    lane's last capture, landing after its release, stays behind.
+// 9. Trees (opt-in): n-gram copies with --ngram-tree-nodes 16 (and the DFlash2 trees when the companion drafts), every
+//    tree taken and every third wide copy's first draft rejected, so side paths win: a request runs its tree rounds alone
+//    while the other is paused, and again once resumed (its new binding syncs the shadow lanes whole; a stale shadow
+//    would show as a side path's wrong tokens). With the prefix cache, and without it (the resume replays its ledger).
 // Reported: preemptions, snapshot restores, replays, replayed tokens and the time paused per case.
 //
 //   INFERNIX_INKLING2_ARTIFACT   an artifact converted with the inkling2_mini recipe (with its DSpark drafter and the
@@ -24,6 +28,7 @@
 //   INFERNIX_INKLING2_ONLY_CANCEL_CASE                                    run 8 alone
 
 #include "infernix/engine.h"
+#include "models/engine_host.h"
 #include "models/inkling2/drafter_choice.h"
 #include "models/inkling2/program/test_taps.h"
 
@@ -56,6 +61,7 @@ struct Setup {
     bool cache            = true;
     std::uint32_t chunk   = 0; // the default
     bool a8               = false;
+    bool trees            = false; // n-gram copies and trees (and DFlash2 trees with the companion)
 };
 
 infernix::EngineOptions options_for(const std::filesystem::path& artifact, std::uint32_t lanes, std::uint32_t pool_tokens,
@@ -75,6 +81,13 @@ infernix::EngineOptions options_for(const std::filesystem::path& artifact, std::
     if (setup.dspark) { infernix::test::inkling2::use_drafter(options.speculative); } // DSpark or the DFlash2 companion
     options.speculative.draft_tokens      = 7;
     options.speculative.draft_tokens_auto = true;
+    if (setup.trees) {
+        options.speculative.ngram_draft_tokens = 15;
+        options.speculative.ngram_min_match    = 4;
+        options.speculative.ngram_tree_nodes   = 16;
+        options.speculative.draft_tree_paths   = 3;
+        if (setup.dspark && infernix::test::inkling2::dflash2_drafter()) { options.speculative.draft_tree_nodes[0] = 16; }
+    }
     options.diagnostic_observer.callback = [](const infernix::Diagnostic& d) {
         if (d.level >= infernix::DiagnosticLevel::Warning) { std::cerr << "[engine " << static_cast<int>(d.level) << "] " << d.message << '\n'; }
     };
@@ -165,18 +178,49 @@ Totals pressure(const std::filesystem::path& artifact, const std::vector<Job>& j
     const auto lanes = static_cast<std::uint32_t>(jobs.size());
     std::vector<Tokens> reference;
     {
-        infernix::Engine engine(options_for(artifact, lanes, lanes * setup.context, setup));
+        infernix::Engine engine = infernix::test::start_engine(options_for(artifact, lanes, lanes * setup.context, setup));
         reference = solo(engine, jobs);
     }
-    infernix::Engine engine(options_for(artifact, lanes, setup.context, setup));
+    infernix::Engine engine = infernix::test::start_engine(options_for(artifact, lanes, setup.context, setup));
     const Totals totals = together(engine, jobs, reference, label);
     require(totals.preemptions != 0, label + ": the requests never outgrew the pool (no preemption)");
     return totals;
 }
 
+// Case 9: `pressure` with every tree taken and forced side wins; the pressured Engine must run tree rounds that a side
+// path wins (the reference Engine's own rounds are left out).
+void trees_under_pressure(const std::filesystem::path& artifact, const std::vector<Job>& jobs, const std::string& label,
+                          Setup setup) {
+    namespace testing = infernix::models::inkling2::testing;
+    setup.trees       = true;
+    testing::set_tree_policy(testing::TreePolicy::Always);
+    testing::set_copy_everything(true, 3);
+    const auto lanes = static_cast<std::uint32_t>(jobs.size());
+    std::vector<Tokens> reference;
+    {
+        infernix::Engine engine(options_for(artifact, lanes, lanes * setup.context, setup));
+        reference = solo(engine, jobs);
+    }
+    const testing::TreeRounds before = testing::tree_rounds();
+    Totals totals;
+    {
+        infernix::Engine engine(options_for(artifact, lanes, setup.context, setup));
+        totals = together(engine, jobs, reference, label);
+    }
+    const testing::TreeRounds after = testing::tree_rounds();
+    testing::set_copy_everything(false);
+    testing::set_tree_policy(testing::TreePolicy::Cost);
+    std::cout << label << ": tree rounds " << after.rounds - before.rounds << ", " << after.side_wins - before.side_wins
+              << " won by a side path; shadow syncs " << after.syncs - before.syncs << " ("
+              << after.full_syncs - before.full_syncs << " whole)\n";
+    require(totals.preemptions != 0, label + ": the requests never outgrew the pool (no preemption)");
+    require(after.rounds > before.rounds, label + ": no tree round");
+    require(after.side_wins > before.side_wins, label + ": no side path won (promotion not exercised)");
+}
+
 void cancelled_while_paused(const std::filesystem::path& artifact, const std::vector<Job>& jobs) {
     const Setup setup;
-    infernix::Engine engine(options_for(artifact, 2, setup.context, setup));
+    infernix::Engine engine = infernix::test::start_engine(options_for(artifact, 2, setup.context, setup));
     std::atomic<bool> cancel{false};
     const infernix::CancellationView cancellation([&cancel] { return cancel.load(); });
     std::array<std::string, 2> outcomes;
@@ -225,11 +269,13 @@ void owner_configuration(const std::filesystem::path& artifact) {
     options.speculative.backend_auto      = true;
     options.speculative.draft_tokens_auto = true;
     options.speculative.proposal_head     = infernix::ProposalHead::Optimized;
+    // The model the host kept is freed first: Engine::plan reads the free memory as a start does.
+    infernix::test::engine_host().release();
     const infernix::EnginePlan plan = infernix::Engine::plan(options);
     std::cout << "owner configuration: plan " << (plan.fits ? "fits" : "refused: " + plan.error) << ", KV pool "
               << plan.vram.kv_tokens << " tokens, " << (plan.vram.left_bytes >> 20U) << " MiB left\n";
     require(plan.fits && plan.vram.kv_tokens >= 240000, "owner configuration: the plan does not fit one 240,000-token context");
-    infernix::Engine engine(options);
+    infernix::Engine engine = infernix::test::start_engine(options);
     const auto result = engine.generate(engine.prepare_tokens(prompt(engine, 200, 9)), greedy(32));
     require(result.generated_token_ids.size() == 32, "owner configuration: the request did not complete");
     std::cout << "owner configuration: started and served a request\n";
@@ -248,7 +294,7 @@ int main() {
         {
             Setup probe;
             probe.cache = false;
-            infernix::Engine engine(options_for(artifact, 1, probe.context, probe));
+            infernix::Engine engine = infernix::test::start_engine(options_for(artifact, 1, probe.context, probe));
             // 1,500-token prompts and 900-token replies: two lanes hold ~4,800 positions of a 4,096-token pool.
             two   = {{prompt(engine, 1500, 0), greedy(900)}, {prompt(engine, 1500, 1), greedy(900)}};
             three = {{prompt(engine, 1100, 2), sampled(700, 7001)},
@@ -279,6 +325,9 @@ int main() {
             require(uncached.replayed_tokens != 0, label + ": a resume without the prefix cache replays its ledger");
         }
         pressure(artifact, prompts, "a prompt prefilling in 512-token chunks beside a reply", {.chunk = 512});
+        trees_under_pressure(artifact, two, "greedy, copies alone, n-gram trees", {});
+        trees_under_pressure(artifact, two, "greedy, drafter, trees, --kv-dtype int8, no prefix cache",
+                             {.dspark = true, .kv = KV::Int8Group64, .cache = false});
         if (std::getenv("INFERNIX_INKLING2_NO_SCALE_CASE") == nullptr) {
             pressure(artifact, long_two, "at scale: 32,768-token pool, DSpark, --kv-dtype int8",
                      {.context = 32768, .dspark = true, .kv = KV::Int8Group64});

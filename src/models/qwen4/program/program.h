@@ -382,6 +382,13 @@ inline constexpr std::uint64_t kProgramBlockAlignment = 4096;
 // N-gram trees: the most root-to-leaf paths (verification rows) one tree round verifies (ProgramOptions::ngram_tree_paths).
 inline constexpr std::uint32_t kNgramTreeMaximumPaths = 3;
 
+// A DFlash2 tree round on offloaded experts verifies at most this many columns: DFlash2's widest chain verification
+// (1 + 7 drafts), so its calls take the routes and widths the chains' quality covers. On Flash-Next's NVIDIA Dense8,
+// 16-column tree verifications took tokens up to 7.2 nats below the exact model's choice where the 8-column chains'
+// stayed within 3.2 on that prompt (2026-12-08); past 8 columns the dense routes leave their column-invariant SIMT
+// instances (design 11.3). A second path fits only beside a chain of at most kOffloadedTreeColumns / 2 - 1 drafts.
+inline constexpr std::int32_t kOffloadedTreeColumns = 8;
+
 struct ProgramOptions {
     std::uint32_t max_context     = 0;
     std::uint32_t max_concurrency = 1;
@@ -485,6 +492,13 @@ struct ProgramOptions {
     // them all, or with auto_draft_length the prefix its draft-length policy chooses. A longer n-gram
     // proposal, when enabled, replaces a round's drafts as it replaces MTP's.
     std::uint32_t dflash2_draft_tokens = 0;
+    // DFlash2 trees (--draft-tree-nodes; docs/maintainer/tree-verification.md, "Qwen4 DFlash2 trees"): a one-row
+    // DFlash2 round may verify its drafter's tree (ops::candidate_selector_tree over the proposal's lattice) of at
+    // most draft_tree_nodes tokens (dflash2_draft_tokens + 2..32) as at most draft_tree_paths
+    // (2..kNgramTreeMaximumPaths) verification rows, one per root-to-leaf path, whose columns together fit 16, when
+    // it beats the chain by expected tokens per measured round time. 0 keeps neural drafts on chain verification.
+    std::uint32_t draft_tree_nodes = 0;
+    std::uint32_t draft_tree_paths = 0;
     // The automatic draft length (--draft-tokens auto, design 11.3): each one-row round drafts the
     // length in 0..mtp_draft_tokens that maximizes its expected tokens per round time, and a pair
     // round one length in 0..min(mtp_draft_tokens, 2) from both rows' acceptance (DFlash2: its
@@ -515,10 +529,11 @@ struct ProgramOptions {
     //   recomputes generated tokens as prefill); without it a request holds its whole extent from
     //   admission.
     bool pair_speculation  = false;
-    // row_speculation (dflash2-rows, DFlash2): rounds of two to four rows draft (with offloaded experts up to seven, at
-    // one draft a row past four), one proposal for every row and one verify call of at most kRowsMaxColumns columns (14
-    // at seven rows), each round's drafts per row chosen from the
-    // rows' calibrated draft probabilities against the measured cost of such rounds (rows_width); it takes over
+    // row_speculation (dflash2-rows with DFlash2, mtp-rows with MTP): rounds of two to four rows draft (with offloaded
+    // experts up to seven, at one draft a row past four), one verify call of at most kRowsMaxColumns columns (14 at
+    // seven rows). DFlash2: one proposal for every row, its drafts per row chosen from the rows' calibrated draft
+    // probabilities against the measured cost of such rounds (rows_width). MTP: one chain length for every row, chosen
+    // before drafting from the rows' per-position acceptance against the same costs (mtp_rows_length). It takes over
     // two-row rounds from pair_speculation.
     bool row_speculation   = false;
     bool free_cache_resume = false;
