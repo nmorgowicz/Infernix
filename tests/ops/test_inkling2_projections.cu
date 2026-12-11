@@ -6,7 +6,8 @@
 // runs the wide kernel, the weights held across passes). linear() runs 8 columns a call (its column-invariant skinny
 // route), so the oracle is linear's arithmetic itself; its accuracy is the Linear Op's qualification.
 // Q8 storage (the lossy 8-bit weights) against an FP64 oracle on the stored codes and scales decoded on the host, within
-// the FP32 fold's error bound, and every column equal to the same column projected alone (run_q8). 8-bit inputs
+// the FP32 fold's error bound, and every column equal to the same column projected alone (run_q8); on the decode route
+// also in q8_tiles16 order (the DSpark drafter block's shapes), the tiled planes exactly the row quantizer's. 8-bit inputs
 // (projections_mma's x8, --a8-activations): bit for bit the contract's order emulated on the host from the codec's
 // definition, within FP64's bound, every column equal to the column alone (run_a8).
 
@@ -30,6 +31,8 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace canon = infernix::ops::canon;
@@ -121,8 +124,18 @@ double f16_value(std::uint16_t h) {
 using ProjectionsFn = void (*)(const ik::ProjectionArgs&, cudaStream_t);
 // fn: the fold (projections, bound (K / 32 + 5) 2^-24 sum|wx|) or an MMA route (projections_mma, the prompt route's, and
 // projections_dmma, the decode route's: (K / 16 + 5) 2^-23 sum|wx|: per 32-group an MMA sum then an fma with its scale).
+// tiles (projections_dmma only): the call's matrices in q8_tiles16 order (ops::quantize_bf16_q8_g32_tiles16; core/
+// weight.h QuantLayout::Q8Tiles16), every code and scale exactly the row quantizer's at its place in that order, and the
+// oracle decoding the tiled planes by the layout's definition.
+std::size_t tile_code(int r, int j, int k) { // q8_tiles16: row r's element j
+    return (static_cast<std::size_t>(r / 16) * (k / 32) + j / 32) * 512 + (4 * (r % 8) + j % 32 / 8) * 16 +
+           (r % 16 / 8) * 8 + j % 8;
+}
+std::size_t tile_scale(int r, int g, int k) { // q8_tiles16: row r's group g
+    return (static_cast<std::size_t>(r / 16) * (k / 32) + g) * 16 + (r % 8) * 2 + r % 16 / 8;
+}
 void run_q8(const Case& c, int columns, std::uint32_t seed, ProjectionsFn fn = ik::projections, bool mma = false,
-            const char* label = nullptr) {
+            const char* label = nullptr, bool tiles = false) {
     std::mt19937 gen(seed);
     const int word = c.fp32 ? 4 : 2;
     std::uint16_t* x[3];
@@ -139,6 +152,7 @@ void run_q8(const Case& c, int columns, std::uint32_t seed, ProjectionsFn fn = i
     for (int i = 0; i < 3; ++i) { args.x[i] = x[i]; }
     std::vector<void*> blocks;
     std::vector<std::vector<double>> want, scale_sum;
+    long relaid = 0; // tiles: codes or scales not the row quantizer's at their q8_tiles16 place
     for (const auto& [rows, input] : c.segments) {
         auto* w   = dalloc<std::uint16_t>(static_cast<std::size_t>(rows) * c.k);
         auto host = random_bf16(static_cast<std::size_t>(rows) * c.k, 0.03F, gen);
@@ -152,21 +166,50 @@ void run_q8(const Case& c, int columns, std::uint32_t seed, ProjectionsFn fn = i
                             static_cast<std::size_t>(rows) * infernix::ops::q8_g32_padded_columns(c.k);
         const Weight q = infernix::ops::quantize_bf16_q8_g32(bf16_weight(w, rows, c.k), block, scale_plane, nullptr);
         cuda_check(cudaDeviceSynchronize(), "quantize");
-        cudaFree(w);
         blocks.push_back(block);
         const int stride = static_cast<int>(q.padded_shape[1]);
         std::vector<std::int8_t> codes(static_cast<std::size_t>(rows) * stride);
         std::vector<std::uint16_t> scales(static_cast<std::size_t>(rows) * (stride / 32));
         cuda_check(cudaMemcpy(codes.data(), q.qdata, codes.size(), cudaMemcpyDeviceToHost), "download");
         cuda_check(cudaMemcpy(scales.data(), q.scales, scales.size() * 2, cudaMemcpyDeviceToHost), "download");
+        Weight tq;
+        std::vector<std::int8_t> tcodes;
+        std::vector<std::uint16_t> tscales;
+        if (tiles) {
+            const std::size_t code_bytes = static_cast<std::size_t>(rows) * c.k;
+            void* tblock = dalloc<std::uint8_t>(code_bytes + code_bytes / 16);
+            tq = infernix::ops::quantize_bf16_q8_g32_tiles16(bf16_weight(w, rows, c.k), tblock,
+                                                             static_cast<std::uint8_t*>(tblock) + code_bytes, nullptr);
+            cuda_check(cudaDeviceSynchronize(), "quantize tiles");
+            blocks.push_back(tblock);
+            tcodes.resize(code_bytes);
+            tscales.resize(code_bytes / 32);
+            cuda_check(cudaMemcpy(tcodes.data(), tq.qdata, tcodes.size(), cudaMemcpyDeviceToHost), "download");
+            cuda_check(cudaMemcpy(tscales.data(), tq.scales, tscales.size() * 2, cudaMemcpyDeviceToHost), "download");
+            for (int r = 0; r < rows; ++r) {
+                for (int j = 0; j < c.k; ++j) {
+                    relaid += tcodes[tile_code(r, j, c.k)] != codes[static_cast<std::size_t>(r) * stride + j] ? 1 : 0;
+                }
+                for (int g = 0; g < c.k / 32; ++g) {
+                    relaid += tscales[tile_scale(r, g, c.k)] != scales[static_cast<std::size_t>(r) * (stride / 32) + g] ? 1 : 0;
+                }
+            }
+        }
+        cudaFree(w);
+        // The stored code and scale of row r's element j, from the planes the call reads.
+        const auto code_at = [&](int r, int j) -> double {
+            return tiles ? tcodes[tile_code(r, j, c.k)] : codes[static_cast<std::size_t>(r) * stride + j];
+        };
+        const auto scale_at = [&](int r, int j) -> std::uint16_t {
+            return tiles ? tscales[tile_scale(r, j / 32, c.k)] : scales[static_cast<std::size_t>(r) * (stride / 32) + j / 32];
+        };
         std::vector<double> y(static_cast<std::size_t>(columns) * rows), bound(y.size());
         for (int t = 0; t < columns; ++t) {
             const std::uint16_t* xt = xh[input].data() + static_cast<std::size_t>(t) * c.k;
             for (int r = 0; r < rows; ++r) {
                 double s = 0, a = 0;
                 for (int j = 0; j < c.k; ++j) {
-                    const double wv = codes[static_cast<std::size_t>(r) * stride + j] *
-                                      f16_value(scales[static_cast<std::size_t>(r) * (stride / 32) + j / 32]);
+                    const double wv = code_at(r, j) * f16_value(scale_at(r, j));
                     const double p = wv * canon::bf16_to_f32(xt[j]);
                     s += p, a += std::fabs(p);
                 }
@@ -180,9 +223,10 @@ void run_q8(const Case& c, int columns, std::uint32_t seed, ProjectionsFn fn = i
         seg.rows      = rows;
         seg.input     = input;
         seg.out       = dalloc<std::uint8_t>(static_cast<std::size_t>(columns) * rows * word);
-        seg.codes     = q.qdata;
-        seg.q8_scales = static_cast<const std::uint16_t*>(q.scales);
-        seg.q8_stride = stride;
+        seg.codes     = tiles ? tq.qdata : q.qdata;
+        seg.q8_scales = static_cast<const std::uint16_t*>(tiles ? tq.scales : q.scales);
+        seg.q8_stride = tiles ? c.k : stride;
+        seg.q8_tiles  = tiles;
         args.segments[args.count++] = seg;
     }
     fn(args, nullptr);
@@ -230,9 +274,10 @@ void run_q8(const Case& c, int columns, std::uint32_t seed, ProjectionsFn fn = i
         total += static_cast<long>(n);
     }
     std::printf("%-44s %s T = %2d: %ld of %ld outside the bound (worst |err| / sum|wx| %.2e), %ld differ from the "
-                "column alone\n",
-                c.name, label != nullptr ? label : (mma ? "Q8MMA" : "Q8  "), columns, outside, total, worst, differ);
-    if (outside != 0 || differ != 0) { ++g_failures; }
+                "column alone%s\n",
+                c.name, label != nullptr ? label : (mma ? "Q8MMA" : "Q8  "), columns, outside, total, worst, differ,
+                tiles ? (relaid == 0 ? ", tiles exact" : ", TILES MISPLACED") : "");
+    if (outside != 0 || differ != 0 || relaid != 0) { ++g_failures; }
     for (auto* p : x) { cudaFree(p); }
     for (auto* p : blocks) { cudaFree(p); }
     for (int s = 0; s < args.count; ++s) { cudaFree(args.segments[s].out); }
@@ -607,6 +652,104 @@ void run_case(const Case& c, int columns, std::uint32_t seed, bool packed) {
     for (auto* p : wants) { cudaFree(p); }
 }
 
+// tanh_out (the message gates' forget and gain as their activations, GateExitArgs::fg_activated): every output exactly
+// canon::tanh_c of the same call's plain FP32 output (an exact transform of the plain route, whose arithmetic the cases
+// above qualify), on the route a forget-gain decode or verify call takes (BF16 storage, projections_dmma). The weights
+// spread the outputs over tanh's series and exponential ranges and, with the 3e4 entries, its saturation.
+// tanh_refusal: every other use is refused.
+void run_tanh(const Case& c, int columns, std::uint32_t seed, ProjectionsFn fn, const char* label) {
+    std::mt19937 gen(seed);
+    std::uint16_t* x[3];
+    for (auto& p : x) {
+        p = dalloc<std::uint16_t>(static_cast<std::size_t>(columns) * c.k);
+        const auto host = random_bf16(static_cast<std::size_t>(columns) * c.k, 1.0F, gen);
+        cuda_check(cudaMemcpy(p, host.data(), host.size() * 2, cudaMemcpyHostToDevice), "upload");
+    }
+    ik::ProjectionArgs plain, act;
+    plain.columns = columns;
+    plain.k       = c.k;
+    plain.fp32_out = true;
+    for (int i = 0; i < 3; ++i) { plain.x[i] = x[i]; }
+    act          = plain;
+    act.tanh_out = true;
+    std::vector<std::uint16_t*> weights;
+    std::vector<float*> outs, acts;
+    for (const auto& [rows, input] : c.segments) {
+        auto* w   = dalloc<std::uint16_t>(static_cast<std::size_t>(rows) * c.k);
+        auto host = random_bf16(static_cast<std::size_t>(rows) * c.k, 0.2F, gen);
+        for (std::size_t i = 0; i < host.size(); i += 997) {
+            host[i] = (i / 997) % 3 == 0 ? std::uint16_t{0} : canon::f32_to_bf16_rn((i / 997) % 3 == 1 ? 3.0e4F : 1.0e-9F);
+        }
+        cuda_check(cudaMemcpy(w, host.data(), host.size() * 2, cudaMemcpyHostToDevice), "upload");
+        weights.push_back(w);
+        outs.push_back(dalloc<float>(static_cast<std::size_t>(columns) * rows));
+        acts.push_back(dalloc<float>(static_cast<std::size_t>(columns) * rows));
+        ik::ProjectionSegment seg;
+        seg.rows  = rows;
+        seg.input  = input;
+        seg.weight = w;
+        seg.out                       = outs.back();
+        plain.segments[plain.count++] = seg;
+        seg.out                       = acts.back();
+        act.segments[act.count++]     = seg;
+    }
+    fn(plain, nullptr);
+    fn(act, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "projections tanh_out");
+    long differ = 0, total = 0, saturated = 0, series = 0;
+    for (std::size_t s = 0; s < outs.size(); ++s) {
+        const std::size_t n = static_cast<std::size_t>(columns) * c.segments[s].first;
+        std::vector<float> got(n), raw(n);
+        cuda_check(cudaMemcpy(raw.data(), outs[s], n * 4, cudaMemcpyDeviceToHost), "download");
+        cuda_check(cudaMemcpy(got.data(), acts[s], n * 4, cudaMemcpyDeviceToHost), "download");
+        for (std::size_t i = 0; i < n; ++i) {
+            const float want = canon::tanh_c(raw[i]);
+            differ += std::memcmp(&got[i], &want, 4) != 0 ? 1 : 0;
+            saturated += std::fabs(want) == 1.0F ? 1 : 0;
+            series += std::fabs(raw[i]) < 0.5F ? 1 : 0;
+        }
+        total += static_cast<long>(n);
+    }
+    std::printf("%-44s %s tanh_out T = %3d: %ld of %ld outputs differ from tanh_c(plain) (%ld below 0.5, %ld saturated)\n",
+                c.name, label, columns, differ, total, series, saturated);
+    if (differ != 0 || series == 0 || saturated == 0) { ++g_failures; }
+    for (auto* p : x) { cudaFree(p); }
+    for (auto* p : weights) { cudaFree(p); }
+    for (auto* p : outs) { cudaFree(p); }
+    for (auto* p : acts) { cudaFree(p); }
+}
+
+// A tanh_out call the op refuses before any launch (host-only arguments): `what` names the case, `expected` a part of
+// the message.
+void tanh_refusal(ProjectionsFn fn, const char* what, bool fp32, bool q8, bool x8, const char* expected) {
+    alignas(16) static std::uint16_t words[16];
+    alignas(16) static std::int32_t ints[16];
+    ik::ProjectionArgs a;
+    a.columns           = 1;
+    a.k                 = 64;
+    a.count             = 1;
+    a.x[0]              = words;
+    a.segments[0].rows  = 16;
+    a.segments[0].out   = ints;
+    a.fp32_out          = fp32;
+    a.tanh_out          = true;
+    if (q8) {
+        a.segments[0].codes     = words;
+        a.segments[0].q8_scales = words;
+        a.segments[0].q8_stride = 128;
+    } else {
+        a.segments[0].weight = words;
+    }
+    if (x8) { a.x8[0] = ints; }
+    std::string message = "no refusal";
+    try {
+        fn(a, nullptr);
+    } catch (const std::invalid_argument& e) { message = e.what(); }
+    const bool ok = message.find(expected) != std::string::npos;
+    std::printf("tanh_out refused, %-36s: %s%s\n", what, message.c_str(), ok ? "" : "  FAILED");
+    if (!ok) { ++g_failures; }
+}
+
 // Halved inputs (ProjectionArgs::x_tail; the sliding visits' gate downs [64, 4608] x 3, whose inputs share their first half): the same
 // bits as whole [T][K] inputs, at widths of every wide tile shape of few rows. kK 384 (an odd multiple of 128): halves of 192, not whole
 // 128-wide K tiles, so calls of at most 256 columns take a 64-wide schedule instead of the 128-wide one.
@@ -699,6 +842,17 @@ INFERNIX_OP_TEST(inkling2_projections) {
         // 8-bit inputs on the prompt route (every tile shape: <= 16 columns, <= 128 or few rows, wide).
         for (const int columns : {1, 4, 16, 17, 100, 300, 2048}) { run_a8(c, columns, seed++, false); }
     }
+    // Q8 in q8_tiles16 order on the decode route: the DSpark drafter block's projections (loaded in that order: q/k/v,
+    // gate/up, down, o = W_o's shape), one and two column groups (NT 1 and 2) and a call of two launches.
+    const std::vector<Case> tile_cases = {{"DSpark q/k/v [3072 | 1024 | 1024, 2304]", 2304, false, {{3072, 0}, {1024, 0}, {1024, 0}}},
+                                          {"DSpark gate/up [9216 | 9216, 2304]", 2304, false, {{9216, 0}, {9216, 0}}},
+                                          {"DSpark down [2304, 9216]", 9216, false, {{2304, 0}}},
+                                          cases[3]};
+    for (const auto& c : tile_cases) {
+        for (const int columns : {1, 3, 9, 16, 17}) {
+            run_q8(c, columns, seed++, ik::projections_dmma, true, "Q8TILE", true);
+        }
+    }
     run_a8(cases[0], 40, seed++, true);
     run_a8(cases[0], 300, seed++, true);
     // The message gates' forget and gain (K = 64: one half stage) and the router's shape, on 8-bit inputs.
@@ -726,6 +880,18 @@ INFERNIX_OP_TEST(inkling2_projections) {
         // sum |w x|, lies inside this criterion, and its narrow and wide kernels give a column's bits alone.
         for (const int columns : {1, 3, 16, 17, 40, 300}) { run_mma(c, columns, seed++, ik::projections, "SIMT"); }
     }
+    // tanh_out on the forget-gain decode and verify calls' route: three kinds (the attention gates') and one (the mlp's),
+    // at decode and verify widths (projections_dmma: launches of 16).
+    const Case mlp_fg = {"forget and gain [4608, 64], FP32 out", 64, true, {{4608, 0}}};
+    for (const Case* c : {&cases[2], &mlp_fg}) {
+        for (const int columns : {1, 3, 8, 9, 16, 17, 40, 64}) {
+            run_tanh(*c, columns, seed++, ik::projections_dmma, "DMMA");
+        }
+    }
+    tanh_refusal(ik::projections, "projections (any storage)", true, false, false, "projections_dmma's");
+    tanh_refusal(ik::projections_mma, "projections_mma (any storage)", true, false, false, "projections_dmma's");
+    tanh_refusal(ik::projections_dmma, "projections_dmma, BF16 outputs", false, false, false, "needs FP32 outputs");
+    tanh_refusal(ik::projections_dmma, "projections_dmma, Q8 storage", true, true, false, "BF16 storage");
     std::printf(g_failures == 0 ? "PASS\n" : "FAILED (%d)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -113,6 +113,7 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
     card.set_prefill_gpu_timer(state.prefill_gpu_timer);
     card.set_before_first_sample(state.before_first_sample);
     card.set_prefill_last_rows_only(state.last_rows_only);
+    card.set_ablate_cut_call(state.ablate_cut_call);
     card.set_rope_delta(state.rope_delta);
     testing::note_text_pass(state.text_kv_base, state.rope_delta); // a test's recorder; off, nothing
     card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden);
@@ -127,6 +128,13 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
         if (state.dflash != nullptr) { throw std::logic_error("a hidden-state capture takes no DFlash features"); }
         return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end,
                                   *state.hidden_states);
+    }
+    if (state.gate_probe != nullptr) {
+        std::optional<DFlashFeatureSink> sink;
+        if (state.dflash != nullptr) { sink.emplace(make_dflash_prefill_sink(state)); }
+        state.gate_probe->dflash = sink ? &*sink : nullptr;
+        card.set_after_layers(state.gate_decide);
+        return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end, *state.gate_probe);
     }
     if (state.dflash != nullptr) {
         DFlashFeatureSink sink = make_dflash_prefill_sink(state);
@@ -159,6 +167,11 @@ runtime::ExecutionTiming prefill_text_group(std::span<const PrefillGroupPass> pa
                             state.state_destination_slot, state.mtp_proposal_extent);
         if (i == 0) { card.set_prefill_gpu_timer(state.prefill_gpu_timer); }
         card.set_prefill_last_rows_only(state.last_rows_only);
+        // A group's lanes share one cut call (the Program groups only lanes of one cut byte).
+        if (state.ablate_cut_call != passes[0].state->ablate_cut_call) {
+            throw std::logic_error("a prefill group mixes --dynamic-ablation cut and stock lanes");
+        }
+        card.set_ablate_cut_call(state.ablate_cut_call);
         card.set_rope_delta(state.rope_delta);
         testing::note_text_pass(state.text_kv_base, state.rope_delta); // a test's recorder; off, nothing
         card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden);
@@ -194,12 +207,21 @@ PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const Prepare
     card.set_prefill_gpu_timer(state.prefill_gpu_timer);
     card.set_before_first_sample(state.before_first_sample);
     card.set_prefill_last_rows_only(state.last_rows_only);
+    card.set_ablate_cut_call(state.ablate_cut_call);
     card.set_rope_delta(state.rope_delta);
     card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden);
     card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
                                                    : -1);
     if (state.take_layer_ready) { card.set_layer_ready(state.take_layer_ready()); }
     card.set_offloaded_experts(state.execution.io.offloaded_experts, state.offloaded_call);
+    if (state.gate_probe != nullptr) {
+        std::optional<DFlashFeatureSink> sink;
+        if (state.dflash != nullptr) { sink.emplace(make_dflash_prefill_sink(state)); }
+        state.gate_probe->dflash = sink ? &*sink : nullptr;
+        card.set_after_layers(state.gate_decide);
+        return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, vision, finalize_at_end,
+                                  *state.gate_probe);
+    }
     if (state.dflash != nullptr) {
         DFlashFeatureSink sink = make_dflash_prefill_sink(state);
         return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, vision,
@@ -444,8 +466,27 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle handle,
     // Taps this unit publishes (one taken at a chunk boundary, or a deferred one whose anchor block the unit
     // committed): a queued request coalesced onto this prefill can resume from one, so the Engine re-runs admission.
     const std::uint64_t taps = hybrid_ ? hybrid_->counters().taps_created : 0U;
-    auto progress            = wrap_prefill(lane, advance_prefill_raw(lane, timing));
-    progress.snapshot_published = hybrid_ && hybrid_->counters().taps_created != taps;
+    // The Engine's count of the prompt (RequestControl::Prefill::reported): the unit computes [before, before + n); the
+    // positions past `reported` are the request's (a restart's source past it counts the positions between as well,
+    // which the admitted summary holds as computed), the rest are a restarted cut prompt's recut positions.
+    const std::uint32_t before   = requests[lane].prefill ? requests[lane].prefill->cursor : 0U;
+    const std::uint32_t reported = requests[lane].prefill ? requests[lane].prefill->reported : 0U;
+    auto progress                = wrap_prefill(lane, advance_prefill_raw(lane, timing));
+    progress.snapshot_published  = hybrid_ && hybrid_->counters().taps_created != taps;
+    RequestControl& request      = requests[lane];
+    progress.ablation_restart    = request.ablation_restart;
+    const std::uint32_t end      = before + progress.processed_prompt_tokens;
+    const std::uint32_t newly    = std::max(end, reported) - reported;
+    progress.recut_prompt_tokens = progress.processed_prompt_tokens > newly ? progress.processed_prompt_tokens - newly : 0U;
+    progress.processed_prompt_tokens = newly;
+    if (request.prefill) {
+        RequestControl::Prefill& staged = *request.prefill;
+        staged.reported                 = std::max(end, reported);
+        if (request.ablation_restart) {
+            progress.rewound_prompt_tokens = staged.reported - staged.admitted;
+            staged.reported                = staged.admitted;
+        }
+    }
     if (!progress.complete) { settle_unit(lane); }
     return progress;
 }
@@ -819,10 +860,13 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
     if (request.lifecycle != Lifecycle::Prefilling || !request.prefill) {
         throw std::logic_error("staged prefill step requires an active concurrent request");
     }
+    if (request.ablation_restart) {
+        throw std::logic_error("Qwen3.5: a lane the gate cut runs no prompt pass before the Engine pauses it");
+    }
 
     RequestControl::Prefill& staged = *request.prefill;
     const runtime::BeginSummary summary{.prompt_tokens        = staged.prompt_tokens,
-                                        .reused_prompt_tokens = staged.base,
+                                        .reused_prompt_tokens = staged.admitted,
                                         .prefix_reuse_path    = staged.reuse};
     std::uint32_t processed_prompt_tokens = 0;
     const auto started                    = Clock::now();
@@ -882,6 +926,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         schedule_state.prefill_gpu_timer = &prefill_gpu_timer_;
         schedule_state.before_first_sample = &prefill_first_sample_;
         schedule_state.last_rows_only      = true; // YC-01: a generation prompt
+        schedule_state.ablate_cut_call     = prompt_cut_call(sequence.lane);
         // The first pass after a Host restore waits for each layer's copies (hybrid spec §6.5).
         // The chunk function takes the events itself: they are a view into the landing batch, and
         // the KV commits between chunks (the MTP bridge's among them) poll the cache, which frees
@@ -976,6 +1021,30 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 if (hybrid_split && (!split_frontier || *hybrid_split < *split_frontier)) {
                     split_frontier = *hybrid_split;
                 }
+                // --dynamic-ablation: the pass probes the user messages' ends inside it the gate has not read (at most
+                // kGateProbeColumns: a pass holding more ends after the last it probes), and the gate reads them before
+                // the pass reads its final hidden (a cut ends it there: ablation_restart).
+                std::uint32_t pass_end = staged.cursor + std::min(remaining, idle_prefill_width);
+                if (split_frontier && *split_frontier > staged.cursor) { pass_end = std::min(pass_end, *split_frontier); }
+                if (const std::optional<std::uint32_t> stop = ablation_probe(request, staged.cursor, pass_end)) {
+                    split_frontier = *stop;
+                    pass_end       = *stop;
+                }
+                execution::GateProbeTap probe;
+                std::function<bool()> decide;
+                schedule_state.gate_probe  = nullptr;
+                schedule_state.gate_decide = nullptr;
+                if (!gate_probe_columns_.empty()) {
+                    gate_probe_rows_.assign(gate_->layers.size(), 0);
+                    probe.out     = *gate_probe_;
+                    probe.layers  = gate_->layers;
+                    probe.columns = gate_probe_columns_;
+                    probe.rows    = &gate_probe_rows_;
+                    if (gate_untrimmed_) { probe.untrimmed = *gate_untrimmed_; }
+                    decide        = [this, &request, &probe] { return ablation_read(request, probe.captured()); };
+                    schedule_state.gate_probe  = &probe;
+                    schedule_state.gate_decide = &decide;
+                }
                 execution::PrefillChunkResult result;
                 timing.pause();
                 // Offloaded experts: the pass's route (streamed, split) from its expected width, the
@@ -1011,7 +1080,10 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 // QK-02's pair window: a prompt's last pass cut at its exact tap may run whole, writing the tap's
                 // state inside it (PairWindow).
                 PairWindow pair_window(*this, sequence, schedule_state);
-                if (hybrid_split && split_frontier == hybrid_split) {
+                // A pass of an undecided --dynamic-ablation request stays cut at the tap: a pair window would run it
+                // past the ends it probes, or (no end before the tap) over an unread end past the tap, finishing the
+                // prompt before the gate reads it (as the 35B's pair_ready).
+                if (hybrid_split && split_frontier == hybrid_split && !request.ablation.undecided()) {
                     pair_window.plan(*hybrid_lane, staged, *hybrid_split, remaining, final_candidate, split_frontier);
                 }
                 if (offload) {
@@ -1040,6 +1112,22 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     if (offload) { offload->abandon_pass(offload_call); }
                     throw;
                 }
+                schedule_state.gate_probe  = nullptr;
+                schedule_state.gate_decide = nullptr;
+                if (result.ablation_cut) {
+                    // The gate cut the request: its prompt restarts with the cut (the Engine pauses the lane, whose
+                    // resume binds by the cut's keys and prefills from there). Nothing of the pass is kept.
+                    if (offload) { offload->abandon_pass(offload_call); }
+                    timing.include(result.timing);
+                    timing.resume_post();
+                    ablation_restart(sequence.lane, request, pass_end);
+                    staged.elapsed_seconds += std::chrono::duration<double>(Clock::now() - started).count();
+                    return runtime::PrefillStepResult{
+                        .summary                 = summary,
+                        .processed_prompt_tokens = processed_prompt_tokens,
+                        .timing                  = timing.finish(),
+                    };
+                }
                 if (offload) {
                     // Synchronized: the expert error word, the lane's prompt routes and the cache.
                     offload->end_pass(device.stream, offload_call, ProgramOffload::PassKind::Prompt, sequence.lane,
@@ -1056,9 +1144,14 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 if (result.processed_tokens == 0 || result.processed_tokens > remaining) {
                     throw std::logic_error("ordinary prefill chunk made invalid progress");
                 }
+                if (result.finalized && request.ablation.undecided()) {
+                    throw std::logic_error("Qwen3.5: a prompt sampled before --dynamic-ablation's gate read its user "
+                                           "messages' ends");
+                }
                 staged.cursor += result.processed_tokens;
                 processed_prompt_tokens += result.processed_tokens;
                 remaining -= result.processed_tokens;
+                if (request.ablation.cut()) { request.ablation.cut_tokens += result.processed_tokens; }
                 final_chunk_tokens     = result.processed_tokens;
                 sequence.text_kv_valid = staged.cursor;
                 if (staged.prepare_mtp) { sequence.mtp_kv_valid = staged.cursor; }
@@ -1275,6 +1368,10 @@ std::optional<std::uint32_t> ProgramImpl::group_unit(std::uint32_t lane) const {
     // A reserved unit (the Engine asks again once it reserved a companion's) must reach the prompt's end; settle_unit
     // drops a unit's permit, so a lane between units has none.
     if (request.permit && request.permit->main_frontier < staged.prompt_tokens) { return std::nullopt; }
+    // --dynamic-ablation: a pass whose user turns' ends the gate has still to read probes them alone (advance_prefill).
+    if (request.ablation.pending(staged.cursor, staged.prompt_tokens) != 0) { return std::nullopt; }
+    // A restarted cut prompt below the position the Engine counted reports its recut positions alone (advance_prefill).
+    if (staged.cursor != staged.reported) { return std::nullopt; }
     const std::uint32_t width = staged.prompt_tokens - staged.cursor;
     if (width < kGroupMinTokens || width > prefill_chunk) { return std::nullopt; }
     const HybridLaneState* hybrid_lane = hybrid_ ? &hybrid_lanes_[lane] : nullptr;
@@ -1302,10 +1399,14 @@ bool ProgramImpl::prefill_joins(std::span<const SequenceHandle> units, SequenceH
     if (!prefill_groups() || units.empty() || units.size() >= max_concurrency) { return false; }
     std::uint32_t columns = 0;
     std::array<bool, kMaximumConcurrency> seen{};
+    // --dynamic-ablation: one group runs one cut call (its lanes all cut or all stock).
+    const execution::AblateCutCall call = valid_sequence(units.front())
+                                              ? prompt_cut_call(ContractAccess::lane(units.front()).value)
+                                              : execution::AblateCutCall::Lanes;
     const auto add = [&](const SequenceHandle& handle) {
         if (!valid_sequence(handle)) { return false; }
         const std::uint32_t lane = ContractAccess::lane(handle).value;
-        if (lane >= max_concurrency || seen[lane]) { return false; }
+        if (lane >= max_concurrency || seen[lane] || prompt_cut_call(lane) != call) { return false; }
         const std::optional<std::uint32_t> width = group_unit(lane);
         if (!width) { return false; }
         seen[lane] = true;
@@ -1374,7 +1475,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
             RequestControl& request          = requests[lane];
             RequestControl::Prefill& staged  = *request.prefill;
             summaries[i] = runtime::BeginSummary{.prompt_tokens        = staged.prompt_tokens,
-                                                 .reused_prompt_tokens = staged.base,
+                                                 .reused_prompt_tokens = staged.admitted,
                                                  .prefix_reuse_path    = staged.reuse};
             ensure_sequence_kv_mapped(sequence, request.permit->main_frontier, request.permit->backend_frontier);
             rows.kv_table_rows[i] = text_kv_addresses->bound_row(sequence.kv->text);
@@ -1404,6 +1505,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
             state.rope_delta        = sequence.rope_delta;
             state.prefill_gpu_timer = &prefill_gpu_timer_;
             state.last_rows_only    = true;
+            state.ablate_cut_call   = prompt_cut_call(lane);
             state.take_layer_ready  = [this, lane] { return hybrid_take_restore_layers(lane); };
             state.dflash_kv_table_row =
                 sequence.kv->backend ? backend_kv_addresses->bound_row(*sequence.kv->backend) : 0;
@@ -1486,6 +1588,8 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
             RequestControl::Prefill& staged = *requests[lanes[i]].prefill;
             const std::uint32_t pass_begin  = staged.cursor;
             staged.cursor += widths[i];
+            if (requests[lanes[i]].ablation.cut()) { requests[lanes[i]].ablation.cut_tokens += widths[i]; }
+            staged.reported        = staged.cursor; // a group's lanes start at their reported position (group_unit)
             sequence.text_kv_valid = staged.cursor;
             if (masked_draft) {
                 sequence.dflash_context_frontier = staged.cursor;

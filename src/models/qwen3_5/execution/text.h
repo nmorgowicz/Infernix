@@ -37,6 +37,17 @@ enum class GdnStateAction : std::uint8_t {
     RecordForReplay,
 };
 
+// --dynamic-ablation (docs/ablate.md#dynamic-ablation): which of an --ablate sidecar's cuts a call runs.
+enum class AblateCutCall : std::uint8_t {
+    // The default. With RoundState::ablate_lane_on bound, each column's cut switched by its lane's byte (a decode or
+    // verification round: a CUDA Graph replays it for whichever lanes it holds); without, every cut (--ablate).
+    Lanes,
+    // An eager call whose lanes all run stock: the plain writes, the stock model's kernels and bits.
+    None,
+    // An eager call whose lanes all run cut: the --ablate cuts.
+    All,
+};
+
 struct NullTap {
     static constexpr bool enabled = false;
     [[nodiscard]] static constexpr bool reads_layer(int) noexcept { return false; }
@@ -69,6 +80,9 @@ struct HiddenStateSink {
 struct PrefillChunkResult {
     std::uint32_t processed_tokens = 0;
     bool finalized                 = false;
+    // --dynamic-ablation (TextContext::set_after_layers): the gate cut the request during this pass, which ended after
+    // its layers (processed_tokens 0; its KV and state past the pass's start are not the request's).
+    bool ablation_cut = false;
     runtime::ExecutionTiming timing;
 };
 
@@ -98,6 +112,56 @@ struct DFlashFeatureSink {
     void capture_positions(const Tensor& source, cudaStream_t stream);
     // The drafter takes the window's columns [first, first + count) (the call's capture covers them all).
     void consume_prefill_columns(std::int32_t first, std::int32_t count);
+};
+
+// --dynamic-ablation's gate probe (docs/ablate.md#dynamic-ablation): the gate's layers' output residuals at a prompt
+// pass's unread user messages' ends, into `out` (BF16 [H, layers x columns], column c * layers + i for the pass's
+// columns[c] and gate layer layers[i]); rows[i] counts layer i's captures. It forwards to the pass's DFlash prefill
+// capture when the drafter runs (`dflash`).
+struct GateProbeTap {
+    static constexpr bool enabled = true;
+    Tensor out;
+    std::span<const std::uint32_t> layers;
+    std::span<const std::int32_t> columns; // the pass's columns (from its first position)
+    std::vector<std::uint8_t>* rows = nullptr;
+    DFlashFeatureSink* dflash       = nullptr;
+    std::int32_t window_columns     = 0; // the pass's window (a Vision chunk may end it before the call's width)
+
+    // The columns this pass captured: the first `captured()` of `columns` (the rest lie past its window, for the next).
+    [[nodiscard]] std::size_t captured() const noexcept {
+        return static_cast<std::size_t>(
+            std::count_if(columns.begin(), columns.end(), [&](std::int32_t c) { return c < window_columns; }));
+    }
+    void begin_window(std::int64_t, std::int32_t columns_in_window) noexcept { window_columns = columns_in_window; }
+    [[nodiscard]] bool reads_layer(int layer) const noexcept {
+        return std::find(layers.begin(), layers.end(), static_cast<std::uint32_t>(layer)) != layers.end() ||
+               (dflash != nullptr && dflash->reads_layer(layer));
+    }
+    // Whether the drafter reads `layer`'s every column (YC-01 then trims none of the last layer).
+    [[nodiscard]] bool reads_every_column(int layer) const noexcept {
+        return dflash != nullptr && dflash->reads_layer(layer);
+    }
+    // Whether the gate probes `layer` at a column inside a window of `width` columns (column 0 included).
+    [[nodiscard]] bool probes(int layer, std::int32_t width) const noexcept {
+        return std::find(layers.begin(), layers.end(), static_cast<std::uint32_t>(layer)) != layers.end() &&
+               !columns.empty() && columns.front() < width;
+    }
+    // A trimmed last layer's tail (TextContext::prefill_impl): its output is valid from column trimmed_first only.
+    std::int32_t trimmed_layer = -1;
+    std::int32_t trimmed_first = 0;
+    // [H, prefill width] BF16: a copy the last layer runs untrimmed over when the gate probes it before the trimmed
+    // tail's columns (TextContext::run_layers); empty when the gate does not read the last layer.
+    Tensor untrimmed;
+    void begin(const Tensor& value) {
+        if (dflash != nullptr) { dflash->begin(value); }
+    }
+    void capture_layer(int layer, const Tensor& value, cudaStream_t stream);
+    void capture_positions(const Tensor& source, cudaStream_t stream) {
+        if (dflash != nullptr) { dflash->capture_positions(source, stream); }
+    }
+    void consume_prefill_columns(std::int32_t first, std::int32_t count) {
+        if (dflash != nullptr) { dflash->consume_prefill_columns(first, count); }
+    }
 };
 
 class VisionPrefillSession;
@@ -185,6 +249,13 @@ public:
     // expert route is planned for the whole width).
     void set_prefill_last_rows_only(bool on) noexcept { prefill_last_rows_only_ = on; }
 
+    // --dynamic-ablation: the cuts this context's calls run (AblateCutCall; Lanes until set).
+    void set_ablate_cut_call(AblateCutCall call) noexcept { ablate_cut_call_ = call; }
+    // --dynamic-ablation's decision: called once a probing pass's layers have run (its gate probe captured), before
+    // anything reads its final hidden. True (the gate cut the request): the pass ends there, with no head, sample,
+    // MTP or drafter append, and reports PrefillChunkResult::ablation_cut. Null: none.
+    void set_after_layers(const std::function<bool()>* decide) noexcept { after_layers_ = decide; }
+
     void set_prefill_gpu_timer(CudaEventTimer* timer) noexcept { prefill_gpu_timer_ = timer; }
 
     void set_prefill_split_frontier(std::int64_t position) noexcept {
@@ -268,9 +339,18 @@ public:
                                                    std::uint32_t begin,
                                                    std::uint32_t nominal_length,
                                                    bool finalize_at_end, HiddenStateSink& sink);
+    [[nodiscard]] PrefillChunkResult prefill_chunk(std::span<const int> full_ids,
+                                                   std::uint32_t begin,
+                                                   std::uint32_t nominal_length,
+                                                   bool finalize_at_end, GateProbeTap& probe);
     [[nodiscard]] PrefillChunkResult
     prefill_chunk(const qwen3_5::PreparedPromptData& input, std::uint32_t begin,
                   std::uint32_t nominal_length, VisionPrefillSession& vision, bool finalize_at_end);
+    [[nodiscard]] PrefillChunkResult prefill_chunk(const qwen3_5::PreparedPromptData& input,
+                                                   std::uint32_t begin,
+                                                   std::uint32_t nominal_length,
+                                                   VisionPrefillSession& vision,
+                                                   bool finalize_at_end, GateProbeTap& probe);
     [[nodiscard]] PrefillChunkResult prefill_chunk(const qwen3_5::PreparedPromptData& input,
                                                    std::uint32_t begin,
                                                    std::uint32_t nominal_length,
@@ -343,6 +423,10 @@ private:
                    std::size_t layer);
     // --ablate: a workspace copy of the residual columns a cut lane is about to write (the planner reserves it).
     [[nodiscard]] Tensor snapshot_residual(const Tensor& residual);
+    // A layer lane's cut over `columns` columns as this call runs it (ablate_cut_call_): inactive where the call runs
+    // none, switched per column by the lanes' bytes under AblateCutCall::Lanes with the bytes bound.
+    [[nodiscard]] ops::DirectionCut lane_cut(std::size_t layer, models::AblateParameters::Lane lane,
+                                             std::int32_t columns) const;
     [[nodiscard]] ops::SparseMoeHints next_projection_hints(int layer) const;
     // Per-request width of a bound sequence batch; an unbatched call is one row of all columns.
     [[nodiscard]] std::int32_t row_width(std::int32_t columns) const noexcept {
@@ -429,6 +513,11 @@ private:
     CudaEventTimer* prefill_gpu_timer_ = nullptr;
     const std::function<void()>* before_first_sample_ = nullptr;
     bool prefill_last_rows_only_ = false;
+    AblateCutCall ablate_cut_call_ = AblateCutCall::Lanes;
+    const std::function<bool()>* after_layers_ = nullptr; // set_after_layers
+    // The window's copy of the last layer's input the layer runs untrimmed over for the gate's probe (prefill_impl
+    // sets it for the pass; empty otherwise).
+    Tensor untrimmed_probe_;
     // This window's run_layers runs its last layer's tail over this many last columns (prefill_impl); 0: all.
     std::int32_t trim_last_columns_ = 0;
     // The last columns the mixers' output projections write (YC-01's last layer); 0: every column.

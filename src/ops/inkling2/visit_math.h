@@ -3,8 +3,9 @@
 // The scalar arithmetic of Inkling 2's visit chain (docs/maintainer/inkling2_mini-design.md §2.5; the pinned orders of
 // .local NUMERICS "Reduction orders" become the reproducible route's bits): host and device give the same bits, so the
 // tests' emulations and the kernels share one definition. Only IEEE binary32 operations with round-to-nearest-even and
-// explicit fma are used (host translation units compile with -ffp-contract=off); on the device `Fast` (narrow calls: the
-// visit kernels of visit.cu choose it by width) takes canonical_fast.cuh's straight-line forms of them, the same bits.
+// explicit fma are used (host translation units compile with -ffp-contract=off); on the device `Fast` takes
+// canonical_fast.cuh's straight-line forms of them, the same bits (visit.cu's entry kernels instantiate it for every
+// width; a call's width picks only which kernel runs).
 
 #include "infernix/ops/inkling2_attention.h"
 #include "infernix/ops/inkling2_visit.h"
@@ -86,17 +87,21 @@ INFERNIX_VISIT_HD float conv_dynamic(const float (&w)[4], const float (&tap)[4],
     return canon::div_rn(v, 3.0F);
 }
 
-// A loop message gate's update of one channel: (1 - tanh(f)) x + tanh(g) m, each operation rounded, in that order.
+// A loop message gate's update of one channel from its activations tf = tanh(f) and tg = tanh(g): (1 - tf) x + tg m,
+// each operation rounded, in that order.
+INFERNIX_VISIT_HD float message_blend(float x, float m, float tf, float tg) {
+    const float keep = canon::mul_rn(canon::add_rn(1.0F, -tf), x);
+    return canon::add_rn(keep, canon::mul_rn(tg, m));
+}
+
+// A loop message gate's update of one channel: (1 - tanh(f)) x + tanh(g) m (message_blend of the canonical tanhs; Fast:
+// tanh_fast, the same bits).
 template <bool Fast = false>
 INFERNIX_VISIT_HD float message_gate(float x, float m, float f, float g) {
 #if defined(__CUDA_ARCH__)
-    if constexpr (Fast) {
-        const float keep = canon::mul_rn(canon::add_rn(1.0F, -canon::tanh_fast(f)), x);
-        return canon::add_rn(keep, canon::mul_rn(canon::tanh_fast(g), m));
-    }
+    if constexpr (Fast) { return message_blend(x, m, canon::tanh_fast(f), canon::tanh_fast(g)); }
 #endif
-    const float keep = canon::mul_rn(canon::add_rn(1.0F, -canon::tanh_c(f)), x);
-    return canon::add_rn(keep, canon::mul_rn(canon::tanh_c(g), m));
+    return message_blend(x, m, canon::tanh_c(f), canon::tanh_c(g));
 }
 
 // ------------------------------------------------------------------ host emulations of the pinned reduction orders

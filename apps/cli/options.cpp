@@ -513,8 +513,9 @@ std::string usage_text(const char* argv0) {
            "                           Looped Qwen adapter's directory or .safetensors);\n"
            "                           Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next\n"
            "                           (docs/looped-qwen.md)\n"
-           "  --loop-passes N          passes over its core (1-8; default the adapter's own; 1:\n"
-           "                           the base model)\n"
+           "  --loop-passes N          passes over its core (1-8; default 3, on Qwen4-35B-A3B and\n"
+           "                           Qwen3.8-Flash-Next the adapter's num_passes; 1: the base\n"
+           "                           model)\n"
            "  --loop-cd-omega X        LoopCD-Hidden on the last pass, weight X (default 0, off;\n"
            "                           the release uses 0.15); requests that think only\n"
            "  --loop-default-passes N  passes the prompt runs (1 to --loop-passes; default\n"
@@ -525,12 +526,13 @@ std::string usage_text(const char* argv0) {
            "  --lora PATH              apply a LoRA adapter at runtime: a Hugging Face PEFT\n"
            "                           adapter directory (or its adapter_model.safetensors,\n"
            "                           adapter_config.json beside it); Qwen3.5 dense models\n"
-           "                           (the 27Bs) and Inkling 2; --lossless computes it as PEFT\n"
-           "                           does (docs/lora.md)\n"
+           "                           (the 27Bs), Qwen4-35B-A3B and Inkling 2; --lossless\n"
+           "                           computes it as PEFT does (docs/lora.md)\n"
            "  --ablate FILE            apply an ablation sidecar at runtime: its .safetensors\n"
            "                           file; every model but Gemma4; refused with --lossless\n"
            "                           (docs/ablate.md)\n"
-           "  --dynamic-ablation on|off  on (Inkling 2, Qwen4-35B-A3B; gated): the prompt runs\n"
+           "  --dynamic-ablation on|off  on (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B,\n"
+           "                           Qwen3.8-Flash-Next; gated): the prompt runs\n"
            "                           on the stock model unless the gate, read at the end of one\n"
            "                           of its user messages, sends it to the cut; off (default):\n"
            "                           --ablate cuts every request (docs/ablate.md)\n"
@@ -633,6 +635,7 @@ Options parse_options(int argc, char** argv) {
 
         if (arg == "--prompt") {
             options.prompt = value(arg);
+            if (options.prompt.empty()) { throw std::invalid_argument("--prompt is empty"); }
         } else if (arg == "--chat-template") {
             options.chat_template_path = value(arg);
         } else if (arg == "--lora") {
@@ -861,7 +864,7 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--draft-tree-paths") {
             options.speculative.draft_tree_paths = parse_u32(value(arg), "draft-tree-paths");
         } else if (arg == "--ngram-tree-nodes") {
-            options.speculative.ngram_tree_nodes = parse_u32(value(arg), "ngram-tree-nodes");
+            options.speculative.ngram_tree_nodes = parse_u32(value(arg), "ngram-tree-nodes", true);
         } else if (arg == "--lm-head-draft") {
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--raw-output") {

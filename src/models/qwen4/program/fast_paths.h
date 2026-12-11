@@ -77,10 +77,11 @@ struct FastPathSelection {
     [[nodiscard]] bool selected(FastPath path) const noexcept;
     // The Forward's flags for the selected paths.
     [[nodiscard]] execution::ForwardFastPaths forward() const noexcept;
-    // No request-coupling path (adaptive-speculation, dflash2-pairs, free-cache-resume, preemption, q8-sliced-k,
-    // expert-a4-residual and its forms, fp8-a8-pair, fp8-a8-pair-block32, ggml-bf16-prefill,
-    // f16-accumulate-prefill, router-mma, screened-lm-head, prefill-groups; gdn-conv-fused with verifying_lanes) is
-    // selected: a request's output depends only on the request, the artifact, the options and the build.
+    // No request-coupling path (adaptive-speculation, dflash2-pairs, dflash2-rows, mtp-rows, free-cache-resume,
+    // preemption, q8-sliced-k, expert-a4-residual and its forms, expert-fp8-pair, fp8-a8-pair, fp8-a8-pair-block32,
+    // ggml-bf16-prefill, f16-accumulate-prefill, router-mma, screened-lm-head, prefill-groups; gdn-conv-fused with
+    // verifying_lanes) is selected: a request's output depends only on the request, the artifact, the options and the
+    // build.
     [[nodiscard]] bool request_invariant() const noexcept;
 };
 
@@ -130,6 +131,10 @@ struct A8Routes {
     // normalized values on int8 tensor cores (ops::hyper_connection_mix under ops::LinearRoutes::Q8Int8), ahead of the
     // default route's BF16 operand.
     bool hc_prefill = false;
+    // NVIDIA's W4A4 banks (MoeConfig::a4_native) run as 16-bit banks under the option: nvfp4_experts and
+    // experts_prefill in prompt calls alone, their decode and verification calls on the exact 16-bit route (owner,
+    // 2026-12-05; ForwardFastPaths::a8_experts_prompts_only).
+    bool nvfp4_prompts_only = false;
 
     [[nodiscard]] bool any() const noexcept {
         return ggml_dense || ggml_experts || nvfp4_experts || ggml_dense_prefill || mxfp8_dense || experts_prefill ||
@@ -143,10 +148,12 @@ struct A8Routes {
 
 // The routes of a configuration whose routed experts' gate/up plane is `expert_format`, with `ggml_projections`
 // GGUF dense projections; `expert_a4_narrow`: expert-a4-residual-decode is selected (its two A4 terms keep the
-// W4A16 experts' narrow calls). (--a16-activations, which keeps Qwen4-35B-A3B's experts on 16-bit activations in both
-// call classes, refuses --a8-activations.)
+// W4A16 experts' narrow calls); `a4_native`: the banks are W4A4 by their checkpoint (MoeConfig::a4_native), whose 8-bit
+// route is a prompt route. (--a16-activations, which keeps Qwen4-35B-A3B's experts on 16-bit activations in both call
+// classes, refuses --a8-activations.)
 [[nodiscard]] A8Routes a8_activation_routes(const FastPathConfiguration& configuration, QType expert_format,
-                                            std::size_t ggml_projections, bool expert_a4_narrow) noexcept;
+                                            std::size_t ggml_projections, bool expert_a4_narrow,
+                                            bool a4_native = false) noexcept;
 // The same for a model's configuration (its stored formats) beside its selected fast paths.
 [[nodiscard]] A8Routes a8_activation_routes(const Config& config, const FastPathSelection& fast);
 // The 8-bit dense prompt routes --expert-a4-activations takes on its own (without --a8-activations) where its prompt

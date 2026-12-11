@@ -2987,6 +2987,49 @@ y   = bf16_rn( (fl32_rn(S) · 2^(emax − 157)) ⊗ m )
   activation bytes times signed codes for lo and mid, and biased codes (c2 + 12) times signed hi
   bytes minus 12 · Σ hi. P_b is assembled in wrapping int32, which is exact because the true value
   fits.
+- *CPU narrow blocks (2026-12-09).* The CPU encode (`A16CpuBlock`, w4a16_expert.h) holds a block in
+  two 64-byte lines. Line 1 has the three limbs above; the scalar reference and the wide path read only
+  this line. Line 0 has a *narrow* form where the block's X share a power of two 2^s that leaves every
+  Y = X / 2^s within ±32767 (an all-zero block: s = 0). Y = nlo + 256·nmid (nlo unsigned, nmid signed)
+  takes two `vpdpbusd` a quad per column instead of three, and P_b is that int32 sum times 2^s, exactly.
+  The encoder also writes one narrow flag byte a block per column. A kernel call ANDs its columns'
+  flags and takes a block's narrow form only when every column's block is narrow. An element's X has
+  at most 8 significant bits, so a block is narrow when its nonzero elements span about 7 binades or
+  fewer. In FP4-Local decode, 88 % of x blocks and 66 % of h blocks were narrow at one column, and 62 %
+  and 19 % were taken narrow at four. No bit changes. The encoder computes X eight lanes at a time
+  (AVX2), bit for bit `canon::a16_value`, which the test checks for every finite BF16 value at every
+  exponent. AVX-512 keeps six columns in one pass; seven and eight run as two column groups.
+
+  Measured against the HEAD kernel built with the same compiler on an i9-13900K
+  (`infernix_cpu_rows_bench`, kernel calls as the engine makes them: `--call-rgs 2` for gate/up,
+  `1` for down). One P-core, median new/HEAD time at 1-8 columns; a second HEAD copy (A/A) stayed
+  within 0.98-1.03. One-column figures come from runs measured after an eight-column warm-up; a cold
+  first width leaves HEAD itself bimodal (82 or 90 us):
+  - AVX-VNNI: gate/up rows with N(0, 1) activations 0.79-0.94; every block wide 0.90-0.98, but
+    1.02-1.03 at seven columns; down rows with SwiGLU-like h 0.86-0.95, but 1.03-1.04 at seven columns.
+  - AVX2: gate/up 0.70-0.83; every block wide 0.85-1.00, but 1.035 at one column; down 0.81-0.97.
+  - The seven-column AVX-VNNI loss is neither spills (the grouped kernels' stack traffic equals HEAD's)
+    nor the per-block form test (a build without it measured the same). It is unexplained. The form test
+    costs about 3 % at one AVX2 column when every block is wide (the worst case); the down figures,
+    whose h has few narrow blocks taken at many columns, include it.
+  - Encode: 0.60x the time for a 2560-element column, 0.89x for 640. A single-line layout reached
+    0.51x and 0.80x but put a shift on the wide path, which cost up to 10 % at three wide columns.
+  - Whole experts (`--records 64 --threads 6`, six P-cores, AVX-VNNI, encode included), experts/s new
+    against HEAD. At one column (8 runs an arm, A/A arm 0.985-1.015) the two are level within the noise:
+    medians 0.99 expanded and 1.00-1.01 CSF, N(0, 1) and every-block-wide alike. An earlier two-run
+    reading of -1.9 % at one wide column did not reproduce. Two runs an arm, no A/A arm: two columns
+    +10/+11 % expanded and +4/+7 % CSF; eight columns +8/+13 % expanded and +0.4/+7 % CSF (wide/N(0, 1)).
+    Seven columns: not measured cleanly.
+  - AVX-512 has only been checked under Intel SDE (`-spr`); it is exact but not timed. Instructions per
+    call, new/HEAD, at 1-6 and 7-8 columns: N(0, 1) 0.89-0.95 and 0.72-0.73, every block wide 1.01-1.05
+    and 0.81-0.83, down 1.02-1.04 and 0.87-0.89.
+  - End to end (RTX 5090, FP4-Local, INT8 KV, `decode_quality_gen` 8 x (512 + 256), plain, sampled, A B B A
+    against the build before, each start measuring its CPU rates): one lane decode 19.63 / 18.51 s ->
+    18.45 / 18.44 s, but the first run's startup reading (9,870 experts/s against 17,500-22,000 in the
+    others) moved its miss split, so only the second pair counts: +0.4 %; eight lanes 112.85 / 110.11 s
+    -> 110.62 / 110.33 s (+0.9 %, the pairs +2.0 % and -0.2 %). No resolved end-to-end change. The
+    startup readings of the expert-column rate rose 40,100-48,200 -> 49,600-51,000 columns/s.
+    `--reproducible` gave the same tokens at eight lanes in both builds.
 
 **SwiGLU and h.** y_gate and y_up are the BF16 outputs above; h_i = swiglu_bf16(y_gate,i, y_up,i)
 as in §16.2; h is then encoded as a column of 640 with its own exponent, and the down product gives
@@ -3027,6 +3070,28 @@ depends neither on placement nor on how many columns share its call.
 **Cost.** Three byte products per weight instead of one: the GPU narrow kernels stay bound by the
 record reads they share with A4, while the CPU's integer work per miss triples (§10.2); recipe C
 measures its effect on decode.
+
+**W4A4 banks' 16-bit decode (candidates DP-02, opt-in: `INFERNIX_TMP_A16_DECODE=1`).** Banks that are W4A4 by their
+checkpoint (recipes A and B, Dense8, the NVFP4-QAD artifacts' routed and shared experts) can run this arithmetic in
+decode and verification calls, over the stored multipliers (`MoeConfig::a16_decode`, `ExpertBank::decode_scales`),
+while prompt calls keep §16.2's A4 (under the switch `--a8-activations` takes its 8-bit route in prompt calls alone,
+`ForwardFastPaths::a8_experts_prompts_only`; `--a16-activations` the 16-bit banks in both classes). The lossless route
+and its design reference keep the declared A4 in every call. The default stays A4 until 16-bit decode is measured at
+least as fast; the switch changes the output, so the default is the owner's call.
+- **Calls.** `Forward::expert_call_activation`: a decode-form or verification call of such a bank takes the A16
+  routes and scalars (the banks' activation and fast-path configuration stay the 4-bit ones, so prompt calls and
+  their routes are unchanged).
+- **CPU-served misses.** Each request says its arithmetic (`MissRequest::a16`); a W4A4 service with
+  `a16_requests` answers a 16-bit request with the exact W4A16 route over every layer's `decode_scales`
+  (`CpuExpertTeam::Options::a16_jobs`), so a miss gives the GPU narrow route's bits wherever it is computed.
+- **Policies.** Decode misses' splits (the divisor, the link share and its divisor rule) read the decode class's own
+  CPU rates (`settle_cpu_rates_for(…, decode_class)`, measured on W4A16 jobs); the prefill split, prompt assist and
+  its link shares keep the W4A4 rates and constants; the multiplicity planner (measured on W4A4 decode) gives way to
+  the divisor/share plan, as on 16-bit banks.
+- **Gate (2026-12-08, before this route).** `--a16-activations` (16-bit in both classes) against the default on
+  Dense8 (8 x 512 + 256 sampled, FP8 n-gram volume): the GPU's W4A16 expert kernels are as fast or faster than W4A4
+  at 1 to 64 columns (op bench), while decode lost 2.9 % (plain) and 3.4 % (`mtp auto`) at one lane and prefill
+  42 %: the prompt class and the CPU team's W4A16 jobs, not the GPU kernels.
 
 ### 16.2.2 Exact arithmetic over GGUF blocks and block FP8 (2026-10-10)
 
@@ -8358,7 +8423,14 @@ change at merge time.
   RT9) shrinks at once when free memory is below half the headroom or usage exceeds the OS budget,
   to one chunk below the sizing function's target; grows once the target has stayed two chunks
   above the pool for 30 s, by at most four chunks per round boundary while requests run and to the
-  target when idle. The reserve is the sizing reserve less this process's usage growth other than
+  target when idle. It sizes in the pools' exact bytes (`ExpertResidency::bytes_for_frames`: each
+  pool's even share at its own pitch, whole chunks), so the target is the most frames whose pools
+  fit the room and an unevenly mapped pool counts as the frames its bytes hold evenly (GitHub #92).
+  A grow whose chunk spilled holds the target at the pool's bytes until the room the readings give
+  rises two chunks above the reading it was decided against, so the same spill is not offered again
+  at every boundary and the KV pool sees no spare in the meantime. A grow raises the pools through
+  even levels together (`grow_pools`, at most a chunk a level for the widest pool), so a grow that
+  stops leaves them even. The reserve is the sizing reserve less this process's usage growth other than
   the pool's (DXGI usage counts CUDA, RM0a). The D3DKMT `Demoted` trigger is not used: on this
   driver free memory is the budget less usage, so budget pressure already shows as low free
   memory.
@@ -13966,8 +14038,9 @@ link) decodes 141.7 tok/s: the old rule kept too many of a two-request round's m
 saved quiet settles (20,300-20,900 experts/s) give it 1/3. `mult_link_factor` (runtime/expert_offload/
 mult_miss_controller.h) follows the measured rate: 1.0 at 47.9 GB/s (PCIe 5.0 x16, the PR's measurements, where the
 planner at 1.0 decoded +1.5 % at C=1 and +3.1 % at C=4 against the divisor plan), 2.0 at 27.6 GB/s, log-linear between
-and continued below (PCIe 4.0 x8, ~13.8 GB/s: 3.26, extrapolated, unmeasured), 1.0 above, 6.0 at most;
-`INFERNIX_TMP_MULT_LINK_FACTOR` fixes it. At 2.0, rates pinned as above: full layout C=4 (one clean round; a
+and continued below (PCIe 4.0 x8, ~13.8 GB/s: 3.26, extrapolated, unmeasured), 6.0 at most there; above 47.9 GB/s it
+is rate / 47.9 GB/s, unclamped (the caller bounds the factor to [0.1, 20]), so the link cost holds at the anchor's (below, "The fast-link floor"); `INFERNIX_TMP_MULT_LINK_FACTOR`
+fixes it. At 2.0, rates pinned as above: full layout C=4 (one clean round; a
 machine-wide slowdown voided the first) off 57.49 tok/s with a repetition wall of 11.353 s, 2.0 62.61 (+8.9 %;
 10.988 s, −3.2 %), 1.6 62.69 (+9.0 %), the divisor plan at 1/4 62.32 (+8.4 %); tier (20 GiB pinned, 20 GiB unpinned)
 C=2 off 71.43 (one run: its other run failed on the divisor plan's path, the SSD tier's read agent not landing a record
@@ -14045,7 +14118,33 @@ pinned and 20 GiB unpinned expert RAM, C=2, one pair: −12.5 % decode, fetched 
 CPU-side unpinned resolver (the tier's `demand` already reads an unpinned record in place, with its ticket and its
 count); the raised cap alone under the divisor plan (full layout C=4: −3.1 %).
 
-**Unmeasured:** PCIe 5.0 x16 in the default layout; recipe A and NVIDIA Dense8 (on by kernel class: the same NVFP4 W4A4
+**The fast-link floor (issue #114, 2026-12-10).** Until then the factor was 1.0 at any rate from 47.9 GB/s up, so the
+link cost kept falling as the copy-engine probe read faster, past the fastest rate measured. A PCIe 5.0 x16 host whose
+probe reads 57.9 GB/s priced a staged miss at 47.8 µs (record 2,764,800 bytes), against ~72 µs of realized
+`stage_kernel` time by its reporter's own counter (decode misses are staged by SM `cp.async` reads of the pinned
+records, not by the copy engine the probe times); the reporter saw the planner well below planner off at that price
+and level with it at factor 1.7 (their ladder: from another build, under varying traffic, not reproduced here). This
+machine's x8 link cannot reach that rate, so the price was emulated: factor 0.48 gives 48.0-48.2 µs, the reporter's
+price (deployed build 2d266bd15, QAD Dense8, DFlash2 auto, INT8 KV, `--max-concurrency 2`, the FP4-Local n-gram volume
+in place of the artifact's; 700-token decodes at temperature 0; two interleaved rounds, 6 sequential and 4
+beside-a-27.6k-prefill runs an arm):
+
+| Arm | sequential decode (range) | decode while the prefill runs | request with a prefill beside it |
+|---|---|---|---|
+| planner off | 214.5 tok/s (204.1-222.9) | 6.3 | 108.8 |
+| factor 0.48 (48 µs) | 165.0 (152.4-175.5), −23.1 % | 3.9 | 97.1 (−10.8 %) |
+| factor 2.0 (200 µs, the default here) | 223.3 (214.9-232.3), +4.1 % | 5.5 | 111.9 (+2.8 %) |
+
+The emulation matched the reporter's link price, not their cost ratio (this machine's CPU costs 42.3 + 6.9 µs a column,
+theirs 64.1 + 0.9). With the scan above, a price too cheap costs far more (−6.5 % at 1.0, −23 % at 0.48) than one too
+dear (−1 % at 2.5-3.0): the price now stops falling at the last measured rate. It is unchanged at every measured rate
+(27.6 GB/s: 200 µs; 47.9 GB/s: 57.7 µs) and gives the 57.9 GB/s host 57.7 µs, factor 1.21 on its rate (unmeasured
+there). Not taken from the issue: a staging-kernel probe in place of the copy-engine one, a CPU-speed feedback that
+raises each side's own cost, a per-expert GPU term in place of the 1.8 µs a column (none measured). The collapse it
+reports (~195 → 37-43 tok/s at factor 1.0) is not explained by the price: 0.48 here cost 23 %, and decode beside a long
+prefill nearly stops on every arm, planner off included (the prefill holds the GPU).
+
+**Unmeasured:** PCIe 5.0 x16 in the default layout; the fast-link floor above 47.9 GB/s; recipe A and NVIDIA Dense8 (on by kernel class: the same NVFP4 W4A4
 banks and CPU route as QAD Dense8); PCIe 4.0 x8; other banks keep the divisor plan (`INFERNIX_TMP_MULT_MISS_PLAN=on`
 runs the planner on them, `=off` keeps the divisor plan everywhere).
 

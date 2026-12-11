@@ -77,7 +77,7 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
                              const EnvVars& env, std::chrono::milliseconds timeout) const {
     Json out = {{"supported", true},    {"fits", nullptr},       {"summary", ""},      {"vram", nullptr},
                 {"ram", nullptr},       {"max_context", nullptr}, {"kv_tokens", nullptr}, {"prefill_cold_per_layer", nullptr},
-                {"error", nullptr},
+                {"kv_tokens_max", nullptr}, {"error", nullptr},
                 {"suggestions", Json::array()}, {"report", nullptr}};
     const ServeOptions serve = serve_options();
     if (!serve.options.empty() && !serve.known("--plan")) {
@@ -134,7 +134,7 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
                                               {"vision_bytes", "Vision tower"},
                                               {"kv_bytes", "KV cache"},
                                               {"workspace_bytes", "Workspace"},
-                                              {"graph_allowance_bytes", "CUDA graphs"},
+                                              {"graph_allowance_bytes", "CUDA graph reserve"},
                                               {"expert_cache_bytes", "Expert cache"},
                                               {"headroom_bytes", "Headroom"}})}};
     }
@@ -153,6 +153,8 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
     if (vram.contains("prefill_cold_per_layer") && vram["prefill_cold_per_layer"].is_number()) {
         out["prefill_cold_per_layer"] = vram["prefill_cold_per_layer"];
     }
+    // A start that sizes its KV once its CUDA graphs are captured: kv_tokens is the floor, this the most it reaches.
+    if (vram.contains("kv_tokens_max") && vram["kv_tokens_max"].is_number()) { out["kv_tokens_max"] = vram["kv_tokens_max"]; }
 
     const auto gib = [](std::uint64_t value) {
         char text_buffer[32];
@@ -330,7 +332,7 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     }
     // infernix-serve serves at most 1,048,576 positions: a native context of that many (Qwen4-35B-A3B) leaves YaRN
     // nothing to add.
-    if (model.native_context >= 1048576 && context_length(args) > 1048576) {
+    if (model.native_context >= kMaxContextPositions && context_length(args) > kMaxContextPositions) {
         warnings.push_back("--max-context is beyond the 1,048,576 positions infernix-serve serves");
     } else if (model.native_context != 0 && context_length(args) > model.native_context &&
                !has_flag(args, "--rope-yarn-factor")) {

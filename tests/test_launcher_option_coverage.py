@@ -140,6 +140,20 @@ def test_the_generated_cm2_profile_commands_use_only_options_the_desktop_launche
             assert "kGemma" in gates[flag], f"option_support.cpp does not offer {flag} to Gemma 4"
 
 
+def test_every_tooltip_states_its_default() -> None:
+    """A control's tooltip (`help`) says what the server does without the option: its default value, or that it is off or
+    unset until set (the page adds what the model's default configuration sets, from its default_args)."""
+    text = FORM_OPTIONS.read_text(encoding="utf-8")
+    silent = []
+    for control in re.split(r"\n\s*\{\s*\n\s*kind: ", text)[1:]:
+        flag = re.search(r'flag:\s*"(--[a-z0-9-]+)"', control)
+        help_text = re.search(r'help:\s*"((?:[^"\\]|\\.)*)"', control) or re.search(r"help:\s*`([^`]*)`", control)
+        assert flag and help_text, f"options.ts: a control without a flag or a help literal near: {control[:80]!r}"
+        if not re.search(r"default|\bunset\b|off unless set", help_text.group(1), re.I):
+            silent.append(flag.group(1))
+    assert not silent, f"controls whose tooltip does not state the default: {silent}"
+
+
 if __name__ == "__main__":
     failures = 0
     for name, check in list(globals().items()):

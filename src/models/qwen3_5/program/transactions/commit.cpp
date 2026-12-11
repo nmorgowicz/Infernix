@@ -21,6 +21,8 @@ namespace {
 
 // A released lane's committed state is publishable as an endpoint when no model unit is in flight.
 bool endpoint_consistent(const RequestControl& request, const SequenceState& sequence) noexcept {
+    // A lane the --dynamic-ablation gate cut holds an aborted pass's state past its cursor.
+    if (request.ablation_restart) { return false; }
     return request.lifecycle == Lifecycle::Active || request.lifecycle == Lifecycle::Finishable ||
            (request.lifecycle == Lifecycle::Prefilling && request.prefill &&
             sequence.text_kv_valid == request.prefill->cursor);
@@ -565,6 +567,7 @@ FinishResult ProgramImpl::finish(SequenceHandle handle) noexcept {
     out.timings           = request.timings;
     out.speculative       = std::move(request.speculative_stats);
     out.constrained_draws = std::move(request.constraint_trace);
+    out.ablation_gate     = ablation_decision(request);
     if (offload) {
         const auto& s = offload->engine().residency().stats();
         const auto& a = request.cache_at_admission;
@@ -596,8 +599,9 @@ AbortResult ProgramImpl::abort(SequenceHandle handle) noexcept {
     AbortResult out;
     if (pending_transaction_ || !valid_sequence(handle)) { return out; }
     const auto lane = ContractAccess::lane(handle).value;
-    out.timings     = requests[lane].timings;
-    out.speculative = std::move(requests[lane].speculative_stats);
+    out.timings       = requests[lane].timings;
+    out.speculative   = std::move(requests[lane].speculative_stats);
+    out.ablation_gate = ablation_decision(requests[lane]);
     bool synchronized = true;
     try {
         device.synchronize();

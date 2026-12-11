@@ -1300,7 +1300,7 @@ experts) ran 0.21-0.33 ms a round slower than none, and sixteen guesses at two c
 
 User-facing contract in [LoRA adapters](../lora.md#inkling-2). Binding: `models/inkling2/lora.h` (Model data, read at
 load planning); operands: `execution/lora_parameters.h` (BF16 factors, or the lossless route's exact form); execution:
-`execution/lora_forward.h` and `ops::inkling2::lora_term_add`.
+`execution/lora_forward.h` and `ops::lora_term_add`.
 
 - **Where the term lands.** After each projection's own rounding, as PEFT adds it. The alternative, fusing it into the
   epilogues of `projections`, `projections_mma`, `projections_dmma` and the a8 kernels, would save a launch per group but
@@ -1352,6 +1352,73 @@ instances' argument structs and code are unchanged. The cut value goes unrounded
 one BF16 rounding; the rings keep the uncut inputs. `prompt_hidden_states` returns each physical layer's output on its
 last visit (the core's third pass), captured from `in.tail_out` (at a pass restart `h` is `h6`, not the previous
 visit's output). `--lossless` refuses `--ablate`, as on every model.
+
+**The mixes' scalars, once a warp (2026-12-09).** The visit glue (`visit.cu`) computes each column's scalars, the
+sources' and outputs' RMS factors (two `div_rn` and a `sqrt_rn` each) and the softmax weights (an `exp` and a
+`div_rn` each), on one lane each: `cta_rms_factors` (lane n's factor) and `mix_weight` (lane i's score; its query's
+maximum and denominator gathered by shuffles in source order). Shuffles then hand them to every lane. Before, every thread
+computed all of them: an entry with messages did 7 factors, 21 exponentials and 21 divisions a thread. The operations
+and orders are unchanged, so the bits are too: the narrow and wide kernels, the op test's emulation and a 2048-column
+prompt's logits-and-pools hash all match. Measured on the RTX 5090 (INT8 pools, context 2048, A/B/B/A against the
+same build without it):
+
+| Measure | Before | After |
+|---|---|---|
+| Captured decode round, 1 / 4 / 8 columns | 4.698 / 7.144 / 8.961 ms | 4.649 / 7.102 / 8.914 ms (−1.0 / −0.6 / −0.5 %) |
+| DSpark verify call, prose / conv | 5.989 / 6.829 ms | 5.945 / 6.786 ms (−0.7 / −0.6 %) |
+| Decode, prose / conv | 238.4 / 332.5 t/s | 239.9 / 334.3 t/s (+0.6 / +0.5 %) |
+| 2048-column prompt call | 87.51 ms (entry 4.88, mlp_entry 2.52) | 87.29 ms (entry 4.74, mlp_entry 2.45) |
+
+In every row, both of the new build's runs beat both of the old build's.
+
+A cycle-stamped copy of `mlp_entry`'s narrow chain (one column; mlp_entry's 288-thread CTA) puts it at 9,200 cycles
+before and 8,600 after. Decode skips the last 1,800 of them (the experts' NVFP4 rows; A16 decode builds none).
+
+Basalt's post-attention mix serves in about 2.2 µs; ours serves in 4.0-5.3 µs. Two further levers were measured on that
+copy and not taken:
+
+- **One reduction of the sums of squares and the raw scores** (Basalt's form: score = fl(dot · r), not the dot of the
+  normalized sources). It saves 250 more cycles, about 0.1 µs a launch. It changes the bits, so it would need a re-pin
+  of both twins and the emulation.
+- **The sources read before the PDL wait.** This saves about 1,250 cycles, but it is safe only once the producers
+  trigger after their own waits. Basalt's kernels wait and then trigger; ours trigger first for small grids (L7;
+  [op development §4.3](op-development.md#43-kernel-and-common-facilities)).
+
+Doubling the threads (576 at 4 values each) made the chain 8 % slower.
+
+**The message gates' tanh, in the forget-gain projection (2026-12-09).** A message gate's activations tanh(f) and
+tanh(g) (`canon::tanh_c`, about 50 instructions each) were computed in `gate_exit`, two a value on its 288 threads:
+about half its narrow chain (a cycle-stamped copy at one column: 4,625 cycles, 2,360 without them). In decode and
+verify calls, the forget-gain projection that produces f and g ([4608, 64] a kind, BF16, FP32 outputs) now stores
+their tanh instead (`ProjectionArgs::tanh_out`), spread over its CTAs, and `gate_exit` only blends
+(`GateExitArgs::fg_activated`). Prompt calls keep the raw route: there the tanh in `projections_mma`'s epilogue cost
+more than it saved in `gate_exit` (below), so it was removed from that kernel.
+
+The tanh is the same function, so the bits are unchanged. The projection's outputs equal `tanh_c` of its plain outputs
+at every decode and verify width, over both of the tanh's ranges and its saturation. The activated gates match the
+raw-fg emulation. A forward pass, the 128- and 1024-column logits-and-pools hashes and DSpark's tokens on two fixtures
+match the build without the change.
+
+`tanh_out` lives only in `projections_dmma`'s store, compiled into its BF16-storage instances (fg's decode route). The
+other projection kernels, the head's, `--q8-weights`' and `--a8-activations`' among them, compile to the same SASS as
+before and refuse it. A LoRA forget or message term adds to the raw f and g after the projection, so a gate that has
+one keeps the raw route (`gate_outputs` refuses activated rows).
+
+Measured on the RTX 5090 (INT8 pools, context 2048, A/B/B/A against the same build without it):
+
+| Measure | Before | After |
+|---|---|---|
+| Captured decode round, 1 / 4 / 8 columns | 4.639 / 7.080 / 8.904 ms | 4.618 / 7.063 / 8.879 ms (−0.46 / −0.24 / −0.28 %) |
+| DSpark verify call, prose / conv | 5.976 / 6.813 ms | 5.955 / 6.794 ms (−0.35 / −0.28 %) |
+| Decode, prose / conv | 238.8 / 333.0 t/s | 239.5 / 333.8 t/s (+0.29 / +0.24 %) |
+
+In every row, both of the new build's runs beat both of the old build's. With the tanh in prompt calls too, a
+2048-column prompt call's message gates took 7.117 / 7.124 → 7.424 / 7.435 ms (+0.31 ms in both runs; the call 87.35
+→ 87.53 ms), so prompt calls keep the raw route: 7.192 / 7.193 → 7.186 / 7.179 ms, the call 87.24 → 87.22 ms. A round
+saves about 21 µs of the 45 µs the copy puts on `gate_exit`'s tanh; the rest is presumably spent in the projection's
+epilogue (not measured kernel by kernel). Basalt's controllers take `ctrl_up_rows` 3.2 µs a launch and `ctrl_blend`
+1.2 µs, against `gate_exit`'s 4.1 µs before this change (not re-measured after it); they filter by the approximate
+`tanh.approx`, ours keeps the canonical tanh.
 
 ---
 
@@ -1508,6 +1575,37 @@ conv 304.9 → 305.5 (within ±10). The policy's cost constants (0.12 a verify c
 against the same fixtures (0.17 / 0.29 measured, 0.145 / 0.235, 0.22 / 0.29, and a concave 0.14 / 0.30 + 0.15 for the
 first column): none beat them on both routes once the 8-bit head was in, so they stand.
 
+The block's projections (2026-12-09). In rows, a lane of a Q8 `projections_dmma` CTA (16 rows) read each 32-group as
+two 8-byte code loads and two 2-byte scale loads, each touching eight rows' lines, and its 12 groups in flight took
+145-147 registers. So the LSU queue and L1, not DRAM, held the drafter's gate/up at 0.85 TB/s (ncu: 6 CTAs an SM, 1.13
+waves; long-scoreboard stalls 27.9 of 38.5 cycles an issue; 1.67 × the BF16 form's load requests for half its bytes),
+where BF16 storage ran at 1.3-1.5 TB/s. Three changes, the same values in the same MMA slots, so the same bits:
+- Q8 instances are held to 128 registers (`__launch_bounds__` at 16 / Splits CTAs an SM; no spills), which puts
+  gate/up's 1,152 CTAs and q/k/v's 320 CTAs of eight warps in one wave.
+- The codes become BF16 by an int8 → FP32 conversion and a byte permute of the FP32 high halves (exact for an int8,
+  as the round to BF16 was).
+- The block's q/k/v, o, gate/up and down are stored at load in `q8_tiles16` order (`QuantLayout::Q8Tiles16`,
+  `quantize_bf16_q8_g32_tiles16`): per 16-row tile and 32-group, the 512 code bytes in the order the MMA's lanes take
+  them (lane 4g + t holds row g's elements 8t … 8t + 7, then row g + 8's), and the 16 FP16 scales in pairs (rows g
+  and g + 8). A lane takes a group in one 16-byte load and one 32-bit load. The context's k/v (`projections_mma` at a
+  prompt's width) and the Fold keep row order.
+
+The codes and scales are the row quantizer's. The op test checks the tiled planes against the row order byte for byte
+and the tiled decode against its FP64 bound at the block's shapes (1 to 17 columns). DSpark's rounds, accepted and
+drafted counts and decile table matched the earlier build on prose and conv, and the forward test's lines are unchanged.
+Measured (RTX 5090, `infernix_bench` on Basalt's fixtures, seed 1, DSpark auto):
+- Under nsys (prose, 600 tokens, per drafter invocation), the block's 12 launches took 313.3 → 204.1 µs: gate/up
+  57.2 → 29.4, down 25.5 → 18.4, q/k/v 13.3 → 10.8, o 7.8 → 6.9. The register cap alone gave 285.1.
+- Timed (1,200 tokens, old / new / new / old), a round's draft took 1.029 / 1.031 → 0.910 / 0.910 ms on prose and
+  1.095 / 1.096 → 0.973 / 0.974 on conv.
+- Decode went 234.23 / 234.45 → 238.88 / 238.84 tok/s on prose (+1.9 %) and 327.44 / 327.29 → 333.26 / 332.88 on
+  conv (+1.7 %).
+
+An NVFP4 block was ruled out before this. With the BF16 block in place of Q8 (nsys, the same workload) the block cost
+373.5 against 313.3 µs an invocation, which puts an FP4 block's saving at about 32 µs. A screen of FP4-rounded drafter
+matrices drafted slightly fewer accepted tokens a round (2.769 → 2.756 at one row, within the repetitions' spread),
+worth about 37 µs a round, so the saving would not cover it.
+
 ### 13.7 Rounds of several rows
 
 Built 2026-11-25 (the owner's request after the dashboard showed no drafts at three to four requests decoding at
@@ -1530,8 +1628,9 @@ Built 2026-11-25 (the owner's request after the dashboard showed no drafts at th
   split of the columns replays it (the forward test's `split_replay`: captured at (8, 6, 1, 1), replayed at (4, 4, 4,
   4) and (7, 5, 3, 1), each split's eager logits bit for bit). The sample follows it eagerly, so a constrained row's
   masks are filled while it runs. A batch size takes 14 graphs (7 widths, 7 draft lengths); the rounds keep the 42
-  most recently used (three batch sizes), which the graphs' allowance counts (42 × 3 MiB, taken from the automatic KV
-  pool like the rest of the allowance).
+  most recently used (three batch sizes), all captured at startup up to four lanes and on first use past them, which
+  the graphs' allowance counts (2 MiB each, measured 2026-12-11, taken from the automatic KV pool like the rest of the
+  allowance: 16 MiB and 10 MiB a lane besides).
 - **Width and shares.** The n × K drafts go one at a time to the row whose expected tokens (`expected_draft_tokens`,
   each row at most the drafts it has, capped by its budget) the next one raises most: a row's gain falls draft by
   draft (each reach is the one before it times an acceptance), so this greedy deal is the best at each count, and one
@@ -1999,7 +2098,8 @@ instances only (`Wide` of `entry_emit`, `mlp_emit` and `gate_exit_kernel`), so t
   (one-query) visits of prompt calls over 256 columns, with BF16 gate downs and no LoRA adapter.
 - **Order.** `gate_exit` of a wide call walks (column, kind) flat with a column's kinds adjacent and the columns from the last down, so a column's rows are read once for its kinds and
   the projections' last-written rows first (they are still in L2): 15.87 → 14.97 ms for the message gates, the call -0.9 ms. Its tanh is the
-  straight-line form at every width.
+  straight-line form at every width: here in `gate_exit` for every prompt call (the projection's epilogue cost more there, §12), and
+  since 2026-12-09 in the forget-gain projection's epilogue for decode and verify calls without a LoRA forget or message term.
 - **Matrix tiles by waves.** W_o (2,304 rows, K 3,072): 128 x 64 tiles make 1,152 CTAs, 3.39 waves of the 340 slots, four in fact;
   `projections_mma` takes 96 x 96 tiles where its tiles' waves cost less (rounds x tile cost over `sm_count()`): 4,032:32,768 W_o 15.25 → 12.88 ms (the call -1.1 %),
   3,968:0 -1.55 %, 3,904:0 -1.7 to -2.7 %. Matrices of few rows (the 64-row gate downs) take 64 x 16 tiles where the 64-column CTAs would fill

@@ -1,4 +1,4 @@
-// --dynamic-ablation on Qwen4-35B-A3B (docs/ablate.md#dynamic-ablation; design §15A.2), on the reproducible route
+// --dynamic-ablation on Qwen4-35B-A3B and Qwen3.8-Flash-Next (docs/ablate.md#dynamic-ablation; design §15A.2), on the reproducible route
 // (fast paths off), against the same artifact without --ablate and with the sidecar always on. The test writes its own
 // sidecar: a unit direction cut from both lanes of every layer (alpha 4), and a gate (three layers, unit rows) whose
 // thresholds split by form: thinking off -1e30 (every templated thinking-off request is cut), thinking on +1e30 (none
@@ -18,7 +18,7 @@
 //   returns at its last user message's end (ScoreOptions::hidden_states_at_last_user_end), with the gate's rows and
 //   weights.
 //
-// Skips (77) without INFERNIX_QWEN4_ARTIFACT or when the artifact is not Qwen4-35B-A3B; INFERNIX_QWEN4_KV names the KV
+// Skips (77) without INFERNIX_QWEN4_ARTIFACT or when the artifact is neither Qwen4-35B-A3B nor Flash-Next; INFERNIX_QWEN4_KV names the KV
 // format (default int8).
 //
 //   INFERNIX_QWEN4_ARTIFACT=Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix infernix_qwen4_dynamic_ablation_real_test
@@ -52,12 +52,13 @@
 
 namespace {
 
-constexpr std::uint32_t kLayers     = 40;
-constexpr std::uint32_t kHidden     = 2048;
+// The artifact's shape (main, from its architecture): the 35B's 40 layers of 2,048, Flash-Next's 48 of 2,560.
+std::uint32_t kLayers               = 40;
+std::uint32_t kHidden               = 2048;
 constexpr std::uint32_t kMaxContext = 8192;
 constexpr std::uint32_t kChunk      = 512; // several prompt calls a prompt: turn ends in different calls
 constexpr std::uint32_t kDecode     = 24;
-const std::vector<std::uint32_t> kGateLayers{8, 20, 39};
+std::vector<std::uint32_t> kGateLayers{8, 20, 39};
 const std::vector<double> kGateWeights{0.75, -1.5, 2.0};
 
 int failures = 0;
@@ -179,6 +180,16 @@ infernix::PromptInput many_turns(std::uint32_t turns, bool thinking) {
     input.options.enable_thinking = thinking;
     return input;
 }
+// One user message of about 2,000 tokens (several kChunk calls), thinking off (the synthetic gate cuts it), whose
+// tokens no other prompt here shares.
+infernix::PromptInput fresh_message() {
+    infernix::PromptInput input;
+    input.messages.push_back(message(infernix::ChatRole::User,
+                                     infernix::test::resume_probe_text("harbour pilots and their boats", 60) +
+                                         "\nDescribe how a harbour pilot's shift might go."));
+    input.options.enable_thinking = false;
+    return input;
+}
 infernix::PromptInput conversation(bool thinking) {
     infernix::PromptInput input;
     input.messages.push_back(message(infernix::ChatRole::System, "You are a careful assistant."));
@@ -235,6 +246,50 @@ Outcome outcome(const infernix::GenerationResult& r, std::uint32_t tokens = kDec
 
 Outcome run(infernix::Engine& engine, const infernix::PromptInput& input, std::uint32_t tokens = kDecode) {
     return outcome(engine.generate(engine.prepare(input), greedy(tokens)), tokens);
+}
+
+// A streamed request's prompt progress (GenerationObservationOptions::prompt_progress) as its consumer receives it.
+class ProgressSink final : public infernix::OutputSink {
+public:
+    void start(infernix::GenerationStart start) override {
+        starts_ += 1;
+        reused_ = start.reused_prompt_tokens;
+    }
+    void progress(infernix::PromptProgress progress) override { seen_.push_back(progress); }
+    void timing(infernix::GenerationTimingObservation) override {}
+    void publish(infernix::OutputDelta) override {}
+    void tool_call(infernix::ToolCallDelta) override {}
+
+    // One start, then a frontier that never moves backwards from the start's reuse to the prompt's total, its total and
+    // reuse those of the start (serving.md, `prompt_progress`: a stream encoder refuses anything else).
+    [[nodiscard]] bool monotonic(std::uint32_t prompt_tokens, std::string& detail) const {
+        std::uint32_t last = reused_;
+        for (const infernix::PromptProgress& p : seen_) {
+            detail += " " + std::to_string(p.processed_prompt_tokens);
+            if (p.total_prompt_tokens != prompt_tokens || p.reused_prompt_tokens != reused_ ||
+                p.processed_prompt_tokens < last) {
+                return false;
+            }
+            last = p.processed_prompt_tokens;
+        }
+        return starts_ == 1 && !seen_.empty() && last == prompt_tokens;
+    }
+
+private:
+    std::vector<infernix::PromptProgress> seen_;
+    std::uint32_t reused_ = 0;
+    int starts_           = 0;
+};
+
+// `run` streamed with prompt progress: the same outcome, and `monotonic` whether the progress never moved backwards.
+Outcome run_streamed(infernix::Engine& engine, const infernix::PromptInput& input, bool& monotonic, std::string& detail) {
+    ProgressSink sink;
+    infernix::GenerationHandle handle =
+        engine.submit(engine.prepare(input), greedy(), infernix::OutputConsumerMode::Streaming,
+                      infernix::GenerationObservationOptions{.prompt_progress = true});
+    const infernix::GenerationResult result = handle.wait(&sink);
+    monotonic = sink.monotonic(result.prompt.prompt_tokens, detail);
+    return outcome(result);
 }
 
 // A cut (thinking off) and a stock (thinking on) conversation submitted together on a two-lane Engine, decoding
@@ -297,10 +352,16 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
         return 77;
     }
     try {
-        if (infernix::Engine::plan(engine_options(artifact, {}, false, 1)).architecture != "Qwen4MoeForCausalLM") {
-            std::printf("SKIP: --dynamic-ablation's real test runs on Qwen4-35B-A3B\n");
+        const std::string architecture = infernix::Engine::plan(engine_options(artifact, {}, false, 1)).architecture;
+        if (architecture == "Qwen4ExpForCausalLM") {
+            kLayers     = 48;
+            kHidden     = 2560;
+            kGateLayers = {8, 24, 47};
+        } else if (architecture != "Qwen4MoeForCausalLM") {
+            std::printf("SKIP: --dynamic-ablation's real test runs on Qwen4-35B-A3B and Qwen3.8-Flash-Next\n");
             return 77;
         }
+        std::printf("artifact: %s, %u layers of %u\n", architecture.c_str(), kLayers, kHidden);
         const std::filesystem::path sidecar = write_sidecar();
         {
             // Refusals before anything loads: a sidecar without a gate, and the lossless route.
@@ -395,6 +456,30 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
             std::printf("    probes %llu, cuts %llu\n", static_cast<unsigned long long>(stats.ablation_gate_probes),
                         static_cast<unsigned long long>(stats.ablation_gate_cuts));
             check(stats.ablation_gate_cuts == 4 && stats.ablation_gate_probes == 6, "the counters: 6 gated requests, 4 cut");
+            // A prompt no Engine has cut (no cut state cached): its cut pass restarts from the root and counts every
+            // position, those of a layer walk's earlier calls too (on Flash-Next its three 512-token calls walk).
+            const Outcome fresh = run(engine, many_turns(60, false));
+            describe("60 user turns, thinking off", fresh);
+            check(fresh.gate && fresh.gate->cut && fresh.gate->cut_prefill_tokens == fresh.prompt_tokens,
+                  "(b) a cut pass from the root counts every prompt position");
+        }
+        {
+            // A first message of several prompt calls, nothing cached for it, streamed with its prompt progress on the
+            // default route (fast paths on, as a server runs): the stock pass publishes its calls' progress before the
+            // probe at the user message's end cuts it, and the cut restart takes those positions back. The published
+            // frontier holds them until the cut pass passes it (a Chat Completions stream with return_progress refused
+            // a frontier that moved backwards: HTTP 500 on a served first message the gate cut, 2026-12-09).
+            std::printf("engine: --dynamic-ablation on, default route, a streamed first message\n");
+            infernix::EngineOptions options = engine_options(artifact, sidecar, true, 1);
+            options.fast_paths              = true;
+            infernix::Engine engine(options, infernix::test::engine_host());
+            bool monotonic = false;
+            std::string progress;
+            const Outcome fresh = run_streamed(engine, fresh_message(), monotonic, progress);
+            describe("a first message, streamed", fresh);
+            check(fresh.gate && fresh.gate->cut && fresh.reused == 0 && fresh.gate->stock_prefill_tokens > kChunk,
+                  "the fresh message is cut by its probe after a stock pass of more than one call");
+            check(monotonic, "its streamed prompt progress never moves backwards (processed:" + progress + ")");
         }
         {
             // The turn scores saved with the prefix cache come back after a restart.

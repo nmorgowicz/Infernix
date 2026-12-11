@@ -28,10 +28,12 @@ struct Rule {
 // The options that do not apply to every model. Why, for the model types left out:
 constexpr std::array kRules = {
     // Adapters and weights.
-    Rule{"--lora", kDense | kInkling},      // the Qwen MoE models refuse it (validate_engine_options, bind_lora)
-    // The Looped Qwen adapters (Qwen3.8-27B, and Qwen4-35B-A3B's at a fixed depth without LoopCD-Hidden:
-    // supports_option): the other models refuse them (validate_engine_options, Inkling 2's normalize,
-    // qwen4::read_loop_adapter).
+    // The Qwen3.5 MoE models and Flash-Next refuse it (validate_engine_options, bind_lora); Qwen4-35B-A3B takes it
+    // (supports_option).
+    Rule{"--lora", kDense | kFlash | kInkling},
+    // The Looped Qwen adapters (Qwen3.8-27B; Qwen4-35B-A3B's and Qwen3.8-Flash-Next's at a fixed depth without
+    // LoopCD-Hidden, qwen4::read_loop_adapter; prompt split: supports_option): the Qwen3.5 MoE models and Inkling 2
+    // refuse them (validate_engine_options, Inkling 2's normalize).
     Rule{"--loop-adapter", kDense | kFlash},
     Rule{"--loop-passes", kDense | kFlash},
     Rule{"--loop-prompt-split", kFlash},
@@ -193,15 +195,25 @@ bool supports_option(const ScannedModel& model, std::string_view flag) {
         return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
     }
     if (flag == "--a16-activations") { return takes_a16(model); }
-    // The refusal gate runs on Inkling 2 and Qwen4-35B-A3B; the other models refuse --dynamic-ablation on
-    // (model_instance.cpp, qwen4_instance.cpp), and off is every model's default.
-    if (flag == "--dynamic-ablation") { return kind == ModelKind::Inkling2 || model.model_type == "qwen4_moe_text"; }
-    // The Qwen4 family runs Qwen4-35B-A3B's loop adapter (any expert placement); Flash-Next's adapters, whose
-    // low-rank updates are not implemented, are refused (qwen4::read_loop_adapter).
-    if (kind == ModelKind::FlashNext &&
-        (flag == "--loop-adapter" || flag == "--loop-passes" || flag == "--loop-prompt-split")) {
+    // The refusal gate runs on Inkling 2, the dense Qwen3.8-27B and the Qwen4 family (Qwen4-35B-A3B,
+    // Qwen3.8-Flash-Next); the Qwen3.5 MoE models refuse --dynamic-ablation on (model_instance.cpp), and off is every
+    // model's default.
+    if (flag == "--dynamic-ablation") {
+        return kind == ModelKind::Inkling2 || kind == ModelKind::FlashNext || kind == ModelKind::Qwen35Dense;
+    }
+    // The Qwen4 family runs both models' loop adapters (any expert placement; the kRules rows above). Only
+    // Qwen4-35B-A3B takes a LoRA adapter (qwen4::bind_lora refuses one on Flash-Next) and --loop-prompt-split, which
+    // the Qwen4 load refuses for an adapter with low-rank updates, as Flash-Next's has (docs/looped-qwen.md).
+    if (kind == ModelKind::FlashNext && (flag == "--loop-prompt-split" || flag == "--lora")) {
         return model.model_type == "qwen4_moe_text";
     }
+    // YaRN raises the context ceiling to the native length times its factor, at most the Engine's 1,048,576 positions
+    // (qwen4 TextConfig::context_ceiling): a model whose native length is already that (Qwen4-35B-A3B) has nothing to
+    // gain from it.
+    if (flag == "--rope-yarn-factor" && model.native_context >= kMaxContextPositions) { return false; }
+    // A drafter artifact: what the configure page's drafter field offers (classify_family's accepts_draft_model). A
+    // Qwen4-35B-A3B artifact that bundles its DFlash2 drafter takes none.
+    if (flag == "--draft-model" && !model.accepts_draft_model) { return false; }
     if (flag == "--lm-head-draft") {
         // On Inkling its proposal/token_rank parameter, and a drafter it shortlists for (DSpark or a DFlash2 companion:
         // the Engine refuses the flag without one). Gemma keeps its explicit one-draft MTP profile.

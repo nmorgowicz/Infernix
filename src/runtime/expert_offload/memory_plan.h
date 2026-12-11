@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -175,6 +176,9 @@ struct VramSizing {
 // for an elastic pool, whose shrinks absorb the rest; max(256 MiB, 128 MiB + one allowance per graph)
 // for a fixed one.
 [[nodiscard]] std::uint64_t internal_reserve(std::uint32_t graphs, std::uint64_t graph_bytes, bool elastic);
+// The device memory a reading leaves above `headroom`: min(F - headroom, B - 64 MiB) with F the free device memory
+// and B the OS budget less this process's usage (no budget: F's bound alone), as size_expert_frames counts it.
+[[nodiscard]] std::int64_t vram_room(const VramSnapshot& snapshot, std::uint64_t headroom) noexcept;
 // frame_bytes = min(F - fixed - headroom, B - fixed - 64 MiB) - reserve, with F the device free
 // memory and B the OS budget less this process's usage (no budget: F's bound alone); frames =
 // clamp(frame_bytes / frame size, 0, max_frames).
@@ -244,7 +248,8 @@ public:
                 double grow_delay_seconds = 30.0);
 
     struct Decision {
-        std::uint32_t frames = 0; // the frame count to resize to (the current one: no change)
+        std::uint32_t frames = 0; // the frame count to resize to when `shrink` or `grow` (a grow may keep the count:
+                                  // an unevenly mapped pool evened at more bytes)
         bool shrink          = false;
         bool grow            = false;
         bool pressure        = false; // free memory below half the headroom, or the budget exceeded
@@ -267,9 +272,28 @@ public:
     void account_fixed(std::int64_t bytes) noexcept {
         usage_at_sizing_ = static_cast<std::uint64_t>(static_cast<std::int64_t>(usage_at_sizing_) + bytes);
     }
+    // The bytes the pools occupy holding `frames` frames (ExpertResidency::bytes_for_frames). Set, the law sizes and
+    // compares in those bytes: the target is the most frames whose pools fit the room, and the frames the pool holds
+    // count as the most frames its mapped bytes hold evenly, so an unevenly mapped pool's target no longer stops short
+    // of the room by its unevenness (GitHub #92, point 3). Unset: frames x the demand's average frame.
+    void set_frame_sizing(std::function<std::uint64_t(std::uint32_t)> bytes_for_frames) {
+        bytes_for_frames_ = std::move(bytes_for_frames);
+    }
+    // A grow decided against `at` (the pool then `pool_bytes`) placed a chunk in system memory and gave it back. Until
+    // the room the readings give rises two chunks above that reading's, the target holds at the pool's bytes: decide
+    // offers no growth and nothing reads it as spare for the elastic KV pool (GitHub #92: without it the engine mapped,
+    // spilled and gave back a chunk at every boundary, 269 spills in 50 s beside a VRAM holder).
+    void note_spill(const VramSnapshot& at, std::uint64_t pool_bytes);
+    // Whether a spill holds growth now (note_spill), for the tests.
+    [[nodiscard]] bool spill_held() const noexcept { return spill_mark_ >= 0; }
 
 private:
     [[nodiscard]] std::int64_t frame_bytes(const VramSnapshot& snapshot, std::uint64_t pool_bytes) const;
+    // frame_bytes less a spill's hold: no more than the pool's bytes while the room stays under the mark.
+    [[nodiscard]] std::int64_t offered_bytes(const VramSnapshot& snapshot, std::uint64_t pool_bytes) const;
+    // The bytes `frames` frames occupy, and its inverse: the most frames (<= max_frames) within `bytes`.
+    [[nodiscard]] std::uint64_t bytes_of(std::uint32_t frames) const;
+    [[nodiscard]] std::uint32_t frames_within(std::uint64_t bytes) const;
 
     VramDemand demand_;
     std::uint64_t chunk_;
@@ -277,6 +301,8 @@ private:
     std::uint64_t pool_at_sizing_;
     double grow_delay_;
     double grow_since_ = -1.0; // when the target first stood two chunks above the pool; < 0: not now
+    std::function<std::uint64_t(std::uint32_t)> bytes_for_frames_;
+    std::int64_t spill_mark_ = -1; // frame_bytes at the last spilled grow (note_spill); < 0: no hold
 };
 
 } // namespace infernix::runtime::expert_offload

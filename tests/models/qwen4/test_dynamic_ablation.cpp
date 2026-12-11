@@ -6,12 +6,15 @@
 //     its thresholds not) and damaged bytes ignored;
 //   - the cut's prefix-cache tag: every block extra of a cut prompt differs from the stock one, deterministically, and
 //     the chained block hashes then differ from the first block on (stock and cut states never share a key);
-//   - Qwen4-35B-A3B's user turns (models/qwen4/program/gate_turns.h): the ends of <|im_start|>user messages only
+//   - the Qwen chat templates' user turns (models/ablate/turns.h): the ends of <|im_start|>user messages only
 //     (not system, assistant or tool messages), keys a function of the tokens through the turn, a media item's key
-//     mixed into the turns at or after it.
+//     mixed into the turns at or after it;
+//   - a request's gate (models/ablate/request_gate.h): planned from the table (a known cut, stock, undecided), probes
+//     read in order, a non-finite score kept out of the table, the decision reported.
 
 #include "models/ablate/gate.h"
-#include "models/qwen4/program/gate_turns.h"
+#include "models/ablate/request_gate.h"
+#include "models/ablate/turns.h"
 #include "runtime/prefix_cache/block_hash.h"
 
 #include <cmath>
@@ -19,13 +22,13 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace {
 
 namespace ab = infernix::models::ablate;
-namespace qe = infernix::models::qwen4;
 namespace pc = infernix::runtime::prefix_cache;
 
 int failures = 0;
@@ -155,7 +158,7 @@ void cut_keys() {
 
 void turns() {
     using T = infernix::TokenId;
-    const qe::TurnTokens t{.open = 100, .user = 101, .end = 102};
+    const ab::TurnTokens t{.open = 100, .user = 101, .end = 102};
     constexpr T kSystem = 103, kAssistant = 104, kTool = 105, kNl = 10;
     // system, user, assistant, tool result, user, assistant opener
     const std::vector<T> prompt{100, kSystem, kNl, 1, 2, 102, kNl,          // 0..6
@@ -165,22 +168,101 @@ void turns() {
                                 100, 101, kNl, 7, 102, kNl,                 // 26..31: user ends at 30
                                 100, kAssistant, kNl};
     const auto none = [](std::uint64_t c, std::uint64_t k) { return c ^ k; };
-    const auto ends = qe::user_turn_ends(prompt, t, {}, none);
+    const auto ends = ab::user_turn_ends(prompt, t, {}, none);
     check(ends.size() == 2 && ends[0].position == 12 && ends[1].position == 30,
           "the ends of the user messages only (not system, assistant or tool)");
     // The same prompt through the first turn, continued otherwise: the same key at that turn.
     std::vector<T> other(prompt.begin(), prompt.begin() + 14);
     other.insert(other.end(), {100, 101, kNl, 9, 102});
-    const auto ends2 = qe::user_turn_ends(other, t, {}, none);
+    const auto ends2 = ab::user_turn_ends(other, t, {}, none);
     check(ends2.size() == 2 && ends2[0].key == ends[0].key, "a turn's key depends on the tokens through it only");
     check(ends2[1].key != ends[1].key && ends[0].key != ends[1].key, "different prefixes, different keys");
     // A user role token not right after <|im_start|> opens nothing; an unclosed message has no end.
     const std::vector<T> stray{101, kNl, 1, 102, 100, 101, kNl, 2};
-    check(qe::user_turn_ends(stray, t, {}, none).empty(), "a stray role token or an unclosed message is no turn");
+    check(ab::user_turn_ends(stray, t, {}, none).empty(), "a stray role token or an unclosed message is no turn");
     // A media item mixes into the turns at or after its first token.
-    const qe::TurnMedia item{.begin = 20, .key = 0xABCDEF};
-    const auto media = qe::user_turn_ends(prompt, t, std::span<const qe::TurnMedia>(&item, 1), none);
+    const ab::TurnMedia item{.begin = 20, .key = 0xABCDEF};
+    const auto media = ab::user_turn_ends(prompt, t, std::span<const ab::TurnMedia>(&item, 1), none);
     check(media[0].key == ends[0].key && media[1].key != ends[1].key, "a media item keys the turns after it only");
+    // Qwen3.8's templates render tool results as a user message of <tool_response> blocks: no user turn. Without a tool
+    // token (-1) the same message counts.
+    constexpr T kToolResponse = 106;
+    const std::vector<T> tools{100, 101, kNl, 1, 102, kNl,                          // 0..5: user ends at 4
+                               100, kAssistant, kNl, 2, 102, kNl,                   // 6..11
+                               100, 101, kNl, kToolResponse, 3, 107, 102, kNl,      // 12..19: tool results end at 18
+                               100, 101, kNl, 4, 102, kNl};                         // 20..25: user ends at 24
+    ab::TurnTokens with_tool = t;
+    with_tool.tool           = kToolResponse;
+    const auto tool_ends     = ab::user_turn_ends(tools, with_tool, {}, none);
+    check(tool_ends.size() == 2 && tool_ends[0].position == 4 && tool_ends[1].position == 24,
+          "a user message of <tool_response> blocks is no user turn");
+    check(ab::user_turn_ends(tools, t, {}, none).size() == 3, "without a tool token every user message counts");
+}
+
+// A request's gate (models/ablate/request_gate.h): planned from the table, advanced by probes, reported. Thresholds 1.0
+// (thinking off) and 2.0 (thinking on).
+void request_gate() {
+    const ab::Gate gate = make_gate(16);
+    const std::vector<ab::GateTurn> turns{{.position = 10, .key = 1}, {.position = 20, .key = 2},
+                                          {.position = 30, .key = 3}};
+    {
+        ab::GateTable table;
+        const ab::RequestGate none = ab::plan_request_gate({}, true, gate, table);
+        check(none.state == ab::RequestGate::State::Off && !ab::gate_decision(none, gate),
+              "no user turn: not gated, no decision");
+        ab::RequestGate g = ab::plan_request_gate(turns, true, gate, table);
+        check(g.state == ab::RequestGate::State::Undecided && g.first == 0 && g.limit() == 10U,
+              "an empty table probes from the first turn");
+        check(g.pending(0, 21) == 2 && g.pending(11, 30) == 1 && g.pending(31, 99) == 0, "pending counts [begin, end)");
+        check(ab::record_gate_score(g, 0.5, gate, table) && g.undecided() && g.first == 1 && g.limit() == 20U,
+              "a score under the threshold reads the next turn");
+        check(!ab::record_gate_score(g, std::numeric_limits<double>::quiet_NaN(), gate, table) && g.undecided() &&
+                  !table.find(2),
+              "a non-finite score adds nothing to the table");
+        check(ab::record_gate_score(g, 1.5, gate, table) && g.state == ab::RequestGate::State::Stock && g.max == 1.5,
+              "the last turn read under the threshold: stock");
+        check(table.find(1) == 0.5 && table.find(3) == 1.5, "the table keeps the highest through each turn");
+        const auto stock = ab::gate_decision(g, gate);
+        check(stock && !stock->cut && stock->score == 1.5 && stock->threshold == 2.0 && !stock->turn,
+              "a stock decision with the thinking form's threshold");
+        bool threw = false;
+        try {
+            (void)ab::record_gate_score(g, 9.0, gate, table);
+        } catch (const std::logic_error&) { threw = true; }
+        check(threw, "a decided gate reads no probe");
+
+        // Thinking off: 1.5 reaches the threshold 1.0 at the deepest known turn. The table does not hold turn 1 (its
+        // score was not finite), so the first turn that fired is unknown: turn 2's highest could be turn 1's.
+        const ab::RequestGate off = ab::plan_request_gate(turns, false, gate, table);
+        check(off.cut() && !off.trigger && off.first == 3, "the table cuts at admission, a turn it lacks: no trigger");
+        const auto unknown = ab::gate_decision(off, gate);
+        check(unknown && unknown->cut && !unknown->turn, "a cut past a turn the table lacks reports a null turn");
+        const ab::RequestGate on = ab::plan_request_gate(turns, true, gate, table);
+        check(on.state == ab::RequestGate::State::Stock, "every turn known under the threshold: stock at admission");
+    }
+    {
+        // Every turn in the table: the first whose highest reaches the threshold is the trigger.
+        ab::GateTable table;
+        table.put(1, 0.5);
+        table.put(2, 1.2);
+        table.put(3, 1.5);
+        const ab::RequestGate off = ab::plan_request_gate(turns, false, gate, table);
+        check(off.cut() && off.trigger == 1U && off.first == 3, "the table cuts at admission, trigger its first turn");
+    }
+    {
+        ab::GateTable table;
+        ab::RequestGate g = ab::plan_request_gate(turns, true, gate, table);
+        (void)ab::record_gate_score(g, 2.5, gate, table);
+        check(g.cut() && g.trigger == 0U && g.first == 1 && !g.undecided(), "one turn at the threshold cuts");
+        g.stock_tokens = 7;
+        g.cut_tokens   = 40;
+        const auto cut = ab::gate_decision(g, gate);
+        check(cut && cut->cut && cut->turn == 0U && cut->stock_prefill_tokens == 7 && cut->cut_prefill_tokens == 40,
+              "a cut decision reports its passes");
+        // A later prompt of the same conversation: the known first turn keeps it cut, unread turns past it unprobed.
+        const ab::RequestGate next = ab::plan_request_gate(turns, true, gate, table);
+        check(next.cut() && next.first == 1 && next.trigger == 0U, "a cut conversation stays cut");
+    }
 }
 
 } // namespace
@@ -192,6 +274,7 @@ int main() {
     persistence();
     cut_keys();
     turns();
+    request_gate();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

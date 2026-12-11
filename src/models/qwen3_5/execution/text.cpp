@@ -195,6 +195,32 @@ void HiddenStateSink::capture_layer(int visit, const Tensor& value, cudaStream_t
     ++(*rows)[static_cast<std::size_t>(layer)];
 }
 
+void GateProbeTap::capture_layer(int layer, const Tensor& value, cudaStream_t stream) {
+    if (dflash != nullptr) { dflash->capture_layer(layer, value, stream); }
+    const auto it = std::find(layers.begin(), layers.end(), static_cast<std::uint32_t>(layer));
+    if (it == layers.end()) { return; }
+    const auto index = static_cast<std::size_t>(it - layers.begin());
+    const auto G     = static_cast<std::int64_t>(layers.size());
+    const auto n     = static_cast<std::int64_t>(columns.size());
+    if (rows == nullptr || rows->size() != layers.size() || out.dtype != DType::BF16 || value.dtype != DType::BF16 ||
+        value.ne[0] != out.ne[0] || out.ne[1] < G * n) {
+        throw std::logic_error("the gate probe does not match the prefill window");
+    }
+    const std::size_t column_bytes = 2ULL * static_cast<std::size_t>(out.ne[0]);
+    for (std::int64_t c = 0; c < n; ++c) {
+        const std::int32_t column = columns[static_cast<std::size_t>(c)];
+        if (column >= window_columns) { break; } // ascending: the rest are a later pass's
+        if (column < 0 || column >= value.ne[1] || (layer == trimmed_layer && column < trimmed_first)) {
+            throw std::logic_error("a gate probe column lies outside the prefill window");
+        }
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(out.data) +
+                                       static_cast<std::size_t>(c * G + static_cast<std::int64_t>(index)) * column_bytes,
+                                   static_cast<const std::byte*>(value.data) + static_cast<std::size_t>(column) * column_bytes,
+                                   column_bytes, cudaMemcpyDeviceToDevice, stream));
+    }
+    ++(*rows)[index];
+}
+
 void DFlashFeatureSink::capture_layer(int layer, const Tensor& value, cudaStream_t stream) {
     const auto it = std::find(layers.begin(), layers.end(), layer);
     if (it == layers.end()) { return; }
@@ -1198,7 +1224,7 @@ void TextContext::add_output_projection(const Tensor& input, const Weight& weigh
                                         ops::LinearPolicy policy, ops::LinearRoutes routes, const ops::LoraAddend* lora,
                                         std::size_t layer) {
     const cudaStream_t s = ctx_.stream;
-    const ops::DirectionCut cut = parameters_.ablate_cut(layer, models::AblateParameters::Lane::Attn);
+    const ops::DirectionCut cut = lane_cut(layer, models::AblateParameters::Lane::Attn, residual.ne[1]);
     if (!cut.active()) {
         ops::linear_add(input, weight, residual, policy, work_, s, routes, lora);
         return;
@@ -1207,6 +1233,20 @@ void TextContext::add_output_projection(const Tensor& input, const Weight& weigh
     const Tensor before = snapshot_residual(residual);
     ops::linear_add(input, weight, residual, policy, work_, s, routes, lora);
     ops::residual_delta_cut(before, cut, residual, s);
+}
+
+ops::DirectionCut TextContext::lane_cut(std::size_t layer, models::AblateParameters::Lane lane,
+                                        std::int32_t columns) const {
+    ops::DirectionCut cut = parameters_.ablate_cut(layer, lane);
+    if (!cut.active() || ablate_cut_call_ == AblateCutCall::All) { return cut; }
+    if (ablate_cut_call_ == AblateCutCall::None) { return {}; }
+    if (io_.ablate_lane_on.data == nullptr) { return cut; } // --ablate: every column
+    // Column t belongs to the call's sequence t / width, whose lane is its KV table row (an unbatched call: one row).
+    const Tensor& rows = active_kv_table_rows_ != nullptr ? *active_kv_table_rows_ : io_.text_kv_table_row;
+    cut.lane_on        = static_cast<const std::uint8_t*>(io_.ablate_lane_on.data);
+    cut.slots          = static_cast<const std::int32_t*>(rows.data);
+    cut.width          = row_width(columns);
+    return cut;
 }
 
 Tensor TextContext::snapshot_residual(const Tensor& residual) {
@@ -1421,7 +1461,7 @@ ops::SparseMoeHints TextContext::next_projection_hints(int layer) const {
 void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase ph,
                            const ops::SparseMoeHints& hints, std::size_t layer) {
     // --ablate: a cut MLP lane writes as an uncut one, then loses the direction's component of what it added.
-    const ops::DirectionCut cut = parameters_.ablate_cut(layer, models::AblateParameters::Lane::Mlp);
+    const ops::DirectionCut cut = lane_cut(layer, models::AblateParameters::Lane::Mlp, x.ne[1]);
     if (!cut.active()) {
         mlp_write(weights, x, ph, hints, layer);
         return;
@@ -1574,6 +1614,30 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                     }
                 }
             }
+            if (trim && untrimmed_probe_.data != nullptr) {
+                // --dynamic-ablation: the gate probes this trimmed last layer. The layer runs
+                // whole over a copy of its input first (the probe reads it there: the untrimmed call's bits, as
+                // CausalScoring's), then trimmed over x (the bits a run without the probe has). Its attention stores
+                // every column's K and V both times, the same bytes (ZC-01); a GDN layer would advance its state twice.
+                if (!full) { throw std::logic_error("the gate probes a trimmed last layer that is not attention"); }
+                Tensor& whole = untrimmed_probe_;
+                if (whole.ne[0] != x.ne[0] || whole.ne[1] != x.ne[1] || whole.dtype != x.dtype) {
+                    throw std::logic_error("the untrimmed probe copy does not match the prefill window");
+                }
+                CUDA_CHECK(cudaMemcpyAsync(whole.data, x.data, 2ULL * static_cast<std::size_t>(x.ne[0] * x.ne[1]),
+                                           cudaMemcpyDeviceToDevice, ctx_.stream));
+                const std::int32_t trimmed = output_columns_;
+                output_columns_            = 0;
+                {
+                    auto scope = work_.scope();
+                    attn_mix(block, whole, compact, ph, layer);
+                }
+                output_columns_ = trimmed;
+                {
+                    auto scope = work_.scope();
+                    mlp_tail(block, whole, ph, next_projection_hints(static_cast<int>(layer)), layer);
+                }
+            }
             {
                 nvtx::ScopedRange mixer_range(
                     full ? (prefill ? nvtx::Name::PrefillAttention : nvtx::Name::VerifyAttention)
@@ -1612,7 +1676,8 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
                 ops::loop_cd_hidden(x, loop_previous, omega, true, ctx_.stream);
             }
             if constexpr (Tap::enabled) {
-                tap.capture_layer(static_cast<int>(step != nullptr ? step->tap : layer), x, ctx_.stream);
+                tap.capture_layer(static_cast<int>(step != nullptr ? step->tap : layer),
+                                  trim && untrimmed_probe_.data != nullptr ? untrimmed_probe_ : x, ctx_.stream);
             }
         } catch (const std::exception&) {
             runtime::rethrow_with_context("text/layers/" + std::to_string(layer) + (prefill ? " prefill" : " verify") +
@@ -1820,7 +1885,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         mtp_proposal_extent_ > static_cast<std::uint32_t>(io_.mtp->draft_tokens.ne[0])) {
         throw std::logic_error("MTP proposal extent exceeds the configured draft window");
     }
-    int t0 = 0;
+    int t0         = 0;
+    bool probe_cut = false; // set_after_layers
     for (; t0 < T;) {
         int len = std::min(chunk, T - t0);
         if (split_rel > 0 && t0 < split_rel && t0 + len > split_rel) { len = split_rel - t0; }
@@ -1942,15 +2008,45 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 // every column, the drafter taps the last layer, or no such width exists (trim_columns 0).
                 const TextParameters& text = phase_text(Phase::Prefill, len);
                 const int last_layer       = static_cast<int>(text.layers.size()) - 1;
-                std::int32_t kept          = prefill_last_rows_only_ && !prepare_mtp_prompt &&
-                                                  !tap.reads_layer(last_layer)
-                                              ? trim_columns(text.layers.back(), len,
-                                                             offloaded_experts_ != nullptr && offloaded_experts_->router_mma)
-                                              : 0;
+                // A tap reading the last layer's every column (the drafter's) keeps it untrimmed; the
+                // --dynamic-ablation gate's probe of it (any column, the first included) keeps the trim and runs the
+                // layer untrimmed over a copy as well (below).
+                bool every_column = false;
+                bool probed       = false;
+                if constexpr (requires { tap.probes(0, std::int32_t{}); }) {
+                    every_column = tap.reads_every_column(last_layer);
+                    probed       = tap.probes(last_layer, len);
+                } else {
+                    every_column = tap.reads_layer(last_layer);
+                }
+                std::int32_t kept = prefill_last_rows_only_ && !prepare_mtp_prompt && !every_column
+                                        ? trim_columns(text.layers.back(), len,
+                                                       offloaded_experts_ != nullptr && offloaded_experts_->router_mma)
+                                        : 0;
                 // A pair window also reads the final hidden at the column before its tap (the tap's continuation
                 // hidden): the trimmed tail reaches back to it.
                 if (kept > 0 && pair_rel > 0) { kept = std::max<std::int32_t>(kept, len - pair_rel + 1); }
                 const bool trim_last       = kept > 0 && len > kept;
+                // The gate probing the trimmed last layer: the layer also runs untrimmed over a copy (run_layers), so
+                // the probe has CausalScoring's bits and the pass a run's without the probe (the trimmed tail's bits
+                // depend on its width, inside its kept columns too).
+                untrimmed_probe_ = {};
+                if constexpr (requires { tap.untrimmed; }) {
+                    if (trim_last && probed) {
+                        if (tap.untrimmed.data == nullptr || tap.untrimmed.ne[1] < len) {
+                            throw std::logic_error("the gate probes the last layer without its untrimmed copy");
+                        }
+                        untrimmed_probe_ = tap.untrimmed.slice(1, 0, len);
+                    }
+                    // capture_layer's guard (a trimmed last layer the gate does not read)
+                    const bool trimmed_read = trim_last && untrimmed_probe_.data == nullptr;
+                    tap.trimmed_layer       = trimmed_read ? last_layer : -1;
+                    tap.trimmed_first       = trimmed_read ? len - kept : 0;
+                }
+                struct ResetProbe {
+                    Tensor& probe;
+                    ~ResetProbe() { probe = {}; }
+                } reset_probe{untrimmed_probe_};
                 if constexpr (Tap::enabled) { tap.begin(x); }
                 if constexpr (requires { tap.begin_window(std::int64_t{}, 0); }) { tap.begin_window(base64 + t0, len); }
                 trim_last_columns_ = trim_last ? kept : 0;
@@ -1967,6 +2063,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 if constexpr (requires { tap.capture_positions(positions, s); }) {
                     tap.capture_positions(positions, s);
                 }
+                // --dynamic-ablation: the gate reads the probe now; a cut ends the pass (set_after_layers).
+                probe_cut = after_layers_ != nullptr && *after_layers_ && (*after_layers_)();
 
                 xf = prefill_hidden_.data != nullptr
                          ? matrix_window(prefill_hidden_, len)
@@ -1995,7 +2093,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 offloaded_experts_->engine->enqueue_route_download(s, len);
             }
 
-            if (is_last) {
+            if (is_last && !probe_cut) {
                 Tensor last_xf = xf.slice(1, len - 1, 1);
                 Tensor logits  = matrix_window(io_.logits, 1);
                 if (execution_schedule_.lossless) {
@@ -2024,7 +2122,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 }
             }
 
-            if (prepare_mtp_prompt) {
+            if (prepare_mtp_prompt && !probe_cut) {
                 const std::uint32_t alignment_tokens =
                     multimodal != nullptr ? static_cast<std::uint32_t>(multimodal->token_ids.size())
                     : text_prefill != nullptr
@@ -2104,7 +2202,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 }
             }
 
-            if (split_rel > 0 && t0 + len == split_rel &&
+            if (split_rel > 0 && t0 + len == split_rel && !probe_cut &&
                 rewrite_checkpoint_hidden_output_ != nullptr) {
                 require_tensor_shape(*rewrite_checkpoint_hidden_output_, DType::BF16,
                                      {dimension(config_.hidden_size), 1},
@@ -2118,7 +2216,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
 
         if constexpr (requires { tap.consume_prefill_columns(0, len); }) {
             work_.reset();
-            if (pair_rel > 0) {
+            if (probe_cut) {
+                // The cut request appends nothing: its drafter context restarts with it.
+            } else if (pair_rel > 0) {
                 // The drafter's local ring as the columns before the tap leave it goes to the tap's image before
                 // the rest overwrite its oldest positions.
                 tap.consume_prefill_columns(0, pair_rel);
@@ -2146,6 +2246,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                             static_cast<double>(prefill_gpu_timer_->elapsed_ms()) * 1.0e6 + 0.5)});
     }
     work_.reset();
+    if (probe_cut) {
+        return PrefillChunkResult{.processed_tokens = 0, .ablation_cut = true, .timing = timing.finish()};
+    }
     return PrefillChunkResult{.processed_tokens = static_cast<std::uint32_t>(t0),
                               .finalized        = finalize_at_end && t0 == T,
                               .timing           = timing.finish()};
@@ -2466,6 +2569,27 @@ PrefillChunkResult TextContext::prefill_chunk(const qwen3_5::PreparedPromptData&
     const MultimodalPrefill multimodal{tokens, input.positions, &vision, begin, input.rope_delta};
     return prefill_impl(tokens.subspan(begin, nominal_length), nullptr, &multimodal, sink,
                         finalize_at_end);
+}
+
+PrefillChunkResult TextContext::prefill_chunk(std::span<const int> full_ids, std::uint32_t begin,
+                                              std::uint32_t nominal_length, bool finalize_at_end,
+                                              GateProbeTap& probe) {
+    if (begin >= full_ids.size() || nominal_length == 0 || nominal_length > full_ids.size() - begin) {
+        throw std::invalid_argument("text prefill chunk is outside the prompt");
+    }
+    const TextPrefill text_prefill{full_ids, begin};
+    return prefill_impl(full_ids.subspan(begin, nominal_length), &text_prefill, nullptr, probe, finalize_at_end);
+}
+
+PrefillChunkResult TextContext::prefill_chunk(const qwen3_5::PreparedPromptData& input, std::uint32_t begin,
+                                              std::uint32_t nominal_length, VisionPrefillSession& vision,
+                                              bool finalize_at_end, GateProbeTap& probe) {
+    if (begin >= input.token_ids.size() || nominal_length == 0 || nominal_length > input.token_ids.size() - begin) {
+        throw std::invalid_argument("multimodal prefill chunk is outside the prompt");
+    }
+    const std::span<const int> tokens(input.token_ids);
+    const MultimodalPrefill multimodal{tokens, input.positions, &vision, begin, input.rope_delta};
+    return prefill_impl(tokens.subspan(begin, nominal_length), nullptr, &multimodal, probe, finalize_at_end);
 }
 
 } // namespace infernix::models::qwen3_5::execution

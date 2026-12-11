@@ -69,15 +69,21 @@ struct Shape {
     static constexpr int kStageUnits       = Mx ? 2 : 8;
     static constexpr int kStages           = kHalfBlocks / kStageUnits;
     static constexpr int kStageBytes       = kStageUnits * kUnit;
-    static constexpr int kGateUpCtas       = kGateUpRowGroups / kWarps;
     static constexpr int kDownWarps        = Mx ? 2 : 4; // a row group's units are 19 KB (MXFP8) or 10 KB (NVFP4)
-    static constexpr int kDownThreads      = 32 * kDownWarps;
-    static constexpr int kDownCtas         = kDownRowGroups / kDownWarps;
     static constexpr int kDownBytes        = kDownBlocks * kUnit;
     static_assert(kHalfBlocks % kStageUnits == 0 && kStages >= kDepth, "whole stages in each half, a full ring");
     static_assert(kGateUpRowGroups % kWarps == 0 && kDownRowGroups % kDownWarps == 0, "whole row groups a CTA");
     static_assert(kStageBytes % 16 == 0 && kDownBytes % 16 == 0, "16-byte weight copies");
     static_assert(G::kInter % kCtaInter == 0 && kCtaInter == 32, "a gate/up CTA's intermediates are one MXFP8 group");
+};
+
+// The MXFP8 A16 kernels' launch geometry (the NVFP4 kernels launch their own).
+template <class G>
+struct MxLaunch {
+    using S = Shape<G, true>;
+    static constexpr int kGateUpCtas  = S::kGateUpRowGroups / kWarps;
+    static constexpr int kDownThreads = 32 * S::kDownWarps;
+    static constexpr int kDownCtas    = S::kDownRowGroups / S::kDownWarps;
 };
 
 // ---------------------------------------------------------------------------- shared helpers
@@ -526,7 +532,7 @@ struct DownMxA16Smem {
 // (Rejected 2026-12-08, RTX 5090, the same bits: each pass's h rows staged once in shared memory, passes of 4, never ran
 // faster in served decode: +0.0 to +0.5 % a cell.)
 template <class G>
-__global__ void __launch_bounds__(Shape<G, true>::kDownThreads) down_mx_a16_kernel(Args a) {
+__global__ void __launch_bounds__(MxLaunch<G>::kDownThreads) down_mx_a16_kernel(Args a) {
     using S = Shape<G, true>;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto& sm = *reinterpret_cast<DownMxA16Smem<G>*>(smem_raw);
@@ -541,7 +547,7 @@ __global__ void __launch_bounds__(Shape<G, true>::kDownThreads) down_mx_a16_kern
     for (int i = lane; i < S::kDownBytes / 16; i += 32) { tile::cp_async16(sm.units[warp] + 16 * i, src + 16 * i, 16); }
     tile::cp_async_commit();
     __shared__ int stalled;
-    if (tid == 0) { stalled = wait_count(a.ws.job_done + job, static_cast<std::uint32_t>(S::kGateUpCtas), a.ws.error) ? 0 : 1; }
+    if (tid == 0) { stalled = wait_count(a.ws.job_done + job, static_cast<std::uint32_t>(MxLaunch<G>::kGateUpCtas), a.ws.error) ? 0 : 1; }
     tile::cp_async_wait<0>();
     __syncthreads();
     if (stalled != 0) { return; }
@@ -1259,8 +1265,8 @@ Workspace carve_workspace(void* base, std::int32_t experts, std::int32_t interme
 void moe_route(const std::uint16_t* x, std::int32_t columns, const std::uint16_t* router, const float* bias,
                std::int32_t experts, std::int32_t hidden, float route_scale, const Workspace& workspace,
                cudaStream_t stream, std::int32_t* record) {
-    if (hidden != Inkling::kHidden || experts <= 0 || experts > 256 || columns <= 0 || columns > workspace.capacity) {
-        throw std::invalid_argument("w4a4_sparse_moe router: H = 2304, at most 256 experts, 1..capacity columns");
+    if (hidden != Inkling::kHidden || experts < kTopK || experts > 256 || columns <= 0 || columns > workspace.capacity) {
+        throw std::invalid_argument("w4a4_sparse_moe router: H = 2304, kTopK..256 experts, 1..capacity columns");
     }
     const int per_cta = route_columns(columns);
     const dim3 grid((experts + kRouteWarps - 1) / kRouteWarps, (columns + per_cta - 1) / per_cta);
@@ -1285,8 +1291,8 @@ __global__ void __launch_bounds__(kRouteThreads) select_kernel(const float* __re
 
 void moe_select(const float* logits, std::int32_t columns, const float* bias, std::int32_t experts, float route_scale,
                 const Workspace& workspace, cudaStream_t stream) {
-    if (experts <= 0 || experts > 256 || columns <= 0 || columns > workspace.capacity) {
-        throw std::invalid_argument("w4a4_sparse_moe select: at most 256 experts, 1..capacity columns");
+    if (experts < kTopK || experts > 256 || columns <= 0 || columns > workspace.capacity) {
+        throw std::invalid_argument("w4a4_sparse_moe select: kTopK..256 experts, 1..capacity columns");
     }
     const dim3 grid((columns + kRouteWarps - 1) / kRouteWarps);
     CUDA_CHECK(pdl::launch_with(pdl::Dependency::Programmatic, {grid, dim3(kRouteThreads), 0, stream}, select_kernel,
@@ -1409,11 +1415,11 @@ void moe_experts(const Activations& x, const Routing& routing, const Bank& bank,
         }();
         (void)configured;
         CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
-                                    {dim3(S::kGateUpCtas, jobs), dim3(kGuThreads), sizeof(GateUpMxA16Smem<G>), stream},
+                                    {dim3(MxLaunch<G>::kGateUpCtas, jobs), dim3(kGuThreads), sizeof(GateUpMxA16Smem<G>), stream},
                                     gate_up_mx_a16_kernel<G>, args));
         check_launch("MXFP8 A16 gate/up");
         CUDA_CHECK(pdl::launch_with(pdl::Dependency::Programmatic,
-                                    {dim3(S::kDownCtas, jobs), dim3(S::kDownThreads), sizeof(DownMxA16Smem<G>), stream},
+                                    {dim3(MxLaunch<G>::kDownCtas, jobs), dim3(MxLaunch<G>::kDownThreads), sizeof(DownMxA16Smem<G>), stream},
                                     down_mx_a16_kernel<G>, args));
         check_launch("MXFP8 A16 down");
         return;

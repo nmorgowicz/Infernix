@@ -50,6 +50,8 @@ struct RequestLogContext {
     // the live view's (LiveRequests) first figures before the Engine admits it.
     std::uint32_t prompt_tokens = 0;
     std::chrono::steady_clock::time_point started{};
+    // The tool loop the cross-turn guard fired on (PreparedRequest::tool_loop).
+    ToolLoop tool_loop;
 };
 
 struct RequestLogMetadata {
@@ -113,8 +115,8 @@ struct RequestFailure {
     std::string error_type;
     std::string error_code;
     std::string param;
-    // Used only by the independent JSONL measurement writer. Operational rendering never consumes
-    // this field.
+    // The exception's text: the JSONL measurement writer records it, and the operational log's record of an
+    // internal error appends it (one line, at most 240 bytes) after "internal error: ".
     std::string machine_message;
 };
 

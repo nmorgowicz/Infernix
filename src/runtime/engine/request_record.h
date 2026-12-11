@@ -230,6 +230,9 @@ struct RequestRecord {
     // The last admission trace line logged for it (EngineCore::trace_admission).
     std::string admission_trace;
     bool recovery_pending                  = false;
+    // --dynamic-ablation on Qwen3.8-27B (PrefillProgress::ablation_restart): the gate cut its prompt; the Engine pauses
+    // its lane (no preemption) once no context transaction is open, and its resume restarts the prompt with the cut.
+    bool ablation_pause_due                = false;
     std::uint64_t committed_decode_tokens  = 0;
     GenerationRecoveryRoute recovery_route = GenerationRecoveryRoute::None;
     std::uint64_t preemption_count         = 0;
@@ -244,6 +247,9 @@ struct RequestRecord {
     std::uint64_t paused_ns                = 0;
     std::optional<Clock::time_point> paused_at;
     std::uint32_t computed_prompt_tokens = 0;
+    // The prompt frontier the stream's PromptProgress last carried (Engine thread). Cumulative: a rewound prompt
+    // (--dynamic-ablation's cut pass) holds it until the new pass passes it.
+    std::uint32_t published_prompt_frontier = 0;
     GenerationTimings generation_timings;
     RequestHostTiming host_timing;
     std::uint64_t initial_binding_ns = 0;

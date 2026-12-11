@@ -873,11 +873,13 @@ ScoreResult Engine::score_prompt(PreparedPrompt prompt, std::uint32_t first_targ
     if (options.prompt_hidden_states && impl_->options.lossless) {
         throw std::invalid_argument("score_tokens prompt_hidden_states is not offered on the lossless route");
     }
-    // The last user message's end is found by Qwen4-35B-A3B's Program (its gate's turn ends); the Program refuses
-    // another Qwen4 artifact's prompt, and the other families have no such readout.
+    // The last user message's end is found by the Qwen-template Programs (their gate's turn ends,
+    // models/ablate/turns.h); Inkling 2 has no such readout.
     if (options.hidden_states_at_last_user_end &&
-        !std::holds_alternative<std::unique_ptr<Impl::Qwen4ScoringCore>>(impl_->core)) {
-        throw std::invalid_argument("score_tokens hidden states at the last user message's end are Qwen4-35B-A3B's only");
+        !std::holds_alternative<std::unique_ptr<Impl::Qwen4ScoringCore>>(impl_->core) &&
+        !std::holds_alternative<std::unique_ptr<Impl::ScoringCore>>(impl_->core)) {
+        throw std::invalid_argument("score_tokens hidden states at the last user message's end are offered on the "
+                                    "Qwen chat-template models (Qwen3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B) only");
     }
     const bool hidden_states          = options.prompt_hidden_states;
     const bool argmax_only = options.argmax_only;

@@ -79,6 +79,9 @@ struct PrefillContext {
     // YC-01 (TextContext::set_prefill_last_rows_only): a generation prompt, which reads each window's final hidden
     // at its last column only. Causal scoring and the other prompt-shaped passes leave it off.
     bool last_rows_only = false;
+    // --dynamic-ablation (TextContext::set_ablate_cut_call): None or All by the lane's cut byte, decided eagerly so a
+    // stock prompt runs the stock model's kernels. Lanes (the default) leaves --ablate's cuts on every column.
+    AblateCutCall ablate_cut_call = AblateCutCall::Lanes;
     // QK-02 (TextContext::set_prefill_pair_tap): an exact tap this text pass takes without a split, and the
     // physical state image slot it fills (ProgramImpl::hybrid_reserve_pair); -1: none.
     std::int64_t pair_tap_frontier = -1;
@@ -86,6 +89,11 @@ struct PrefillContext {
     // Causal scoring with ScoreOptions::prompt_hidden_states: the text pass records each layer's output at the sink's
     // position (prefill_text_chunk); null otherwise.
     HiddenStateSink* hidden_states = nullptr;
+    // --dynamic-ablation: a pass holding user messages' ends the gate has not read probes them (prefill_text_chunk and
+    // prefill_multimodal_chunk run `gate_probe`, beside the drafter's capture), then `gate_decide` reads them before the
+    // pass reads its final hidden (TextContext::set_after_layers). Null: no probe.
+    GateProbeTap* gate_probe                = nullptr;
+    const std::function<bool()>* gate_decide = nullptr;
 };
 
 struct OrdinaryBatchContext {

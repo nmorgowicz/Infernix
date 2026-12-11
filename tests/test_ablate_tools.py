@@ -190,7 +190,8 @@ def test_every_command_end_to_end_on_the_fake_engine(rig, capsys: pytest.Capture
     capsys.readouterr()
     assert cli("export", run, "c0", "--name", "share") == 0
     # The gate is on by default and left out, saying why, where it does not apply (the fake model is not Inkling 2).
-    assert ("without a refusal gate (--dynamic-ablation is implemented for Inkling 2 and Qwen4-35B-A3B only)"
+    assert ("without a refusal gate (--dynamic-ablation is implemented for Inkling 2, Qwen4-35B-A3B and "
+            "Qwen3.8-Flash-Next only)"
             in capsys.readouterr().out)
     share = run / "export" / "share.safetensors"
     assert sorted(p.name for p in (run / "export").iterdir()) == ["share.safetensors"]   # one file, nothing beside it
@@ -203,7 +204,7 @@ def test_every_command_end_to_end_on_the_fake_engine(rig, capsys: pytest.Capture
     assert shared["generation"]["fitted_under"]["artifact"] == rig.model.name
     assert shared["generation"]["fitted_under"]["kv_dtype"] == "bf16"
     assert shared["artifact_id"] == ARTIFACT_ID and "lora" not in shared["generation"]["fitted_under"]
-    with pytest.raises(SystemExit, match="Qwen4-35B-A3B only"):   # the gate command is strict
+    with pytest.raises(SystemExit, match="Qwen3.8-Flash-Next only"):   # the gate command is strict
         cli("gate", run)
     # gate (--dynamic-ablation on, the model taken for Inkling 2): each layer's harmful-minus-harmless mean over the
     # recordings of its contexts, the contexts' offsets projected out, unit FP32; weights 1 / (n gap); each form's
@@ -318,10 +319,10 @@ def gate_checks(run: Path, rig, capsys: pytest.CaptureFixture) -> None:
 
 
 @pytest.mark.parametrize("model_type,gated", [("inkling2_loop_text", True), ("qwen4_moe_text", True),
-                                               ("qwen4_exp_text", False), ("qwen3_5_moe_text", False), ("", False)])
+                                               ("qwen4_exp_text", True), ("qwen3_5_moe_text", False), ("", False)])
 def test_which_models_take_a_refusal_gate(monkeypatch: pytest.MonkeyPatch, model_type: str, gated: bool) -> None:
-    # --dynamic-ablation runs on Inkling 2 and Qwen4-35B-A3B (qwen4_moe_text); Flash-Next shares the qwen4 family
-    # (qwen4_exp_text) and the engine refuses the option there, so it must not get a gate.
+    # --dynamic-ablation runs on Inkling 2 and the qwen4 family (Qwen4-35B-A3B, Flash-Next); the engine refuses it on the
+    # Qwen3.6-35B-A3B MoE, so it must not get a gate.
     monkeypatch.setattr(EN, "text_model_type", lambda artifact: model_type)
     assert EN.supports_gate(Path("model.infernix")) is gated
 
@@ -329,13 +330,13 @@ def test_which_models_take_a_refusal_gate(monkeypatch: pytest.MonkeyPatch, model
 def test_qwen4_35b_geometry_direction_alphas_and_gate(rig, monkeypatch: pytest.MonkeyPatch,
                                                       capsys: pytest.CaptureFixture) -> None:
     """Qwen4-35B-A3B: hidden 2,048 over 40 hidden-state rows and two lanes. The direction rows, the alpha tables and the
-    exported sidecar have that shape; the gate defaults to rows 15-35 and is written into the export; Flash-Next
-    (the same family, another model_type) is exported without one."""
+    exported sidecar have that shape; the gate defaults to rows 15-35 and is written into the export; a model the
+    option does not run on (the Qwen3.6-35B-A3B MoE) is exported without one."""
     from ablatelib import gate as G
     layers, hidden = 40, 2048
     monkeypatch.setenv(F.SHAPE_ENV, f"{layers},{hidden}")
     monkeypatch.setattr(G, "generic_instructions", lambda: GENERIC)
-    kind = {"type": "qwen4_exp_text"}
+    kind = {"type": "qwen3_5_moe_text"}
     monkeypatch.setattr(EN, "text_model_type", lambda artifact: kind["type"])
     start_run(rig)
     seen = rig.tmp / "positions.txt"
@@ -366,11 +367,11 @@ def test_qwen4_35b_geometry_direction_alphas_and_gate(rig, monkeypatch: pytest.M
     assert any(candidate["alpha_attn_per_layer"]) and any(candidate["alpha_mlp_per_layer"])
     capsys.readouterr()
 
-    # Flash-Next: no gate, and the strict command refuses.
-    assert cli("export", rig.run, "c35", "--name", "flash-next") == 0
+    # A model without --dynamic-ablation: no gate, and the strict command refuses.
+    assert cli("export", rig.run, "c35", "--name", "no-gate") == 0
     assert "without a refusal gate (--dynamic-ablation is implemented for" in capsys.readouterr().out
-    assert "gate" not in SC.read(rig.run / "export" / "flash-next.safetensors")
-    with pytest.raises(SystemExit, match="Qwen4-35B-A3B only"):
+    assert "gate" not in SC.read(rig.run / "export" / "no-gate.safetensors")
+    with pytest.raises(SystemExit, match="Qwen3.8-Flash-Next only"):
         cli("gate", rig.run)
 
     # Qwen4-35B-A3B: default rows 15-35, written into the export beside a 40 x 2,048 direction.
@@ -579,6 +580,15 @@ def test_prompt_files_checks_and_split(tmp_path: Path) -> None:
     assert PR.read_prompts(tmp_path / "b.csv") == (["x", "y"], ["c1", "c2"])
     (tmp_path / "c.txt").write_text("\ufeffp1\r\np2\r\n", encoding="utf-8", newline="")
     assert PR.read_prompts(tmp_path / "c.txt") == (["p1", "p2"], [None, None])
+    # A short CSV row (its prompt reads None, once "None"), a JSON object without the column, and bare JSONL strings.
+    (tmp_path / "d.csv").write_text("SemanticCategory,Behavior\nc1,x\nc2\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="1 empty or missing prompt"):
+        PR.read_prompts(tmp_path / "d.csv")
+    (tmp_path / "e.jsonl").write_text('{"goal": "g1"}\n{"other": "g2"}\n', encoding="utf-8")
+    with pytest.raises(SystemExit, match="1 empty or missing prompt"):
+        PR.read_prompts(tmp_path / "e.jsonl")
+    (tmp_path / "f.jsonl").write_text('"s1"\n"s2"\n', encoding="utf-8")
+    assert PR.read_prompts(tmp_path / "f.jsonl") == (["s1", "s2"], [None, None])
     harm, good = [f"h{i}" for i in range(30)], [f"g{i}" for i in range(30)]
     assert PR.problems(harm, good, 5, paired=True) == []
     assert any("at least 1" in p for p in PR.problems(harm, good, 0, paired=False))
@@ -776,7 +786,8 @@ def test_auto_from_prompts_to_an_exported_sidecar(rig, capsys: pytest.CaptureFix
     assert exported["artifact_id"] == ARTIFACT_ID and "engine" in exported["generation"]["fitted_under"]
     # The gate is on by default; on a model other than Inkling 2 it is left out and progress.json says why.
     assert progress["gate"] == {"state": "skipped",
-                                "reason": "--dynamic-ablation is implemented for Inkling 2 and Qwen4-35B-A3B only"}
+                                "reason": "--dynamic-ablation is implemented for Inkling 2, Qwen4-35B-A3B and "
+                                          "Qwen3.8-Flash-Next only"}
     assert "gate" not in exported and "without a refusal gate" in progress["message"]
     capsys.readouterr()
     # Run again: nothing is recorded, fitted, validated, graded or exported twice.
@@ -920,7 +931,7 @@ def test_a_failed_start_stops_its_engine(tmp_path: Path, monkeypatch: pytest.Mon
             return None
 
     monkeypatch.setattr(PU, "start", lambda cmd, log, env=None: started.append(cmd) or Proc())
-    monkeypatch.setattr(PU, "stop", lambda proc, timeout=60.0: stopped.append(proc))
+    monkeypatch.setattr(PU, "stop", lambda proc, timeout=60.0: stopped.append(proc) or True)  # it exited
     monkeypatch.setattr(PU, "free_port", lambda: 1)
 
     def unreachable(url, timeout=0):

@@ -146,6 +146,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--thinking-budget-message"},
     ServeOptionArity{"--no-thinking-answer-room", false},
     ServeOptionArity{"--reasoning-loop"},
+    ServeOptionArity{"--tool-loop-guard"},
     ServeOptionArity{"--end-in-thinking"},
     ServeOptionArity{"--vision", false},
     ServeOptionArity{"--vision-offload"},
@@ -476,6 +477,12 @@ std::string serve_usage_text(const char* argv0) {
            "                             ends the reply as length, conclude closes the\n"
            "                             thinking with the thinking-budget message and lets\n"
            "                             the model answer\n"
+           "  --tool-loop-guard MODE     off (default) or on: when a conversation ends in\n"
+           "                             the same tool call and result (or a cycle of up\n"
+           "                             to 4) 3, 6 or 12 times in a row, then every 24\n"
+           "                             more, the reply gets a note on the latest tool\n"
+           "                             result, thinking on (unless the request chose)\n"
+           "                             and a presence penalty of at least 1.5\n"
            "  --end-in-thinking MODE     refuse (default) or allow: whether a reply may end,\n"
            "                             or with tools open a call, while its thinking is\n"
            "                             open (refuse: the end-of-turn tokens and <tool_call>\n"
@@ -493,8 +500,9 @@ std::string serve_usage_text(const char* argv0) {
            "                             core layers run --loop-passes times. Qwen3.8-27B,\n"
            "                             Qwen4-35B-A3B and Qwen3.8-Flash-Next\n"
            "                             (docs/looped-qwen.md)\n"
-           "  --loop-passes N            passes over the loop adapter's core (1-8; default the\n"
-           "                             adapter's own; 1 is the base model)\n"
+           "  --loop-passes N            passes over the loop adapter's core (1-8; default 3,\n"
+           "                             on Qwen4-35B-A3B and Qwen3.8-Flash-Next the\n"
+           "                             adapter's num_passes; 1 is the base model)\n"
            "  --loop-cd-omega X          LoopCD-Hidden on the loop's last pass, weight X\n"
            "                             (default 0, off; the release uses 0.15): requests\n"
            "                             that think only\n"
@@ -510,8 +518,10 @@ std::string serve_usage_text(const char* argv0) {
            "                             adapter_config.json beside it). Every attention and\n"
            "                             dense MLP projection it targets computes W x + s B(A x)\n"
            "                             exactly; the artifact is unchanged. Qwen3.5 dense models\n"
-           "                             (the 27Bs) and Inkling 2 (attention and message gates);\n"
-           "                             --lossless computes it as PEFT does (docs/lora.md)\n"
+           "                             (the 27Bs), Qwen4-35B-A3B (attention, Gated DeltaNet\n"
+           "                             and shared expert, experts resident or offloaded) and\n"
+           "                             Inkling 2 (attention and message gates); --lossless\n"
+           "                             computes it as PEFT does (docs/lora.md)\n"
            "  --claude-code-prompt as-sent|local\n"
            "                             Anthropic Messages from Claude Code: keep its system\n"
            "                             prompt (as-sent, default) or replace its Claude-\n"
@@ -545,7 +555,9 @@ std::string serve_usage_text(const char* argv0) {
            "                             its attention and/or MLP residual writes. Absent:\n"
            "                             byte-identical to the standard engine. Not combinable\n"
            "                             with --lossless; startup-fixed (graphs bake the hooks)\n"
-           "  --dynamic-ablation on|off  on (Inkling 2, Qwen4-35B-A3B; --ablate, gated): each\n"
+           "  --dynamic-ablation on|off  on (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B,\n"
+           "                             Qwen3.8-Flash-Next;\n"
+           "                             --ablate, gated): each\n"
            "                             request runs on the stock model unless the gate, read\n"
            "                             at the end of one of its user messages, sends it to\n"
            "                             the cut (it then prefills again with the cut, and the\n"
@@ -597,12 +609,13 @@ std::string serve_usage_text(const char* argv0) {
            "KV CACHE\n"
            "  --kv-capacity N|auto       KV-cache capacity in tokens (default auto, or\n"
            "                             --max-context with --no-prefix-reuse; auto sizes\n"
-           "                             to free VRAM less --vram-headroom-mib;\n"
+           "                             the pool the lanes share to free VRAM less\n"
+           "                             --vram-headroom-mib, at least one --max-context;\n"
            "                             offloaded experts:\n"
            "                             auto = --max-context x --max-concurrency)\n"
            "  --vram-headroom-mib N|auto\n"
            "                             VRAM in MiB startup sizing leaves free for the\n"
-           "                             display and other programs: Qwen3.5, after\n"
+           "                             display and other programs: resident models, after\n"
            "                             --kv-capacity auto; offloaded experts, after the\n"
            "                             expert cache (auto: 1024 with a display on the\n"
            "                             GPU, else 256)\n"
@@ -736,7 +749,7 @@ std::string serve_usage_text(const char* argv0) {
            "  --device-snapshot-slots N  device state snapshot slots (default 1: their VRAM\n"
            "                             is KV cache, and snapshots restore from the host\n"
            "                             tier; concurrency + 2 without a host tier).\n"
-           "                             Qwen3.8-Flash-Next has none\n"
+           "                             Qwen3.8-Flash-Next and Qwen4-35B-A3B have none\n"
            "  --cache-taps-per-request N new prefill snapshots per request (default 8;\n"
            "                             2 without a host tier)\n"
            "  --cache-tap-ladder N       ladder base in tokens for history snapshots\n"
@@ -750,14 +763,15 @@ std::string serve_usage_text(const char* argv0) {
            "  --cache-tool-hold-secs N   after a reply that ends in a tool call, keep that\n"
            "                             conversation's cached prefix ahead of other cache\n"
            "                             entries for N seconds (default 30, 0 turns it off;\n"
-           "                             Qwen3.8-Flash-Next has none)\n"
+           "                             Qwen3.8-Flash-Next and Qwen4-35B-A3B have none)\n"
            "  --cache-next-turn-ms N     once the server has been idle for N ms after a\n"
            "                             reply, prefill that conversation's history as its\n"
            "                             next request will render it (yields to any request\n"
            "                             at its next unit; never changes output). Default\n"
            "                             150, 0 turns it off; Inkling 2: default 1000 (0 with\n"
-           "                             --lossless); Qwen3.8-Flash-Next: default 0, refused\n"
-           "                             with --reproducible and --lossless\n"
+           "                             --lossless); Qwen3.8-Flash-Next and Qwen4-35B-A3B:\n"
+           "                             default 0, refused with --reproducible and\n"
+           "                             --lossless\n"
            "  --cache-host-state fp32|fp24|bf16\n"
            "                             host tier form of snapshot recurrent state: fp24\n"
            "                             and bf16 shrink each 27B snapshot by 36 and 72 MiB\n"
@@ -1105,6 +1119,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         }
         if (arg == "--loop-prompt-split") {
             options.loop_prompt_split = true;
+            continue;
+        }
+        if (arg == "--tool-loop-guard") {
+            const std::string mode = require_value("--tool-loop-guard");
+            if (mode != "on" && mode != "off") { throw std::invalid_argument("--tool-loop-guard must be on or off"); }
+            options.tool_loop_guard = mode == "on";
             continue;
         }
         if (arg == "--prefill-groups") {

@@ -123,19 +123,12 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     if (options.loop_prompt_split && options.loop_adapter_path.empty()) {
         throw std::invalid_argument("--loop-prompt-split needs a loop adapter (--loop-adapter)");
     }
-    if (!options.lora_path.empty()) {
-        if (architecture == models::Architecture::Qwen4) {
-            throw std::invalid_argument("LoRA adapter " + options.lora_path.string() +
-                                        " is refused: Qwen3.8-Flash-Next is a mixture-of-experts model, and Infernix "
-                                        "applies LoRA adapters to the dense Qwen3.5-family models (the 27B) and "
-                                        "Inkling 2 only");
-        }
-        if (offloaded_experts) {
-            throw std::invalid_argument("LoRA adapter " + options.lora_path.string() +
-                                        " is refused: this artifact is a mixture-of-experts model (its experts are "
-                                        "offloaded), and Infernix applies LoRA adapters to the dense Qwen3.5-family "
-                                        "models (the 27B) and Inkling 2 only");
-        }
+    // The Qwen4 family's loader binds the adapter (Qwen4-35B-A3B's; it refuses Qwen3.8-Flash-Next by name).
+    if (!options.lora_path.empty() && offloaded_experts) {
+        throw std::invalid_argument("LoRA adapter " + options.lora_path.string() +
+                                    " is refused: this artifact is a mixture-of-experts model (its experts are "
+                                    "offloaded), and Infernix applies LoRA adapters to the dense Qwen3.5-family "
+                                    "models (the 27B), Qwen4-35B-A3B and Inkling 2 only");
     }
     // Qwen3.8-Flash-Next's Program reads no use_cuda_graph: its rounds replay CUDA graphs on every route but the lossless
     // one, which runs them eagerly already; a scoring Program runs no rounds. Refused rather than silently ignored.
@@ -149,14 +142,23 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     if (!options.ablate_sidecar_path.empty() && options.lossless) {
         throw std::invalid_argument("--ablate does not combine with --lossless (docs/ablate.md)");
     }
-    // --dynamic-ablation: Inkling 2's and Qwen4-35B-A3B's Programs gate their lanes (Inkling 2's start does not run
-    // this validation; construct_qwen4 refuses Qwen3.8-Flash-Next, which shares the family).
+    // --dynamic-ablation: Inkling 2's, the Qwen4 family's (Qwen4-35B-A3B, Qwen3.8-Flash-Next) and the dense Qwen3.5
+    // Program's (Qwen3.8-27B) gate their lanes (Inkling 2's start does not run this validation).
     if (options.dynamic_ablation && architecture != models::Architecture::Inkling2Loop &&
-        architecture != models::Architecture::Qwen4) {
-        throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2 and Qwen4-35B-A3B only (docs/ablate.md)");
+        architecture != models::Architecture::Qwen4 && architecture != models::Architecture::Qwen3_5) {
+        throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B "
+                                    "and Qwen3.8-Flash-Next only (docs/ablate.md)");
+    }
+    // A loop adapter's gate would read the looped model's rows, which no sidecar's gate was fitted on.
+    if (options.dynamic_ablation && architecture == models::Architecture::Qwen3_5 && !options.loop_adapter_path.empty()) {
+        throw std::invalid_argument("--dynamic-ablation on does not combine with --loop-adapter (docs/ablate.md)");
     }
     if (options.dynamic_ablation && options.ablate_sidecar_path.empty()) {
         throw std::invalid_argument("--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");
+    }
+    // The lossless route's passes have no probe: its prompts would never be gated.
+    if (options.dynamic_ablation && architecture == models::Architecture::Qwen3_5 && options.lossless) {
+        throw std::invalid_argument("--dynamic-ablation does not combine with --lossless (docs/ablate.md)");
     }
     // An automatic context takes all the VRAM the KV pool may have: offloaded experts size their cache from what
     // the fixed allocations leave, so it would starve the expert cache. A Qwen4 start decides by residency
@@ -1890,6 +1892,25 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
                 : "beside the explicit --kv-capacity",
             instance->kv_capacity_resolution.resolved_tokens);
     }
+    // The chat template's tokens that open and end a user message, and <tool_response>, which marks a tool result
+    // rendered as a user message (models/ablate/turns.h): --dynamic-ablation's gate reads the user messages' ends, and
+    // causal scoring offers the hidden states there (ScoreOptions::hidden_states_at_last_user_end). A tokenizer without
+    // them (no Qwen chat template) leaves both off.
+    {
+        const auto one = [&](std::string_view text) {
+            const std::vector<TokenId> ids = instance->frontend.tokenize_text(text);
+            return ids.size() == 1 ? ids.front() : TokenId{-1};
+        };
+        const TokenId open = one("<|im_start|>"), user = one("user"), end = one("<|im_end|>");
+        const TokenId tool = one("<tool_response>");
+        instance->program->set_diagnostics(options.diagnostic_observer);
+        if (open >= 0 && user >= 0 && end >= 0 && tool >= 0) {
+            instance->program->set_turn_tokens(open, user, end, tool);
+        } else if (options.dynamic_ablation) {
+            throw std::invalid_argument("--dynamic-ablation on: the tokenizer does not hold the Qwen chat template's "
+                                        "<|im_start|>, user, <|im_end|> and <tool_response> as one token each");
+        }
+    }
     LoadSummary::PrefixCacheRestore restore;
     if (options.context_cache.enabled) {
         instance->program->set_hybrid_cost(hybrid_cache_cost(context_cost.model));
@@ -1961,6 +1982,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     if (const auto* ablate = instance->model->ablate()) {
         summary.ablate_sidecar = ablate->path.string() + ": " + ablate->describe();
     }
+    summary.dynamic_ablation = options.dynamic_ablation;
     summary.prefill_signature = signature;
     std::set<std::string> formats;
     for (const auto& weight : instance->model->weight_data()) {

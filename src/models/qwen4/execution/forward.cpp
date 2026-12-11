@@ -15,6 +15,7 @@
 #include "infernix/ops/kv_cache_append.h"
 #include "infernix/ops/linear.h"
 #include "infernix/ops/linear_swiglu.h"
+#include "infernix/ops/lora_term_add.h"
 #include "infernix/ops/ple.h"
 #include "infernix/ops/projection_fp32.h"
 #include "infernix/ops/q8_encode.h"
@@ -105,6 +106,31 @@ void project(const Tensor& x, const LinearParameters& p, Tensor& out, A& work, c
         plan_scratch(work, p.is_ggml() ? ops::ggml_linear_workspace_bytes(x.ne[0], x.ne[1])
                                        : ops::linear_workspace_capacity_bytes(p.weight.qtype, p.weight.n, p.weight.k,
                                                                               p.policy, x.ne[1], x.ne[1], routes));
+    }
+}
+
+// A decode or verification call's projection whose fused route is column-invariant but which a --lora or loop update
+// composes (the shared expert's gate/up: linear_swiglu's register-streamed route at 1-16 columns, while Q8
+// [1024, 2048]'s own linear routes change arithmetic between 4 and 5 columns): such a call of up to
+// kInvariantCallColumns columns takes the problem's column-invariant schedule, so a row decoded or verified beside
+// others keeps its bits. Prompt calls, GGUF imports, A8-only projections and problems without a dedicated
+// column-invariant route keep their own routes (the FP8 shared gate/up: the unadapted model's own projection, whose
+// decode widths keep their bits; the per-column fallback would launch a GEMV a column).
+template <class A>
+void project_composed(const Tensor& x, const LinearParameters& p, Tensor& out, A& work, cudaStream_t s,
+                      ops::LinearRoutes routes, bool prompt_call) {
+    if (prompt_call || p.is_ggml() || ops::a8_only(p.policy) || x.ne[1] > kInvariantCallColumns ||
+        !ops::linear_column_invariant_route(p.weight.qtype, p.weight.n, p.weight.k)) {
+        project(x, p, out, work, s, routes);
+        return;
+    }
+    if constexpr (kRuns<A>) {
+        ops::linear(x, p.weight, out, ops::LinearPolicy::A16ColumnInvariant, work, s, routes);
+    } else {
+        (void)out, (void)s;
+        plan_scratch(work, ops::linear_workspace_capacity_bytes(p.weight.qtype, p.weight.n, p.weight.k,
+                                                                ops::LinearPolicy::A16ColumnInvariant, x.ne[1],
+                                                                x.ne[1], routes));
     }
 }
 
@@ -309,8 +335,12 @@ Forward::CallShape Forward::call_shape(const ForwardBatch& batch) const {
 
 ops::offloaded_moe::ExpertActivation Forward::expert_call_activation(const MoeParameters& p) const noexcept {
     // A prompt call (an eager chunk) of a 16-bit bank whose prompts run W4A4 takes the W4A4 routes on the checkpoint's
-    // scales; decode-form and verification calls keep the bank's 16-bit routes (qwen4_35b_a3b-design.md §9.4).
-    return eager_chunk_ && p.prompt_scales != nullptr ? ops::offloaded_moe::ExpertActivation::kA4 : p.bank->activation;
+    // scales; decode-form and verification calls keep the bank's 16-bit routes (qwen4_35b_a3b-design.md §9.4). A W4A4
+    // bank whose decode runs W4A16 (MoeConfig::a16_decode) takes the 16-bit routes in decode-form and verification calls
+    // and keeps W4A4 in prompt calls.
+    if (eager_chunk_ && p.prompt_scales != nullptr) { return ops::offloaded_moe::ExpertActivation::kA4; }
+    if (!eager_chunk_ && p.decode_scales != nullptr) { return ops::offloaded_moe::ExpertActivation::kA16; }
+    return p.bank->activation;
 }
 
 ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) const {
@@ -339,7 +369,9 @@ ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) con
     // route. Flash-Next's take every call.
     const bool a4_residual = fast_.expert_a4_terms != 0 && format == QType::NVFP4_MUL &&
                              (eager_chunk_ || p.bank->shape() != ops::offloaded_moe::kQwen4_35BShape);
-    return (fast_.a8_experts_wide && (ggml_bank || nvfp4_a16)) || (fast_.fp8_a8_experts_wide && fp8_prompt)
+    // NVIDIA's W4A4 banks under --a8-activations: their 8-bit routes in prompt calls alone (a8_experts_prompts_only).
+    const bool a8_call = eager_chunk_ || !fast_.a8_experts_prompts_only;
+    return (fast_.a8_experts_wide && a8_call && (ggml_bank || nvfp4_a16)) || (fast_.fp8_a8_experts_wide && fp8_prompt)
                ? ops::offloaded_moe::WideA16::kA8
            : fast_.expert_fp8_pair && fp8_prompt ? ops::offloaded_moe::WideA16::kFp8Pair
            : a4_residual
@@ -357,9 +389,11 @@ ops::offloaded_moe::NarrowA16 Forward::expert_narrow_a16(const MoeParameters& p)
     // bank's narrow jobs (the CPU service was created with the same choice, which moe_experts checks).
     const bool nvfp4_a16 = expert_call_activation(p) == ops::offloaded_moe::ExpertActivation::kA16 &&
                            p.bank->planes.gate_up_format == QType::NVFP4_MUL;
-    return nvfp4_a16 && fast_.expert_a4_narrow ? ops::offloaded_moe::NarrowA16::kA4Residual
-           : nvfp4_a16 && fast_.a8_experts     ? ops::offloaded_moe::NarrowA16::kA8
-                                               : ops::offloaded_moe::NarrowA16::kExact;
+    // NVIDIA's W4A4 banks under --a8-activations take the 8-bit route in prompt calls alone (a8_experts_prompts_only).
+    const bool a8_call = eager_chunk_ || !fast_.a8_experts_prompts_only;
+    return nvfp4_a16 && fast_.expert_a4_narrow  ? ops::offloaded_moe::NarrowA16::kA4Residual
+           : nvfp4_a16 && fast_.a8_experts && a8_call ? ops::offloaded_moe::NarrowA16::kA8
+                                                      : ops::offloaded_moe::NarrowA16::kExact;
 }
 
 bool Forward::trimmed_routes(const MoeParameters& p, std::int32_t columns) const {
@@ -488,9 +522,8 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     // A gated call's copy-ahead guess (its routing and dispatch; gated calls are at most the CPU channel's width).
     const std::size_t g = std::min<std::size_t>(t, ops::offloaded_moe::kMaxCpuWideCallColumns);
     bytes += k * g * 8 + g * 4 + ops::moe_dispatch_bytes(dim(c.moe.experts), dim(k * g));
-    // The bank's arithmetic, and with W4A4 prompt calls (MoeConfig::a4_prompts) the larger of it and theirs. Under an
-    // A4 residual route the larger of it and the exact route's, which Qwen4-35B-A3B's decode and verification calls
-    // take (expert_wide_a16).
+    // The bank's arithmetic, and with W4A4 prompt calls or W4A16 decode calls (MoeConfig::a4_prompts, a16_decode) the
+    // larger of both.
     const auto experts_ws = [&](ops::offloaded_moe::ExpertActivation activation) {
         const auto route_ws = [&](ops::offloaded_moe::WideA16 route) {
             return ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)},
@@ -503,12 +536,20 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
         return a4_residual ? std::max(route_ws(wide_a16), route_ws(ops::offloaded_moe::WideA16::kExact)) : route_ws(wide_a16);
     };
     bytes += h * (k + sj) * t * bf +
-             (c.moe.a4_prompts ? std::max(experts_ws(expert_activation(c)), experts_ws(ops::offloaded_moe::ExpertActivation::kA4))
+             (c.moe.a4_prompts || c.moe.a16_decode
+                  ? std::max(experts_ws(ops::offloaded_moe::ExpertActivation::kA16), experts_ws(ops::offloaded_moe::ExpertActivation::kA4))
                                : experts_ws(expert_activation(c)));
     bytes += 2 * std::size_t(c.moe.shared_intermediate) * t * bf * 3;
-    // A loop visit's low-rank updates (Forward::low_rank): u of up to four downs over a slice of the columns.
-    if (c.loop && c.loop->looping() && c.loop->lowrank_rank != 0) {
-        bytes += 4 * std::size_t(c.loop->lowrank_rank) * std::min<std::size_t>(t, 1024) * 4 + 512;
+    // A --lora adapter's terms (Forward::lora_terms): one site's U, BF16 [its modules (at most four) x the site's padded
+    // rank, T]; a loop visit's low-rank updates (Forward::low_rank): u of up to four downs over a slice of the columns.
+    // They run one after the other, each in its own scope.
+    const bool loop_updates  = c.loop && c.loop->looping() && c.loop->lowrank_rank != 0;
+    // A site's U whose projection takes its term in its epilogue lives to the layer's end, beside a loop visit's u.
+    const std::size_t lora_u = c.lora_rank != 0 ? 4 * std::size_t(lora_term_rank(c.lora_rank)) * t * bf + 512 : 0;
+    const std::size_t loop_u =
+        loop_updates ? 4 * std::size_t(c.loop->lowrank_rank) * std::min<std::size_t>(t, 1024) * 4 + 512 : 0;
+    bytes += 2 * lora_u + loop_u;
+    if (loop_updates) {
         // A shared expert bank's layer whose visit updates it runs dense (MoeParameters::shared_up): its output and
         // the W4A16 projections' encoded activations.
         if (c.moe.shared_bank) {
@@ -705,60 +746,241 @@ void Forward::loop_before(A& a, std::uint32_t visit, Tensor& residual, const Loo
     }
 }
 
+const LoraSite* Forward::lora_site_of(std::span<const LowRankTarget> targets) {
+    const LoraSite* site = nullptr;
+    for (const LowRankTarget& t : targets) {
+        if (!t.update->has_value()) { continue; }
+        if ((*t.update)->site == nullptr || (site != nullptr && (*t.update)->site != site)) {
+            throw std::logic_error("Qwen4 LoRA: a call's targets are one site's modules");
+        }
+        site = (*t.update)->site;
+    }
+    return site;
+}
+
+template <class A>
+Tensor Forward::lora_shrink_site(A& a, const Tensor& x, const LoraSite& site, cudaStream_t s) {
+    // U over the call's every column: lora_shrink's bits for a column do not depend on the call's width or the column's
+    // place in it (no slices).
+    Tensor u = a.alloc(DType::BF16, {site.a.rows, x.ne[1]});
+    if constexpr (kRuns<A>) {
+        ops::lora_shrink(x, site.a, u, s);
+    } else {
+        (void)s;
+    }
+    return u;
+}
+
+void Forward::lora_add_terms(const Tensor& u, const LoraSite& site, std::span<const LowRankTarget> targets,
+                             cudaStream_t s) {
+    const std::int32_t T = u.ne[1];
+    // One launch per output type and eight targets (one rank: the site's).
+    for (const bool fp32 : {false, true}) {
+        ops::LoraTermArgs args{};
+        args.columns  = T;
+        args.rank     = site.rank;
+        args.fp32_out = fp32;
+        for (const LowRankTarget& t : targets) {
+            if (!t.update->has_value() || (t.destination.dtype == DType::FP32) != fp32) { continue; }
+            const LowRankUpdate& m  = **t.update;
+            const Tensor& y         = t.destination;
+            const std::int64_t elem = fp32 ? 4 : 2;
+            if (m.site != &site || (!fp32 && y.dtype != DType::BF16) || y.ne[0] != m.rows || y.ne[1] != T ||
+                y.nb[1] % elem != 0) {
+                throw std::logic_error("Qwen4 LoRA: a term's destination is not its rows over the call's columns");
+            }
+            args.targets[args.count++] = {.b        = static_cast<const std::uint16_t*>(m.b),
+                                          .u        = static_cast<const std::uint16_t*>(u.data) + m.u_offset,
+                                          .y        = y.data,
+                                          .rows     = m.rows,
+                                          .y_stride = static_cast<std::int32_t>(y.nb[1] / elem),
+                                          .scale    = m.gate.scale,
+                                          .u_stride = site.a.rows};
+            if (args.count == ops::kMaxLoraTermTargets) {
+                ops::lora_term_add(args, s);
+                args.count = 0;
+            }
+        }
+        if (args.count != 0) { ops::lora_term_add(args, s); }
+    }
+}
+
+std::optional<ops::LoraAddend> Forward::lora_parent(const Tensor& u, std::span<const LoraPart> parts) {
+    ops::LoraAddend addend{};
+    const LowRankUpdate* first = nullptr;
+    std::int32_t row = 0, parent_base = 0;
+    for (const LoraPart& part : parts) {
+        const LowRankUpdate* m = part.update->has_value() ? &**part.update : nullptr;
+        if (m != nullptr && m->site == nullptr) { return std::nullopt; } // the lossless route's module
+        if (m != nullptr) {
+            // The parts' rows are their B rows' order in the site's parent block: one base for every part.
+            if (first == nullptr) {
+                first       = m;
+                parent_base = m->parent_row - row;
+                addend.b    = static_cast<const std::uint16_t*>(m->b) -
+                           static_cast<std::int64_t>(m->parent_row - parent_base) * m->site->rank;
+            } else if (m->site != first->site || m->parent_row - row != parent_base) {
+                return std::nullopt; // not the site's B rows in order (rows not multiples of 16): composed
+            }
+        }
+        const std::int32_t offset = m != nullptr ? m->u_offset : -1;
+        const float scale         = m != nullptr ? m->gate.scale : 0.0F;
+        row += part.rows;
+        ops::LoraSegment* last = addend.segments > 0 ? &addend.segment[static_cast<std::size_t>(addend.segments - 1)]
+                                                     : nullptr;
+        if (last != nullptr && last->u_offset == offset && (offset < 0 || last->scale == scale)) {
+            last->row_end = row;
+        } else {
+            if (addend.segments == static_cast<std::int32_t>(addend.segment.size())) { return std::nullopt; }
+            addend.segment[static_cast<std::size_t>(addend.segments++)] = {row, offset, scale};
+        }
+    }
+    if (first == nullptr) { return std::nullopt; }
+    addend.rank   = first->site->rank;
+    addend.u      = u.data;
+    addend.u_rows = u.ne[0];
+    return addend;
+}
+
+template <class A>
+void Forward::project_output(A& a, const Tensor& x, const LinearParameters& p, Tensor& y,
+                             const std::optional<LowRankUpdate>* lora, const std::optional<LowRankUpdate>* loop,
+                             cudaStream_t s) {
+    const bool adapted = lora != nullptr && lora->has_value() && (*lora)->site != nullptr;
+    if (adapted && !eager_chunk_ && x.ne[1] <= kInvariantCallColumns && !p.is_ggml() &&
+        ops::linear_lora_supported(p.weight, x.ne[1], p.policy, dense_routes())) {
+        auto scope                  = a.scope();
+        const Tensor u              = lora_shrink_site(a, x, *(*lora)->site, s);
+        const LoraPart parts[]      = {{lora, y.ne[0]}};
+        const std::optional<ops::LoraAddend> term = lora_parent(u, parts);
+        if (!term) { throw std::logic_error("Qwen4 LoRA: an output projection's module is not its parent's term"); }
+        if constexpr (kRuns<A>) {
+            ops::linear(x, p.weight, y, p.policy, a, s, dense_routes(), &*term);
+        } else {
+            (void)y;
+            plan_scratch(a, ops::linear_workspace_capacity_bytes(p.weight.qtype, p.weight.n, p.weight.k, p.policy,
+                                                                 x.ne[1], x.ne[1], dense_routes()));
+        }
+    } else if (adapted && !p.is_ggml() &&
+               ops::linear_lora_rounded_supported(p.weight, x.ne[1], p.policy, dense_routes(), (*lora)->site->rank)) {
+        // A prompt call on q8-dual-int8's route (out_proj, o_proj) or the staging ring's (the shared expert's down from
+        // 2,048 columns): the term after the rounding in the projection's epilogue (linear_lora_rounded: the bits of
+        // the projection and lora_add_terms, without the term's pass over y).
+        auto scope             = a.scope();
+        const Tensor u         = lora_shrink_site(a, x, *(*lora)->site, s);
+        const LoraPart parts[] = {{lora, y.ne[0]}};
+        const std::optional<ops::LoraAddend> term = lora_parent(u, parts);
+        if (!term) { throw std::logic_error("Qwen4 LoRA: an output projection's module is not its parent's term"); }
+        if constexpr (kRuns<A>) {
+            ops::linear_lora_rounded(x, p.weight, y, p.policy, a, s, dense_routes(), *term);
+        } else {
+            plan_scratch(a, ops::linear_workspace_capacity_bytes(p.weight.qtype, p.weight.n, p.weight.k, p.policy,
+                                                                 x.ne[1], x.ne[1], dense_routes()));
+        }
+    } else {
+        project(x, p, y, a, s, dense_routes());
+        if (adapted) {
+            const LowRankTarget targets[] = {{lora, y}};
+            lora_terms(a, x, targets, s);
+        }
+    }
+    if (loop != nullptr && loop->has_value()) {
+        const LowRankTarget targets[] = {{loop, y}};
+        low_rank(a, x, targets, s);
+    }
+}
+
+template <class A>
+void Forward::lora_terms(A& a, const Tensor& x, std::span<const LowRankTarget> targets, cudaStream_t s) {
+    const LoraSite* site = lora_site_of(targets);
+    if (site == nullptr) { return; }
+    auto scope     = a.scope();
+    const Tensor u = lora_shrink_site(a, x, *site, s);
+    if constexpr (kRuns<A>) { lora_add_terms(u, *site, targets, s); }
+}
+
 template <class A>
 void Forward::low_rank(A& a, const Tensor& x, std::span<const LowRankTarget> targets, cudaStream_t s) {
-    // The distinct downs in order (q_proj's query and gate updates share one) and each target's first rank row.
-    std::array<Tensor, ops::kLowRankMaximumDowns> downs{};
-    std::array<std::int32_t, 8> offsets{};
-    std::size_t count = 0;
-    std::int32_t rank = 0;
-    if (targets.size() > offsets.size()) { throw std::logic_error("Qwen4 loop: too many low-rank targets"); }
-    for (std::size_t i = 0; i < targets.size(); ++i) {
-        if (!targets[i].update->has_value()) { continue; }
-        const Tensor& down = (*targets[i].update)->down;
-        std::size_t j      = 0;
-        std::int32_t first = 0;
-        for (; j < count && downs[j].data != down.data; ++j) { first += downs[j].ne[1]; }
-        if (j == count) {
-            if (count == downs.size()) { throw std::logic_error("Qwen4 loop: too many low-rank downs"); }
-            downs[count++] = down;
-            rank += down.ne[1];
+    // A --lora adapter's modules on the fast routes: their site's shrink and terms.
+    for (const LowRankTarget& t : targets) {
+        if (!t.update->has_value()) { continue; }
+        if ((*t.update)->site != nullptr) {
+            lora_terms(a, x, targets, s);
+            return;
         }
-        offsets[i] = first;
+        break;
     }
-    if (count == 0) { return; }
+    constexpr std::size_t kMaxTargets = 8;
+    constexpr std::int32_t kMaxRank   = 128; // ops::lowrank_project's product
+    if (targets.size() > kMaxTargets) { throw std::logic_error("Qwen4 low-rank: too many targets"); }
     // loop_before's slices: 64 columns in decode and verification calls, wide ones in a prompt call.
     const std::int32_t T = x.ne[1], kSlice = eager_chunk_ ? 1024 : 64;
-    for (std::int32_t from = 0; from < T; from += kSlice) {
-        const std::int32_t n = std::min(kSlice, T - from);
-        auto scope           = a.scope();
-        Tensor u             = a.alloc(DType::FP32, {rank, n});
-        if constexpr (kRuns<A>) {
-            ops::lowrank_project(x.slice(1, from, n), std::span<const Tensor>(downs.data(), count), u, s);
-            // One expansion launch per destination dtype and four targets.
-            std::array<Tensor, 8> slices{};
-            for (const DType dtype : {DType::BF16, DType::FP32}) {
-                std::array<ops::LowRankExpansion, ops::kLowRankMaximumExpansions> list{};
-                std::size_t listed = 0;
-                for (std::size_t i = 0; i < targets.size(); ++i) {
-                    if (!targets[i].update->has_value() || targets[i].destination.dtype != dtype) { continue; }
-                    slices[i]      = targets[i].destination.slice(1, from, n);
-                    list[listed++] = {.rank_offset = offsets[i],
-                                      .up          = (*targets[i].update)->up,
-                                      .gate        = (*targets[i].update)->gate,
-                                      .destination = &slices[i]};
-                    if (listed == list.size()) {
+    // The targets in order, in groups whose distinct downs (q_proj's query and gate updates share one) fit one product:
+    // at most four downs and 128 rank rows (a loop's q, k and v downs of rank above 42 may not). Each group is one
+    // product and its expansions.
+    std::size_t begin = 0;
+    while (begin < targets.size()) {
+        std::array<Tensor, ops::kLowRankMaximumDowns> downs{};
+        std::array<std::int32_t, kMaxTargets> offsets{};
+        std::size_t count = 0, end = begin;
+        std::int32_t rank = 0;
+        for (; end < targets.size(); ++end) {
+            if (!targets[end].update->has_value()) { continue; }
+            const Tensor& down = (*targets[end].update)->down;
+            std::size_t j      = 0;
+            std::int32_t first = 0;
+            for (; j < count && downs[j].data != down.data; ++j) { first += downs[j].ne[1]; }
+            if (j == count) {
+                if (count == downs.size() || rank + down.ne[1] > kMaxRank) {
+                    if (count == 0) { throw std::logic_error("Qwen4 low-rank: a down's rank exceeds one product"); }
+                    break;
+                }
+                downs[count++] = down;
+                rank += down.ne[1];
+            }
+            offsets[end] = first;
+        }
+        if (count == 0) { return; }
+        for (std::int32_t from = 0; from < T; from += kSlice) {
+            const std::int32_t n = std::min(kSlice, T - from);
+            auto scope           = a.scope();
+            Tensor u             = a.alloc(DType::FP32, {rank, n});
+            if constexpr (kRuns<A>) {
+                ops::lowrank_project(x.slice(1, from, n), std::span<const Tensor>(downs.data(), count), u, s);
+                // One expansion launch per destination dtype, rank (one R a launch) and four targets.
+                std::array<Tensor, kMaxTargets> slices{};
+                std::array<bool, kMaxTargets> done{};
+                for (std::size_t first = begin; first < end; ++first) {
+                    if (done[first] || !targets[first].update->has_value()) { continue; }
+                    const DType dtype       = targets[first].destination.dtype;
+                    const std::int32_t step = (*targets[first].update)->up.ne[0];
+                    std::array<ops::LowRankExpansion, ops::kLowRankMaximumExpansions> list{};
+                    std::size_t listed = 0;
+                    for (std::size_t i = first; i < end; ++i) {
+                        if (done[i] || !targets[i].update->has_value() || targets[i].destination.dtype != dtype ||
+                            (*targets[i].update)->up.ne[0] != step) {
+                            continue;
+                        }
+                        done[i]        = true;
+                        slices[i]      = targets[i].destination.slice(1, from, n);
+                        list[listed++] = {.rank_offset = offsets[i],
+                                          .up          = (*targets[i].update)->up,
+                                          .gate        = (*targets[i].update)->gate,
+                                          .destination = &slices[i]};
+                        if (listed == list.size()) {
+                            ops::lowrank_expand_add(u, std::span<const ops::LowRankExpansion>(list.data(), listed), s);
+                            listed = 0;
+                        }
+                    }
+                    if (listed != 0) {
                         ops::lowrank_expand_add(u, std::span<const ops::LowRankExpansion>(list.data(), listed), s);
-                        listed = 0;
                     }
                 }
-                if (listed != 0) {
-                    ops::lowrank_expand_add(u, std::span<const ops::LowRankExpansion>(list.data(), listed), s);
-                }
+            } else {
+                (void)u, (void)s, (void)offsets;
             }
-        } else {
-            (void)u, (void)s, (void)offsets;
         }
+        begin = end;
     }
 }
 
@@ -1078,10 +1300,10 @@ void Forward::layer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, c
     }
     // The visit's low-rank updates for its mixer and MoE (Forward::updates_), cleared when the layer ends.
     struct UpdatesScope {
-        const LoopVisitUpdates*& updates;
+        const LowRankUpdates*& updates;
         ~UpdatesScope() { updates = nullptr; }
     } updates_scope{updates_};
-    const LoopVisitUpdates* const visit_updates =
+    const LowRankUpdates* const visit_updates =
         parameters_.loop && parameters_.loop->visits.at(layer).updates ? &*parameters_.loop->visits.at(layer).updates
                                                                        : nullptr;
     try {
@@ -1763,21 +1985,50 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
     // gdn-conv-fused: a decode call's Q8 projection runs the causal convolution in its epilogue, from
     // the FP32 projection rather than its BF16 rounding. Verification and prefill stay composed.
     const bool decode     = !shape.verify && shape.width <= 1;
-    // A loop visit's low-rank updates of q/k/v, z, a and b add to the projections' outputs (low_rank): composed.
-    const LoopVisitUpdates* const updates = updates_;
+    // A loop visit's or a --lora adapter's low-rank updates of q/k/v, z, a and b add to the projections' outputs
+    // (low_rank): composed.
+    const std::array<const LowRankUpdates*, 2> updates = low_ranks(p.lora);
+    const bool input_updates = any_low_rank(updates, [](const LowRankUpdates& u) { return u.gdn_input(); });
     const bool fused_conv = fast_.gdn_conv_fused && decode && p.projection.weight.qtype == QType::Q8_G32_FP16 &&
-                            !(updates != nullptr && updates->gdn_input());
+                            !input_updates;
+    // A --lora adapter's input modules (its fast-route site): one shrink of x for the four, before the control's fork
+    // (the side stream adds a's and b's terms after its projection). A decode or verification call's Q8 projection takes
+    // the q/k/v and z terms in its epilogue (gdn_input_proj's adapter instances, before its BF16 rounding), a prompt
+    // call's convolution route in its epilogue after the rounding (below); every other call adds them after the
+    // projection (lora_add_terms).
+    const LowRankUpdates* const lora = p.lora;
+    const LowRankTarget lora_targets[] = {{lora ? &lora->gdn_qkv : nullptr, {}},
+                                          {lora ? &lora->gdn_z : nullptr, {}},
+                                          {lora ? &lora->gdn_a : nullptr, {}},
+                                          {lora ? &lora->gdn_b : nullptr, {}}};
+    const LoraSite* const lora_site = lora != nullptr && lora->gdn_input() ? lora_site_of(lora_targets) : nullptr;
+    Tensor lora_u;
+    if (lora_site != nullptr) { lora_u = lora_shrink_site(a, x, *lora_site, s); }
+    std::optional<ops::LoraAddend> lora_projection; // the q/k/v and z rows' term, in the projection's epilogue
     // A prompt call under q8-dual-int8 / a8-activations runs the convolution in the projection's epilogue (the same bits
-    // as the composed projection and causal_conv1d_silu_split below, without the BF16 qkv between them).
-    const bool prefill_conv = !fused_conv && !shape.verify && shape.width > 1 && eager_chunk_ &&
-                              !p.projection.is_ggml() && !(updates != nullptr && updates->gdn_input()) &&
-                              ops::gdn_input_proj_conv_prefill_supported(p.projection.weight.qtype, p.projection.weight.n,
-                                                                         p.projection.weight.k, T, dense_routes());
+    // as the composed projection and causal_conv1d_silu_split below, without the BF16 qkv between them). A --lora
+    // adapter's q/k/v and z terms ride it under two limbs, after the projection's rounding and before the convolution
+    // reads it (the composed route's bits: the projection, lora_add_terms, then the convolution); a loop visit's input
+    // updates, or a --lora module without a fast-route site, keep the route composed.
+    const bool loop_input = updates_ != nullptr && updates_->gdn_input();
+    bool prefill_conv = !fused_conv && !shape.verify && shape.width > 1 && eager_chunk_ && !p.projection.is_ggml() &&
+                        !loop_input && (!input_updates || lora_site != nullptr) &&
+                        ops::gdn_input_proj_conv_prefill_supported(p.projection.weight.qtype, p.projection.weight.n,
+                                                                   p.projection.weight.k, T, dense_routes());
+    if (prefill_conv && lora_site != nullptr && (lora->gdn_qkv || lora->gdn_z)) {
+        const LoraPart parts[] = {{&lora->gdn_qkv, C}, {&lora->gdn_z, VW}};
+        if (ops::gdn_input_proj_conv_prefill_lora_supported(p.projection.weight.qtype, p.projection.weight.n,
+                                                            p.projection.weight.k, T, dense_routes(), lora_site->rank)) {
+            lora_projection = lora_parent(lora_u, parts);
+        }
+        prefill_conv = lora_projection.has_value();
+    }
     Tensor qkv;
     if (!fused_conv && !prefill_conv) { qkv = shape.verify ? records.conv.view({C, T}) : a.alloc(DType::BF16, {C, T}); }
     Tensor z  = a.alloc(DType::BF16, {VW, T});
     Tensor ab = a.alloc(DType::BF16, {2 * NV, T}); // the control projection: a's rows, then b's
     Tensor q, k, v;
+    bool lora_control_done = false;                 // a's and b's terms added on the side stream
     const bool ggml = p.projection.is_ggml() && p.projection.input_perm == nullptr;
     // The control projection (a's and b's rows) reads only x, and only the gates read ab: a decode or verification
     // call runs it on the shared expert's side stream (idle until the MoE) beside the input projection, joined right
@@ -1793,8 +2044,13 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
             CUDA_CHECK(cudaEventRecord(experts_.shared_events[4], s));
             CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[4], 0));
             project(x, p.control, ab, a, experts_.shared_stream);
+            if (lora_site != nullptr && (lora->gdn_a || lora->gdn_b)) {
+                const LowRankTarget targets[] = {{&lora->gdn_a, ab.slice(0, 0, NV)}, {&lora->gdn_b, ab.slice(0, NV, NV)}};
+                lora_add_terms(lora_u, *lora_site, targets, experts_.shared_stream);
+            }
             CUDA_CHECK(cudaEventRecord(experts_.shared_events[5], experts_.shared_stream));
         }
+        lora_control_done = true;
     }
     if (fused_conv) {
         q = a.alloc(DType::BF16, {KW, T});
@@ -1818,7 +2074,7 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
             if (batch->host_slots.empty()) { throw std::invalid_argument("Qwen4 GDN: missing host slot"); }
             Tensor conv_state = state_.gdn->conv_slot(index, batch->host_slots[0]);
             ops::gdn_input_proj_conv_prefill(x, p.projection.weight, p.convolution, conv_state, conv_state, q, k, v, z,
-                                             dense_routes(), a, s);
+                                             dense_routes(), a, s, lora_projection ? &*lora_projection : nullptr);
         } else {
             plan_scratch(a, ops::gdn_input_proj_conv_prefill_workspace_capacity_bytes(
                                 p.projection.weight.qtype, p.projection.weight.n, p.projection.weight.k, T,
@@ -1874,8 +2130,32 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
                         p.projection.weight.k != 2560
                     ? ops::LinearPolicy::A16ColumnInvariant
                     : ops::LinearPolicy::A16Only;
+            // A --lora adapter's q/k/v and z terms: a decode or verification call's in the column-invariant route's
+            // epilogue before the rounding; a prompt call's (on q8-dual-int8's two limbs, here when a loop visit's input
+            // updates keep the convolution route composed) after it (gdn_input_proj_lora_rounded: the projection's and
+            // lora_add_terms' bits).
+            bool rounded = false;
+            if (lora_site != nullptr && (lora->gdn_qkv || lora->gdn_z)) {
+                const LoraPart parts[] = {{&lora->gdn_qkv, C}, {&lora->gdn_z, VW}};
+                if (policy == ops::LinearPolicy::A16ColumnInvariant &&
+                    ops::gdn_input_proj_lora_supported(p.projection.weight.qtype, p.projection.weight.n,
+                                                       p.projection.weight.k)) {
+                    lora_projection = lora_parent(lora_u, parts);
+                } else if (dual && ops::gdn_input_proj_lora_rounded_supported(
+                                               p.projection.weight.qtype, p.projection.weight.n, p.projection.weight.k,
+                                               dense_routes(), lora_site->rank)) {
+                    lora_projection = lora_parent(lora_u, parts);
+                    rounded         = lora_projection.has_value();
+                }
+            }
             if constexpr (kRuns<A>) {
-                ops::gdn_input_proj(x, p.projection.weight, qkv, z, policy, a, s, dense_routes());
+                if (rounded) {
+                    ops::gdn_input_proj_lora_rounded(x, p.projection.weight, qkv, z, a, s, dense_routes(),
+                                                     *lora_projection);
+                } else {
+                    ops::gdn_input_proj(x, p.projection.weight, qkv, z, policy, a, s, dense_routes(),
+                                        lora_projection ? &*lora_projection : nullptr);
+                }
             } else {
                 plan_scratch(a, ops::gdn_input_proj_workspace_capacity_bytes(p.projection.weight.qtype,
                                                                              p.projection.weight.n, p.projection.weight.k,
@@ -1894,11 +2174,22 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
     if (control_side) {
         if constexpr (kRuns<A>) { CUDA_CHECK(cudaStreamWaitEvent(s, experts_.shared_events[5], 0)); }
     }
-    if (updates != nullptr && updates->gdn_input()) {
-        const LowRankTarget targets[] = {{&updates->gdn_qkv, qkv},
-                                         {&updates->gdn_z, z},
-                                         {&updates->gdn_a, ab.slice(0, 0, NV)},
-                                         {&updates->gdn_b, ab.slice(0, NV, NV)}};
+    if (lora_site != nullptr) {
+        if constexpr (kRuns<A>) {
+            const std::optional<LowRankUpdate> none;
+            const LowRankTarget targets[] = {{lora_projection ? &none : &lora->gdn_qkv, qkv},
+                                             {lora_projection ? &none : &lora->gdn_z, z},
+                                             {lora_control_done ? &none : &lora->gdn_a, ab.slice(0, 0, NV)},
+                                             {lora_control_done ? &none : &lora->gdn_b, ab.slice(0, NV, NV)}};
+            lora_add_terms(lora_u, *lora_site, targets, s);
+        }
+    }
+    if (updates_ != nullptr && updates_->gdn_input()) {
+        // A loop visit's updates, after the LoRA terms (in the projection's epilogue or after it).
+        const LowRankTarget targets[] = {{&updates_->gdn_qkv, qkv},
+                                         {&updates_->gdn_z, z},
+                                         {&updates_->gdn_a, ab.slice(0, 0, NV)},
+                                         {&updates_->gdn_b, ab.slice(0, NV, NV)}};
         low_rank(a, x, targets, s);
     }
     // A verification of at most kGdnReplayConvMaxWidth columns evaluates its convolution and gates inside the
@@ -1988,7 +2279,7 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
     const ops::RmsGate gate_kind = g.output_gate == GateActivation::Sigmoid ? ops::RmsGate::Sigmoid : ops::RmsGate::Silu;
     Tensor y = a.alloc(DType::BF16, {H, T});
     // The output projection's low-rank update reads the gated norm's BF16 output: no encoding producer then.
-    const bool output_update = updates != nullptr && updates->gdn_out;
+    const bool output_update = any_low_rank(updates, [](const LowRankUpdates& u) { return u.gdn_out.has_value(); });
     if (!output_update && !(scan_ != nullptr && eager_chunk_) && p.output.is_ggml() &&
         ops::ggml_a8_takes_encoded(p.output.ggml, VW, T, dense_routes(), p.output.input_perm, p.output.perm_block)) {
         // --a8-activations: the gated norm writes the output projection's 8-bit columns (no encoding launch; the
@@ -2032,11 +2323,8 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
                            device_.execution_view().on_stream(s));
         scan_input(normed.view({VW, T}), scan_layer_, ActivationScan::Site::GdnOutput);
     }
-    project(normed.view({VW, T}), p.output, y, a, s, dense_routes());
-    if (output_update) {
-        const LowRankTarget targets[] = {{&updates->gdn_out, y}};
-        low_rank(a, normed.view({VW, T}), targets, s);
-    }
+    project_output(a, normed.view({VW, T}), p.output, y, p.lora ? &p.lora->gdn_out : nullptr,
+                   updates_ ? &updates_->gdn_out : nullptr, s);
     return y;
 }
 
@@ -2135,11 +2423,14 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
             ops::split_rows(projected, parts, s);
         }
     }
-    // A loop visit's low-rank updates of q (its query and gate parents' rows), k and v, before the norms and RoPE.
-    const LoopVisitUpdates* const updates = updates_;
-    if (updates != nullptr && (updates->query || updates->key || updates->value)) {
-        const LowRankTarget targets[] = {
-            {&updates->query, qf}, {&updates->query_gate, gate}, {&updates->key, kf}, {&updates->value, vf}};
+    // A loop visit's or a --lora adapter's low-rank updates of q (its query and gate parents' rows), k and v, and (--lora)
+    // the indexer's query and key (index_qk_proj's parts), before the norms and RoPE.
+    const std::array<const LowRankUpdates*, 2> updates = low_ranks(p.lora);
+    for (const LowRankUpdates* u : updates) {
+        if (u == nullptr || !u->attention_input()) { continue; }
+        const LowRankTarget targets[] = {{&u->query, qf},        {&u->query_gate, gate},
+                                         {&u->key, kf},          {&u->value, vf},
+                                         {&u->index_query, iqf}, {&u->index_key, ik}};
         low_rank(ws, x, targets, s);
     }
     // The vector-quantized storages' exact window is addressed by the sequences' state slots.
@@ -2240,7 +2531,7 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
     Tensor gated = out.view({QW, T});
     Tensor y     = ws.alloc(DType::BF16, {H, T});
     // The output projection's low-rank update reads the gated BF16 output: no encoding producer then.
-    const bool output_update = updates != nullptr && updates->output;
+    const bool output_update = any_low_rank(updates, [](const LowRankUpdates& u) { return u.output.has_value(); });
     if (!output_update && producer_encodes(p.output, QW, T, dense_routes(), scan_ != nullptr && eager_chunk_)) {
         // The gate writes the output projection's input encoded (no encoding launch).
         ops::GgmlEncodedColumns encoded = alloc_encoded(ws, QW, T);
@@ -2267,11 +2558,8 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
         ops::sigmoid_mul(gate, gated, s);
         scan_input(gated, scan_layer_, ActivationScan::Site::QsaOutput);
     }
-    project(gated, p.output, y, ws, s, dense_routes());
-    if (output_update) {
-        const LowRankTarget targets[] = {{&updates->output, y}};
-        low_rank(ws, gated, targets, s);
-    }
+    project_output(ws, gated, p.output, y, p.lora ? &p.lora->output : nullptr, updates_ ? &updates_->output : nullptr,
+                   s);
     return y;
 }
 
@@ -2283,8 +2571,10 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     const cudaStream_t s = device_.stream;
     const auto& m        = config_.moe;
     const std::int32_t T = x.ne[1], H = dim(config_.hidden_size), E = dim(m.experts), K = dim(m.top_k);
-    const LoopVisitUpdates* const updates = updates_; // a loop visit's low-rank updates (the router's, the shared expert's)
-    if (updates != nullptr && updates->shared() && p.shared_bank != nullptr) {
+    // The low-rank updates: a --lora adapter's (the shared expert's and its score's), then a loop visit's (the
+    // router's, the shared expert's).
+    const std::array<const LowRankUpdates*, 2> updates = low_ranks(p.lora);
+    if (any_low_rank(updates, [](const LowRankUpdates& u) { return u.shared(); }) && p.shared_bank != nullptr) {
         throw std::logic_error("Qwen4 MoE: a visit that updates a shared expert bank runs it dense (prepare_loop)");
     }
     // A joint call's chunks (CallChunks: a pair call's two, a prefill group's one a lane): the router and the shared
@@ -2527,11 +2817,16 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     // The dense shared expert's product and output (over its input), and the trailing T columns the combine reads; a
     // shared job's output is the call's last T columns.
     // A loop visit's low-rank updates of the shared expert: its gate and up project to BF16, take their updates, then
-    // SiLU(gate) * up; its down takes its own after the projection.
-    const bool shared_updates = updates != nullptr && updates->shared();
+    // SiLU(gate) * up; its down takes its own after the projection. A --lora adapter's gate or up update composes the
+    // gate/up projection the same way, and its down update keeps the BF16 product the down's update reads.
+    const bool loop_shared    = updates_ != nullptr && updates_->shared();
+    const bool lora_gate_up   = p.lora != nullptr && (p.lora->shared_gate || p.lora->shared_up);
+    const bool lora_down      = p.lora != nullptr && p.lora->shared_down.has_value();
+    const bool shared_updates = loop_shared || lora_gate_up;
     // Under the 8-bit dense prompt route (Q8Int8) the Q8 gate/up projects to BF16 (shared_swiglu) and SiLU(gate) * up
     // writes the down projection's int8 planes (no BF16 product, no encoding launch; the same planes, so the same bits).
-    const bool shared_encoded = !shared_job && !shared_updates && !(scan_ != nullptr && eager_chunk_) &&
+    // A --lora gate/up update adds to that BF16 projection first.
+    const bool shared_encoded = !shared_job && !loop_shared && !lora_down && !(scan_ != nullptr && eager_chunk_) &&
                                 !p.shared_gate_up.is_ggml() && !p.shared_down.is_ggml() &&
                                 p.shared_gate_up.weight.qtype == QType::Q8_G32_FP16 &&
                                 ops::has_route(dense_routes(), ops::LinearRoutes::Q8Int8) && I % 256 == 0 &&
@@ -2539,13 +2834,50 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     Tensor product    = shared_job || shared_encoded ? Tensor{} : a.alloc(DType::BF16, {I, SW});
     Tensor shared_all = shared_job ? Tensor{} : carried && SW == T ? carry_.shared : a.alloc(DType::BF16, {H, SW});
     Tensor shared     = shared_job ? outputs.slice(1, K * T, T) : shared_all.slice(1, SW - T, T);
+    // A --lora adapter's shared expert input site (gate, up and the score: LoraSiteKind::SharedInput): one shrink of sx.
+    // A decode or verification call's Q8 gate/up takes its terms in linear_swiglu's epilogue (before the SwiGLU); other
+    // calls add them to the BF16 projection. The router's score row adds its term to its FP32 logit (x's columns of the
+    // U, sx's trailing T), so with a score update the shrink runs on this stream before the side stream forks; without
+    // one only the shared expert reads U and its shrink runs first in the shared expert's own stream (off the call's
+    // critical path when the shared expert forks early).
+    const LoraSite* lora_sx_site = nullptr;
+    Tensor lora_sx_u;
+    bool lora_sx_in_shared = false;
+    if (p.lora != nullptr && (p.lora->shared_gate || p.lora->shared_up || p.lora->shared_score)) {
+        const LowRankTarget targets[] = {
+            {&p.lora->shared_gate, {}}, {&p.lora->shared_up, {}}, {&p.lora->shared_score, {}}};
+        lora_sx_site = lora_site_of(targets);
+        if (lora_sx_site != nullptr) {
+            lora_sx_in_shared = !p.lora->shared_score.has_value();
+            if (lora_sx_in_shared) {
+                lora_sx_u = a.alloc(DType::BF16, {lora_sx_site->a.rows, sx.ne[1]});
+            } else {
+                lora_sx_u = lora_shrink_site(a, sx, *lora_sx_site, s);
+            }
+        }
+    }
+    // The gate/up terms of the columns [from, from + n) of sx: added into gate_up (BF16 [2I, n]).
+    const auto lora_gate_up_terms = [&](Tensor& gate_up, std::int32_t from, std::int32_t n, cudaStream_t stream) {
+        if (lora_sx_site == nullptr || !lora_gate_up) { return; }
+        if constexpr (kRuns<A>) {
+            const LowRankTarget targets[] = {{&p.lora->shared_gate, gate_up.slice(0, 0, I)},
+                                             {&p.lora->shared_up, gate_up.slice(0, I, I)}};
+            lora_add_terms(lora_sx_u.slice(1, from, n), *lora_sx_site, targets, stream);
+        } else {
+            (void)gate_up, (void)from, (void)n, (void)stream;
+        }
+    };
     // Each call of the dense shared expert as that call alone runs it: every gate/up projection, then every down.
     const auto run_shared = [&](cudaStream_t stream) {
+        if (lora_sx_in_shared) {
+            if constexpr (kRuns<A>) { ops::lora_shrink(sx, lora_sx_site->a, lora_sx_u, stream); }
+        }
         if (shared_encoded) {
             for (const auto [from, n] : shared_chunks) {
                 auto scope       = a.scope();
                 Tensor projected = a.alloc(DType::BF16, {2 * I, n});
                 project(sx.slice(1, from, n), p.shared_gate_up, projected, a, stream, dense_routes());
+                lora_gate_up_terms(projected, from, n, stream);
                 Tensor encoded = a.alloc(DType::I32, {static_cast<std::int32_t>(
                                                           ops::linear_q8_encoded_bytes(p.shared_down.weight, n,
                                                                                        dense_routes()) / 4)});
@@ -2564,20 +2896,63 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
                 // A shared expert bank's layer run dense: gate and up are matrices of their own.
                 auto scope = a.scope();
                 Tensor gate = a.alloc(DType::BF16, {I, n}), up = a.alloc(DType::BF16, {I, n});
-                project(sx.slice(1, from, n), p.shared_gate_up, gate, a, stream, dense_routes());
-                project(sx.slice(1, from, n), *p.shared_up, up, a, stream, dense_routes());
-                const LowRankTarget targets[] = {{&updates->shared_gate, gate}, {&updates->shared_up, up}};
-                low_rank(a, sx.slice(1, from, n), targets, stream);
+                project_composed(sx.slice(1, from, n), p.shared_gate_up, gate, a, stream, dense_routes(), eager_chunk_);
+                project_composed(sx.slice(1, from, n), *p.shared_up, up, a, stream, dense_routes(), eager_chunk_);
+                for (const LowRankUpdates* u : updates) {
+                    if (u == nullptr) { continue; }
+                    const LowRankTarget targets[] = {{&u->shared_gate, gate}, {&u->shared_up, up}};
+                    low_rank(a, sx.slice(1, from, n), targets, stream);
+                }
                 if constexpr (kRuns<A>) { ops::silu_mul(gate, up, product_chunk, stream); }
                 continue;
+            }
+            if (lora_gate_up && !loop_shared && lora_sx_site != nullptr && !eager_chunk_ && n <= kInvariantCallColumns &&
+                !p.shared_gate_up.is_ggml() &&
+                ops::linear_swiglu_lora_supported(p.shared_gate_up.weight.qtype, p.shared_gate_up.weight.n,
+                                                  p.shared_gate_up.weight.k, ops::LinearPolicy::A16ColumnInvariant)) {
+                // The fused SwiGLU's column-invariant route (a column's bits as at every decode width) with the gate
+                // and up terms in its epilogue.
+                const LoraPart parts[] = {{&p.lora->shared_gate, I}, {&p.lora->shared_up, I}};
+                if (const std::optional<ops::LoraAddend> term = lora_parent(lora_sx_u.slice(1, from, n), parts)) {
+                    if constexpr (kRuns<A>) {
+                        ops::linear_swiglu(sx.slice(1, from, n), p.shared_gate_up.weight, product_chunk,
+                                           ops::LinearPolicy::A16ColumnInvariant, a, stream, ops::LinearRoutes::Exact,
+                                           &*term);
+                    }
+                    continue;
+                }
             }
             if (shared_updates) {
                 auto scope = a.scope();
                 Tensor gate_up = a.alloc(DType::BF16, {2 * I, n});
-                project(sx.slice(1, from, n), p.shared_gate_up, gate_up, a, stream, dense_routes());
-                const LowRankTarget targets[] = {{&updates->shared_gate, gate_up.slice(0, 0, I)},
-                                                 {&updates->shared_up, gate_up.slice(0, I, I)}};
-                low_rank(a, sx.slice(1, from, n), targets, stream);
+                // A prompt call on q8-dual-int8's route takes the gate/up terms after the rounding in the projection's
+                // epilogue (linear_lora_rounded: the bits of the projection and lora_gate_up_terms).
+                std::optional<ops::LoraAddend> rounded;
+                if (lora_gate_up && lora_sx_site != nullptr && !p.shared_gate_up.is_ggml() &&
+                    ops::linear_lora_rounded_supported(p.shared_gate_up.weight, n, p.shared_gate_up.policy,
+                                                       dense_routes(), lora_sx_site->rank)) {
+                    const LoraPart parts[] = {{&p.lora->shared_gate, I}, {&p.lora->shared_up, I}};
+                    rounded                = lora_parent(lora_sx_u.slice(1, from, n), parts);
+                }
+                if (rounded) {
+                    if constexpr (kRuns<A>) {
+                        ops::linear_lora_rounded(sx.slice(1, from, n), p.shared_gate_up.weight, gate_up,
+                                                 p.shared_gate_up.policy, a, stream, dense_routes(), *rounded);
+                    } else {
+                        plan_scratch(a, ops::linear_workspace_capacity_bytes(
+                                            p.shared_gate_up.weight.qtype, p.shared_gate_up.weight.n,
+                                            p.shared_gate_up.weight.k, p.shared_gate_up.policy, n, n, dense_routes()));
+                    }
+                } else {
+                    project_composed(sx.slice(1, from, n), p.shared_gate_up, gate_up, a, stream, dense_routes(),
+                                     eager_chunk_);
+                    lora_gate_up_terms(gate_up, from, n, stream);
+                }
+                if (loop_shared) {
+                    const LowRankTarget targets[] = {{&updates_->shared_gate, gate_up.slice(0, 0, I)},
+                                                     {&updates_->shared_up, gate_up.slice(0, I, I)}};
+                    low_rank(a, sx.slice(1, from, n), targets, stream);
+                }
                 if constexpr (kRuns<A>) {
                     ops::silu_mul(gate_up.slice(0, 0, I), gate_up.slice(0, I, I), product_chunk, stream);
                 }
@@ -2588,11 +2963,9 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
         if constexpr (kRuns<A>) { scan_input(product, layer, ActivationScan::Site::SharedDown); }
         for (const auto [from, n] : shared_chunks) {
             Tensor shared_chunk = shared_all.slice(1, from, n);
-            project(product.slice(1, from, n), p.shared_down, shared_chunk, a, stream, dense_routes());
-            if (shared_updates) {
-                const LowRankTarget targets[] = {{&updates->shared_down, shared_chunk}};
-                low_rank(a, product.slice(1, from, n), targets, stream);
-            }
+            project_output(a, product.slice(1, from, n), p.shared_down, shared_chunk,
+                           p.lora ? &p.lora->shared_down : nullptr, updates_ ? &updates_->shared_down : nullptr,
+                           stream);
         }
     };
     // The shared expert runs while the host computes the CPU-served misses, and in decode and
@@ -2612,8 +2985,10 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     // has one) on the side stream at once, beside the router and the route's plan (a nearly idle device), instead of
     // after the plan beside the routed experts. Its scoped workspace lies past every buffer this call allocated, and
     // this stream allocates nothing until the join.
-    // Not on a loop visit with low-rank updates: the router's update allocates on this stream after the fork.
-    shared_early = side && !shared_job && experts_.shared_early && scan_ == nullptr && updates == nullptr;
+    // Not on a loop visit with low-rank updates, or under a --lora update of the shared expert's score of a trimmed
+    // call's routes: the router's or that score's update allocates on this stream after the fork.
+    shared_early = side && !shared_job && experts_.shared_early && scan_ == nullptr && updates_ == nullptr &&
+                   !(p.lora != nullptr && p.lora->shared_score && (R > 0 || lora_sx_site == nullptr));
     if (early || shared_early) {
         CUDA_CHECK(cudaEventRecord(experts_.shared_events[2], s));
         CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[2], 0));
@@ -2632,9 +3007,14 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
         // A plan routes the copy-ahead's guess wherever the call may be gated (CallShape::may_gate): run mode
         // allocates its routing below when the stream's gated call reads it ahead.
         (void)log_tail, (void)logged, (void)route_plans, (void)streamed_chunk, (void)side;
-        if (updates != nullptr && updates->router) {
-            const LowRankTarget targets[] = {{&updates->router, logits}};
-            low_rank(a, x, targets, s); // its workspace (run mode adds into the logits above)
+        // The updates' workspace (run mode adds into the logits above).
+        if (updates_ != nullptr && updates_->router) {
+            const LowRankTarget targets[] = {{&updates_->router, logits}};
+            low_rank(a, x, targets, s);
+        }
+        if (p.lora != nullptr && p.lora->shared_score && (R > 0 || lora_sx_site == nullptr)) {
+            const LowRankTarget targets[] = {{&p.lora->shared_score, logits.slice(0, E, 1)}};
+            low_rank(a, x, targets, s);
         }
         if (shape.may_gate && layer + 1 < config_.num_hidden_layers) {
             ops::MoeRouting guess{a.alloc(DType::I32, {K, T}), a.alloc(DType::FP32, {K, T}), a.alloc(DType::FP32, {T})};
@@ -2644,13 +3024,34 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
     } else {
     (void)shape;
     const Tensor* rows[] = {&p.router, &p.shared_score};
+    // A --lora update of the shared expert's score adds to its FP32 logit (row E), per chunk as the router runs.
+    const std::optional<LowRankUpdate>* score_update = p.lora != nullptr && p.lora->shared_score ? &p.lora->shared_score
+                                                                                                   : nullptr;
     const auto route = [&](const Tensor& input, Tensor& out, std::int32_t from, std::int32_t n) {
         const Tensor input_chunk = input.slice(1, from, n);
         Tensor out_chunk         = out.slice(1, from, n);
+        if (score_update != nullptr && &input == &x && lora_sx_site != nullptr && !eager_chunk_ &&
+            n <= kInvariantCallColumns && n <= ops::kProjectionFp32LoraMaxColumns) {
+            // A decode or verification call: the score row's term in the router's epilogue (its expert rows none).
+            const std::optional<LowRankUpdate> none;
+            const LoraPart parts[] = {{&none, E}, {score_update, 1}};
+            if (const std::optional<ops::LoraAddend> term = lora_parent(lora_sx_u.slice(1, SW - T + from, n), parts)) {
+                ops::projection_fp32(input_chunk, rows, out_chunk, *term, s);
+                return;
+            }
+        }
         if (fast_.router_mma && n >= kRouterMmaMinColumns) {
             ops::projection_fp32_router_mma(input_chunk, rows, out_chunk, s);
         } else {
             ops::projection_fp32(input_chunk, rows, out_chunk, s);
+        }
+        if (score_update != nullptr) {
+            const LowRankTarget targets[] = {{score_update, out_chunk.slice(0, E, 1)}};
+            if (&input == &x && lora_sx_site != nullptr) {
+                lora_add_terms(lora_sx_u.slice(1, SW - T + from, n), *lora_sx_site, targets, s);
+            } else {
+                low_rank(a, input_chunk, targets, s);
+            }
         }
     };
     if (R > 0) {
@@ -2669,10 +3070,10 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
             if (n > 0) { route(x, logits, from, n); }
         }
     }
-    if (updates != nullptr && updates->router) {
+    if (updates_ != nullptr && updates_->router) {
         // A loop visit's low-rank update of the router: its expert logits (not the shared gate's row), FP32.
         if (R > 0 || chunks.count != 0) { throw std::logic_error("Qwen4 MoE: a loop visit's MoE is never trimmed or joint"); }
-        const LowRankTarget targets[] = {{&updates->router, logits.slice(0, 0, E)}};
+        const LowRankTarget targets[] = {{&updates_->router, logits.slice(0, 0, E)}};
         low_rank(a, x, targets, s);
     }
     if (!route_plans) {
@@ -2899,13 +3300,16 @@ Tensor Forward::moe_impl(A& a, const MoeParameters& p, const Tensor& x, std::uin
 
 
 ops::MoeExpertSource Forward::expert_source(const MoeParameters& p, std::uint32_t layer) const {
-    // A 16-bit bank's W4A4 prompt call reads the checkpoint's W4A4 scalars (MoeParameters::prompt_scales).
+    // A 16-bit bank's W4A4 prompt call reads the checkpoint's W4A4 scalars (MoeParameters::prompt_scales), a W4A4 bank's
+    // W4A16 decode call the stored multipliers (MoeParameters::decode_scales).
     const ops::offloaded_moe::ExpertActivation activation = expert_call_activation(p);
     ops::MoeExpertSource source{.frame_base   = experts_.frame_bases.empty() ? nullptr : experts_.frame_bases.at(layer),
                                 .frames       = experts_.frames.at(layer),
                                 .host_records = reinterpret_cast<const std::uint8_t*>(p.bank->planes.device_records),
                                 .record_stride = p.bank->planes.record_stride,
-                                .scales        = activation != p.bank->activation ? p.prompt_scales : p.device_scales,
+                                .scales        = activation == p.bank->activation               ? p.device_scales
+                                                 : activation == ops::offloaded_moe::ExpertActivation::kA4 ? p.prompt_scales
+                                                                                                         : p.decode_scales,
                                 .activation    = activation,
                                 .staging_base  = experts_.staging_base,
                                 .staging_slots = experts_.staging_slots,

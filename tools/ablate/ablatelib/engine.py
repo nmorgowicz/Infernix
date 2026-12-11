@@ -35,10 +35,13 @@ def is_inkling(artifact: Path) -> bool:
     return text_model_type(artifact) == "inkling2_loop_text"
 
 
-# The models --dynamic-ablation on runs on, by their text component's model_type: Inkling 2 Mini and Qwen4-35B-A3B
-# (Qwen4MoeForCausalLM, family qwen4). Qwen3.8-Flash-Next shares the qwen4 family but is "qwen4_exp_text": the
-# engine refuses --dynamic-ablation on it, so it has no gate.
-GATE_MODEL_TYPES = ("inkling2_loop_text", "qwen4_moe_text")
+# The models --dynamic-ablation on runs on, by their text component's model_type: Inkling 2 Mini, Qwen3.8-27B (the dense
+# Qwen3_5ForCausalLM; the Qwen3_5 MoE models have no gate), and the qwen4 family's Qwen4-35B-A3B (Qwen4MoeForCausalLM)
+# and Qwen3.8-Flash-Next (Qwen4ExpForCausalLM).
+QWEN4_MODEL_TYPES = ("qwen4_moe_text", "qwen4_exp_text")
+# The models whose chat template is Qwen's (<|im_start|>user ... <|im_end|>, then the generation prompt).
+QWEN_TEMPLATE_GATE_TYPES = ("qwen3_5_text",) + QWEN4_MODEL_TYPES
+GATE_MODEL_TYPES = ("inkling2_loop_text",) + QWEN_TEMPLATE_GATE_TYPES
 
 
 def supports_gate(artifact: Path) -> bool:
@@ -47,11 +50,11 @@ def supports_gate(artifact: Path) -> bool:
 
 
 def gate_reads_user_end(artifact: Path) -> bool:
-    """Qwen4-35B-A3B: its chat prompt ends with the generation prompt, so /v1/score's default hidden-state position
-    (the prompt's last token) is not where the gate reads (the <|im_end|> closing the last user message):
-    the gate's recordings ask for hidden_states_position "last_user_end". Inkling 2's prompt ends after a closed
-    message, where the two coincide, so its requests stay as they were."""
-    return text_model_type(artifact) == "qwen4_moe_text"
+    """The Qwen-template models (Qwen3.8-27B, the qwen4 family): their chat prompt ends with the generation prompt, so
+    /v1/score's default hidden-state position (the prompt's last token) is not where the gate reads (the <|im_end|>
+    closing the last user message): the gate's recordings ask for hidden_states_position "last_user_end". Inkling 2's
+    prompt ends after a closed message, where the two coincide, so its requests stay as they were."""
+    return text_model_type(artifact) in QWEN_TEMPLATE_GATE_TYPES
 
 
 class EngineError(RuntimeError):
@@ -153,8 +156,9 @@ class Engine:
 
     def stop(self) -> None:
         if self.proc is not None:
-            PU.stop(self.proc)
-            (self.run.dir / "engines" / f"{self.proc.pid}.json").unlink(missing_ok=True)
+            # An engine that did not exit keeps its run/engines record, which names it for whatever ends it later.
+            if PU.stop(self.proc):
+                (self.run.dir / "engines" / f"{self.proc.pid}.json").unlink(missing_ok=True)
         self.proc = None
 
     def tail(self, n: int = 15) -> str:

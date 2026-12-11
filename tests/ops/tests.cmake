@@ -667,7 +667,8 @@ add_test(NAME infernix_offloaded_moe_layer_idle_test COMMAND ${infernix_offloade
 set_tests_properties(infernix_offloaded_moe_layer_idle_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 
 # LoRA (include/infernix/ops/lora.h): the MMA element assumption the canonical arithmetic rests on; the shrink against
-# its oracle and its canonical bits; every adapted Op's term on zero base weights at the 27B shapes and routes; and
+# its oracle and its canonical bits; every adapted Op's term on zero base weights at the 27B shapes and routes and at
+# Qwen4-35B-A3B's Dense8 decode instances (GDN input, output, shared gate/up and down, the router's score row); and
 # A16ColumnInvariant column bits with the term.
 infernix_add_family_op_test(infernix_lora_mma_position_test FAMILY lora
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_mma_position.cu"
@@ -705,10 +706,10 @@ infernix_add_family_op_test(infernix_inkling2_visit_test FAMILY inkling2
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_visit.cu"
   LIBRARIES infernix_ops)
 
-# Inkling 2's LoRA term (--lora) against an FP64 oracle at the model's output shapes, ranks 16-128, narrow and wide tiles:
-# B = 0 leaves y's bits, a column's bits are its own.
-infernix_add_family_op_test(infernix_inkling2_lora_test FAMILY inkling2
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_lora.cu"
+# The LoRA term added after the projection's rounding (Inkling 2's and Qwen4-35B-A3B's --lora) against an FP64 oracle at
+# both models' output shapes, ranks 16-128, narrow and wide tiles: B = 0 leaves y's bits, a column's bits are its own.
+infernix_add_family_op_test(infernix_lora_term_add_test FAMILY lora
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_term_add.cu"
   LIBRARIES infernix_ops)
 
 # Inkling 2's lane state copy (tree rounds' shadow lanes) byte for byte an exact host model: the model's rings, every copy
@@ -724,7 +725,8 @@ infernix_add_family_op_test(infernix_inkling2_visit_cut_test FAMILY inkling2
   LIBRARIES infernix_ops)
 
 # Inkling 2's fused projections bit for bit ops::linear's BF16 route on one visit's real shapes, widths 1-40.
-# Q8 storage within FP64 bounds; 8-bit inputs (x8) bit for bit their order, every width and tile shape.
+# Q8 storage within FP64 bounds (rows, and q8_tiles16 on the decode route at the DSpark block's shapes, its planes exactly
+# the row quantizer's); 8-bit inputs (x8) bit for bit their order, every width and tile shape.
 infernix_add_family_op_test(infernix_inkling2_projections_test FAMILY inkling2
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling2_projections.cu"
   LIBRARIES infernix_ops)

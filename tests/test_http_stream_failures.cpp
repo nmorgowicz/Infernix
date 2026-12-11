@@ -151,12 +151,18 @@ struct ExpectedError {
 // The engine-stopping API error and the exception thrown with "the backend broke".
 constexpr ExpectedError kStopping{"the engine is stopping", "server_stopping", true};
 constexpr ExpectedError kBroke{"the backend broke", nullptr, false};
+// 239 'a's, then a two-byte e-acute across byte 240 and more text: the log's reason is cut before the e-acute.
+constexpr const char* kLongUtf8Message =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    "\xC3\xA9 and the rest";
 
 struct Case {
     const char* name;
     Script script;
     Ending ending;
-    // The request's log records, whole but for the request number; {p} is the route's protocol name.
+    // The request's log records, whole but for the request number; {p} is the route's protocol name, and a record
+    // ending ": *" an internal error whose reason (the encoder's message) is any nonempty text.
     std::vector<std::string> records;
     ExpectedError error{};
     // The client closes the connection once it has the first text.
@@ -185,7 +191,17 @@ std::vector<Case> cases(const std::shared_ptr<std::atomic<bool>>& drop_seen) {
              content(sink, "Hel");
              throw std::runtime_error("the backend broke");
          },
-         Ending::Error, {"failed during generation | {p} | HTTP 500 | internal error"}, kBroke},
+         Ending::Error, {"failed during generation | {p} | HTTP 500 | internal error: the backend broke"}, kBroke},
+        // A reason past 240 bytes is cut before the UTF-8 sequence that straddles byte 240 (e-acute at 239-240).
+        {"long_exception_utf8",
+         [](const StreamSink& sink, int prompt, const std::function<bool()>&) -> GenerationOutcome {
+             start(sink, prompt);
+             content(sink, "Hel");
+             throw std::runtime_error(kLongUtf8Message);
+         },
+         Ending::Error,
+         {"failed during generation | {p} | HTTP 500 | internal error: " + std::string(239, 'a') + "..."},
+         {kLongUtf8Message, nullptr, false}},
         {"api_error_before_events",
          [](const StreamSink&, int, const std::function<bool()>&) -> GenerationOutcome {
              throw ApiException(engine_error());
@@ -201,7 +217,7 @@ std::vector<Case> cases(const std::shared_ptr<std::atomic<bool>>& drop_seen) {
              }
              return answer("Hel");
          },
-         Ending::Error, {"failed during response rendering | {p} | HTTP 500 | internal error"}},
+         Ending::Error, {"failed during response rendering | {p} | HTTP 500 | internal error: *"}},
         // The outcome's text does not continue what was streamed: the terminal events cannot be rendered.
         {"contradicting_terminal",
          [](const StreamSink& sink, int prompt, const std::function<bool()>&) {
@@ -209,7 +225,7 @@ std::vector<Case> cases(const std::shared_ptr<std::atomic<bool>>& drop_seen) {
              content(sink, "Hello");
              return answer("Bye.");
          },
-         Ending::Error, {"done | {p}", "response failed during response rendering | HTTP 500 | internal error"}},
+         Ending::Error, {"done | {p}", "response failed during response rendering | HTTP 500 | internal error: *"}},
         {"cancelled",
          [](const StreamSink& sink, int prompt, const std::function<bool()>&) {
              start(sink, prompt);
@@ -419,8 +435,12 @@ int test_route(ScriptedBackend& backend, const test::LoopbackServer& server, Rec
             if (const std::size_t at = expected.find("{p}"); at != std::string::npos) {
                 expected.replace(at, 3, protocol(route.name));
             }
-            failures += check(logged[index] == expected,
-                              what + ": log record " + std::to_string(index) + " " + logged_text);
+            // A trailing '*' stands for the encoder's own message: any nonempty text.
+            const bool any_reason = expected.ends_with(": *");
+            if (any_reason) { expected.pop_back(); }
+            const bool matches    = any_reason ? logged[index].size() > expected.size() && logged[index].starts_with(expected)
+                                               : logged[index] == expected;
+            failures += check(matches, what + ": log record " + std::to_string(index) + " " + logged_text);
         }
         // An error before any event: Anthropic starts the message first, a Response is created first, and Chat
         // Completions (whose role chunk opens with the first event) sends the error alone.

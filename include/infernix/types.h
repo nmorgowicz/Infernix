@@ -2610,8 +2610,9 @@ struct ScoreOptions {
     // route.
     bool prompt_hidden_states = false;
     // With prompt_hidden_states on a templated prompt: the hidden states at the end of the prompt's last user message
-    // (its closing <|im_end|>, where --dynamic-ablation's gate reads) instead of its last token. Qwen4-35B-A3B only
-    // (tools/ablate's gate recordings); a prompt without a user message is refused.
+    // (its closing <|im_end|>, where --dynamic-ablation's gate reads) instead of its last token. The Qwen chat-template
+    // models only (Qwen3.8, Qwen4-35B-A3B, Qwen3.8-Flash-Next; tools/ablate's gate recordings); a prompt without a user
+    // message is refused.
     bool hidden_states_at_last_user_end = false;
     // Only the most probable token of every scored position (equal logits: the lowest id), found on the device, in
     // ScoreResult::top_ids (one a position, logprobs and top_logprobs empty): a token-frequency measurement over
@@ -2644,8 +2645,9 @@ struct ScoreOptions {
     // on a production path.
     bool gemma4_hf_two_round_geglu = false;
     // The prompt part (tokens before first_target) is a chat template's rendering (/v1/score's apply_chat_template):
-    // under --dynamic-ablation on its gate reads the end of each of its user messages and decides whether the window is
-    // scored with the sidecar's cut (ScoreResult::ablation_gate). A raw prompt is scored on the stock model.
+    // under --dynamic-ablation on Inkling 2's gate reads the end of each of its user messages and decides whether the
+    // window is scored with the sidecar's cut (ScoreResult::ablation_gate). A raw prompt, and every prompt on the Qwen
+    // models (whose scoring Engines run no gate), is scored on the stock model.
     // `prompt_thinking`: the rendering's thinking switch (the gate's threshold for that form).
     bool prompt_templated = false;
     bool prompt_thinking  = false;
@@ -2739,7 +2741,8 @@ struct MemoryUsage {
         std::uint64_t prefix         = 0; // the prefix cache's Host tier
         std::uint64_t prefix_used    = 0; // of it, slabs holding entries
         std::uint64_t weights        = 0; // weights kept in RAM (pinned mirrors and escapes, the embedding, a vision tower)
-        std::uint64_t ngram          = 0; // Qwen3.8-Flash-Next's n-gram table in RAM, or its row cache
+        std::uint64_t ngram          = 0; // the Qwen4 family's n-gram table in RAM, or its row cache
+        std::uint64_t ngram_used     = 0; // of it, the rows it holds (all of a table in RAM; a row cache's filled slots)
         std::uint64_t ngram_archive  = 0; // the n-gram drafter's conversation archive (--ngram-archive-mib)
         std::uint64_t staging        = 0; // pinned staging buffers
     } host;
@@ -2748,6 +2751,9 @@ struct MemoryUsage {
         std::uint64_t prefix_used    = 0;
         std::uint64_t experts        = 0; // expert records read from the artifact on use (not in RAM)
         std::uint64_t expert_records = 0;
+        // The n-gram table's rows read from its volume on use (--ngram-residency volume): the table less the rows its
+        // RAM row cache holds. 0 when the table is in RAM.
+        std::uint64_t ngram = 0;
     } ssd;
     std::uint64_t vram_headroom = 0; // device memory the Engine keeps free for the display and other programs
 };
@@ -2798,6 +2804,8 @@ struct MemorySummary {
     std::size_t vram_headroom_bytes               = 0;
     std::size_t planned_slack_bytes               = 0;
     std::size_t workspace_logical_peak_bytes      = 0;
+    // The CUDA Graph memory the KV sizing set aside. Qwen4 with resident experts and a topped-up pool
+    // (--kv-capacity auto): the startup capture's measured bytes plus the reserve kept for the graphs not yet captured.
     std::size_t cuda_graph_allowance_bytes        = 0;
     // Device memory CUDA Graph preparation actually took at startup (instantiating, uploading and
     // launching every executable), in the driver's allocation granularity: Qwen3.5 reads this
@@ -2836,6 +2844,10 @@ struct EnginePlanVram {
     // The KV cache's payload and token capacity as the start would size them (0 when nothing fits).
     std::uint64_t kv_bytes  = 0;
     std::uint32_t kv_tokens = 0;
+    // A KV cache a start sizes once its CUDA graphs are captured (Qwen4 resident experts, --kv-capacity auto): kv_tokens
+    // and kv_bytes are its floor, which the fit counts, and this the most tokens it can reach (the graph reserve's
+    // unspent part backing pages). Empty elsewhere: kv_tokens is the start's.
+    std::optional<std::uint32_t> kv_tokens_max;
     // The least device memory the Program needs beside the weights at these options (its persistent
     // buffers, the smallest KV a start accepts, its workspace and CUDA Graph allowance).
     std::uint64_t minimum_reservation_bytes = 0;

@@ -42,6 +42,14 @@ feature's status (§16).
   760,640 tokens). `infernix-serve --plan` reports the same context without loading
   ([Sizing a start without loading](serving.md#sizing-a-start-without-loading)). At that context a 740,951-token prompt
   with one fact 30 % of the way in, asked for at its end, was answered correctly (prefill 14.0K tok/s, 2026-12-07).
+  With a set `--max-context`, `--kv-capacity auto` (the default) sizes the KV pool the lanes share the same way,
+  never below one `--max-context`: lanes that together outgrow it are paused and resumed. At 262,144 tokens and four
+  lanes (INT8 KV, `--spec auto --lm-head-draft`, `--vision --vision-offload on`, `--vram-headroom-mib 128
+  --vram-past-budget`) it took 734,528 tokens (7.7 GiB), where four whole contexts (1,048,576 tokens, 11.2 GiB) do not
+  fit, and served four requests at once, one with an image (2026-12-11). The pool is sized beside the CUDA graphs' whole
+  reserve (688 MiB there), and once the startup capture has made every graph a round replays (86 MiB) it backs what
+  that left, keeping 128 MiB and any graphs still to come at first use: 686,848 tokens grew to 734,528. `--plan`
+  reports both ends (`kv_tokens`, `kv_tokens_max`); an explicit `--kv-capacity` is allocated as given.
 - **RAM (the FP8 artifact).** By default 26.0 GiB for the experts VRAM does not hold and 19.1 GiB for the FP8 n-gram
   table ([experts in RAM](#experts-in-ram)); less with `--expert-ram-mib` or `--ngram-residency volume`.
 - **Disk.** 24.0 GB for the Dense8 artifact (26.0 GB bit-exact, 40.1 GB FP8), and 20.5 GB for the FP8 n-gram volume
@@ -265,6 +273,30 @@ INT8 KV, wall seconds, two runs an arm: the bit-exact artifact plain at one lane
 requests (verify calls of at most 8 columns; the FP8 artifact's rounds of five to seven requests, up to 14
 columns, were not compared against the exact head). The proposal head's screen (`--screen-heads`) serves MTP with `--lm-head-draft`.
 
+Resident experts' `dflash2-rows` rounds of five and six requests (one draft a request, since 2026-12-08), against
+rounds of at most four requests (five or more decoding plain), Dense8, `decode_quality_gen` 16 x (512 + 256), DFlash2
+with `--draft-tokens auto`, sampled at temperature 1, A B B A on one build, tok/s with the prompts (decode-phase
+seconds summed over the lanes in brackets):
+
+| Lanes | Rounds of up to four | Rounds of up to six | Rounds of up to eight (not taken) |
+|---:|---|---|---|
+| 5 | 793.2-809.4 (20.59 s) | 823.2-826.5 (19.99 s), +2.9 % | the same rounds as six |
+| 6 | 908.3-908.4 (21.07 s) | 909.7-910.1 (21.10 s), level | the same rounds as six |
+| 7 | 957.7-959.8 (22.43 s) | 956.7-960.2 (22.42 s), level | 930.4-941.4 (23.41 s), -2.3 % |
+| 8 | 1,049.4-1,053.8 (25.53-25.54 s) | 1,048.3-1,049.5 (25.50 s), level | 985.8 (27.20 s, one run), -6.2 % |
+
+(The rows at five and six lanes and the eight-row column ran in one window, the six-row column at seven and eight lanes
+in another, each against its own rounds of up to four.) At seven and eight lanes rounds of five and six requests form
+only while fewer requests decode (a lane prefilling, the last requests finishing). Rounds of seven and
+eight requests drafted about as much as without the per-row-count gate (2,532 against 2,607 drafts at seven lanes),
+so the measured round costs did not stop them; the loss there is not explained. The bit-exact artifact gained with
+rounds of up to eight (807.4 -> 823.4 tok/s at seven lanes, +2.0 %; 883.2 -> 907.1 at eight, +2.7 %) and was level with
+rounds of up to six at eight lanes (an earlier build of the gate); one ceiling serves both artifacts, so it gives up
+those 2-3 %. The bit-exact artifact at five and six lanes and greedy output at five and six lanes were not measured
+with this build. `--reproducible` gave the same tokens with rounds of up to eight as with rounds of up to four at
+eight lanes on both artifacts. The rounds of five and six rows cost, at eight lanes, 8 more startup graphs (64 -> 72,
+106 -> 120 MiB) and 2 MiB more workspace: 34 MiB less VRAM free after startup, which an automatic KV capacity gives up.
+
 On the FP8 artifact (experts in RAM; the Run command of [Experts in RAM](#experts-in-ram), INT8 KV, its own FP8
 n-gram volume, `--draft-tokens auto` and the proposal head), 16 segments of 512 prompt + 256 new tokens of English
 text and Infernix code, sampled at temperature 1, each run a fresh process starting from the built-in expert order,
@@ -371,8 +403,12 @@ prose, whose greedy text differed from the chain's in 3 of 8 segments, which acc
 - A fifth, `dflash2-rows`, drafts rounds of two to four requests with DFlash2: one proposal for all of them and one
   verify call of at most 8 columns (a ninth column costs about four times another: the calls leave the narrow decode
   routes), the drafts per request chosen each round from their calibrated probabilities against the rounds'
-  measured cost, and a plain round where drafting would not pay. With resident experts rounds of five or more
-  requests decode plain. On the FP8 artifact's offloaded experts (since 2026-12-05) rounds of up to four requests keep
+  measured cost, and a plain round where drafting would not pay. With resident experts (Dense8, the bit-exact
+  artifact) and `--draft-tokens auto`, since 2026-12-08 rounds of five and six requests take one draft a request (10
+  and 12 columns), each row count drafting only once its own measured plain rounds say it pays; rounds of seven or more
+  requests decode plain (drafting them lost on Dense8: 0.977 of the speed of rounds of at most four at seven lanes,
+  0.938 at eight; the timings are in [Drafting](#drafting)). With a fixed `--draft-tokens`, or MTP as the drafter,
+  rounds of five or more requests decode plain. On the FP8 artifact's offloaded experts (since 2026-12-05) rounds of up to four requests keep
   the 8 columns and rounds of five to seven take one draft a request (up to 14 columns), which measured faster there
   than plain rounds of five to seven, while a single 16-column cap for every row count (more drafts a request at four
   or fewer) lost 1.3 % at four lanes. Since 2026-12-06 its experts' narrow kernels take calls of up to 16 columns, and
@@ -606,6 +642,14 @@ splits; the gate cut requests at their user turn by probe and by its decision ta
 beside a cut one, cut a restarted engine's repeated request from its saved turn score, and read all 80 user turns of
 one prompt call.
 
+## LoRA adapters
+
+`--lora FOLDER` applies a Hugging Face PEFT LoRA adapter at runtime on every artifact, its experts resident or
+offloaded: the Gated DeltaNet and attention projections (the QSA indexer's `index_qk_proj` included) and the shared
+expert's, up to rank 128, not the router or the routed experts. It runs on every route (`--lossless` computes it as
+PEFT does), with drafting, `--ablate`, `--dynamic-ablation` and the [loop adapter](#loop-adapter), at any
+`--concurrency`. The modules, the arithmetic and the memory are in [LoRA adapters](lora.md#qwen4-35b-a3b).
+
 ## Loop adapter
 
 `--loop-adapter` runs Jason Titus's Looped Qwen4-35B-A3B recurrent-depth adapter at runtime: layers 12-27 run
@@ -621,7 +665,7 @@ measured perplexity and speed are in [Looped Qwen4-35B-A3B](looped-qwen.md#loope
   start refuses it). No such route was built: on the RTX 5090 the block-scaled E2M1 x E4M3 MMA issues at the rate of
   E4M3 x E4M3 (16 clocks an instruction, measured; the FP4 rate needs both operands in FP4, and these weights are
   8-bit), so 4-bit activations would compute no faster than `--a8-activations`' one term.
-- LoRA adapters, tree verification of MTP drafts (the start refuses both) and GGUF imports.
+- Tree verification of MTP drafts (the start refuses it) and GGUF imports.
 
 ## Performance
 

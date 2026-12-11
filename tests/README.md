@@ -117,7 +117,8 @@ The `lora` family covers `--lora` ([LoRA adapters](../docs/lora.md)). `infernix_
 checks the hardware assumption the canonical term rests on: a BF16 tensor-core MMA element's result does not depend
 on its position in the fragment or on which operand role carries its inputs. `infernix_lora_test` checks
 `lora_shrink` against an FP64 oracle and its canonical bits (a column's `U` whatever the call's width and schedule),
-then every adapted Op, format and route at the 27B's shapes on zero base weights, where the output is the term
+at the 27B's and Qwen4-35B-A3B's stacked shapes (the shared down's K of 512, a partial group, included), then every
+adapted Op, format and route at the 27B's shapes on zero base weights, where the output is the term
 alone against its FP64 oracle (through the SwiGLU, the residual add and the four-way attention split; an unadapted
 segment must stay exactly zero; rank 128, the wide instances, on every family; ranks 48, 64, 80 and 96 on the routes
 that stage the term's operands in shared memory), that a rank-32 adapter padded with zeros to 128 gives the narrow
@@ -134,10 +135,20 @@ host, `infernix_artifact_peft_lora_test` covers the safetensors reader and PEFT 
 rsLoRA, every refusal) and `infernix_qwen3_5_lora_binding_test` the module binding (the Gated DeltaNet modules
 included), ranks to 128, its refusals (a rank above 128 by its wording) and the merge with a loop adapter's updates
 (the update's factors bit for bit, the adapter's from the next multiple of 16 with its scale folded, a merged rank
-above 128 refused). On Inkling 2,
-`infernix_inkling2_lora_test` checks the term Op (`lora_term_add`) against an FP64 oracle at the model's output shapes
-(K2's, W_o, the gates' down and their FP32 forget and message rows, a partial 16-row group for the sink) at ranks 16, 64
-and 128: a zero `B` keeps `y`'s bits, rows outside a target stay, and a column equals the column computed alone;
+above 128 refused). `infernix_lora_term_add_test` checks the term Op that adds after the projection's rounding
+(`lora_term_add`, Inkling 2's and Qwen4-35B-A3B's) against an FP64 oracle at both models' output shapes (Inkling 2's
+K2, W_o, the gates' down and their FP32 forget and message rows, a partial 16-row group for the sink; Qwen4-35B-A3B's
+sites reading their stacked `U`, the shared expert's one-row FP32 score included) at ranks 16 to 128: a zero `B` keeps
+`y`'s bits, rows outside a target stay, and a column equals the column computed alone. For Qwen4-35B-A3B's Dense8
+routes, `infernix_lora_test` also checks the decode and verification adapter instances that add the term before the
+projection's rounding (the Q8 GDN input, `out_proj` / `o_proj`, the shared expert's gate/up SwiGLU and down, the
+router's score row) against the FP64 oracle on zero weights at widths to 16 columns and beyond, a zero `B`'s bits, a
+column's bits at every width its route keeps them (8 columns for `out_proj` / `o_proj`, 16 to 100 for the others) and
+the instance classes; and the prompt calls' term after the rounding in the projection's epilogue (`linear_lora_rounded`
+on q8-dual-int8's two limbs and on the staging ring, `gdn_input_proj_lora_rounded`) bit for bit against `linear()` then
+`lora_term_add`, at ranks 16 to 64 (a wider adapter is not registered), widths across the tail tiles, an Inf column
+and a zero `B`. `infernix_q8_gdn_conv_prefill_test` checks the fused projection and convolution with that term bit for
+bit against the projection, `lora_term_add` on q/k/v and z, then the convolution. On Inkling 2,
 `infernix_inkling2_lora_binding_test` the PEFT module binding and its refusals (host only);
 `infernix_inkling2_dspark_config_test` (host only) that a DSpark drafter of any geometry or norm epsilon but Inkling 2
 Mini's, which its kernels are built for, is refused at load;
@@ -172,6 +183,10 @@ conversation stays cut from the first user turn that fires, with the decision ta
 weighted sums of the recorded hidden states; `/v1/score` windows follow the same rule, and the turn scores survive a
 restart through the prefix cache file.
 `infernix_inkling2_engine_vision_real_test` also checks that the table tells two pictures with the same text apart.
+`infernix_qwen3_5_dynamic_ablation_real_test` (the dense 27B, `INFERNIX_TEST_ARTIFACT`, the reproducible route, with
+its `mtp` and `dflash2` entries) checks the same contract there: a cut ends the probing pass, pauses the lane without a
+preemption and resumes it by the cut's keys (from the root for a prompt cut in its first pass, from another request's
+cut snapshot over a shared system prefix), and the request keeps the always-on sidecar's bits.
 `infernix_qwen4_ablate_real_test` (Flash-Next, the reproducible route) checks that a negligible cut keeps the
 plain run's bits on every cut path, that cuts of the last layer's lanes and of layer 0's move the first-token
 readouts, that a strong cut's decode agrees with its own prefill, and that a cut prompt reads the same bits at two
@@ -586,8 +601,11 @@ The resume entries (`infernix_qwen3_5_resume_cold_real_test` and
 drafter, then compare the continuation resumed from the prefix cache with a cold run: on the
 reproducible route the tokens and the teacher-forced log-probabilities of the 16 tokens past the
 decoded text are bit-identical; on the default route, which resumes from the decode-computed
-endpoint, the mean log-probability difference stays within max(0.5, 4 x) (Qwen3.5) or max(0.1, 4 x)
-(Qwen4) that of a resume from a prefill-made state. A stale state measured 3.99; the NVFP4 27B's
+endpoint, Qwen3.5's mean log-probability difference stays within max(0.5, 4 x) that of a resume from a
+prefill-made state, and Qwen4's resumed continuation is no less accurate than the cold one: against the lossless
+route (the exact model, one scoring call over the same tokens), its mean |error| is within max(1.5 x, 0.05) of the
+cold one's, both printed. Comparing resumed with cold directly measured the route's own distance from the exact model
+on Flash-Next NVIDIA Dense8 (0.173 apart, 0.105 and 0.165 from exact; model-quality.md, 2026-12-09). A stale state measured 3.99; the NVFP4 27B's
 decode-computed states differ from prefill-made ones by up to 0.185 over ten texts, since its prompt path
 takes 4-bit activations and its decode path 16 (the test's comment has the measurements). The Qwen4 DFlash2 entry
 runs only with `INFERNIX_QWEN4_DFLASH2`, and reports a skip without it: each Flash-Next test with a DFlash2 case
@@ -1031,12 +1049,12 @@ stream scored on its own prefix, the tree arm may have at most two more tokens t
 whose regret exceeds 1 nat, and none above 5 nats (FP4-Local's fast route flips near-ties of up to
 2.2 nats between verification widths, beyond the 1.5-nat bound). With `INFERNIX_QWEN4_DFLASH2` it also runs DFlash2
 trees (`--draft-tree-nodes`, path rows) without copies against DFlash2 chains under the same criteria: a fixed block of
-`INFERNIX_QWEN4_TREE_DRAFTS` drafts (default 7: two paths of 8 with the experts in VRAM) and `--draft-tokens auto` (up
+`INFERNIX_QWEN4_TREE_DRAFTS` drafts (default 7, two paths of 8, with the experts in VRAM; 3 with offloaded experts) and `--draft-tokens auto` (up
 to three paths), each verifying every eligible tree (`testing::set_neural_tree_policy`); trees enabled but never chosen
 must give the chain arm's streams token for token; and a seeded sampled tree arm (temperature 0.8) must verify trees and
 accept side branches, its mean regret reported beside a sampled chain arm's. An offloaded artifact (Flash-Next) verifies
-at most 8 columns in a tree round, so a 7-draft block forms no tree there: run it with `INFERNIX_QWEN4_TREE_DRAFTS=3`
-(two paths of 4) and `INFERNIX_QWEN4_TREE_NEURAL_ONLY=1` (the DFlash2 tree sections alone).
+at most 8 columns in a tree round and the Engine refuses a fixed block past 3 beside `--draft-tree-nodes` there, so the
+test takes 3 drafts (two paths of 4) on it; `INFERNIX_QWEN4_TREE_NEURAL_ONLY=1` runs the DFlash2 tree sections alone.
 `INFERNIX_QWEN4_TREE_CHECK=1` (resident experts) runs the path-row check
 instead (`testing::set_path_row_check`): every tree round first verifies each path as a one-row call of its W
 columns and again padded to the tree call's R x W columns. Each tree row must equal its path's padded call bit for

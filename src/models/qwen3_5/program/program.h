@@ -308,6 +308,14 @@ struct PrefillProgress {
     // This unit published a snapshot to the prefix cache (a tap; hybrid spec §12.2): a queued request coalesced
     // onto this lane's prefill may now resume from it, so the Engine re-runs admission.
     bool snapshot_published = false;
+    // --dynamic-ablation: the gate cut the request during this unit's stock prompt pass (whose positions are not
+    // reported). The Engine pauses the lane (no preemption) before any other unit of it; the resume binds by the cut's
+    // keys and prefills the cut prompt from there. The restart takes back every prompt position the request computed
+    // (rewound_prompt_tokens); the cut pass's positions below those the Engine had counted are recut_prompt_tokens
+    // (the server's prefill work, not the request's computed prompt).
+    bool ablation_restart               = false;
+    std::uint32_t rewound_prompt_tokens = 0;
+    std::uint32_t recut_prompt_tokens   = 0;
     runtime::ExecutionTiming timing;
     std::optional<PendingBatch> pending;
     std::optional<PromptReadout> readout;
@@ -358,6 +366,8 @@ struct FinishResult {
     // With the prefix cache: the prompt tokens past the reused prefix whose state this request's
     // snapshots made reusable (its deepest snapshot within the prompt).
     std::optional<std::uint32_t> cache_created_prompt_tokens;
+    // --dynamic-ablation on: the request's gate decision (none for a request the gate does not read).
+    std::optional<AblationGateDecision> ablation_gate;
     // A device failure while finishing (an out-of-memory synchronize, a failed publication): the lane was released
     // in place without an endpoint (status Consumed), or could not be (not Consumed). The Engine completes the request
     // when its lane was released, then raises this for the device's recovery.
@@ -368,6 +378,8 @@ struct AbortResult {
     runtime::ConsumeStatus status = runtime::ConsumeStatus::InvariantMismatch;
     GenerationTimings timings;
     SpeculativeStats speculative;
+    // As FinishResult::ablation_gate: its decision once it had one.
+    std::optional<AblationGateDecision> ablation_gate;
     // As FinishResult::device_error, for a release that hit a device failure.
     std::exception_ptr device_error;
 };
@@ -409,6 +421,12 @@ public:
                                                const runtime::ResolvedExecutionOptions& options);
     [[nodiscard]] ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first_target,
                                            const ScoreOptions& options);
+    // The chat template's message tokens (<|im_start|>, the user role, <|im_end|>, <tool_response> or -1), which
+    // --dynamic-ablation's gate reads its user turns by and causal scoring finds the last user message's end by
+    // (ScoreOptions::hidden_states_at_last_user_end). Set once, before the first request.
+    void set_turn_tokens(TokenId open, TokenId user, TokenId end, TokenId tool);
+    // The Engine's observer for the Program's run-time warnings (--dynamic-ablation's); without one they go to stderr.
+    void set_diagnostics(DiagnosticObserver observer);
     // Reservations stay owned by their lane through commit. Failure leaves prior permits intact.
     [[nodiscard]] runtime::ResourceReservation reserve_units(std::span<const ExecutionUnit> units);
     void release_units(std::span<const SequenceHandle> sequences) noexcept;

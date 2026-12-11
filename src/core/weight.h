@@ -111,6 +111,13 @@ enum class QuantLayout : std::uint16_t {
     // gate || up || down as row_split_k128_v1 payloads, then zero tail bytes. Only q4_g32,
     // q4_g64 and q5_g64 (docs/maintainer/storage-layouts.md §10).
     Gemma4ExpertRsK64 = 15,
+    // q8_tiles16 (Q8_G32_FP16 only; made at load, never stored: include/infernix/ops/q8_g32.h): [n, k], n a multiple
+    // of 16 and k of 32, as 16-row tiles of 32-element blocks, tile-major and block ascending, a block's 512 code bytes
+    // in inkling2 projections_dmma's lane order (lane 4 g + t: row 16 i + g's elements 8 t .. 8 t + 7, then row
+    // 16 i + g + 8's), then (256-byte aligned) the FP16 scales in the same tile and block order, 16 a block (row
+    // 16 i + g's at 2 g, row 16 i + g + 8's at 2 g + 1). The values are row_split_k128_v1's at k = padded k; whole
+    // tiles of rows own k code bytes and k / 16 scale bytes a row.
+    Q8Tiles16 = 16,
 };
 
 // Whether `layout` stores a matrix of GGUF blocks (ggml_rows_v1 or ggml_tiles16_v1).

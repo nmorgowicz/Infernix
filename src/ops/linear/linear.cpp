@@ -123,6 +123,11 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         detail::q6_dispatch(x, w, out, policy, stream);
         return;
     case QType::Q8_G32_FP16:
+        // Every Q8 kernel reads row_split_k128_v1's row-major planes: a q8_tiles16 matrix (Inkling 2's DSpark
+        // projections, which their own Ops read) would be misread.
+        if (w.layout != QuantLayout::RowSplit) {
+            throw std::invalid_argument("linear: a Q8_G32_FP16 weight must be row_split_k128_v1");
+        }
         // q8-dual-int8 / a8-activations: an admitted problem's activations encoded in the workspace, any width.
         if (const int limbs = detail::q8_dual_int8_limbs(routes);
             limbs != 0 && workspace != nullptr && !column_invariant(policy) &&
@@ -289,6 +294,79 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     throw std::invalid_argument("linear workspace: unsupported weight qtype");
 }
 
+bool linear_lora_supported(const Weight& w, std::int32_t tokens, LinearPolicy policy, LinearRoutes routes) noexcept {
+    if (w.qtype != QType::Q8_G32_FP16 || w.layout != QuantLayout::RowSplit || tokens <= 0 ||
+        !valid_linear_routes(routes)) {
+        return false;
+    }
+    // q8-dual-int8's encoded route has no adapter instance.
+    if (const int limbs = detail::q8_dual_int8_limbs(routes);
+        limbs != 0 && detail::q8_dual_int8_admits(w.n, w.k, w.padded_shape[1], limbs)) {
+        return false;
+    }
+    return detail::select_q8_lora_launch(w.n, w.k, tokens, policy, routes) != nullptr;
+}
+
+namespace {
+// Whether linear() takes q8-dual-int8 / a8-activations for the problem (dispatch_linear's condition; linear() passes
+// its workspace).
+bool q8_dual_int8_route(const Weight& w, LinearPolicy policy, LinearRoutes routes) noexcept {
+    const int limbs = detail::q8_dual_int8_limbs(routes);
+    return limbs != 0 && !column_invariant(policy) && detail::q8_dual_int8_admits(w.n, w.k, w.padded_shape[1], limbs);
+}
+} // namespace
+
+bool linear_lora_rounded_supported(const Weight& w, std::int32_t tokens, LinearPolicy policy, LinearRoutes routes,
+                                   std::int32_t lora_rank) noexcept {
+    if (w.qtype != QType::Q8_G32_FP16 || w.layout != QuantLayout::RowSplit || !valid_linear_routes(routes) ||
+        column_invariant(policy) || a8_only(policy) || tokens <= 0 || lora_rank <= 0 || lora_rank > kLoraRoundedMaxRank) {
+        return false;
+    }
+    if (q8_dual_int8_route(w, policy, routes)) {
+        // q8-dual-int8, at two limbs.
+        return detail::q8_dual_int8_lora_rounded_admits(w.n, w.k, w.padded_shape[1], detail::q8_dual_int8_limbs(routes));
+    }
+    // Else the route linear()'s Q8 selection takes for the width: the staging ring's (launch_q8_a16_wide_t128 from
+    // q8_ring_min_tokens()), whole 128-row tiles.
+    try {
+        return tokens >= detail::q8_ring_min_tokens() && w.n % 128 == 0 &&
+               detail::select_q8_launch(w.n, w.k, tokens, policy, routes) == &detail::launch_q8_a16_wide_t128;
+    } catch (...) {
+        return false;
+    }
+}
+
+void linear_lora_rounded(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy, WorkspaceArena& workspace,
+                         cudaStream_t stream, LinearRoutes routes, const LoraAddend& lora) {
+    validate_linear_semantics(x, w, out, policy);
+    if (!valid_linear_routes(routes)) { throw std::invalid_argument("linear: unsupported route set"); }
+    if (out.dtype != DType::BF16 || !linear_lora_rounded_supported(w, x.ne[1], policy, routes, lora.rank)) {
+        throw std::invalid_argument(
+            "linear: this weight, width, policy, routes and rank take no LoRA term after the rounding");
+    }
+    validate_lora_addend(lora, w.n, x.ne[1]);
+    if (q8_dual_int8_route(w, policy, routes)) {
+        detail::q8_dual_int8_linear_lora_rounded(x, w, out, detail::q8_dual_int8_limbs(routes), lora, workspace, stream);
+    } else {
+        detail::launch_q8_a16_wide_t128_lora_rounded(x, w, out, lora, stream);
+    }
+}
+
+void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy, WorkspaceArena& workspace,
+            cudaStream_t stream, LinearRoutes routes, const LoraAddend* lora) {
+    if (lora == nullptr || !lora->present()) {
+        linear(x, w, out, policy, workspace, stream, routes);
+        return;
+    }
+    validate_linear_semantics(x, w, out, policy);
+    if (!valid_linear_routes(routes)) { throw std::invalid_argument("linear: unsupported route set"); }
+    if (out.dtype != DType::BF16 || !linear_lora_supported(w, x.ne[1], policy, routes)) {
+        throw std::invalid_argument("linear: this weight, width, policy and routes take no LoRA term");
+    }
+    validate_lora_addend(*lora, w.n, x.ne[1]);
+    detail::select_q8_lora_launch(w.n, w.k, x.ne[1], policy, routes)(x, w, out, *lora, stream);
+}
+
 void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
             WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes) {
     validate_linear_semantics(x, w, out, policy);
@@ -315,7 +393,7 @@ namespace {
 // [9856,2048] on linear()'s q8-dual-int8 / Q8 int8 route (dispatch_linear's condition, a workspace given).
 bool qsa_group_9856_dual(const Weight& w, LinearPolicy policy, LinearRoutes routes) noexcept {
     const int limbs = detail::q8_dual_int8_limbs(routes);
-    return w.qtype == QType::Q8_G32_FP16 && w.n == 9856 && w.k == 2048 && limbs != 0 && !column_invariant(policy) &&
+    return w.qtype == QType::Q8_G32_FP16 && w.layout == QuantLayout::RowSplit && w.n == 9856 && w.k == 2048 && limbs != 0 && !column_invariant(policy) &&
            detail::q8_dual_int8_admits(w.n, w.k, w.padded_shape[1], limbs);
 }
 
@@ -323,7 +401,8 @@ bool qsa_group_9856_dual(const Weight& w, LinearPolicy policy, LinearRoutes rout
 
 bool linear_qsa_group_supported(const Weight& w, const Tensor* const* parts, LinearPolicy policy,
                                 LinearRoutes routes) noexcept {
-    const bool q8    = w.qtype == QType::Q8_G32_FP16;
+    // Q8's segmented kernels read row_split_k128_v1's planes, as linear()'s do (a q8_tiles16 matrix would be misread).
+    const bool q8    = w.qtype == QType::Q8_G32_FP16 && w.layout == QuantLayout::RowSplit;
     const bool mxfp8 = w.qtype == QType::FP8_E4M3FN_G32_E8M0;
     const bool wide  = w.n == 13952 && w.k == 2560;
     // Q8 under A16ColumnInvariant takes its own SIMT route in linear(), which has no segmented form.

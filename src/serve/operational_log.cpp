@@ -173,12 +173,27 @@ std::uint64_t host_active_ns(const ThroughputReport& report) noexcept {
            monotonic_delta(previous.engine_maintenance_ns, current.engine_maintenance_ns);
 }
 
+// An internal error's exception text, on one line and at most 240 bytes: the record names what broke (a client
+// sees the same text in its error event). A cut falls before a UTF-8 sequence, never inside one.
+std::string internal_reason(const std::string& message) {
+    std::size_t cut = std::min<std::size_t>(message.size(), 240);
+    while (cut > 0 && cut < message.size() && (static_cast<unsigned char>(message[cut]) & 0xC0U) == 0x80U) { --cut; }
+    std::string reason = message.substr(0, cut);
+    for (char& c : reason) {
+        if (c == '\n' || c == '\r' || c == '\t') { c = ' '; }
+    }
+    return message.size() > reason.size() ? reason + "..." : reason;
+}
+
 void append_failure_fields(std::ostringstream& out, const RequestFailure& failure) {
     if (failure.http_status != 0) { out << " | HTTP " << failure.http_status; }
     if (!failure.error_code.empty()) {
         append_clause(out, pretty_code(failure.error_code));
     } else {
         append_clause(out, classification_name(failure.classification));
+        if (failure.classification == RequestFailureClass::Internal && !failure.machine_message.empty()) {
+            out << ": " << internal_reason(failure.machine_message);
+        }
     }
 }
 

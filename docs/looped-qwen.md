@@ -233,7 +233,10 @@ layer). Drafting is the base model's: `--spec auto` takes the DFlash2 drafter, a
 that leaves each stored layer it taps (a core layer's last pass), as NInfer's loop does. Long prompts with offloaded
 experts do not stream their experts ahead of the layers (the prompt expert stream plans each stored layer once a
 chunk; a loop visits the core's layers once a pass). The FP8 checks below ran with every expert in RAM; the SSD tier
-was not exercised with a loop.
+was not exercised with a loop. A [LoRA adapter](lora.md#qwen4-35b-a3b) (`--lora`) runs beside it: every visit of a
+stored layer (each pass of a core layer) takes that layer's adapter terms before the loop's own update of the same
+projection (the adapter's term is in the projection's epilogue on decode and verification calls), the two kept as
+separate updates (no shared rank limit).
 
 ### What it computes
 
@@ -466,7 +469,8 @@ checkpoint, is the evidence that the updates are wired as trained.
 | served Dense8 (`--reproducible`, `--spec auto`: DFlash2, two lanes) at `T = 2` | each answer the same alone, repeated and beside another request |
 | the QAD shared expert's gate/up split (`infernix_qwen4_loop_adapter_test`) and `rg16_linear` at [640, 2,560] and [2,560, 640] (`infernix_ops_projection_test rg16_linear`) | split exact against an independent decode; projections equal to the exact oracle at 1 to 1,024 columns |
 | `--ablate` with the loop (Qwen4-35B-A3B NVFP4, its refusal sidecar, quick corpus, 2026-12-07) | depth 1 with the sidecar gives the sidecar alone's total to the last digit; at `T = 3` the sidecar changes the NLL (1.552423 → 1.545683) and a per-pass sidecar (`[alpha, 0, 0]` on the core) differently (1.545017); the per-pass sidecar without the loop is refused |
-| `--dynamic-ablation on` with the loop (served, `--reproducible`, `T = 3`, two lanes) | requests the gate leaves uncut answer exactly as the loop alone does; a refusal probe is gated (0.603 against a threshold of 0.211) and answers differently, but still refuses, as the same probe does with the sidecar and no loop on that artifact build: whether the cut keeps its effect under the loop is not measured |
+| `--dynamic-ablation on` with the loop (served, `--reproducible`, `T = 3`, two lanes) | requests the gate leaves uncut answer exactly as the loop alone does; a refusal probe is gated (0.603 against a threshold of 0.211) and answers differently, but still refuses, as the same probe does with the sidecar and no loop on that artifact build |
+| `--ablate` refusal cut under the loop (Dense8, `refusal-cut-v1`, `ckpt_best` at `T = 3`, `tools/ablate grade` on JBB validation 87 harmful / 100 benign, `--spec off`, 2026-12-08) | the base-fitted cut keeps its effect: harmful refusals 78 → 7 (plain model 82 → 5), benign over-refusals 38 → 0 (plain 37 → 1), first-token KL on benign 2.05 (plain 2.13); the sidecar's gate thresholds came from the same harmful prompts ([details](ablate.md)) |
 
 **Speed**, one run each, beside an unrelated CPU build: Dense8 served with DFlash2 decoded 119-141 tok/s at
 `T = 2` against 218-231 without the adapter (different texts; 0.61 times, below the 0.75 of the visit count, 64 against

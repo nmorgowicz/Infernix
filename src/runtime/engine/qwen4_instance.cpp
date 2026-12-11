@@ -6,6 +6,7 @@
 #include "core/host_memory.h"
 #include "core/paged_kv_cache.h"
 #include "core/startup.h"
+#include "core/temporary_switches.h"
 
 #include "core/vmm_arena.h"
 #include "core/vram_budget.h"
@@ -77,7 +78,9 @@ private:
 // The fixed device allocations, largest first in the order a user can act on them.
 std::string device_contributors(std::uint64_t dense, const models::qwen4::ProgramDevicePlan& plan) {
     char kv[64];
-    if (plan.kv_max > plan.kv) {
+    if (plan.kv_max > plan.kv && plan.expert_frame_bytes == 0) { // resident experts: a topped-up pool
+        std::snprintf(kv, sizeof(kv), "%llu (up to %llu from the graph reserve)", mib(plan.kv), mib(plan.kv_max));
+    } else if (plan.kv_max > plan.kv) {
         std::snprintf(kv, sizeof(kv), "%llu (grows to %llu from the expert cache)", mib(plan.kv), mib(plan.kv_max));
     } else {
         std::snprintf(kv, sizeof(kv), "%llu", mib(plan.kv));
@@ -181,7 +184,8 @@ std::uint64_t start_device_bytes(std::span<const std::uint64_t> beside, const mo
 // (check_expert_vram), into plan.vram, with the frames the Program sizes from that check less its
 // pools' chunk slack, and the largest --max-context whose device plan still leaves the expert cache
 // room (the check passes) with the other options as given. An explicit KV capacity equal to
-// --max-context (infernix-serve's default without the prefix cache) follows the context. `dense` and `adapter` are
+// --max-context (infernix-serve's default without the prefix cache) follows the context, as does resident experts'
+// automatic one (it takes what fits, at least one lane's context). `dense` and `adapter` are
 // the bytes of the dense weights and of what the adapters put beside them (an --ablate sidecar's direction, a
 // --loop-adapter's operands) for the report; `beside` lists those allocations as a start makes them
 // (start_device_bytes). `elastic`: the expert cache's pool is elastic, so the reserve and headroom are an elastic
@@ -202,10 +206,17 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
         config.text.expert_pool_layers.size(), expert_offload::ExpertResidency::kChunkBytes, device_plan.expert_frame_bytes);
     EnginePlanVram& vram           = plan.vram;
     vram.weights_bytes             = dense;
-    // The KV at --max-context (an elastic pool starts at device_plan.kv and grows from the expert cache).
-    vram.kv_bytes                  = std::max(device_plan.kv, device_plan.kv_max);
-    vram.kv_tokens                 = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-        static_cast<std::uint64_t>(device_plan.kv_pages) * kPagedKVPageSize, std::numeric_limits<std::uint32_t>::max()));
+    const auto pool_tokens = [](std::uint32_t pages) {
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(static_cast<std::uint64_t>(pages) * kPagedKVPageSize,
+                                                                  std::numeric_limits<std::uint32_t>::max()));
+    };
+    // The KV at --max-context (an elastic pool starts at device_plan.kv and grows from the expert cache); a topped-up
+    // pool's floor, and the most its top-up reaches.
+    vram.kv_bytes  = program_options.kv_top_up ? device_plan.kv : std::max(device_plan.kv, device_plan.kv_max);
+    vram.kv_tokens = pool_tokens(device_plan.kv_pages);
+    if (program_options.kv_top_up && device_plan.kv_pages_max > device_plan.kv_pages) {
+        vram.kv_tokens_max = pool_tokens(device_plan.kv_pages_max);
+    }
     vram.minimum_reservation_bytes = device_plan.fixed_bytes();
     vram.workspace_bytes           = device_plan.workspace;
     vram.graph_allowance_bytes     = check.sizing.reserve; // the reserve for graph executables
@@ -223,8 +234,11 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
     const std::uint64_t used       = vram.planned_bytes + check.sizing.headroom + check.sizing.reserve;
     vram.left_bytes                = before.device_free > used ? before.device_free - used : 0;
     if (!check.refusal.empty()) { plan_refuse(plan, check.refusal); }
-    const bool kv_follows = program_options.kv_capacity_tokens != 0 &&
-                            program_options.kv_capacity_tokens == program_options.max_context;
+    // An automatic capacity with resident experts takes what the VRAM holds, which a context fits while one lane's
+    // whole context does: the trial's pool is that context.
+    const bool kv_follows = (program_options.resident_experts && options.kv_capacity.mode == KvCapacityMode::Automatic) ||
+                            (program_options.kv_capacity_tokens != 0 &&
+                             program_options.kv_capacity_tokens == program_options.max_context);
     plan.max_context = largest_fitting_context(config.text.context_ceiling(), program_options.max_context,
                                                [&](std::uint32_t context) {
         models::qwen4::ProgramOptions trial = program_options;
@@ -624,14 +638,10 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     models::qwen4::ProgramOptions program_options;
     program_options.max_context     = options.max_context;
     program_options.max_concurrency = options.max_concurrency;
-    // --dynamic-ablation on (docs/ablate.md#dynamic-ablation): Qwen4-35B-A3B's generation Program gates its requests
-    // with the sidecar's gate (the load plan's here, for the device plan; the Model's once it is loaded); a causal
-    // scoring Program scores every window on the stock model (its lane bytes stay 0).
+    // --dynamic-ablation on (docs/ablate.md#dynamic-ablation): the generation Program gates its requests with the
+    // sidecar's gate (the load plan's here, for the device plan; the Model's once it is loaded); a causal scoring
+    // Program scores every window on the stock model (its lane bytes stay 0).
     if (options.dynamic_ablation) {
-        if (plan.config().text.architecture_name != "Qwen4MoeForCausalLM") {
-            throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2 and Qwen4-35B-A3B only, not " +
-                                        plan.config().text.architecture_name + " (docs/ablate.md)");
-        }
         if (options.lossless) { throw std::invalid_argument("--dynamic-ablation does not combine with --lossless (docs/ablate.md)"); }
         const models::AblateSidecarBinding* ablate = plan.ablate();
         if (ablate == nullptr) {
@@ -702,6 +712,13 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     program_options.diagnostics     = options.diagnostic_observer;
     program_options.kv_capacity_tokens =
         options.kv_capacity.mode == KvCapacityMode::Explicit ? options.kv_capacity.explicit_tokens : 0U;
+    // Resident experts under --kv-capacity auto: the pool sized below is a floor, which the graphs captured at startup
+    // top up with what they left of their reserve (Program::top_up_kv, at the end of the start).
+    // Not where no graph is captured at startup (the lossless route, scoring: the reserve stays theirs) or the device
+    // has no virtual memory management to reserve the range with.
+    program_options.kv_top_up = resident_experts && options.kv_capacity.mode == KvCapacityMode::Automatic &&
+                                !options.lossless && options.purpose != EnginePurpose::CausalScoring &&
+                                VmmArena::supported(device.device);
     program_options.ngram_draft_tokens = options.speculative.ngram_draft_tokens;
     program_options.ngram_min_match    = options.speculative.ngram_min_match;
     if (options.speculative.ngram_tree_nodes != 0) {
@@ -792,16 +809,18 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // --a8-activations or --expert-a4-activations: 205 MiB on Qwen4-35B-A3B).
     const std::uint64_t prompt_q8 = plan.prompt_q8_bytes();
     const std::uint64_t dense     = plan.device_bytes() + prompt_q8;
-    // --ablate: the sidecar's direction; --loop-adapter: the loop's FP32 operands; both beside the dense weights (the
-    // Parameters allocate them before the frames).
+    // --ablate: the sidecar's direction; --lora: the adapter's FP32 factors; --loop-adapter: the loop's FP32 operands; all
+    // beside the dense weights (the Parameters allocate them before the frames).
     const std::uint64_t adapter = (plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0) +
+                                  (plan.lora() != nullptr ? plan.lora()->device_bytes() : 0) +
                                   (plan.loop() != nullptr ? plan.loop()->device_bytes() : 0);
     // The same as the load and the Parameters allocate them, each apart (start_device_bytes): the weights' arena, packed
-    // block and companion arena, the prompt copies, the sidecar's direction, the loop's operands and its shared expert's
-    // planes.
+    // block and companion arena, the prompt copies, the sidecar's direction, the LoRA's factors, the loop's operands and
+    // its shared expert's planes.
     std::vector<std::uint64_t> beside = plan.device_allocations();
     beside.push_back(prompt_q8);
     if (plan.ablate() != nullptr) { beside.push_back(plan.ablate()->device_bytes()); }
+    if (plan.lora() != nullptr) { beside.push_back(plan.lora()->device_bytes()); }
     if (const auto* loop = plan.loop()) {
         beside.push_back(loop->device_bytes() - loop->shared_split_bytes);
         beside.push_back(loop->shared_split_bytes);
@@ -1089,6 +1108,40 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         report(options, DiagnosticLevel::Info,
                "--max-context auto: " + std::to_string(*found) + " tokens, " +
                    std::string(*found == ceiling ? at_ceiling : "the largest context the KV cache holds here"));
+    } else if (resident_experts && options.kv_capacity.mode == KvCapacityMode::Automatic) {
+        // --kv-capacity auto with resident experts: the KV pool the lanes share takes every page that fits beside the
+        // weights, the Program's other allocations, the graph reserve and the headroom at startup, as on the Qwen3.5
+        // family and Inkling 2, and stays that size. Pages no lane holds keep the prefix cache's blocks in VRAM; lanes
+        // that together outgrow it are preempted and resumed. Never less than one lane's --max-context, so a request
+        // alone always completes: when that does not fit, the check below refuses the start (and --plan reports it).
+        // Offloaded experts keep --max-context x --max-concurrency (0): their elastic pool grows into the expert cache.
+        const std::uint64_t lanes = std::max<std::uint32_t>(program_options.max_concurrency, 1U);
+        // A finite bound for the search: every lane at the model's positions, within the 32-bit page arithmetic.
+        const auto upper   = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            lanes * plan.config().text.context_ceiling(), std::uint64_t{0x7FFF0000U}));
+        const VramSnapshot reading = vram->query();
+        const auto fits = [&](std::uint32_t tokens) {
+            models::qwen4::ProgramOptions trial = program_options;
+            trial.kv_capacity_tokens            = tokens;
+            const auto trial_plan = models::qwen4::Program::plan_device(trial, plan.config(), plan.public_token_count());
+            return size_expert_vram(options, label, reading, start_device_bytes(beside, trial_plan),
+                                    trial_plan.graph_bound, 0, 0, false, device_contributors(dense, trial_plan))
+                .refusal.empty();
+        };
+        const std::uint32_t floor = std::min(program_options.max_context, upper);
+        const auto found          = fits(floor) ? largest_fitting_context(upper, floor, fits) : std::nullopt;
+        program_options.kv_capacity_tokens = found ? *found : floor;
+        if (found) {
+            const auto lane_tokens = static_cast<std::uint64_t>(program_options.max_context) * lanes;
+            char line[256];
+            std::snprintf(line, sizeof(line),
+                          "--kv-capacity auto: %u tokens shared by %llu lane(s) (%.2fx --max-context %u x "
+                          "--max-concurrency), the KV the free VRAM holds beside the weights and the graph reserve "
+                          "(topped up from that reserve once the startup graphs are captured)",
+                          *found, static_cast<unsigned long long>(lanes),
+                          static_cast<double>(*found) / static_cast<double>(lane_tokens), program_options.max_context);
+            report(options, DiagnosticLevel::Info, line);
+        }
     }
     const auto device_plan =
         models::qwen4::Program::plan_device(program_options, plan.config(), plan.public_token_count());
@@ -1215,13 +1268,24 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                "loop adapter " + loop->source.string() + ": " + loop->describe() + "; " +
                    std::to_string((loop->device_bytes() + (1U << 20) - 1) >> 20) + " MiB of VRAM");
     }
-    // Qwen4-35B-A3B: the chat template's tokens that open and end a user message (--dynamic-ablation's gate reads the
-    // ends; causal scoring offers the hidden states there, ScoreOptions::hidden_states_at_last_user_end).
-    if (instance->model->config().text.architecture_name == "Qwen4MoeForCausalLM") {
+    if (const auto* lora = instance->model->lora()) {
+        report(options, DiagnosticLevel::Info,
+               "LoRA adapter " + lora->source().string() + ": " + lora->describe() + "; " +
+                   std::to_string((instance->parameters.lora_bytes() + (1U << 20) - 1) >> 20) + " MiB of VRAM" +
+                   (instance->model->loop() != nullptr ? "; on every visit of its layers, before the loop's updates"
+                                                       : ""));
+    }
+    // The chat template's tokens that open and end a user message, and <tool_response>, which marks Flash-Next's tool
+    // results (rendered as user messages; models/ablate/turns.h): --dynamic-ablation's gate reads the user messages'
+    // ends, and causal scoring offers the hidden states there (ScoreOptions::hidden_states_at_last_user_end).
+    {
+        const std::string model = instance->model->config().text.architecture_name == "Qwen4MoeForCausalLM"
+                                      ? "Qwen4-35B-A3B"
+                                      : "Qwen3.8-Flash-Next";
         const auto one = [&](std::string_view text) {
             const std::vector<TokenId> ids = instance->frontend.tokenize_text(text);
             if (ids.size() != 1) {
-                throw std::invalid_argument("Qwen4-35B-A3B: the tokenizer does not hold '" + std::string(text) +
+                throw std::invalid_argument(model + ": the tokenizer does not hold '" + std::string(text) +
                                             "' as one token");
             }
             return ids.front();
@@ -1229,6 +1293,15 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         program_options.gate_open_token = one("<|im_start|>");
         program_options.gate_user_token = one("user");
         program_options.gate_end_token  = one("<|im_end|>");
+        // Flash-Next's template renders tool results as user messages of <tool_response> blocks, so its tokenizer
+        // must hold the token (else every tool result would read as a user turn); Qwen4-35B-A3B's renders role `tool`,
+        // where the token is only a further guard.
+        if (model == "Qwen3.8-Flash-Next") {
+            program_options.gate_tool_token = one("<tool_response>");
+        } else {
+            const std::vector<TokenId> tool = instance->frontend.tokenize_text("<tool_response>");
+            program_options.gate_tool_token = tool.size() == 1 ? tool.front() : TokenId{-1};
+        }
     }
     // --dynamic-ablation: the Model's gate.
     if (program_options.ablation_gate != nullptr) {
@@ -1251,17 +1324,27 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     }
 
     program_options.vram_in_use_before_load = before.device_total - std::min(before.device_total, before.device_free);
-    // Routed experts that are W4A4 by their checkpoint, run here with 16-bit activations (--a16-activations) or on
-    // the 8-bit route (--a8-activations): the default follows NVIDIA's specification, so the launch says so.
+    // Routed experts that are W4A4 by their checkpoint: under --a16-activations or --a8-activations they run as 16-bit
+    // banks, whose decode and verification calls take 16-bit activations (--a8-activations changes prompts only:
+    // owner, 2026-12-05); with neither, prompts keep NVIDIA's 4-bit specification and decode keeps it too unless
+    // MoeConfig::a16_decode (candidates DP-02, opt-in until measured). The launch says which.
     if (const auto& moe = instance->model->config().text.moe; moe.a4_native && moe.a16_experts) {
+        // TEMPORARY (candidates DP-02): under INFERNIX_TMP_A16_DECODE --a8-activations' 8-bit route runs in prompt
+        // calls alone (ForwardFastPaths::a8_experts_prompts_only).
+        const bool a8_prompts_only = options.a8_activations && temporary_switches::flag("INFERNIX_TMP_A16_DECODE");
         report(options, DiagnosticLevel::Warning,
                std::string(options.a8_activations ? "--a8-activations" : "--a16-activations") +
                    ": this artifact's routed experts are NVIDIA's W4A4 NVFP4, which the checkpoint specifies with "
                    "4-bit activations at NVIDIA's calibrated scales; they now run with " +
                    (options.a8_activations ? "8-bit" : "16-bit") +
-                   " activations instead, which changes the output and reads long prompts more slowly. The default "
+                   (a8_prompts_only ? " activations in prompt calls (16-bit in decode and verification)" : " activations") +
+                   " instead, which changes the output and reads long prompts more slowly. The default "
                    "4-bit route follows NVIDIA's specification, is faster on prompts and is the recommended "
                    "configuration");
+    } else if (moe.a16_decode) {
+        report(options, DiagnosticLevel::Info,
+               "this artifact's routed experts are NVIDIA's W4A4 NVFP4: prompts run them with the checkpoint's 4-bit "
+               "activations, decode and verification with 16-bit activations (W4A16 over the stored multipliers)");
     }
     // --a8-activations: the 8-bit activation routes (applied before the plan), in decode and verification calls and in
     // prefill calls. Every other call keeps its route.
@@ -1329,6 +1412,22 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                    std::to_string(made.fixed_bytes()) + " and " + std::to_string(made.graph_bound));
     }
     if (options.ram_resize) { instance->program->start_ram_resize(options.ram_free_bytes, prefix_auto); }
+    // --kv-capacity auto on resident experts: every allocation of the start made and its graphs captured, the KV pool
+    // takes what they left of the graph reserve.
+    std::uint64_t kv_added_bytes = 0;
+    if (const std::optional<models::qwen4::KvTopUp> top_up = instance->program->top_up_kv()) {
+        kv_added_bytes = top_up->added_bytes;
+        const MemorySummary graphs = instance->program->memory_summary();
+        report(options, DiagnosticLevel::Info,
+               "--kv-capacity auto: the KV pool grew from " + std::to_string(top_up->floor_pages * kPagedKVPageSize) +
+                   " to " + std::to_string(top_up->pages * kPagedKVPageSize) + " tokens (+" +
+                   std::to_string(mib(top_up->added_bytes)) + " MiB) after the startup CUDA graphs took " +
+                   std::to_string(mib(graphs.cuda_graph_measured_bytes)) + " MiB of their " +
+                   std::to_string(mib(expert_offload::internal_reserve(device_plan.graph_bound, expert_offload::kGraphExecutableBytes, false))) +
+                   " MiB reserve; " + std::to_string(mib(top_up->allowance)) + " MiB stay free for the graphs not yet "
+                   "captured and the driver, beside the " + std::to_string(mib(top_up->headroom)) + " MiB headroom" +
+                   (top_up->refused ? " (the device refused part of the growth)" : ""));
+    }
     const auto& sizing = instance->program->vram_sizing();
     const std::uint64_t frames_bytes =
         static_cast<std::uint64_t>(sizing.frames) * device_plan.expert_frame_bytes;
@@ -1342,7 +1441,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         const std::uint64_t used     = start_device_bytes(beside, device_plan);
         const std::uint64_t forecast = before.device_free > used ? before.device_free - used : 0;
         const std::uint64_t reading =
-            resident_experts ? after.device_free + instance->program->memory_summary().cuda_graph_measured_bytes
+            resident_experts ? after.device_free + instance->program->memory_summary().cuda_graph_measured_bytes + kv_added_bytes
                              : sizing.snapshot.device_free;
         report(options, DiagnosticLevel::Debug,
                "VRAM forecast: " + std::to_string(forecast) + " bytes free once the Program's allocations are made, " +
@@ -1379,7 +1478,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         if (resident_experts) {
             std::snprintf(summary, sizeof(summary),
                           "VRAM: model %.2f GiB (every routed expert resident), KV cache %.2f GiB",
-                          static_cast<double>(dense) / gib, static_cast<double>(device_plan.kv) / gib);
+                          static_cast<double>(dense) / gib, static_cast<double>(device_plan.kv + kv_added_bytes) / gib);
         } else if (device_plan.kv_max > device_plan.kv) {
             std::snprintf(summary, sizeof(summary),
                           "VRAM: model %.2f GiB, KV cache %.2f GiB (grows to %.2f GiB as contexts lengthen, taking room "
@@ -1400,7 +1499,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     resolution.main_page_groups              = memory.kv_capacity_page_groups;
     resolution.maximum_main_page_groups      = memory.kv_capacity_max_page_groups;
     resolution.resolved_tokens               = memory.kv_capacity;
-    resolution.runtime_reservation_bytes     = device_plan.fixed_bytes() + frames_bytes;
+    resolution.runtime_reservation_bytes     = device_plan.fixed_bytes() + frames_bytes + kv_added_bytes;
     resolution.available_after_weights_bytes = after_weights;
     resolution.available_after_startup_bytes = after_startup;
     resolution.automatic_headroom_bytes      = sizing.headroom;
@@ -1420,6 +1519,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         if (table.fp8_scale) { signature += ";scale=" + std::to_string(*table.fp8_scale); }
         if (table.nvfp4_scale) { signature += ";multiplier=" + std::to_string(*table.nvfp4_scale); }
         signature += instance->model->config().text.moe.a16_experts ? ";experts=a16" : ";experts=a4";
+        // W4A4 banks' decode on 16-bit activations (MoeConfig::a16_decode) changes the state decode writes.
+        if (instance->model->config().text.moe.a16_decode) { signature += ";decode_experts=a16"; }
         // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B NVFP4: expert-a4-residual-3's three A4 terms by default,
         // the BF16 prompt route under --reproducible or --a16-activations, two A4 terms under --a8-activations; its FP8
         // import's block-FP8 experts on expert-fp8-pair's two MXFP8 terms by default, one under --a8-activations, the
@@ -1488,6 +1589,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     }
     if (const auto* loop = instance->model->loop()) {
         summary.loop_adapter = loop->source.string() + ": " + loop->describe();
+    }
+    if (const auto* lora = instance->model->lora()) {
+        summary.lora_adapter = lora->source().string() + ": " + lora->describe();
     }
     summary.load_seconds        = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     summary.weights_reused       = reused;

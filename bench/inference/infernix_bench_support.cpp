@@ -3,6 +3,7 @@
 #include "product/speculative_options.h"
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
+#include "product/loop_options.h"
 #include "product/rope_yarn_options.h"
 
 #include <algorithm>
@@ -568,7 +569,7 @@ std::string usage_text(std::string_view program) {
         << "  --prefill-split-workspace-mib <n>  prompt-attention split workspace (default: "
         << kDefaultPrefillSplitWorkspaceMiB << ";\n"
         << "                              128-384 recommended, 0 = no splitting)\n"
-        << "  --spec <mtp|dflash|dflash2|dspark|auto>  speculative backend (default: none); auto (with\n"
+        << "  --spec <auto|off|mtp|dflash|dflash2|dspark|dspine>  speculative backend (default: off); auto (with\n"
         << "                             --draft-tokens auto) lets the Engine pick the artifact's\n"
         << "                             fastest measured drafter, which the report records\n"
         << "  --draft-tokens <n>|auto    MTP 1..7 (Qwen3.5/3.6 1..5); DFlash/DFlash2 1..15\n"
@@ -577,9 +578,13 @@ std::string usage_text(std::string_view program) {
         << "                             round's length (0..7; Qwen3.5/3.6 1..5 by adaptive-mtp where\n"
         << "                             qualified, else the model's fastest fixed length)\n"
         << "  --draft-model <path>       Qwen3.8-Flash-Next and Inkling 2 DFlash2: the drafter's companion artifact\n"
-        << "  --lora <path>              Qwen3.5 dense and Inkling 2: a LoRA adapter applied at runtime (PEFT directory)\n"
+        << "  --lora <path>              Qwen3.5 dense, Qwen4-35B-A3B and Inkling 2: a LoRA adapter applied at runtime (PEFT\n"
+        << "                             directory)\n"
+        << "  --loop-adapter <path>      Qwen3.8-27B and Qwen4-35B-A3B: a Looped Qwen adapter (its directory or\n"
+        << "                             ckpt_*.safetensors) applied at runtime\n"
+        << "  --loop-passes <n>          passes over the loop adapter's core (1-8; default the adapter's own)\n"
         << "  --ablate <path>            an ablation sidecar applied at runtime, every model (.safetensors)\n"
-        << "  --dynamic-ablation on|off  Inkling 2, Qwen4-35B-A3B; a gated sidecar: each prompt stock unless its gate cuts it\n"
+        << "  --dynamic-ablation on|off  Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Flash-Next; a gated sidecar: each prompt stock unless its gate cuts it\n"
         << "  --spec-min-p <p>           MTP (Flash-Next: fixed --draft-tokens only), Flash-Next DFlash2\n"
         << "                             draft-confidence gate 0..1 (default 0: every draft)\n"
         << "  --ngram-draft-tokens <n>   copy proposals 1..63; 0 disables (default: 0)\n"
@@ -817,6 +822,10 @@ BenchOptions parse_args(int argc, char** argv) {
             options.speculative.draft_model = std::filesystem::path(std::string(value("--draft-model")));
         } else if (arg == "--lora") {
             options.lora_path = value("--lora");
+        } else if (arg == "--loop-adapter") {
+            options.loop_adapter_path = std::string(value("--loop-adapter"));
+        } else if (arg == "--loop-passes") {
+            options.loop_passes = product::parse_loop_depth("--loop-passes", value("--loop-passes"));
         } else if (arg == "--ablate") {
             options.ablate_sidecar_path = value("--ablate");
         } else if (arg == "--dynamic-ablation") {
@@ -1264,6 +1273,7 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"device_object_count\": " << env.load.device_object_count << ",\n"
         << "    \"host_object_count\": " << env.load.host_object_count << ",\n"
         << "    \"lora_adapter\": \"" << json_escape(env.load.lora_adapter) << "\",\n"
+        << "    \"loop_adapter\": \"" << json_escape(env.load.loop_adapter) << "\",\n"
         << "    \"ablate_sidecar\": \"" << json_escape(env.load.ablate_sidecar) << "\"\n"
         << "  },\n"
         << "  \"memory\": {\n"

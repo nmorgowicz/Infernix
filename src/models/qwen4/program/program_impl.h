@@ -20,6 +20,7 @@
 #include "core/vram_budget.h"
 #include "core/weight_view.h"
 #include "models/ablate/gate.h"
+#include "models/ablate/request_gate.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/ngram_proposer.h"
 #include "models/qwen3_5/program/ngram_tree.h"
@@ -102,41 +103,14 @@ struct ConstraintPlan {
     std::uint64_t serial = 0; // unique per planned request: a lane's uploaded sets name their plan
 };
 
-// --dynamic-ablation (docs/ablate.md#dynamic-ablation; dynamic_ablation.cpp): one user message's end in a prompt (the
-// <|im_end|> closing a <|im_start|>user message), with the decision table's key of the prompt through it.
-struct GateTurn {
-    std::uint32_t position = 0;
-    std::uint64_t key      = 0;
-};
+// --dynamic-ablation (docs/ablate.md#dynamic-ablation; dynamic_ablation.cpp): a user message's end in a prompt.
+using GateTurn = ablate::GateTurn;
 
-// A request's gate (--dynamic-ablation), as planned from the decision table and then carried by its lane and a pause.
-// `turns`: the ends of the prompt's user messages, ascending (none for a prompt the gate never reads: raw tokens, no
-// user message, the Engine's next-turn history pass, which runs stock). A request is cut when the highest of its turns'
-// scores reaches its form's threshold. The table holds, per turn, the highest score of the turns through it: the turns
-// before `first` are known (their highest is `max`); those from `first` on are probed in order by the stock prefill.
-struct AblationGate {
-    enum class State : std::uint8_t { Off, Undecided, Stock, Cut };
-    State state = State::Off; // Off: not gated (the option is off, or the gate does not read this prompt)
-    std::vector<GateTurn> turns;
-    std::size_t first = 0;
-    double max        = -std::numeric_limits<double>::infinity();
-    bool thinking     = true;              // the form whose threshold applies (thinking off, or any other effort)
-    std::optional<std::uint32_t> trigger;  // the first turn at the threshold (none: an entry before it is gone)
-    // The positions the stock pass computed past the reused prefix before the probe cut it, and those the cut pass
-    // computed (AblationGateDecision::stock_prefill_tokens, cut_prefill_tokens).
-    std::uint32_t stock_tokens = 0, cut_tokens = 0;
-    // The cut pass's positions below this one were computed again below the frontier the Engine was told of
-    // (PrefillProgress::recut_prompt_tokens); 0 outside a cut pass that followed a stock one.
-    std::uint32_t recut_below = 0;
-    // The prompt keyed for the cut (its blocks and snapshots apart from the stock model's): set once the request is cut.
+// A request's gate (models/ablate/request_gate.h), as planned from the decision table and then carried by its lane and a
+// pause, with the prompt keyed for the cut (its blocks and snapshots apart from the stock model's): set once the
+// request is cut.
+struct AblationGate : ablate::RequestGate {
     std::shared_ptr<const qwen3_5::PreparedPromptData> cut_prompt;
-
-    [[nodiscard]] bool cut() const noexcept { return state == State::Cut; }
-    [[nodiscard]] bool undecided() const noexcept { return state == State::Undecided && first < turns.size(); }
-    // The next user message's end the stock pass still probes (a source past it would skip its column).
-    [[nodiscard]] std::optional<std::uint32_t> limit() const noexcept {
-        return undecided() ? std::optional<std::uint32_t>(turns[first].position) : std::nullopt;
-    }
 };
 
 struct BasePlanImpl {
@@ -443,6 +417,9 @@ struct DeviceLayout {
     // startup and counted as fixed, the rest grows from the expert frames when admissions need it.
     bool kv_elastic             = false;
     std::uint32_t kv_base_pages = 0;
+    // A topped-up pool (ProgramOptions::kv_top_up): the same reserved backing, with its first `kv_floor_pages`
+    // mapped at construction and the rest, up to kv_pages, at most once by top_up_kv. 0: not topped up.
+    std::uint32_t kv_floor_pages = 0;
     std::size_t mtp_column_bytes = 0, mtp_ones = 0;
     // The drafter pool: the drafter pool's device bytes (runtime::expert_offload::DrafterExpertPool::device_bytes; 0: none).
     std::size_t drafter_pool = 0;
@@ -685,6 +662,24 @@ public:
     // Everything the Program allocates on the device besides the expert frames; validates the
     // options.
     static DeviceLayout plan_device(const ProgramOptions& o, const Config& config, std::int32_t public_tokens) {
+        DeviceLayout d = plan_device_pages(o, config, public_tokens, 0);
+        if (!o.kv_top_up || !o.resident_experts || d.pool.spec.geometry.device_plane_order != PagedKVPlaneOrder::PageMajor) {
+            return d;
+        }
+        // A topped-up pool's range: its floor and the pages the graph reserve past its fixed 128 MiB would hold (the
+        // most top_up_kv can find free, every graph captured at startup taking nothing).
+        std::uint64_t page_bytes = 0;
+        for (const auto& plane : d.pool.planes) { page_bytes += plane.storage.region.bytes / d.pool.spec.page_group_count; }
+        const std::uint64_t reserve =
+            internal_reserve(d.bytes.graph_bound, runtime::expert_offload::kGraphExecutableBytes, false);
+        const std::uint64_t spare = reserve - std::min(reserve, kTopUpKeptBytes);
+        const auto extra = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            (spare + page_bytes - 1) / std::max<std::uint64_t>(1, page_bytes), std::uint64_t{0x7FFF0000} / kPagedKVPageSize));
+        return extra != 0 ? plan_device_pages(o, config, public_tokens, extra) : d;
+    }
+    // plan_device with `top_up_pages` above the pool's floor reserved for top_up_kv (0: none).
+    static DeviceLayout plan_device_pages(const ProgramOptions& o, const Config& config, std::int32_t public_tokens,
+                                          std::uint32_t top_up_pages) {
         const TextConfig& c = config.text;
         // TEMPORARY (INFERNIX_TMP_ROWS_MAX_COLUMNS): a malformed value refuses the plan and the start here, before
         // rows_max_columns() (noexcept, read in the rounds) would fall back to kRowsMaxColumns without a word.
@@ -794,6 +789,10 @@ public:
         // round's max_width <= 16 columns span at most two 64-position pages).
         d.tree_pages = d.tree_paths > 1 ? 2U * static_cast<std::uint32_t>(d.tree_paths - 1) : 0U;
         d.kv_pages += d.tree_pages;
+        if (top_up_pages != 0) {
+            d.kv_floor_pages = d.kv_pages;
+            d.kv_pages += top_up_pages;
+        }
         const std::size_t width = c.residual_width(), di = c.qsa.index_head_dim, r = c.qsa.compress_ratio;
 
         // Recurrent state: one slot per lane; the PLE history; one QSA tail slab per attention
@@ -1084,10 +1083,13 @@ public:
             block += (bytes + kProgramBlockAlignment - 1) / kProgramBlockAlignment * kProgramBlockAlignment;
             return bytes;
         };
-        b.kv_pages  = d.kv_pages;
-        b.kv_mapped = d.kv_elastic ? kv_mapped_bytes(d, d.kv_base_pages) : 0;
-        b.kv        = d.kv_elastic ? b.kv_mapped : part(d.kv);
-        b.kv_max    = d.kv;
+        b.kv_pages     = d.kv_floor_pages != 0 ? d.kv_floor_pages : d.kv_pages;
+        b.kv_pages_max = d.kv_pages;
+        b.kv_mapped    = d.kv_elastic       ? kv_mapped_bytes(d, d.kv_base_pages)
+                         : d.kv_floor_pages ? kv_mapped_bytes(d, d.kv_floor_pages)
+                                            : 0;
+        b.kv           = d.kv_elastic || d.kv_floor_pages != 0 ? b.kv_mapped : part(d.kv);
+        b.kv_max       = d.kv_floor_pages != 0 ? kv_mapped_bytes(d, d.kv_pages) : d.kv;
         b.workspace = part(d.work);
         b.staging   = part(d.staging);
         const std::uint64_t mtp_column = d.mtp ? d.mtp_column_bytes * lanes : 0;
@@ -1404,8 +1406,16 @@ public:
         if (plan_.kv_elastic) {
             kv_vmm_  = std::make_unique<VmmRange>(device_.device, plan_.kv, kKvChunkBytes);
             kv_span_ = DeviceSpan{kv_vmm_->base(), plan_.kv};
-            if (!map_kv(plan_.kv_base_pages)) { throw std::runtime_error("Qwen4: the KV pool's base pages do not fit"); }
+            if (!map_kv(*kv_vmm_, plan_.kv_base_pages)) { throw std::runtime_error("Qwen4: the KV pool's base pages do not fit"); }
             allocated += kv_vmm_->mapped_bytes();
+        } else if (plan_.kv_floor_pages != 0) {
+            // A topped-up pool's range (a member of its own: none of the elastic pool's growth and shrinking applies).
+            kv_top_up_vmm_ = std::make_unique<VmmRange>(device_.device, plan_.kv, kKvChunkBytes);
+            kv_span_       = DeviceSpan{kv_top_up_vmm_->base(), plan_.kv};
+            if (!map_kv(*kv_top_up_vmm_, plan_.kv_floor_pages)) {
+                throw std::runtime_error("Qwen4: the KV pool's pages do not fit");
+            }
+            allocated += kv_top_up_vmm_->mapped_bytes();
         } else {
             allocate(kv_backing_, plan_.kv, allocated);
             kv_backing_.fill(0);
@@ -1414,6 +1424,7 @@ public:
         pool_   = std::make_unique<DeviceKVPagePool>(kv_span_, plan_.pool);
         tables_ = std::make_unique<KVExecutionTablePool>(kv_span_, plan_.tables, *pool_);
         if (plan_.kv_elastic) { pool_->set_backed_pages(plan_.kv_base_pages); }
+        if (plan_.kv_floor_pages != 0) { pool_->set_backed_pages(plan_.kv_floor_pages); }
         // N-gram trees: each side row's table row and copy-on-write pages, held for the Program's life (the lowest
         // pages, inside an elastic pool's base).
         if (plan_.tree_paths > 1) {
@@ -1927,7 +1938,10 @@ public:
                                           .csf           = layer.moe.bank->planes.records != nullptr ? layer.moe.bank->csf.host
                                                                                                      : nullptr,
                                           .scales        = layer.moe.bank->scales.data(),
-                                          .ggml          = ggml_format(*layer.moe.bank)});
+                                          .ggml          = ggml_format(*layer.moe.bank),
+                                          .decode_scales = layer.moe.bank->decode_scales.empty()
+                                                               ? nullptr
+                                                               : layer.moe.bank->decode_scales.data()});
             }
             cpu_service_ = std::make_unique<ops::offloaded_moe::CpuMissService>(
                 std::move(service_layers),
@@ -1945,6 +1959,8 @@ public:
                     .narrow_a16  = cpu_narrow_a16(),
                     .ggml_a8     = cpu_ggml_a8(),
                     .nvfp4_a8    = cpu_narrow_a16() == ops::offloaded_moe::NarrowA16::kA8,
+                    // W4A4 banks' W4A16 decode and verification calls (MoeConfig::a16_decode).
+                    .a16_requests = c_.moe.a16_decode,
                     // The banks' geometry (Flash-Next's, or Qwen4-35B-A3B's with its experts offloaded): the
                     // default, Flash-Next's, made the 35B's smaller records read as an incomplete layer.
                     .shape       = parameters_.layers.front().moe.bank->shape(),
@@ -3926,12 +3942,15 @@ public:
         const std::uint64_t weights = parameters_.model.device_weight_bytes();
         out.weights                 = ArenaMemorySummary{weights, weights, weights};
         out.workspace               = ArenaMemorySummary{work_capacity_, work_capacity_, work_capacity_};
-        // --ablate's direction beside the weights' arena (0 without a sidecar), where a LoRA adapter's factors are counted.
-        out.adapter_bytes           = parameters_.ablate_bytes();
+        // --ablate's direction and a --lora adapter's factors beside the weights' arena (0 without either).
+        out.adapter_bytes           = parameters_.ablate_bytes() + parameters_.lora_bytes();
         // The graphs' share of the frames' sizing reserve, and what their startup capture took (serve warns when it
         // took more).
-        out.cuda_graph_allowance_bytes = sizing_.reserve;
         out.cuda_graph_measured_bytes  = graph_set_.bytes > 0 ? static_cast<std::size_t>(graph_set_.bytes) : 0;
+        // A topped-up pool (top_up_kv) was sized after the startup capture: what that took is in its allowance, and
+        // the reserve top_up_kv kept is for the graphs still uncaptured; before the top-up, the frames' reserve.
+        out.cuda_graph_allowance_bytes =
+            sizing_.reserve + (kv_top_up_vmm_ && kv_topped_up_ ? out.cuda_graph_measured_bytes : 0);
         // An elastic pool keeps a fixed reserve and takes the rest back by chunks (internal_reserve, VM-04).
         out.cuda_graph_excess_absorbed = residency_ && residency_->elastic();
         if (residency_) {
@@ -3962,12 +3981,14 @@ public:
         const std::uint64_t draft   = model.draft_device_bytes();
         out.device.weights          = model.device_weight_bytes() - draft;
         out.device.drafter          = draft + plan_.bytes.drafter;
-        out.device.adapter          = parameters_.ablate_bytes(); // --ablate's direction (0 without a sidecar)
+        out.device.adapter          = parameters_.ablate_bytes() + parameters_.lora_bytes(); // --ablate, --lora
         out.device.state            = plan_.bytes.state + plan_.bytes.io - plan_.bytes.drafter;
         out.device.workspace        = work_capacity_;
         out.device.staging          = plan_.bytes.staging + plan_.bytes.residency;
         out.device.cuda_graphs      = graph_set_.bytes > 0 ? static_cast<std::uint64_t>(graph_set_.bytes) : 0;
-        out.device.kv               = kv_vmm_ ? kv_vmm_->mapped_bytes() : kv_backing_.bytes;
+        out.device.kv               = kv_vmm_ ? kv_vmm_->mapped_bytes()
+                                      : kv_top_up_vmm_ ? kv_top_up_vmm_->mapped_bytes()
+                                                       : kv_backing_.bytes;
         if (const std::uint32_t backed = kv_vmm_ ? pool_->backed_pages() : pool_->capacity_pages(); backed != 0) {
             // The pages only the prefix cache holds are its part (each page's share of the pool with its tables).
             const std::uint64_t page      = out.device.kv / backed;
@@ -4004,7 +4025,18 @@ public:
         // The banks' records are among the model's host objects when every expert is loaded into RAM.
         const std::uint64_t host_weights = model.host_weight_bytes();
         out.host.weights = tier_ || !residency_ ? host_weights : host_weights - std::min(host_weights, bank_host_bytes_);
-        out.host.ngram   = volume_.resident() ? NgramVolume::resident_bytes(volume_.table()) : NgramVolume::cache_bytes(volume_.table());
+        // The n-gram table: in RAM whole, or (--ngram-residency volume) on the SSD behind a row cache, whose filled rows
+        // are the table's only part in RAM.
+        const NgramTableConfig& table      = volume_.table();
+        const std::uint64_t table_bytes    = NgramVolume::resident_bytes(table);
+        const std::uint64_t rows_in_ram    = std::min(volume_.rows_in_ram(), table.rows);
+        out.host.ngram      = volume_.resident() ? table_bytes : NgramVolume::cache_bytes(table);
+        out.host.ngram_used = volume_.resident() ? table_bytes : rows_in_ram * table.row_bytes;
+        if (!volume_.resident() && table.rows != 0) {
+            out.ssd.ngram = table_bytes - static_cast<std::uint64_t>(static_cast<double>(table_bytes) *
+                                                                     (static_cast<double>(rows_in_ram) /
+                                                                      static_cast<double>(table.rows)));
+        }
         out.host.staging = kUploadStagingRingBytes + pinned_buffer_bytes();
         out.vram_headroom = sizing_.headroom; // the frames' sizing kept it free
         return out;
@@ -4177,6 +4209,7 @@ private:
         if (residency_->elastic()) {
             control_.emplace(demand, ExpertResidency::kChunkBytes, now.local_usage, residency_->pool_bytes(),
                              options_.vram_grow_delay_seconds);
+            control_->set_frame_sizing([this](std::uint32_t frames) { return residency_->bytes_for_frames(frames); });
         }
         frames_now_     = residency_->frames();
         pool_now_       = residency_->pool_bytes();
@@ -4476,7 +4509,7 @@ private:
     [[nodiscard]] bool mult_miss_plan() {
         if (!mult_miss_plan_) {
             const auto& bank = *parameters_.layers.front().moe.bank;
-            mult_miss_plan_  = bank.planes.gate_up_format == QType::NVFP4_MUL && a4_bank();
+            mult_miss_plan_  = bank.planes.gate_up_format == QType::NVFP4_MUL && a4_bank() && !c_.moe.a16_decode;
             if (const auto value = temporary_switches::value("INFERNIX_TMP_MULT_MISS_PLAN")) {
                 if (*value == "off" || *value == "0") {
                     mult_miss_plan_ = false;
@@ -4500,7 +4533,7 @@ private:
         const double link_factor = temporary_switches::number(
             "INFERNIX_TMP_MULT_LINK_FACTOR", runtime::expert_offload::mult_link_factor(link_bytes_per_second_), 0.1, 20.0);
         auto calibrated = runtime::expert_offload::calibrate_mult_cost_params(
-            record_bytes, link_bytes_per_second_, link_factor, cpu_expert_rate(), cpu_column_rate(),
+            record_bytes, link_bytes_per_second_, link_factor, cpu_decode_expert_rate(), cpu_decode_column_rate(),
             static_cast<std::uint16_t>(ch0.max_jobs), static_cast<std::uint16_t>(ch0.max_job_columns));
         // Misses outside pinned RAM (tier mode) keep the divisor plan's cap, for which the tier's ring is sized; the
         // CPU reads them through the tier (HostExpertTier::demand).
@@ -4923,10 +4956,12 @@ public:
         }
         if (!control_) { return; }
         const std::lock_guard<std::mutex> lock(vram_mutex_);
-        const auto d = control_->decide(monitor_->latest(), pool_now_, frames_now_, vram_seconds(), idle);
-        if (d.frames == frames_now_) { return; }
+        const VramSnapshot reading = monitor_->latest();
+        const auto d               = control_->decide(reading, pool_now_, frames_now_, vram_seconds(), idle);
+        if (!d.grow && !d.shrink) { return; } // a grow may keep the count: an uneven pool evened at more bytes
         const std::uint32_t before = frames_now_;
         const auto resized         = residency_->resize(d.frames, device_.stream, *vram_, growth_limit());
+        if (resized.spilled != 0) { control_->note_spill(reading, pool_now_); }
         frames_now_                = resized.frames;
         pool_now_                  = residency_->pool_bytes();
         const VramSnapshot after   = monitor_->refresh();
@@ -5087,6 +5122,7 @@ private:
     // feature columns); its logit columns and penalty counts; and its share of the workspace. Every
     // other allocation is independent of the lane count, so one more lane costs these frames.
     void report_lane_cost(std::int32_t lanes, std::uint64_t record_stride) noexcept {
+        if (record_stride == 0) { return; } // resident experts: no expert cache, no frames to count
         try {
             const auto n         = static_cast<std::size_t>(lanes);
             const bool fixed_kv  = options_.kv_capacity_tokens != 0;
@@ -8153,6 +8189,10 @@ private:
     // i9-13900K at 6 workers on NVFP4 records).
     double cpu_expert_rate_ = 0.0; // 0 until measured
     double cpu_column_rate_ = 0.0;
+    // Decode and verification misses' own rates where their arithmetic differs from prompt calls'
+    // (split_cpu_rate_classes); 0 until measured, then cpu_decode_*_rate() reads them.
+    double cpu_decode_expert_rate_ = 0.0;
+    double cpu_decode_column_rate_ = 0.0;
     // What an EngineHost's pool files this artifact's records and measurements under: "qwen4_exp:" and the artifact
     // id in hex. The prefix keeps the family's name before the rename to `qwen4`: it is part of the key saved in the
     // `.cpu-rates` file beside the expert state, which a changed prefix would no longer match.
@@ -8167,13 +8207,30 @@ private:
     }
     // One reading (nullopt without expert records in RAM), and the readings until they settle
     // (runtime/expert_offload/placement.h settle_cpu_rates) with their report.
-    [[nodiscard]] std::optional<runtime::expert_offload::CpuRateReading> measure_cpu_rate(std::uint64_t record_stride);
+    // `decode_class`: decode and verification calls' arithmetic where it differs from prompt calls' (else theirs).
+    [[nodiscard]] std::optional<runtime::expert_offload::CpuRateReading> measure_cpu_rate(std::uint64_t record_stride,
+                                                                                        bool decode_class);
+    [[nodiscard]] runtime::expert_offload::SettledCpuRates settle_cpu_rates_for(std::uint64_t record_stride,
+                                                                                bool decode_class);
     void measure_cpu_rate_settled(std::uint64_t record_stride);
+    // Whether decode and verification calls' CPU-served misses take another arithmetic than prompt calls': a W4A4
+    // bank's W4A16 decode (MoeConfig::a16_decode), or 8-bit expert routes in prompt calls alone
+    // (ForwardFastPaths::a8_experts_prompts_only). Each class then has its own rates.
+    [[nodiscard]] bool split_cpu_rate_classes() const noexcept {
+        return c_.moe.a16_decode || options_.fast_paths.a8_experts_prompts_only;
+    }
+    // Prompt calls' rates (the prefill CPU split), and the decode miss split's.
     [[nodiscard]] double cpu_expert_rate() const noexcept {
         return cpu_expert_rate_ > 0.0 ? cpu_expert_rate_ : options_.cpu_split_expert_rate;
     }
     [[nodiscard]] double cpu_column_rate() const noexcept {
         return cpu_column_rate_ > 0.0 ? cpu_column_rate_ : options_.cpu_split_column_rate;
+    }
+    [[nodiscard]] double cpu_decode_expert_rate() const noexcept {
+        return split_cpu_rate_classes() && cpu_decode_expert_rate_ > 0.0 ? cpu_decode_expert_rate_ : cpu_expert_rate();
+    }
+    [[nodiscard]] double cpu_decode_column_rate() const noexcept {
+        return split_cpu_rate_classes() && cpu_decode_column_rate_ > 0.0 ? cpu_decode_column_rate_ : cpu_column_rate();
     }
 
     // The share of a decode call's misses the PCIe stage keeps, misses / d, from C t (C experts per
@@ -8203,11 +8260,12 @@ private:
         const auto& switches = temporary_switches::offload();
         const auto& bank     = *parameters_.layers.front().moe.bank;
         const auto record    = static_cast<double>(bank.planes.record_stride);
-        if (switches.link_share == temporary_switches::OffloadSwitches::LinkShare::kDivisor &&
-            bank.activation == ops::offloaded_moe::ExpertActivation::kA16 && bank.planes.gate_up_format == QType::NVFP4_MUL) {
-            return runtime::expert_offload::decode_link_share_256(link_bytes_per_second_, cpu_expert_rate(), record);
+        const bool a16_decode = bank.activation == ops::offloaded_moe::ExpertActivation::kA16 || c_.moe.a16_decode;
+        if (switches.link_share == temporary_switches::OffloadSwitches::LinkShare::kDivisor && a16_decode &&
+            bank.planes.gate_up_format == QType::NVFP4_MUL) {
+            return runtime::expert_offload::decode_link_share_256(link_bytes_per_second_, cpu_decode_expert_rate(), record);
         }
-        return runtime::expert_offload::link_share_256(switches, link_bytes_per_second_, cpu_expert_rate(), record);
+        return runtime::expert_offload::link_share_256(switches, link_bytes_per_second_, cpu_decode_expert_rate(), record);
     }
 
     // The link's share in 256ths of the host-memory misses of decode calls of at least `from` columns, and `from`
@@ -8283,7 +8341,7 @@ private:
         if (options_.cpu_pcie_divisor > 0) { return options_.cpu_pcie_divisor; }
         const double record_seconds =
             static_cast<double>(parameters_.layers.front().moe.bank->planes.record_stride) / link_bytes_per_second_;
-        return std::max(1, static_cast<int>(std::floor(1.65 + cpu_expert_rate() * record_seconds)));
+        return std::max(1, static_cast<int>(std::floor(1.65 + cpu_decode_expert_rate() * record_seconds)));
     }
 
     // Without speculation, a GGUF import's one-column calls (plain decode) take the round's divisor
@@ -8379,10 +8437,24 @@ private:
                                        std::chrono::duration_cast<std::chrono::steady_clock::duration>(kKvIdleShrink).count();
     }
     std::unique_ptr<VmmRange> kv_vmm_;
+    // A topped-up pool's range (DeviceLayout::kv_floor_pages; null otherwise): never grows or shrinks after
+    // top_up_kv, so the elastic pool's paths, which test kv_vmm_, never see it.
+    std::unique_ptr<VmmRange> kv_top_up_vmm_;
+    bool kv_topped_up_ = false;
     DeviceSpan kv_span_{};
+    // What top_up_kv keeps free beside the headroom besides the uncaptured graphs' allowance: the fixed part of a
+    // fixed pool's graph reserve (internal_reserve), for the driver's and lazily loaded modules' memory.
+    static constexpr std::uint64_t kTopUpKeptBytes = 128ULL << 20;
 
-    // Maps (and zeroes) the chunks pages [0, pages) need; false when the device has no memory.
-    bool map_kv(std::uint32_t pages);
+    // Maps (and zeroes) the chunks of `range` pages [0, pages) need; false when the device has no memory.
+    bool map_kv(VmmRange& range, std::uint32_t pages);
+    // The most pages [0, n) whose chunks `range` has all mapped (from `from`, up to the pool's planned pages).
+    [[nodiscard]] std::uint32_t kv_mapped_pages(const VmmRange& range, std::uint32_t from) const;
+
+public:
+    std::optional<KvTopUp> top_up_kv();
+
+private:
 
     // Raises the pool's backed pages so `need` pages are available, taking the memory from the expert
     // frames, as many as the growth needs: a fixed pool at the capacity would take them all at startup,
@@ -8466,6 +8538,8 @@ private:
     [[nodiscard]] static bool ablation_source_allowed(const AblationGate& g, std::uint32_t frontier) noexcept;
     // Whether the lane's pending user messages' ends lie in positions [begin, end).
     [[nodiscard]] static bool ablation_pending_in(const Lane& lane, std::uint32_t begin, std::uint32_t end) noexcept;
+    // How many of the lane's pending user messages' ends lie in positions [begin, end).
+    [[nodiscard]] static std::size_t ablation_pending_count(const Lane& lane, std::uint32_t begin, std::uint32_t end) noexcept;
     // Arms the probe of the lane's pending user messages' ends in the call over positions [begin, begin + width)
     // (gate_probe_columns_); returns how many. ablation_arm then sets them on the call's batch.
     std::size_t ablation_probe(const Lane& lane, std::int32_t begin, std::int32_t width);
@@ -8476,6 +8550,9 @@ private:
     // After the armed call: synchronizes the stream, reads each probed turn's score into the table and decides the
     // lane (Cut once a score reaches the threshold, Stock once its last turn is read). Returns whether it was cut.
     bool ablation_decide(Lane& lane, std::uint32_t index);
+    // ablation_decide's reading: the scores of the next `n` unread user messages' ends, whose rows stand in gate_probe_
+    // (the stream is not yet synchronized). Returns whether the lane was cut.
+    bool ablation_read(Lane& lane, std::size_t n);
     // A request its probe cut, in place: its stock pass's pins and pages go (its blocks and snapshots stay the cache's:
     // the stock model's state), its keys become the cut's, its state the deepest cut state the prefix cache holds for
     // the prompt (or a root start) with its lane's byte on, and it prefills its prompt again from there. Returns the
@@ -8757,7 +8834,15 @@ private:
         std::vector<Tap> taps; // per chunk
         // The lane's DFlash2 frontier its taps capture (the ring the span copies holds its positions before it).
         std::uint32_t dflash_frontier = 0;
+        // --dynamic-ablation's probe (walk_probe_plan): per chunk, the columns of the lane's unread user messages' ends
+        // it holds, where its rows start in gate_probe_ (as columns), and the layers' capture counts.
+        std::vector<std::vector<std::int32_t>> probe_columns;
+        std::vector<std::size_t> probe_first;
+        std::vector<std::vector<std::uint8_t>> probe_rows;
+        std::size_t probes = 0; // the span's probe columns
     } walk_;
+    // walk_begin: the span's chunks' probe columns (LayerWalk::probe_columns); walk_step reads them once the span ends.
+    void walk_probe_plan(const Lane& lane);
     PinnedHostBuffer walk_host_{1}; // every chunk's io image, uploaded once per span
     // The next span's n-gram rows, read into walk_host_'s chunk slots while the current span's steps
     // run on the device (prefill_walk.cpp): chunk k is call first_call + k, its rows stand at slot k's
@@ -8990,6 +9075,8 @@ private:
         bool at_startup        = false;
         std::uint32_t captured = 0;
         std::int64_t bytes     = 0;
+        // The graphs a round may still capture at its first use (capture_graph_set; meaningful once at_startup).
+        std::uint32_t first_use = 0;
     };
     GraphSet graph_set_;
 
@@ -9278,10 +9365,23 @@ private:
         }();
         return columns;
     }
-    // The most rows a rows round takes: resident experts rows_max_columns() / 2 (one draft a row at most beyond),
-    // offloaded experts kRowsOffloadedMaxRows, or kRowsRowLimit where a round of that many rows keeps the fork route.
+    // Resident experts (Qwen4-35B-A3B Dense8 and the bit-exact artifact) with --draft-tokens auto: rounds of up to six
+    // rows, one draft a row past rows_max_columns() / 2 (the offloaded experts' form), each row count's drafting gated
+    // by its measured cycles (rows_propose: a row count with no prior measures its plain cycle first). Rounds of seven
+    // and eight rows decode plain: drafting them lost on Dense8 even with the gate (2026-12-08, against rounds of at
+    // most four rows, sampled: 0.977 of the speed at seven lanes, 0.938 at eight; six rows 0.999 and 0.998 there,
+    // 1.029 at five lanes). A fixed --draft-tokens, and mtp-rows (its rounds past four rows not measured there), keep
+    // rows_max_columns() / 2.
+    static constexpr std::int32_t kRowsResidentMaxRows = 6;
+    // The most rows a rows round takes: resident experts kRowsResidentMaxRows with DFlash2 and --draft-tokens auto,
+    // else rows_max_columns() / 2; offloaded experts kRowsOffloadedMaxRows, or kRowsRowLimit where a round of that many
+    // rows keeps the fork route.
     static std::int32_t rows_max_rows(const ProgramOptions& o, const DeviceLayout& d) noexcept {
-        if (o.resident_experts) { return rows_max_columns() / 2; }
+        if (o.resident_experts) {
+            // The rows rounds are mtp-rows' wherever MTP is bound (ProgramImpl::mtp_ before dflash2_).
+            return o.auto_draft_length && d.dflash2 && !d.mtp ? std::max(rows_max_columns() / 2, kRowsResidentMaxRows)
+                                                              : rows_max_columns() / 2;
+        }
         return std::max(rows_max_columns() / 2,
                         d.fork_columns >= rows_columns(kRowsRowLimit) ? kRowsRowLimit : kRowsOffloadedMaxRows);
     }
@@ -9312,6 +9412,8 @@ private:
         std::array<std::uint32_t, kRowsColumnLimit + 1> samples{};
         double gain        = 0.0;                                   // the best drafting width's expected speed-up
         std::uint64_t rounds = 0, gated = 0, plain = 0;            // drafted rounds; gated ones; plain rounds by the gate
+        std::uint64_t gain_rounds = 0;                             // drafted rounds in `gain` (restarts: rows_cost)
+        std::uint64_t measures = 0;                                // proposing rounds while the plain cycle is unmeasured
         std::array<std::uint64_t, kRowsColumnLimit + 1> widths{};  // the widths chosen since the last report
     };
     std::array<RowsCycles, kRowsRowLimit + 1> rows_cycles_{};
@@ -9345,12 +9447,27 @@ private:
         mean = n == 0 ? seconds : n < kTimeSamples ? mean + (seconds - mean) / static_cast<double>(n + 1)
                                                    : (1.0 - kTimeWeight) * mean + kTimeWeight * seconds;
         n    = std::min<std::uint32_t>(n + 1U, 1U << 30);
+        // A resident row count without a prior priced its rounds on the column guess until its plain cycle was
+        // measured: its speed-up average restarts there, so the gate reads measured costs only. Offloaded experts keep
+        // the gate they were measured with (2026-12-05/06).
+        if (options_.resident_experts && width == 1 && n == kTimeSamples && !rows_prior(rows)) { c.gain_rounds = 0; }
     }
+    // Whether kRowsCostPrior has a round of `rows` rows (two to four rows, the measured table).
+    static bool rows_prior(std::int32_t rows) noexcept { return kRowsCostPrior[static_cast<std::size_t>(rows)][2] > 0.0; }
     // Whether a round of `rows` rows proposes: always with a fixed --draft-tokens; with auto unless the row count's
     // drafted rounds expected, in the long run, less than kRowsGainFloor of a plain round's tokens per time, then every
-    // kRowsProbe-th round.
+    // kRowsProbe-th round. With resident experts a row count with no prior (five and six rows) leaves every
+    // kRowsProbe-th round plain until its plain cycle has kTimeSamples: a plain cycle is measured only on a round that
+    // proposed nothing, so without these the gate never saw one and priced rounds of eight rows on the column guess
+    // (1.45 for two columns a row where Dense8 measured ~1.7: drafted rounds of seven and eight rows ran at 0.95 of
+    // plain, 2026-12-08). Offloaded experts keep the gate they were measured with (2026-12-05/06).
     bool rows_propose(std::int32_t rows) {
         RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+        if (options_.auto_draft_length && options_.resident_experts && !rows_prior(rows) &&
+            c.samples[1] < kTimeSamples && c.rounds > 0 && ++c.measures % kRowsProbe == 0) {
+            ++c.plain;
+            return false;
+        }
         if (!options_.auto_draft_length || c.rounds < kRowsGateRounds || c.gain >= kRowsGainFloor) { return true; }
         if (++c.gated % kRowsProbe == 0) { return true; }
         ++c.plain;
@@ -9411,9 +9528,10 @@ private:
         if (most >= 1) {
             const double gain = best_drafting / static_cast<double>(rows);
             // The mean of the first 1 / kRowsGainWeight drafted rounds, then the slow average.
-            const double weight = std::max(kRowsGainWeight, 1.0 / static_cast<double>(c.rounds + 1));
-            c.gain              = c.rounds == 0 ? gain : (1.0 - weight) * c.gain + weight * gain;
+            const double weight = std::max(kRowsGainWeight, 1.0 / static_cast<double>(c.gain_rounds + 1));
+            c.gain              = c.gain_rounds == 0 ? gain : (1.0 - weight) * c.gain + weight * gain;
         }
+        ++c.gain_rounds;
         if (++c.rounds % kProbeInterval == 0) { best = std::min(best + 1, most); }
         ++c.widths[static_cast<std::size_t>(1 + best)];
         if (c.rounds % kRowsReport == 0) { report_rows(rows); }
