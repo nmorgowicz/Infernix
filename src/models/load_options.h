@@ -100,6 +100,7 @@ struct LoadOptions {
     // verify round share it.
     Gemma4DecodeInvariant gemma4_decode_invariant = Gemma4DecodeInvariant::Mtp;
     Gemma4Q4A8SplitK gemma4_q4_a8_split_k = Gemma4Q4A8SplitK::Off;
+    Gemma4DecodeExpert gemma4_decode_expert = Gemma4DecodeExpert::Mma;
 
     // Gemma4 26B-A4B only (EngineOptions::gemma4_host_experts): experts [0, N) of every routed bank are
     // executed by the CPU host tier from the artifact's bank bytes (read-only mapping), and the device
@@ -253,6 +254,8 @@ struct LoadOptions {
                 architecture == Architecture::Gemma4 ? options.gemma4_decode_invariant : Gemma4DecodeInvariant::Off,
             .gemma4_q4_a8_split_k =
                 architecture == Architecture::Gemma4 ? options.gemma4_q4_a8_split_k : Gemma4Q4A8SplitK::Off,
+            .gemma4_decode_expert =
+                architecture == Architecture::Gemma4 ? options.gemma4_decode_expert : Gemma4DecodeExpert::Stock,
             .gemma4_host_experts = architecture == Architecture::Gemma4 ? options.gemma4_host_experts : 0,
             .gemma4_offload_frames = architecture == Architecture::Gemma4 ? options.gemma4_offload_frames : 0,
             .gemma4_prefill_cold =

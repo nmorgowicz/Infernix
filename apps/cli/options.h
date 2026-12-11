@@ -54,6 +54,7 @@ struct Options {
     Gemma4MoePrefill gemma4_moe_prefill = Gemma4MoePrefill::Int8G64; // Gemma4 26B routed experts: A16 or INT8 activation prefill
     Gemma4DecodeInvariant gemma4_decode_invariant = Gemma4DecodeInvariant::Mtp; // Gemma4: width-invariant decode/verify
     Gemma4Q4A8SplitK gemma4_q4_a8_split_k = Gemma4Q4A8SplitK::Off;
+    Gemma4DecodeExpert gemma4_decode_expert = Gemma4DecodeExpert::Mma; // Gemma4 26B narrow-call expert gate/up kernel
 
     std::uint32_t gemma4_host_experts = 0; // experimental 26B-A4B CPU host tier; 0 = resident route
     std::uint32_t gemma4_offload_frames = 0; // experimental 26B-A4B dynamic frame tier; 0 = off

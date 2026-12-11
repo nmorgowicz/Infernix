@@ -165,6 +165,21 @@ enum class Gemma4Q4A8SplitK : std::uint8_t { Off, On };
     return mode == Gemma4Q4A8SplitK::On ? "on" : "off";
 }
 
+// --gemma4-decode-expert: the narrow (decode/MTP verify, 1..8 columns) routed-expert gate/up kernel.
+// mma (default) runs the exact int8 tensor-core evaluation on group-64 Q4/Q5 banks and keeps the stock
+// kernel for every other layout; stock is the opt-out. Output bits are identical either way.
+enum class Gemma4DecodeExpert : std::uint8_t { Stock, Mma };
+
+[[nodiscard]] inline Gemma4DecodeExpert parse_gemma4_decode_expert(std::string_view value) {
+    if (value == "stock") { return Gemma4DecodeExpert::Stock; }
+    if (value == "mma") { return Gemma4DecodeExpert::Mma; }
+    throw std::invalid_argument("--gemma4-decode-expert must be stock or mma");
+}
+
+[[nodiscard]] inline const char* gemma4_decode_expert_name(Gemma4DecodeExpert mode) {
+    return mode == Gemma4DecodeExpert::Mma ? "mma" : "stock";
+}
+
 
 inline void validate_gemma4_qk(ops::Gemma4QkMode mode, bool gemma4, KvCacheStorage storage) {
     if (mode != ops::Gemma4QkMode::BFloat16 && mode != ops::Gemma4QkMode::Fp8) {
@@ -1008,6 +1023,8 @@ struct EngineOptions {
     // Gemma4 31B Q4 A8 prefill: off (default) uses the width-invariant unsplit K schedule; on
     // restores the artifact's split-K schedule.
     Gemma4Q4A8SplitK gemma4_q4_a8_split_k = Gemma4Q4A8SplitK::Off;
+    // Gemma4 26B-A4B (--gemma4-decode-expert): the narrow-call routed-expert gate/up kernel.
+    Gemma4DecodeExpert gemma4_decode_expert = Gemma4DecodeExpert::Mma;
 
     // Gemma4 26B-A4B only, experimental (--gemma4-host-experts N): the lowest N experts of every routed
     // bank execute on the CPU host tier (the bank bytes remain read-only in the artifact) and the device

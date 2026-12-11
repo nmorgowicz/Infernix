@@ -146,6 +146,9 @@ struct A8Meta {
 struct DispatchScratch {
     std::int32_t* x_encoded       = nullptr; // [columns][hidden]
     std::int32_t* x_exponent      = nullptr; // [columns]
+    // Decode tensor-core gate/up (decode_mma): the activation limb planes, 4 bytes per element, laid out
+    // per (column, 64-group). Aliases the x_encoded region (same byte size); null keeps the stock kernel.
+    std::uint8_t* x_limbs         = nullptr; // [columns][hidden * 4 bytes]
     std::int32_t* middle_encoded  = nullptr; // [columns][slots][intermediate]
     std::int32_t* middle_exponent = nullptr; // [columns][slots]
     std::uint16_t* middle         = nullptr; // [columns][slots][intermediate]
@@ -205,7 +208,12 @@ void dispatch_launch(const Expert& expert0, std::uint64_t record_stride, std::ui
                      const std::uint16_t* expert_input, std::int32_t columns, std::int32_t slots,
                      const DispatchScratch& scratch, GateFunction gate, Traversal traversal,
                      cudaStream_t stream, std::uint32_t resident_begin = 0,
-                     const std::int32_t* frame_table = nullptr, const StreamedBank* bank = nullptr);
+                     const std::int32_t* frame_table = nullptr, const StreamedBank* bank = nullptr,
+                     bool decode_mma = false);
+// `decode_mma` (narrow calls only, 1..8 columns): run the gate/up projection on the int8 tensor cores
+// (rowsplit_a16_expert_mma.cuh) when the gate/up layout is group 64, Q4/Q5, aligned and `scratch.x_limbs` is
+// set, over every record the call can resolve (frames, resident bank, streamed bank). Output bits are
+// identical to the stock kernel; any other layout or width runs the stock kernel. Down stays stock.
 
 // ---------------------------------------------------------------------------------------------
 // Route-grouped resident dispatch (prefill)

@@ -502,6 +502,7 @@ int main(int argc, char** argv) {
         engine_options.gemma4_moe_prefill       = cli.gemma4_moe_prefill;
         engine_options.gemma4_decode_invariant  = cli.gemma4_decode_invariant;
         engine_options.gemma4_q4_a8_split_k = cli.gemma4_q4_a8_split_k;
+        engine_options.gemma4_decode_expert = cli.gemma4_decode_expert;
 
         engine_options.gemma4_host_experts      = cli.gemma4_host_experts;
         engine_options.gemma4_offload_frames    = cli.gemma4_offload_frames;

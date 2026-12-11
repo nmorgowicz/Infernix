@@ -150,6 +150,7 @@ public:
         const ops::gemma4_moe::DispatchScratch* scratch = nullptr;
         ops::gemma4_moe::GateFunction gate{};
         ops::gemma4_moe::Traversal traversal = ops::gemma4_moe::Traversal::k128;
+        bool decode_mma = false;
         cudaStream_t stream = nullptr;
     };
     explicit DecodeMissAssist(Config config);
@@ -235,6 +236,9 @@ struct BlockWeights {
     // --gemma4-moe-prefill-kernel: `wide` (default, set at load) is the persistent dynamic-tile
     // schedule of the same arithmetic, bit for bit; `grouped` is the stock grid.
     bool expert_kernel_wide = false;
+    // --gemma4-decode-expert: narrow calls (decode / MTP verify) run the gate/up projection on the int8
+    // tensor cores where the bank layout supports it (bits identical); false is the stock kernel.
+    bool expert_decode_mma = false;
     float eps          = 0.0F;
     std::uint16_t layer_scalar = 0; // the checkpoint's BF16 [1] scalar word
     // Non-null with experts > 0 selects the static host tier: router ids/weights and the expert input

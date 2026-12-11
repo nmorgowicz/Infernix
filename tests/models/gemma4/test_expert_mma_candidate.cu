@@ -792,6 +792,289 @@ int run_g1(const Args& args) {
     return 0;
 }
 
+// ----------------------------------------------------------------------------- G2 dispatch_launch
+//
+// The production entry point, decode_mma true against false, over every record-resolution route the engine
+// calls it with: the resident bank, the host-tier compact bank (resident_begin > 0), the expert-frame arena
+// with a permuted frame table (including ids with no frame), and frames plus the streamed bank. The whole
+// expert output (gate/up through the stock down projection) must be word-identical, the mapped pairs must also
+// equal the resident stock output of the same expert id (so the frame/bank remapping itself is checked, not
+// only mma against stock), and the limb scratch must have been written exactly when the route is supported.
+
+struct Arena {
+    DeviceBuffer buf;
+    gpuops::Expert expert0;
+};
+
+gpuops::Expert expert_at(const fx::BankPlan& plan, const std::uint8_t* base) {
+    gpuops::Expert e;
+    e.gate = describe(plan.gate, plan.group_size, plan.bits, base);
+    e.up   = describe(plan.up, plan.group_size, plan.bits, base + plan.gate.payload_bytes);
+    e.down = describe(plan.down, plan.down_group_size, plan.down_bits, base + plan.down_offset);
+    return e;
+}
+
+// A device arena whose record r holds expert `source[r]` of `bytes`.
+Arena make_arena(const fx::BankPlan& plan, const std::vector<std::byte>& bytes, const std::vector<int>& source) {
+    std::vector<std::byte> host(source.size() * plan.record_stride);
+    for (std::size_t r = 0; r < source.size(); ++r) {
+        std::memcpy(host.data() + r * plan.record_stride,
+                    bytes.data() + static_cast<std::size_t>(source[r]) * plan.record_stride, plan.record_stride);
+    }
+    Arena arena;
+    arena.buf = DeviceBuffer(host.size());
+    arena.buf.copy_from_host(host.data(), host.size());
+    arena.expert0 = expert_at(plan, static_cast<const std::uint8_t*>(arena.buf.p));
+    return arena;
+}
+
+struct DispatchRig {
+    static constexpr int kColumns = 9;
+    explicit DispatchRig(const fx::BankPlan& plan) : plan_(plan) {
+        const std::size_t hidden = plan.hidden, inter = plan.intermediate;
+        x_values_ = DeviceBuffer(kColumns * hidden * 2);
+        x_enc_    = DeviceBuffer(kColumns * hidden * 4);
+        x_exp_    = DeviceBuffer(kColumns * 4);
+        mid_enc_  = DeviceBuffer(kColumns * kSlots * inter * 4);
+        mid_exp_  = DeviceBuffer(kColumns * kSlots * 4);
+        mid_      = DeviceBuffer(kColumns * kSlots * inter * 2);
+        out_      = DeviceBuffer(kColumns * kSlots * hidden * 2);
+        ids_      = DeviceBuffer(kColumns * kSlots * 4);
+        err_      = DeviceBuffer(kColumns * 4);
+        scratch_.x_encoded       = static_cast<std::int32_t*>(x_enc_.p);
+        scratch_.x_limbs         = static_cast<std::uint8_t*>(x_enc_.p);
+        scratch_.x_exponent      = static_cast<std::int32_t*>(x_exp_.p);
+        scratch_.middle_encoded  = static_cast<std::int32_t*>(mid_enc_.p);
+        scratch_.middle_exponent = static_cast<std::int32_t*>(mid_exp_.p);
+        scratch_.middle          = static_cast<std::uint16_t*>(mid_.p);
+        scratch_.expert_outputs  = static_cast<std::uint16_t*>(out_.p);
+    }
+
+    struct Result {
+        std::vector<std::uint16_t> out;
+        std::vector<std::int32_t> err;
+        std::vector<std::uint8_t> x_region; // the x_encoded/x_limbs bytes the call left behind
+    };
+
+    Result run(bool mma, const gpuops::Expert& expert0, std::uint32_t experts, std::uint32_t resident_begin,
+               const std::int32_t* frame_table, const gpuops::StreamedBank* bank, int columns,
+               const std::vector<std::uint16_t>& x, const std::vector<std::uint32_t>& ids) {
+        x_values_.copy_from_host(x.data(), x.size() * 2);
+        ids_.copy_from_host(ids.data(), ids.size() * 4);
+        err_.fill(0);
+        x_enc_.fill(0xAB);
+        out_.fill(0xAB);
+        gpuops::dispatch_launch(expert0, plan_.record_stride, experts,
+                                static_cast<const std::uint32_t*>(ids_.p), static_cast<std::int32_t*>(err_.p),
+                                static_cast<const std::uint16_t*>(x_values_.p), columns, kSlots, scratch_,
+                                GateFunction::kGegluTanh, gpuops::Traversal::k64, nullptr, resident_begin,
+                                frame_table, bank, mma);
+        check(cudaDeviceSynchronize(), "dispatch sync");
+        Result r;
+        r.out.resize(static_cast<std::size_t>(columns) * kSlots * plan_.hidden);
+        r.err.resize(static_cast<std::size_t>(columns));
+        r.x_region.resize(static_cast<std::size_t>(columns) * plan_.hidden * 4);
+        out_.copy_to_host(r.out.data(), r.out.size() * 2);
+        err_.copy_to_host(r.err.data(), r.err.size() * 4);
+        x_enc_.copy_to_host(r.x_region.data(), r.x_region.size());
+        return r;
+    }
+
+    fx::BankPlan plan_;
+    DeviceBuffer x_values_, x_enc_, x_exp_, mid_enc_, mid_exp_, mid_, out_, ids_, err_;
+    gpuops::DispatchScratch scratch_{};
+};
+
+struct G2Tally {
+    std::uint64_t cases = 0, words = 0, mismatches = 0, route_failures = 0, remap_failures = 0, taken = 0;
+};
+
+// One decode_mma on/off comparison; `expected` (optional) is the resident stock output the mapped pairs
+// must equal and the canonical NaN the unmapped ones must hold.
+void g2_case(DispatchRig& rig, G2Tally& tally, const std::string& label, const gpuops::Expert& expert0,
+             std::uint32_t experts, std::uint32_t resident_begin, const std::int32_t* frame_table,
+             const gpuops::StreamedBank* bank, int columns, const std::vector<std::uint16_t>& x,
+             const std::vector<std::uint32_t>& ids, bool expect_taken,
+             const std::function<int(std::uint32_t)>* mapped /* id -> record or -1; null: no remap check */,
+             const DispatchRig::Result* resident_stock) {
+    const auto stock = rig.run(false, expert0, experts, resident_begin, frame_table, bank, columns, x, ids);
+    const auto fast  = rig.run(true, expert0, experts, resident_begin, frame_table, bank, columns, x, ids);
+    std::uint64_t bad = 0;
+    for (std::size_t i = 0; i < stock.out.size(); ++i) { bad += stock.out[i] != fast.out[i]; }
+    bad += stock.err != fast.err ? 1U : 0U;
+    const bool taken = stock.x_region != fast.x_region;
+    if (taken != expect_taken) { ++tally.route_failures; }
+    tally.taken += taken ? 1U : 0U;
+    if (mapped != nullptr && resident_stock != nullptr) {
+        const std::size_t hidden = rig.plan_.hidden;
+        for (std::size_t pair = 0; pair < static_cast<std::size_t>(columns) * kSlots; ++pair) {
+            const bool is_mapped = (*mapped)(ids[pair]) >= 0;
+            for (std::size_t h = 0; h < hidden; ++h) {
+                const std::uint16_t want = is_mapped ? resident_stock->out[pair * hidden + h] : 0x7FC0U;
+                if (fast.out[pair * hidden + h] != want) { ++tally.remap_failures; }
+            }
+        }
+    }
+    ++tally.cases;
+    tally.words += stock.out.size();
+    tally.mismatches += bad;
+    if (bad != 0 || taken != expect_taken) {
+        std::fprintf(stderr, "G2 FAIL %s columns=%d mismatching_words=%llu taken=%d expected=%d\n", label.c_str(),
+                     columns, static_cast<unsigned long long>(bad), taken ? 1 : 0, expect_taken ? 1 : 0);
+    }
+}
+
+void run_g2_bank(const fx::BankPlan& plan, const std::vector<std::byte>& bytes, const std::string& label,
+                 std::uint64_t seed, G2Tally& tally) {
+    const std::uint32_t experts = static_cast<std::uint32_t>(plan.experts);
+    std::vector<int> identity(plan.experts);
+    std::iota(identity.begin(), identity.end(), 0);
+    const Arena resident = make_arena(plan, bytes, identity);
+    DispatchRig rig(plan);
+    Lcg rng(seed);
+    const auto ids_for = [&](int columns, bool with_bad) {
+        std::vector<std::uint32_t> ids(static_cast<std::size_t>(columns) * kSlots);
+        for (auto& id : ids) { id = rng.u32() % experts; }
+        if (with_bad) { ids[2 * kSlots + 1] = experts + 3U; }
+        return ids;
+    };
+    const auto x_for = [&](int columns, int kind_base) {
+        std::vector<std::uint16_t> x;
+        for (int c = 0; c < columns; ++c) {
+            const auto col = make_x((kind_base + c) % kFixtureCount, plan.hidden,
+                                    seed + static_cast<std::uint64_t>(kind_base * 16 + c));
+            x.insert(x.end(), col.begin(), col.end());
+        }
+        return x;
+    };
+
+    // 1. Resident bank, widths 1..8 (mma) and 9 (stock by width), fixtures rotated, plus a bad id.
+    for (int columns = 1; columns <= 9; ++columns) {
+        const bool taken = columns <= 8;
+        g2_case(rig, tally, label + "/resident", resident.expert0, experts, 0, nullptr, nullptr, columns,
+                x_for(columns, columns + 21), ids_for(columns, columns == 4), taken, nullptr, nullptr);
+    }
+    // A column's output must not depend on the width it was verified at: column 0 of width 8 equals width 1.
+    {
+        const auto x8 = x_for(8, 3);
+        auto ids8 = ids_for(8, false);
+        const auto wide = rig.run(true, resident.expert0, experts, 0, nullptr, nullptr, 8, x8, ids8);
+        const std::vector<std::uint16_t> x1(x8.begin(), x8.begin() + static_cast<std::ptrdiff_t>(plan.hidden));
+        const std::vector<std::uint32_t> ids1(ids8.begin(), ids8.begin() + kSlots);
+        const auto narrow = rig.run(true, resident.expert0, experts, 0, nullptr, nullptr, 1, x1, ids1);
+        std::uint64_t bad = 0;
+        for (std::size_t i = 0; i < narrow.out.size(); ++i) { bad += narrow.out[i] != wide.out[i]; }
+        tally.mismatches += bad;
+        ++tally.cases;
+        tally.words += narrow.out.size();
+        if (bad != 0) { std::fprintf(stderr, "G2 FAIL %s width-invariance\n", label.c_str()); }
+    }
+    // 2. Unsupported layout stays stock: a misaligned gate code plane (outputs are garbage but identical).
+    {
+        gpuops::Expert odd = resident.expert0;
+        odd.gate.codes += 1;
+        g2_case(rig, tally, label + "/misaligned-stays-stock", odd, experts, 0, nullptr, nullptr, 2, x_for(2, 1),
+                [&] { auto v = ids_for(2, false); for (auto& id : v) { id %= (experts - 2U); } return v; }(),
+                false, nullptr, nullptr);
+    }
+    // 3. Host-tier compact bank: ids below resident_begin are canonical NaN without a column error.
+    for (const int columns : {1, 5, 8}) {
+        g2_case(rig, tally, label + "/host-tier", resident.expert0, experts, 20, nullptr, nullptr, columns,
+                x_for(columns, 7), ids_for(columns, false), true, nullptr, nullptr);
+    }
+    // 4. Expert frames: a permuted arena of 96 of the experts, a frame table with unframed ids.
+    std::vector<int> perm(plan.experts);
+    std::iota(perm.begin(), perm.end(), 0);
+    for (std::size_t i = perm.size() - 1; i > 0; --i) { std::swap(perm[i], perm[rng.u32() % (i + 1)]); }
+    const std::size_t frame_count = 96, bank_count = 24, bank_start = 64;
+    std::vector<int> frame_source(perm.begin(), perm.begin() + static_cast<std::ptrdiff_t>(frame_count));
+    const Arena frames = make_arena(plan, bytes, frame_source);
+    std::vector<std::int32_t> table(plan.experts, -1);
+    for (std::size_t f = 0; f < frame_source.size(); ++f) { table[static_cast<std::size_t>(frame_source[f])] = static_cast<std::int32_t>(f); }
+    DeviceBuffer table_dev(table.size() * 4);
+    table_dev.copy_from_host(table.data(), table.size() * 4);
+    const std::function<int(std::uint32_t)> frame_map = [&](std::uint32_t id) {
+        return id < experts ? table[id] : -1;
+    };
+    for (const int columns : {1, 4, 8}) {
+        const auto x = x_for(columns, 11);
+        const auto ids = ids_for(columns, false);
+        const auto base = rig.run(false, resident.expert0, experts, 0, nullptr, nullptr, columns, x, ids);
+        g2_case(rig, tally, label + "/frames", frames.expert0, experts, 0,
+                static_cast<const std::int32_t*>(table_dev.p), nullptr, columns, x, ids, true, &frame_map, &base);
+    }
+    // 5. Frames plus the streamed bank: the first 64 permuted experts keep frames, 24 more live in the bank in
+    //    another permuted order, the rest are on neither (CPU host tier: canonical NaN, no error).
+    {
+        std::vector<int> framed(perm.begin(), perm.begin() + static_cast<std::ptrdiff_t>(bank_start));
+        std::vector<int> banked(perm.begin() + static_cast<std::ptrdiff_t>(bank_start),
+                                perm.begin() + static_cast<std::ptrdiff_t>(bank_start + bank_count));
+        std::reverse(banked.begin(), banked.end());
+        const Arena framed_arena = make_arena(plan, bytes, framed);
+        const Arena bank_arena   = make_arena(plan, bytes, banked);
+        std::vector<std::int32_t> ftable(plan.experts, -1), slots(plan.experts, -1);
+        for (std::size_t f = 0; f < framed.size(); ++f) { ftable[static_cast<std::size_t>(framed[f])] = static_cast<std::int32_t>(f); }
+        for (std::size_t s = 0; s < banked.size(); ++s) { slots[static_cast<std::size_t>(banked[s])] = static_cast<std::int32_t>(s); }
+        DeviceBuffer ftable_dev(ftable.size() * 4), slots_dev(slots.size() * 4);
+        ftable_dev.copy_from_host(ftable.data(), ftable.size() * 4);
+        slots_dev.copy_from_host(slots.data(), slots.size() * 4);
+        const gpuops::StreamedBank bank{&bank_arena.expert0, static_cast<const std::int32_t*>(slots_dev.p)};
+        const std::function<int(std::uint32_t)> map2 = [&](std::uint32_t id) {
+            return id < experts ? (ftable[id] >= 0 ? ftable[id] : slots[id]) : -1;
+        };
+        for (const int columns : {1, 3, 8}) {
+            const auto x = x_for(columns, 14);
+            const auto ids = ids_for(columns, false);
+            const auto base = rig.run(false, resident.expert0, experts, 0, nullptr, nullptr, columns, x, ids);
+            g2_case(rig, tally, label + "/frames+bank", framed_arena.expert0, experts, 0,
+                    static_cast<const std::int32_t*>(ftable_dev.p), &bank, columns, x, ids, true, &map2, &base);
+        }
+    }
+}
+
+int run_g2(const Args& args) {
+    G2Tally tally;
+    std::uint64_t seed = 31;
+    for (const char* format : {"q4_g64", "q5_g64"}) {
+        auto bank = synthetic_bank(format, 0, 128);
+        run_g2_bank(bank.plan, bank.bytes, bank.label, seed++, tally);
+        std::printf("G2 %s cumulative cases=%llu words=%llu mismatching_words=%llu route_failures=%llu "
+                    "remap_failures=%llu mma_taken=%llu\n",
+                    bank.label.c_str(), static_cast<unsigned long long>(tally.cases),
+                    static_cast<unsigned long long>(tally.words), static_cast<unsigned long long>(tally.mismatches),
+                    static_cast<unsigned long long>(tally.route_failures),
+                    static_cast<unsigned long long>(tally.remap_failures), static_cast<unsigned long long>(tally.taken));
+        std::fflush(stdout);
+    }
+    const std::array<std::pair<const char*, const std::string*>, 2> artifacts{
+        std::pair<const char*, const std::string*>{"f5-d", &args.f5}, {"f64-d", &args.f64}};
+    for (const auto& [name, path] : artifacts) {
+        if (path->empty()) { continue; }
+        for (const int layer : args.layers) {
+            HostBank bank;
+            bank.label = std::string(name) + "-layer" + std::to_string(layer);
+            bank.plan  = fx::load_layer_bank(*path, object_for_layer(layer), bank.bytes);
+            run_g2_bank(bank.plan, bank.bytes, bank.label, seed++, tally);
+            std::printf("G2 %s cumulative cases=%llu words=%llu mismatching_words=%llu route_failures=%llu "
+                        "remap_failures=%llu mma_taken=%llu\n",
+                        bank.label.c_str(), static_cast<unsigned long long>(tally.cases),
+                        static_cast<unsigned long long>(tally.words),
+                        static_cast<unsigned long long>(tally.mismatches),
+                        static_cast<unsigned long long>(tally.route_failures),
+                        static_cast<unsigned long long>(tally.remap_failures),
+                        static_cast<unsigned long long>(tally.taken));
+            std::fflush(stdout);
+        }
+    }
+    const bool pass = tally.mismatches == 0 && tally.route_failures == 0 && tally.remap_failures == 0;
+    std::printf("G2 TOTAL cases=%llu compared_words=%llu mismatching_words=%llu route_failures=%llu "
+                "remap_failures=%llu => %s\n",
+                static_cast<unsigned long long>(tally.cases), static_cast<unsigned long long>(tally.words),
+                static_cast<unsigned long long>(tally.mismatches), static_cast<unsigned long long>(tally.route_failures),
+                static_cast<unsigned long long>(tally.remap_failures), pass ? "PASS" : "FAIL");
+    return pass ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -816,7 +1099,8 @@ int main(int argc, char** argv) {
     try {
         if (args.mode == "g0") { return run_g0(args); }
         if (args.mode == "g1") { return run_g1(args); }
-        fail("mode must be g0 or g1");
+        if (args.mode == "g2") { return run_g2(args); }
+        fail("mode must be g0, g1 or g2");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "expert mma candidate: exception: %s\n", error.what());
         return 1;

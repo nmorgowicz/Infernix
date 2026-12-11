@@ -94,6 +94,7 @@ struct Options {
     infernix::Gemma4MoeKernel gemma4_moe_kernel = infernix::Gemma4MoeKernel::Wide;
     infernix::Gemma4DecodeInvariant gemma4_decode_invariant = infernix::Gemma4DecodeInvariant::Mtp;
     infernix::Gemma4Q4A8SplitK gemma4_q4_a8_split_k = infernix::Gemma4Q4A8SplitK::Off;
+    infernix::Gemma4DecodeExpert gemma4_decode_expert = infernix::Gemma4DecodeExpert::Mma;
 
     std::uint32_t gemma4_host_experts = 0;
     std::uint32_t gemma4_offload_frames = 0;
@@ -145,6 +146,7 @@ std::string usage_text() {
            "        columns take the column-invariant FP8 A16 route and one-column attention split; mtp\n"
            "        (default) applies it only with MTP on a 26B-A4B text artifact)\n"
            "       [--gemma4-q4-a8-split-k on|off] (31B Q4 A8 prefill split-K; default off is width-invariant)\n"
+           "       [--gemma4-decode-expert mma|stock] (26B narrow-call expert gate/up kernel; default mma, same bits)\n"
 
            "       [--kv-window-dtype auto|bf16|bf16p|int8] (Inkling 2's sliding windows; default auto:\n"
            "        bf16 under --kv-dtype bf16, bf16p under bf16p, int8 under every other)\n"
@@ -378,6 +380,12 @@ Options parse_options(int argc, char** argv) {
         } else if (option == "--gemma4-q4-a8-split-k") {
             try {
                 out.gemma4_q4_a8_split_k = infernix::parse_gemma4_q4_a8_split_k(value("--gemma4-q4-a8-split-k"));
+            } catch (const std::invalid_argument& error) {
+                usage_error(error.what());
+            }
+        } else if (option == "--gemma4-decode-expert") {
+            try {
+                out.gemma4_decode_expert = infernix::parse_gemma4_decode_expert(value("--gemma4-decode-expert"));
             } catch (const std::invalid_argument& error) {
                 usage_error(error.what());
             }
@@ -1027,6 +1035,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.gemma4_moe_kernel = options.gemma4_moe_kernel;
     engine_options.gemma4_decode_invariant = options.gemma4_decode_invariant;
     engine_options.gemma4_q4_a8_split_k = options.gemma4_q4_a8_split_k;
+    engine_options.gemma4_decode_expert = options.gemma4_decode_expert;
 
     engine_options.gemma4_host_experts = options.gemma4_host_experts;
     engine_options.gemma4_offload_frames = options.gemma4_offload_frames;

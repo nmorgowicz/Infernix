@@ -1,9 +1,10 @@
 #pragma once
 
-// DecodeExpertMMA candidate (docs/plans/20261207-dc-26b-speed-work.md, SpeedDecode-2, gates G0/G1): the
-// narrow (decode) dispatch gate/up projection with the per-group exact integer sum P_g evaluated on
-// the int8 tensor cores instead of project_row's mad.wide + int64 shuffle tree. DEV CANDIDATE: no
-// production file includes this header; the stock kernels stay the oracle.
+// DecodeExpertMMA (docs/plans/20261207-dc-26b-speed-work.md, SpeedDecode-2): the narrow (decode) dispatch
+// gate/up projection with the per-group exact integer sum P_g evaluated on the int8 tensor cores instead
+// of project_row's mad.wide + int64 shuffle tree. Included at the end of rowsplit_a16_expert.cu (one
+// translation unit); the stock kernels stay compiled in as the oracle and as the route for every layout
+// this header does not cover (see decode_mma_supported in that file).
 //
 // This header must be included AFTER ops/gemma4_moe/rowsplit_a16_expert.cu in the same translation
 // unit: it reuses that file's unnamed-namespace helpers (resolve_record, group_contribution, Expert,
@@ -274,4 +275,50 @@ __global__ __launch_bounds__(64 * KSplit) void dispatch_gate_up_mma_kernel(
     }
 }
 
+// Host launch: limb encode of the column(s), then the gate/up kernel with the in-CTA K split of 4.
+// The limb planes live in scratch.x_limbs (aliases the int32 x_encoded region: 4 bytes per element
+// either way), so nothing is allocated. Gate/up only; the down projection stays stock.
+void gate_up_launch(const Expert& expert0, const Expert& bank0, std::uint64_t record_stride,
+                    std::uint32_t experts, std::uint32_t resident_begin, const std::uint32_t* ids,
+                    std::int32_t* column_error, const std::uint16_t* expert_input,
+                    std::int32_t columns, std::int32_t slots, const DispatchScratch& scratch,
+                    GateFunction gate, cudaStream_t stream, const std::int32_t* frame_table,
+                    const std::int32_t* bank_slots) {
+    encode_a16_limbs_slots_kernel<<<static_cast<unsigned>(columns), kLimbThreads, 0, stream>>>(
+        expert_input, expert0.gate.k, scratch.x_limbs, scratch.x_exponent);
+    CUDA_CHECK(cudaGetLastError());
+    const dim3 grid(static_cast<unsigned>(expert0.gate.rows / kTileRows),
+                    static_cast<unsigned>(columns * slots));
+    const auto launch = [&]<int Bits, GateFunction Gate>() {
+        dispatch_gate_up_mma_kernel<Bits, Gate, 4><<<grid, 64 * 4, 0, stream>>>(
+            expert0, bank0, record_stride, experts, resident_begin, ids, column_error, slots,
+            scratch.x_limbs, scratch.x_exponent, scratch.middle, nullptr, nullptr, frame_table,
+            bank_slots);
+    };
+    const auto by_gate = [&]<int Bits>() {
+        switch (gate) {
+        case GateFunction::kGegluTanh:
+            launch.template operator()<Bits, GateFunction::kGegluTanh>();
+            break;
+        case GateFunction::kGegluTanhTwoRound:
+            launch.template operator()<Bits, GateFunction::kGegluTanhTwoRound>();
+            break;
+        case GateFunction::kSwiglu:
+            launch.template operator()<Bits, GateFunction::kSwiglu>();
+            break;
+        }
+    };
+    if (expert0.gate.bits == 4) {
+        by_gate.template operator()<4>();
+    } else {
+        by_gate.template operator()<5>();
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace infernix::ops::gemma4_moe::mma_candidate
+
+static_assert(infernix::ops::gemma4_moe::mma_candidate::kMaxGroups ==
+              infernix::ops::gemma4_moe::mma_candidate::kDecodeMmaMaxGroups);
+static_assert(infernix::ops::gemma4_moe::mma_candidate::kTileRows ==
+              infernix::ops::gemma4_moe::mma_candidate::kDecodeMmaTileRows);

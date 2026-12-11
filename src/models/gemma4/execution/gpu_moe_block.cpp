@@ -255,6 +255,9 @@ void BlockWorkspace::prepare(const Gemma4ExpertBankGeometry& geometry,
 
     dispatch_scratch_.x_encoded       = i32(x_encoded_);
     dispatch_scratch_.x_exponent      = i32(x_exponent_);
+    // The decode gate/up limb planes alias the int32 x_encoded region (same 4 bytes per element); the
+    // wide routes use that region as A16/A8 codes, never in the same call.
+    dispatch_scratch_.x_limbs         = reinterpret_cast<std::uint8_t*>(i32(x_encoded_));
     dispatch_scratch_.middle_encoded  = i32(middle_encoded_);
     dispatch_scratch_.middle_exponent = i32(middle_exponent_);
     dispatch_scratch_.middle          = bf16(middle_);
@@ -467,7 +470,8 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
                                     workspace.router_scratch_.ids,
                                     workspace.router_scratch_.error,
                                     workspace.expert_input_view(), columns, slots,
-                                    workspace.dispatch_scratch_, expert_gate, traversal, stream);
+                                    workspace.dispatch_scratch_, expert_gate, traversal, stream, 0,
+                                    nullptr, nullptr, weights.expert_decode_mma);
         }
     } else if (offload_tier) {
         const OffloadPlan& plan = *offload;
@@ -510,7 +514,8 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
                     expert0, plan.frame_pitch, plan.experts,
                     workspace.router_scratch_.ids, workspace.router_scratch_.error,
                     workspace.expert_input_view(), columns, slots, workspace.dispatch_scratch_,
-                    expert_gate, traversal, stream, 0, plan.frame_table, &bank);
+                    expert_gate, traversal, stream, 0, plan.frame_table, &bank,
+                    weights.expert_decode_mma);
             }
             plan.bank->release(plan.layer, stream);
             ++stats.prefill_calls;
@@ -558,6 +563,7 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
             call.gate = expert_gate;
             call.traversal = traversal;
             call.stream = stream;
+            call.decode_mma = weights.expert_decode_mma;
             plan.assist->execute(call);
             const auto& after = plan.assist->stats();
             const std::uint64_t cpu_pairs = after.cpu_pairs - before.cpu_pairs;
@@ -662,7 +668,7 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
                                     workspace.router_scratch_.ids, workspace.router_scratch_.error,
                                     workspace.expert_input_view(), columns, slots,
                                     workspace.dispatch_scratch_, expert_gate, traversal, stream,
-                                    0, plan.frame_table);
+                                    0, plan.frame_table, nullptr, weights.expert_decode_mma);
 
             const std::size_t output_bytes = static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
             std::uint64_t uploaded = 0;
@@ -757,7 +763,7 @@ void moe_block_forward(const Gemma4ExpertBankGeometry& geometry, const std::byte
                                 workspace.router_scratch_.ids, workspace.router_scratch_.error,
                                 workspace.expert_input_view(), columns, slots,
                                 workspace.dispatch_scratch_, expert_gate, traversal, stream,
-                                plan.experts);
+                                plan.experts, nullptr, nullptr, weights.expert_decode_mma);
 
         // Bounded H2D of the CPU results only; resident slots are never overwritten. The count is
         // checked below so a partial merge can never reach the combine.

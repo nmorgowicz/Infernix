@@ -120,6 +120,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--gemma4-fp8-prefill-split-k"},
     ServeOptionArity{"--gemma4-moe-prefill-kernel"},    ServeOptionArity{"--gemma4-decode-invariant"},
     ServeOptionArity{"--gemma4-q4-a8-split-k"},
+    ServeOptionArity{"--gemma4-decode-expert"},
 
     ServeOptionArity{"--gemma4-offload-frames"},
     ServeOptionArity{"--gemma4-prefill-cold"},
@@ -644,6 +645,9 @@ std::string serve_usage_text(const char* argv0) {
            "                             off is the width-dispatched route.\n"
            "  --gemma4-q4-a8-split-k M  off (default): width-invariant unsplit 31B Q4 A8 prefill;\n"
            "                             on restores the legacy split-K route.\n"
+           "  --gemma4-decode-expert M  mma (default) | stock: the narrow decode/MTP routed-expert gate/up\n"
+           "                             kernel; mma runs group-64 Q4/Q5 banks on int8 tensor cores (same\n"
+           "                             output bits), other layouts stay stock; stock is the opt-out.\n"
 
            "  --gemma4-q5-prefill M      a16 (default) | fp8 | int8-g32 | int8-g64: native Q5 trunk\n"
            "                             calls of 64+ columns; a16 preserves artifact policy; fp8 bakes\n"
@@ -1469,6 +1473,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.gemma4_decode_invariant = parse_gemma4_decode_invariant(require_value("--gemma4-decode-invariant"));
         } else if (arg == "--gemma4-q4-a8-split-k") {
             options.gemma4_q4_a8_split_k = parse_gemma4_q4_a8_split_k(require_value("--gemma4-q4-a8-split-k"));
+        } else if (arg == "--gemma4-decode-expert") {
+            options.gemma4_decode_expert = parse_gemma4_decode_expert(require_value("--gemma4-decode-expert"));
 
         } else if (arg == "--gemma4-offload-frames") {
             options.gemma4_offload_frames = static_cast<std::uint32_t>(
