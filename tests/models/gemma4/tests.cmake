@@ -370,6 +370,19 @@ infernix_op_oracle_options(infernix_gemma4_norm_candidate_test)
 set_tests_properties(infernix_gemma4_norm_candidate_test
   PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 900)
 
+# DecodeExpertMMA dev harness (docs/plans/20261207-dc-26b-speed-work.md, SpeedDecode-2, gates G0/G1): the
+# stock rowsplit dispatch gate/up kernel as the oracle against an exact int8 tensor-core evaluation of
+# the per-group integer sum, byte-compared on real f5-d/f64-d layer banks and extremal synthetic banks,
+# plus paired same-process CUDA-graph timing. The stock translation unit is included, not linked.
+# No arguments = skip. Not a production route.
+infernix_add_test(infernix_gemma4_expert_mma_candidate_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_mma_candidate.cu"
+          "${CMAKE_CURRENT_LIST_DIR}/expert_mma_bank_loader.cpp"
+  LIBRARIES infernix_core infernix_artifact)
+infernix_op_oracle_options(infernix_gemma4_expert_mma_candidate_test)
+set_tests_properties(infernix_gemma4_expert_mma_candidate_test
+  PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 3600)
+
 # Candidate A dev harness for the 26B router: real router-input capture through the scoring stage
 # observer, per-position full-precision model hashes, old/new byte replay of every router output,
 # deterministic boundary/non-finite/tie fixtures, and CUDA-event kernel spans. No arguments = skip.
