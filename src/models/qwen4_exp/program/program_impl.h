@@ -4514,7 +4514,9 @@ private:
 
     static double vision_seconds_of(const Lane& lane) {
         if (lane.vision_timer) {
-            if (const auto ms = lane.vision_timer->try_elapsed_ms()) { return *ms * 1e-3; }
+            // The deferred tower timer's stop may still be in flight when the lane is read; settle it
+            // with one bounded wait so the tower's own GPU time is reported (never the wall clock).
+            return lane.vision_timer->settle_ms() * 1e-3;
         }
         return lane.vision_seconds;
     }

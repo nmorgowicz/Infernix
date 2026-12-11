@@ -154,6 +154,8 @@ public:
     [[nodiscard]] float elapsed_ms() const;
     // Empty while the recorded stop has not completed on the device (never waits).
     [[nodiscard]] std::optional<float> try_elapsed_ms() const;
+    // Waits for the recorded stop to complete, then returns its elapsed time (const: settles in place).
+    [[nodiscard]] float settle_ms() const;
     float stop_ms();
 
 private:
