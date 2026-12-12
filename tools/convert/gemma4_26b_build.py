@@ -1,0 +1,889 @@
+"""One-command Gemma 4 26B-A4B `.ninfer` builder: calibrated routed-GPTQ route or explicit RTN, resumable.
+
+`python -m tools.convert.gemma4_26b_build --model <26B tree> --out-dir <dir> [--calibration-text FILE |
+--capture-dir DIR] [--format q4_g64_fp16|...] [--solver-device cuda|cpu] [--rtn]` chains the supported
+26B route end to end and writes the artifact, its receipts, a build receipt and (when a server binary
+is found) a `serve-<name>.cmd` with a 26B launcher profile. Every stage is an existing module run as a
+child process; this module only builds their command lines, runs them with logs, verifies their receipts
+and records which step finished. The converter, capture, solver and postcheck keep doing the work; no
+stage logic is copied here.
+
+Fresh calibration (the default when `--calibration-text` is given):
+  make-calib        render the 400 x 512 chat-prefixed calibration rows (.pt)
+  tree              the 30-layer BF16 text tree (`wholemodel_capture build-tree`)
+  capture           320-window activation capture (`wholemodel_capture capture`, resumable shards)
+  capture-verify    capture identity and top-8 conservation (`wholemodel_capture verify`)
+  classes           per-expert class counts (`wholemodel_capture classes`)
+  producer-proof    the pre-bulk producer proof the solve requires
+  solve             routed + all-token GPTQ banks per layer (`wholemodel_solve`)
+  convert           assemble the artifact with the solved routed banks (`gemma4_26b`)
+  stock             the RTN stock build of the same source (the postcheck's comparison)
+  postcheck         the calibrated artifact differs from stock only in the 30 expert banks
+  receipt-check     the converter's own storage verification, re-checked against the file
+  verify            canonical artifact verification (`gemma4_q4 verify`)
+  finalize          build receipt, BUILD-SUMMARY.md and the launcher
+
+Cached calibration (`--capture-dir`): the same chain minus make-calib/tree, with the capture identity
+re-verified against the given calibration inputs. A capture directory is only a candidate cache: its
+producer receipt must name this model's tree, tokenizer and calibration rows, or the run refuses
+instead of silently quantizing with foreign activations.
+
+`--rtn` skips calibration entirely: the converter packs RTN banks itself (no capture, no solver, no
+postcheck), which is the bring-up route, never a calibrated build.
+
+Source files are read-only; the artifact and every receipt are new files (never overwritten). The GPTQ
+stages run in their own interpreter (`--gptq-python`, `$INFERNIX_GPTQ_PYTHON`, or `<checkout>/.venv-gptq`);
+the converter runs in the interpreter that started this command.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+from . import gemma4_build as build
+from . import gemma4_build_checks as checks
+from .gemma4_build import (
+    REPO_ROOT,
+    BuildError,
+    Step,
+    default_gptq_python,
+    fingerprint_of,
+    load_state,
+    read_json,
+    run_child,
+    safe_name,
+    sha256_file,
+    tail_line,
+    write_json,
+)
+
+BUILD_SCHEMA = "infernix.gemma4-26b-build/v1"
+STATE_SCHEMA = "infernix.gemma4-26b-build-state/v1"
+CAPTURE_TOOL = "tools.gptq.wholemodel_capture"
+SOLVE_TOOL = "tools.gptq.wholemodel_solve"
+PROOF_TOOL = "tools.gptq.wholemodel_producer_proof"
+POSTCHECK_TOOL = "tools.gptq.wholemodel_postcheck"
+CONVERT_TOOL = "tools.convert.gemma4_26b"
+VERIFY_TOOL = "tools.convert.gemma4_q4"
+LAYERS = 30
+CAPTURE_CONTEXT = 512
+# Measured 2026-12-06/07 (llama-local-tooling docs/plans/20261206-dc-26b-gptq-solver-speed.md §5):
+# GPU solve 1,975.7 s for 30 layers at 9.20 GiB peak VRAM; CPU is the byte-identical exact route.
+SOLVER_VRAM_GIB = 12
+SOLVER_RAM_GIB = 40
+WORK_HARD_GIB = 110  # tree ~50 GB + capture ~26 GB + banks ~25 GB + artifact ~19 GB
+GATE_UP_FORMATS = ("q4_g32_fp16", "q4_g64_fp16", "q4_g128_fp16", "q4_g256_fp16", "q5_g64_fp16")
+DOWN_FORMATS = ("q4_g32_fp16", "q4_g64_fp16", "q5_g64_fp16")
+
+
+@dataclass
+class Build26Config:
+    """Everything that decides the 26B artifact; launcher settings live in `ServeSettings`."""
+
+    model: Path
+    assistant: Path | None
+    out_dir: Path
+    work_dir: Path
+    name: str
+    with_vision: bool
+    vision_tower: str
+    format: str
+    down_format: str | None
+    expert_format_recipe: Path | None
+    calibration_text: Path | None
+    capture_dir: Path | None
+    rtn: bool
+    solver_device: str
+    threads: int
+    gpu_cap_gib: float
+    device: str  # the converter's device
+    python: str = sys.executable
+    gptq_python: Path | None = None
+    keep_work: bool = False
+    serve: bool = True
+    mtp_weights: str | None = None
+    mtp_head: str | None = None
+    text_projections: str = "bf16"
+    text_head: str = "bf16"
+    source: str = "google/gemma-4-26B-A4B-it"
+    revision: str = "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
+    license: str = "Apache-2.0"
+    assistant_source: str = "google/gemma-4-26B-A4B-it-assistant"
+    assistant_revision: str = "6e5aaaf4c42b98394530b8fda2e95cadd65c151c"
+
+    @property
+    def calibrated(self) -> bool:
+        return not self.rtn
+
+    @property
+    def artifact(self) -> Path:
+        return self.out_dir / f"{self.name}.ninfer"
+
+    @property
+    def receipts(self) -> tuple[Path, ...]:
+        base = str(self.artifact)
+        return (self.artifact, Path(base + ".conversion.json"))
+
+    def work(self, *parts: str) -> Path:
+        return self.work_dir.joinpath(*parts)
+
+
+def protected_inputs(cfg: Build26Config) -> tuple[Path, ...]:
+    """Explicit external inputs: a build step may read them, never remove, move or rewrite them."""
+    given = [cfg.model, cfg.assistant, cfg.calibration_text, cfg.capture_dir, cfg.expert_format_recipe,
+             cfg.gptq_python]
+    return tuple(Path(path).resolve() for path in given if path is not None)
+
+
+def build_identity(cfg: Build26Config) -> dict:
+    """Facts that decide the artifact; a work dir only resumes under the same identity. Reads inputs, writes nothing."""
+    model = cfg.model
+    index = model / "model.safetensors.index.json"
+    shards = sorted(set(read_json(index)["weight_map"].values())) if index.is_file() else ["model.safetensors"]
+    files = {name: build._hash_or_none(model / name)
+             for name in ("config.json", "model.safetensors.index.json", "tokenizer.json")}
+    files["shards"] = [[name, (model / name).stat().st_size if (model / name).is_file() else None]
+                       for name in shards]
+    assistant = None
+    if cfg.assistant is not None:
+        assistant = {"config_sha256": build._hash_or_none(cfg.assistant / "config.json")}
+        assistant["weights"] = sorted([path.name, path.stat().st_size]
+                                      for path in cfg.assistant.glob("*.safetensors"))
+    calibration = None
+    if not cfg.rtn:
+        if cfg.capture_dir is not None:
+            calibration = {"mode": "cached", "capture_dir": str(cfg.capture_dir.resolve()),
+                           "calibration_text_sha256": build._hash_or_none(cfg.calibration_text)}
+        else:
+            calibration = {"mode": "fresh", "calibration_text": str(cfg.calibration_text.resolve()),
+                           "calibration_text_sha256": build._hash_or_none(cfg.calibration_text)}
+    return {
+        "schema": BUILD_SCHEMA,
+        "model": str(model.resolve()),
+        "model_files": files,
+        "assistant": str(cfg.assistant.resolve()) if cfg.assistant is not None else None,
+        "assistant_files": assistant,
+        "with_vision": cfg.with_vision,
+        **({"vision_tower": cfg.vision_tower} if cfg.with_vision else {}),
+        "name": cfg.name,
+        "out_dir": str(cfg.out_dir.resolve()),
+        "format": cfg.format,
+        "down_format": cfg.down_format,
+        "expert_format_recipe": (str(cfg.expert_format_recipe.resolve())
+                                 if cfg.expert_format_recipe is not None else None),
+        "expert_format_recipe_sha256": (sha256_file(cfg.expert_format_recipe)
+                                        if cfg.expert_format_recipe is not None else None),
+        "calibration": calibration,
+        "rtn": cfg.rtn,
+        "solver_device": cfg.solver_device if cfg.calibrated else None,
+        "threads": cfg.threads if cfg.calibrated else None,
+        "gpu_cap_gib": cfg.gpu_cap_gib if cfg.calibrated else None,
+        "device": cfg.device,
+        "text_projections": cfg.text_projections,
+        "text_head": cfg.text_head,
+        "mtp_weights": cfg.mtp_weights,
+        "mtp_head": cfg.mtp_head,
+        "source": cfg.source,
+        "revision": cfg.revision,
+        "license": cfg.license,
+        "assistant_source": cfg.assistant_source,
+        "assistant_revision": cfg.assistant_revision,
+    }
+
+
+def _converter_flags(cfg: Build26Config) -> list[str]:
+    """The `gemma4_26b` flags shared by the calibrated convert and the RTN stock build."""
+    if cfg.expert_format_recipe is not None:
+        flags = ["--expert-format-recipe", str(cfg.expert_format_recipe)]
+    else:
+        flags = ["--format", cfg.format]
+        if cfg.down_format is not None:
+            flags += ["--down-format", cfg.down_format]
+    flags += ["--text-projections", cfg.text_projections, "--text-head", cfg.text_head,
+              "--source", cfg.source, "--revision", cfg.revision, "--license", cfg.license]
+    if cfg.assistant is not None:
+        flags += ["--mtp-assistant", str(cfg.assistant), "--assistant-source", cfg.assistant_source,
+                  "--assistant-revision", cfg.assistant_revision]
+        if cfg.mtp_weights is not None:
+            flags += ["--mtp-weights", cfg.mtp_weights]
+        if cfg.mtp_head is not None:
+            flags += ["--mtp-head", cfg.mtp_head]
+    else:
+        flags.append("--no-mtp")
+    if cfg.with_vision:
+        flags += ["--with-vision", "--vision-tower", cfg.vision_tower]
+    return flags
+
+
+def build_plan(cfg: Build26Config) -> list[Step]:
+    """The ordered steps with their exact commands. Pure: touches no file."""
+    gptq = str(cfg.gptq_python)
+    tree = cfg.work("tree")
+    capture = cfg.capture_dir if cfg.capture_dir is not None else cfg.work("capture")
+    results = cfg.work("results")
+    banks = cfg.work("banks")
+    stock = cfg.work("stock") / f"{cfg.name}-stock.ninfer"
+    steps: list[Step] = []
+    if cfg.calibrated:
+        if cfg.capture_dir is None:
+            steps += [
+                Step("make-calib", "Render the 400 x 512 chat-prefixed calibration rows", 1,
+                     [gptq, "-m", "tools.gptq.make_calib", "--text", str(cfg.calibration_text),
+                      "--tokenizer", str(cfg.model / "tokenizer.json"), "--out", str(cfg.work("calib.pt")),
+                      "--context", str(CAPTURE_CONTEXT)],
+                     outputs=(cfg.work("calib.pt"),)),
+                Step("tree", f"Write the {LAYERS}-layer BF16 text tree the capture and solver load (about 50 GB)",
+                     25, [gptq, "-m", CAPTURE_TOOL, "build-tree", "--model", str(cfg.model), "--out", str(tree),
+                          "--layers", str(LAYERS)],
+                     outputs=(tree / "build-receipt.json",)),
+            ]
+            calib_pt = cfg.work("calib.pt")
+        else:
+            calib_pt = cfg.capture_dir / "calib.pt"
+        steps += [
+            Step("capture", "Capture the 320-window activation shards (resumable; about 25 min on the GPU)",
+                 30, [gptq, "-m", CAPTURE_TOOL, "capture", "--dc", str(cfg.model), "--calib-pt", str(calib_pt),
+                      "--calib-text", str(cfg.calibration_text), "--tree", str(tree), "--out", str(capture),
+                      "--results", str(results), "--gpu-cap-gib", str(cfg.gpu_cap_gib)],
+                 outputs=(capture / "capture-receipt.json",),
+                 note="resumes from complete shards whose producer receipt matches this run"),
+            Step("capture-verify", "Verify every capture shard against the producer identity", 5,
+                 [gptq, "-m", CAPTURE_TOOL, "verify", "--dc", str(cfg.model), "--calib-pt", str(calib_pt),
+                  "--calib-text", str(cfg.calibration_text), "--tree", str(tree), "--out", str(capture),
+                  "--results", str(results), "--gpu-cap-gib", str(cfg.gpu_cap_gib)],
+                 outputs=(results / "capture-verify.json",)),
+            Step("classes", "Classify the 3,840 expert cells from the capture's router ids", 5,
+                 [gptq, "-m", CAPTURE_TOOL, "classes", "--dc", str(cfg.model), "--calib-pt", str(calib_pt),
+                  "--calib-text", str(cfg.calibration_text), "--tree", str(tree), "--out", str(capture),
+                  "--results", str(results), "--gpu-cap-gib", str(cfg.gpu_cap_gib)],
+                 outputs=(results / "class-counts.json",)),
+            Step("producer-proof", "Prove the production producer matches the captured eager control", 5,
+                 [gptq, "-m", PROOF_TOOL, "--tree", str(tree), "--capture", str(capture), "--results",
+                  str(results), "--out", str(results / "producer-proof.json"), "--gpu-cap-gib",
+                  str(cfg.gpu_cap_gib)],
+                 outputs=(results / "producer-proof.json",)),
+            Step("solve", f"Solve the routed and all-token GPTQ banks ({cfg.solver_device}; about 33 min on the "
+                          "GPU, hours on the CPU)", 40,
+                 [gptq, "-m", SOLVE_TOOL, "--tree", str(tree), "--capture", str(capture), "--out", str(banks),
+                  "--results", str(results), "--classes", str(results / "class-counts.json"), "--proof",
+                  str(results / "producer-proof.json"), "--layers", f"0-{LAYERS - 1}", "--threads",
+                  str(cfg.threads), "--gpu-cap-gib", str(cfg.gpu_cap_gib), "--solver-device", cfg.solver_device,
+                  "--format", cfg.format]
+                 + (["--down-format", cfg.down_format] if cfg.down_format is not None else []),
+                 outputs=(banks / f"layer-{LAYERS - 1:02d}.json",),
+                 note="resumes from complete layer manifests whose hashes, formats and solver device match"),
+            Step("convert", "Assemble the artifact with the solved routed banks (the converter verifies storage)",
+                 5, [cfg.python, "-m", CONVERT_TOOL, str(cfg.model), str(cfg.artifact)]
+                 + _converter_flags(cfg)
+                 + ["--expert-bank-dir", str(banks / "routed"), "--expert-arm", "routed",
+                    "--expert-method-label", f"gptq_{cfg.format.removesuffix('_fp16')}"
+                    + ("_recipe" if cfg.expert_format_recipe is not None else f"_{cfg.solver_device}"),
+                    "--device", cfg.device],
+                 outputs=cfg.receipts, external=True),
+            Step("stock", "Build the RTN stock artifact of the same source for the postcheck (about 2 min)",
+                 5, [cfg.python, "-m", CONVERT_TOOL, str(cfg.model), str(stock)] + _converter_flags(cfg)
+                 + ["--device", cfg.device],
+                 outputs=(stock,)),
+            Step("postcheck", "Assert the calibrated artifact differs from the stock build only in the 30 banks",
+                 5, [cfg.python, "-m", POSTCHECK_TOOL, "--stock", str(stock), "--routed", str(cfg.artifact),
+                     "--alltoken", str(cfg.artifact), "--out", str(results / "postcheck.json")],
+                 outputs=(results / "postcheck.json",)),
+        ]
+    else:
+        steps.append(Step("convert", "Assemble the artifact with RTN expert banks (the converter verifies storage)",
+                          5, [cfg.python, "-m", CONVERT_TOOL, str(cfg.model), str(cfg.artifact)]
+                          + _converter_flags(cfg) + ["--device", cfg.device],
+                          outputs=cfg.receipts, external=True))
+    steps += [
+        Step("receipt-check", "Check the converter's receipt (status, size, sha256)", 1, call=check_receipt),
+        Step("verify", "Canonical artifact verification: every object, headers, lengths, encodings, hashes", 2,
+             [cfg.python, "-m", VERIFY_TOOL, "verify", "--artifact", str(cfg.artifact)],
+             outputs=(cfg.work("verify.json"),),
+             note="the verifier prints its receipt to stdout; the step log records it"),
+        Step("finalize", "Write the build receipt, BUILD-SUMMARY.md and the launcher", 1, call=finalize,
+             outputs=finalize_outputs(cfg), external=True),
+    ]
+    return steps
+
+
+def finalize_outputs(cfg: Build26Config) -> tuple[Path, ...]:
+    outputs = [cfg.out_dir / "BUILD-SUMMARY.md", cfg.out_dir / f"{cfg.name}.gemma4-26b-build.json"]
+    if cfg.serve:
+        outputs.append(cfg.out_dir / f"serve-{cfg.name}.cmd")
+
+
+# ---------------------------------------------------------------- verification
+
+
+def check_receipt(builder: "Builder26") -> None:
+    """The converter verifies storage before it returns; confirm its receipt says so for the file on disk."""
+    cfg = builder.cfg
+    receipt_path = Path(str(cfg.artifact) + ".conversion.json")
+    if not receipt_path.is_file():
+        raise BuildError(f"converter receipt missing: {receipt_path}")
+    receipt = read_json(receipt_path)
+    status = str(receipt.get("status", ""))
+    if not status.startswith("storage-verified"):
+        raise BuildError(f"converter receipt status is {status!r}: {receipt.get('error', 'no error recorded')}")
+    size = cfg.artifact.stat().st_size
+    if receipt["artifact"]["file_bytes"] != size:
+        raise BuildError(f"{cfg.artifact} is {size} bytes, its receipt says {receipt['artifact']['file_bytes']}")
+    if not receipt["artifact"].get("file_sha256", {}).get(cfg.artifact.name):
+        raise BuildError("converter receipt has no sha256 for the artifact")
+    builder.log(f"receipt ok: {status}; {size} bytes; revision {receipt.get('revision')}")
+
+
+def verify_capture_identity(cfg: Build26Config, capture: Path, results: Path) -> None:
+    """A cached capture must name this run's tree, tokenizer and calibration rows, or the run refuses."""
+    receipt_path = capture / "capture-receipt.json"
+    if not receipt_path.is_file():
+        raise BuildError(f"{capture} has no capture-receipt.json: it is not a completed capture directory")
+    receipt = read_json(receipt_path)
+    if receipt.get("complete") is not True:
+        raise BuildError(f"{capture} is not a completed capture (capture-receipt.json says "
+                         f"complete={receipt.get('complete')!r})")
+    producer = receipt.get("producer", {})
+    tree = cfg.work("tree")
+    expected = {
+        "tree_config_sha256": sha256_file(tree / "config.json"),
+        "tree_index_sha256": sha256_file(tree / "model.safetensors.index.json"),
+        "source_config_sha256": sha256_file(cfg.model / "config.json"),
+        "source_index_sha256": sha256_file(cfg.model / "model.safetensors.index.json"),
+        "tokenizer_sha256": sha256_file(cfg.model / "tokenizer.json"),
+    }
+    wrong = [key for key, value in expected.items() if producer.get(key) != value]
+    if wrong:
+        raise BuildError(f"{capture} was captured for different inputs ({', '.join(wrong)}); it is a foreign "
+                         "capture for this model/calibration. Point --capture-dir at a capture of this tree, "
+                         "or drop it to capture fresh.")
+    if not (results / "capture-verify.json").is_file():
+        raise BuildError(f"{capture} has no capture-verify.json in {results}; rerun the capture-verify stage")
+
+
+# ---------------------------------------------------------------- finalize
+
+
+def build_info(builder: "Builder26") -> dict:
+    cfg = builder.cfg
+    return {
+        "schema": BUILD_SCHEMA,
+        "name": cfg.name,
+        "artifact": str(cfg.artifact),
+        "artifact_bytes": cfg.artifact.stat().st_size if cfg.artifact.is_file() else None,
+        "model": str(cfg.model),
+        "assistant": str(cfg.assistant) if cfg.assistant else None,
+        "with_vision": cfg.with_vision,
+        "vision_tower": cfg.vision_tower if cfg.with_vision else None,
+        "format": cfg.format,
+        "down_format": cfg.down_format,
+        "expert_format_recipe": str(cfg.expert_format_recipe) if cfg.expert_format_recipe else None,
+        "calibrated": cfg.calibrated,
+        "calibration": ("cached capture" if cfg.capture_dir is not None else "fresh capture")
+        if cfg.calibrated else "rtn (uncalibrated)",
+        "solver_device": cfg.solver_device if cfg.calibrated else None,
+        "device": cfg.device,
+        "steps": [{"id": name, "status": rec.get("status"), "seconds": rec.get("seconds")}
+                  for name, rec in builder.state["steps"].items()],
+        "revision": builder.revision,
+        "built": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+
+
+def render_summary(info: dict) -> str:
+    steps = "\n".join(f"| {s['id']} | {s['status']} | {(s['seconds'] or 0):.0f} |" for s in info["steps"])
+    return "\n".join([
+        f"# {info['name']}",
+        "",
+        "Built by `python -m tools.convert.gemma4_26b_build` for `infernix-serve`.",
+        "",
+        "## What you built",
+        "",
+        f"- Model: {info['model']}",
+        f"- Expert banks: {info['format']}"
+        + (f" gate/up, {info['down_format']} down" if info["down_format"] else "")
+        + (f" (per-layer recipe {info['expert_format_recipe']})" if info["expert_format_recipe"] else ""),
+        f"- Calibration: {info['calibration']}"
+        + (f", solver device {info['solver_device']}" if info["solver_device"] else ""),
+        f"- MTP assistant: {info['assistant'] or 'none (--no-mtp)'}",
+        f"- Vision: {'tower ' + str(info['vision_tower']) if info['with_vision'] else 'text only'}",
+        f"- Artifact: {info['artifact']} ({info['artifact_bytes']} bytes)",
+        "",
+        "## Steps",
+        "",
+        "| step | status | seconds |",
+        "|---|---|---|",
+        steps,
+        "",
+        f"Engine revision {info['revision']}; built {info['built']}.",
+        "",
+    ])
+
+
+def finalize(builder: "Builder26") -> None:
+    cfg = builder.cfg
+    cfg.out_dir.mkdir(parents=True, exist_ok=True)
+    info = build_info(builder)
+    write_json(cfg.out_dir / f"{cfg.name}.gemma4-26b-build.json", info)
+    (cfg.out_dir / "BUILD-SUMMARY.md").write_text(render_summary(info), encoding="utf-8")
+    if cfg.serve and builder.server_exe is not None:
+        from . import gemma4_build_launcher as launcher_tools
+
+        info_obj = builder.read_artifact_info()
+        profile = launcher_tools.artifact_profile(info_obj, profile="dc26b-general")
+        launcher_tools.write_launcher(
+            cfg.out_dir / f"serve-{cfg.name}.cmd", cfg.artifact, builder.server_exe, profile,
+            cuda_bin=builder.serve.cuda_bin, info=info_obj, vision=cfg.with_vision,
+        )
+        builder.log(f"wrote {cfg.out_dir / f'serve-{cfg.name}.cmd'}")
+
+
+# ---------------------------------------------------------------- runner
+
+
+class Builder26:
+    """Runs the 26B plan in order, skipping steps whose done-marker matches, and records every step."""
+
+    def __init__(
+        self,
+        cfg: Build26Config,
+        steps: list[Step],
+        identity: dict,
+        serve=None,
+        *,
+        server_exe: Path | None = None,
+        runner=run_child,
+        out=print,
+        artifact_info=None,
+    ):
+        self.cfg, self.steps, self.identity = cfg, steps, identity
+        self.protected = protected_inputs(cfg)
+        self.server_exe = server_exe
+        self.serve = serve
+        self.disk_free = lambda path: shutil.disk_usage(path).free
+        self.runner, self.out = runner, out
+        self.artifact_info = artifact_info
+        self.fingerprint = fingerprint_of(identity)
+        self.state: dict = {}
+        self.revision = ""
+        self._log_path: Path | None = None
+
+    @property
+    def state_path(self) -> Path:
+        return self.cfg.work("build-state.json")
+
+    def save(self) -> None:
+        write_json(self.state_path, self.state)
+
+    def read_artifact_info(self):
+        from . import gemma4_build_launcher as launcher_tools
+
+        if self.artifact_info is None:
+            self.artifact_info = launcher_tools.artifact_info(self.cfg.artifact)
+        return self.artifact_info
+
+    def open_work_dir(self) -> None:
+        state = load_state(self.cfg.work_dir, self.fingerprint, self.identity)
+        if state is not None:
+            self.state = state
+            return
+        work = self.cfg.work_dir
+        work.mkdir(parents=True, exist_ok=True)
+        (work / "logs").mkdir(exist_ok=True)
+        self.state = {"schema": STATE_SCHEMA, "fingerprint": self.fingerprint, "identity": self.identity,
+                      "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "steps": {}}
+        self.save()
+
+    def remove(self, path: Path) -> None:
+        owner = build.overlapping_input(path, self.protected)
+        if owner is not None:
+            raise BuildError(f"refusing to remove {path}: it is or contains the explicit input {owner}")
+        build.remove_path(path)
+
+    def check_ownership(self) -> None:
+        for step in self.steps:
+            for path in step.outputs or ():
+                owner = build.overlapping_input(path, self.protected)
+                if owner is not None:
+                    raise BuildError(f"step {step.id} would own {path}, which is or contains the explicit input "
+                                     f"{owner}: a build never removes or rewrites its inputs")
+
+    def check_outputs_free(self) -> None:
+        for step in self.steps:
+            if not step.external or step.id in self.state["steps"]:
+                continue
+            for path in step.outputs or ():
+                if path.exists():
+                    raise BuildError(f"Output already exists: {path}. This build never overwrites; choose another "
+                                     "--name or --out-dir, or move the file away.")
+
+    def step_key(self, step: Step) -> str:
+        args = step.argv[1:] if step.argv else [step.id]
+        return hashlib.sha256(json.dumps([self.fingerprint, step.id, args, step.env]).encode()).hexdigest()
+
+    def log(self, message: str) -> None:
+        if self._log_path is not None:
+            with self._log_path.open("a", encoding="utf-8") as stream:
+                stream.write(message + "\n")
+
+    def finished(self, step: Step) -> bool:
+        record = self.state["steps"].get(step.id)
+        if not record or record.get("status") != "done" or record.get("key") != self.step_key(step):
+            return False
+        pruned = set(record.get("pruned", []))
+        return all(path.exists() or str(path) in pruned for path in step.outputs or ())
+
+    def run_step(self, index: int, step: Step) -> None:
+        total = len(self.steps)
+        if self.finished(step):
+            self.out(f"[{index}/{total}] {step.id}: already done, skipped")
+            return
+        for path in step.outputs or ():
+            if path.exists() and (not step.external or step.id in self.state["steps"]):
+                self.remove(path)
+        self._log_path = self.cfg.work("logs", f"{index:02d}-{step.id}.log")
+        started = time.time()
+        self.out(f"[{index}/{total}] {step.id}: {step.title}; log {self._log_path}")
+        self.state["steps"][step.id] = {"status": "running", "key": self.step_key(step),
+                                        "log": str(self._log_path),
+                                        "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        self.save()
+        try:
+            if step.call is not None:
+                step.call(self)
+                code = 0
+            else:
+                code = self.runner(step.argv, self._log_path, step.env, REPO_ROOT, lambda last: None)
+                if step.id == "verify":
+                    self.cfg.work("verify.json").write_text(
+                        self._log_path.read_text(encoding="utf-8"), encoding="utf-8")
+        except BaseException as error:
+            self.state["steps"][step.id].update(status="failed", seconds=time.time() - started, error=str(error))
+            self.save()
+            raise
+        if code != 0:
+            self.state["steps"][step.id].update(status="failed", seconds=time.time() - started,
+                                                error=f"exit code {code}")
+            self.save()
+            raise BuildError(f"step {step.id} failed (exit code {code}). Log: {self._log_path}\n"
+                             f"    last line: {tail_line(self._log_path)}\n"
+                             "    Fix the cause and rerun the same command: finished steps are skipped.")
+        self.state["steps"][step.id].update(status="done", seconds=time.time() - started,
+                                            finished=time.strftime("%Y-%m-%dT%H:%M:%S"))
+        self.save()
+        self.out(f"[{index}/{total}] {step.id}: done in {self.state['steps'][step.id]['seconds'] / 60:.1f} min")
+
+    def run(self) -> None:
+        self.check_ownership()
+        self.open_work_dir()
+        self.check_outputs_free()
+        self.cfg.out_dir.mkdir(parents=True, exist_ok=True)
+        if self.cfg.calibrated and self.cfg.capture_dir is not None:
+            verify_capture_identity(self.cfg, self.cfg.capture_dir, self.cfg.work("results"))
+        for index, step in enumerate(self.steps, 1):
+            try:
+                self.run_step(index, step)
+            except Exception as error:
+                message = str(error) if isinstance(error, BuildError) else f"step {step.id} failed: {error}"
+                raise BuildError(message) from error
+
+    def cleanup(self) -> bool:
+        if not self.cfg.keep_work:
+            build.remove_path(self.cfg.work_dir.resolve())
+            return True
+        return False
+
+
+# ---------------------------------------------------------------- CLI
+
+
+def build26_parser():
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="python -m tools.convert.gemma4_26b_build",
+        description="Build a Gemma 4 26B-A4B .ninfer in one command: calibrated routed-GPTQ banks from your own "
+                    "calibration text (or a verified capture cache), or explicit --rtn bring-up banks; then the "
+                    "converter, the postcheck, canonical verification, receipts and a 26B launcher profile.",
+    )
+    add = parser.add_argument
+    add("--model", required=True, type=Path,
+        help="pinned 26B-A4B checkpoint directory (BF16, 30 layers, 128 experts; only read)")
+    add("--out-dir", required=True, type=Path, help="where the artifact and receipts go; never overwritten")
+    add("--work-dir", type=Path, default=None,
+        help="scratch and resume state (default: <out-dir>/work-<name>); put it on a big fast drive")
+    add("--name", help="artifact name (default: <model dir>-26b)")
+    add("--assistant", type=Path, help="Gemma4AssistantForCausalLM directory embedded as the mtp component")
+    add("--no-mtp", action="store_true", help="build without the MTP assistant (pass this or --assistant)")
+    add("--mtp-weights", choices=("bf16", "fp8", "q4_g32"), default=None,
+        help="assistant layer projection storage (default fp8)")
+    add("--mtp-head", choices=("bf16", "fp8", "q4_g32"), default=None,
+        help="assistant vocabulary head storage (default fp8, or bf16 with --mtp-weights bf16)")
+    add("--with-vision", action="store_true", help="embed the image tower (default: text only)")
+    add("--vision-tower", choices=("bf16", "q8", "fp8"), default="q8", help="tower encoding with --with-vision")
+    add("--format", default="q4_g64_fp16",
+        help="expert bank gate/up format (q4_g32/q4_g64/q4_g128/q4_g256/q5_g64 _fp16; default q4_g64_fp16)")
+    add("--down-format", default=None, help="expert bank down format (default: --format)")
+    add("--expert-format-recipe", type=Path, default=None,
+        help="JSON per-layer/role expert format recipe (mutually exclusive with --format/--down-format)")
+    add("--calibration-text", type=Path, default=None,
+        help="your UTF-8 calibration text for a fresh capture (required unless --capture-dir or --rtn)")
+    add("--capture-dir", type=Path, default=None,
+        help="a completed capture directory to reuse (verified against this model's tree/tokenizer/calibration "
+             "rows; a foreign capture is refused)")
+    add("--rtn", action="store_true",
+        help="skip calibration: RTN expert banks packed by the converter (bring-up quality, no quality claim)")
+    add("--solver-device", choices=("cuda", "cpu"), default="cuda",
+        help="calibrated solve device: cuda (default, the batched GPU engine) or cpu (the exact byte-identical "
+             "route); cuda without a CUDA device fails, never falls back")
+    add("--threads", type=int, default=16, help="solver CPU threads (default 16)")
+    add("--gpu-cap-gib", type=float, default=28.5, help="GPU memory cap for the capture/solver/proof (default 28.5)")
+    add("--device", choices=("cuda", "cpu"), default="cuda", help="the converter's device (default cuda)")
+    add("--text-projections", choices=("bf16", "fp8"), default="bf16",
+        help="text trunk attention projection storage (bf16 default; fp8 is the lossy measurement variant)")
+    add("--text-head", choices=("bf16", "fp8"), default="bf16", help="text vocabulary head storage")
+    add("--source", default="google/gemma-4-26B-A4B-it", help="provenance source name")
+    add("--revision", default="4d7ae4984b7db7de8f8457170b3f1a419ee76d52", help="provenance source revision")
+    add("--license", default="Apache-2.0", help="provenance license note")
+    add("--assistant-source", default="google/gemma-4-26B-A4B-it-assistant", help="assistant provenance name")
+    add("--assistant-revision", default="6e5aaaf4c42b98394530b8fda2e95cadd65c151c",
+        help="assistant provenance revision")
+    add("--gptq-python", type=Path, default=None,
+        help="python.exe of the GPTQ environment (default: $INFERNIX_GPTQ_PYTHON, else <checkout>/.venv-gptq)")
+    add("--serve", "--server-exe", dest="serve", type=Path, default=None,
+        help="infernix-serve executable for the generated launcher (default: newest found in this checkout)")
+    add("--no-launcher", action="store_true", help="do not generate a launcher")
+    add("--keep-work", action="store_true", help="keep the work dir after success")
+    add("--yes", action="store_true", help="do not ask for confirmation")
+    add("--dry-run", action="store_true", help="print the plan and checks, write nothing, exit 0")
+    add("--check", action="store_true", help="run only the preflight checks; exit 1 if any fails")
+    return parser
+
+
+def resolve_config(args) -> tuple[Build26Config, Path | None]:
+    """Turn flags into a config; every argument-only mistake is refused here, before any probe."""
+    model = args.model.resolve()
+    out_dir = args.out_dir.resolve()
+    if args.format not in GATE_UP_FORMATS:
+        raise ValueError(f"--format must be one of {', '.join(GATE_UP_FORMATS)}, got {args.format!r}")
+    if args.down_format is not None and args.down_format not in DOWN_FORMATS:
+        raise ValueError(f"--down-format must be one of {', '.join(DOWN_FORMATS)}, got {args.down_format!r}")
+    if args.expert_format_recipe is not None and (args.format != "q4_g64_fp16" or args.down_format is not None):
+        raise ValueError("--expert-format-recipe is mutually exclusive with --format/--down-format")
+    if args.no_mtp == (args.assistant is not None):
+        raise ValueError("Pass --assistant <dir> or explicitly --no-mtp")
+    if args.rtn and (args.calibration_text is not None or args.capture_dir is not None):
+        raise ValueError("--rtn skips calibration; --calibration-text/--capture-dir do not apply to it")
+    if not args.rtn and args.calibration_text is None and args.capture_dir is None:
+        raise ValueError("a calibrated build needs --calibration-text <file> (fresh capture) or --capture-dir "
+                         "<verified capture directory>; pass --rtn for the uncalibrated bring-up route")
+    if args.capture_dir is not None and args.calibration_text is None:
+        raise ValueError("--capture-dir reuses a capture made from a calibration text; pass the same "
+                         "--calibration-text so its rows can be re-verified")
+    name = safe_name(args.name) if args.name else safe_name(f"{model.name}-26b")
+    work_dir = (args.work_dir or out_dir / f"work-{name}").resolve()
+    if work_dir == out_dir:
+        raise ValueError("--work-dir must not be the output directory itself")
+    for label, path in (("--out-dir", out_dir), ("--work-dir", work_dir)):
+        if path == model or model in path.parents:
+            raise ValueError(f"{label} {path} is inside the source model directory; the source is only ever read")
+    cfg = Build26Config(
+        model=model, assistant=args.assistant.resolve() if args.assistant else None, out_dir=out_dir,
+        work_dir=work_dir, name=name, with_vision=args.with_vision, vision_tower=args.vision_tower,
+        format=args.format, down_format=args.down_format,
+        expert_format_recipe=args.expert_format_recipe.resolve() if args.expert_format_recipe else None,
+        calibration_text=args.calibration_text.resolve() if args.calibration_text else None,
+        capture_dir=args.capture_dir.resolve() if args.capture_dir else None, rtn=args.rtn,
+        solver_device=args.solver_device, threads=args.threads, gpu_cap_gib=args.gpu_cap_gib,
+        device=args.device, gptq_python=(args.gptq_python or default_gptq_python()).absolute(),
+        keep_work=args.keep_work, serve=not args.no_launcher, mtp_weights=args.mtp_weights,
+        mtp_head=args.mtp_head, text_projections=args.text_projections, text_head=args.text_head,
+        source=args.source, revision=args.revision, license=args.license,
+        assistant_source=args.assistant_source, assistant_revision=args.assistant_revision,
+    )
+    server = args.serve.resolve() if args.serve else (None if args.no_launcher else _find_server())
+    return cfg, server
+
+
+def _find_server() -> Path | None:
+    from . import gemma4_build_launcher as launcher_tools
+
+    return launcher_tools.find_server_exe(REPO_ROOT)
+
+
+def preflight26(cfg: Build26Config, probes, identity: dict) -> checks.Report:
+    report = checks.Report()
+    model = cfg.model
+    config_path = model / "config.json"
+    if not config_path.is_file():
+        report.add("fail", "model", f"{model} has no config.json", "--model must be a 26B-A4B checkpoint directory")
+    else:
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            report.add("fail", "model", f"{model}: {error}", "")
+            config = None
+        if config is not None:
+            text = config.get("text_config", {}) if isinstance(config.get("text_config"), dict) else {}
+            if not text.get("enable_moe_block"):
+                report.add("fail", "model", f"{config_path} does not declare text_config.enable_moe_block",
+                           "this builder is the 26B-A4B MoE route; a 31B dense tree uses gemma4_build")
+            elif text.get("num_hidden_layers") != LAYERS:
+                report.add("fail", "model", f"text_config.num_hidden_layers is {text.get('num_hidden_layers')}",
+                           f"the 26B route captures and solves {LAYERS} layers")
+            else:
+                report.add("ok", "model", f"{model}: 26B-A4B MoE, {LAYERS} layers")
+    if not (model / "tokenizer.json").is_file():
+        report.add("fail", "tokenizer", f"{model / 'tokenizer.json'} is missing", "restore tokenizer.json")
+    if cfg.assistant is not None:
+        from .gemma4_q4 import check_assistant
+
+        try:
+            check_assistant(cfg.assistant)
+            report.add("ok", "MTP assistant", str(cfg.assistant))
+        except (ValueError, OSError) as error:
+            report.add("fail", "MTP assistant", str(error), "pass --assistant <dir> or --no-mtp")
+    for label, path in (("--out-dir", cfg.out_dir), ("--work-dir", cfg.work_dir)):
+        resolved = path.resolve()
+        if resolved == model or model in resolved.parents:
+            report.add("fail", label, f"{path} is inside the source model directory",
+                       "the source is only ever read; choose a directory outside it")
+    if cfg.calibration_text is not None and not cfg.calibration_text.is_file():
+        report.add("fail", "calibration text", f"{cfg.calibration_text} not found",
+                   "pass your own UTF-8 calibration text file")
+    if cfg.capture_dir is not None and not (cfg.capture_dir / "capture-receipt.json").is_file():
+        report.add("fail", "capture dir", f"{cfg.capture_dir} has no capture-receipt.json",
+                   "point --capture-dir at a completed capture directory")
+    if cfg.gptq_python is None or not Path(cfg.gptq_python).is_file():
+        report.add("fail", "GPTQ environment", f"no interpreter at {cfg.gptq_python}",
+                   "python -m tools.convert.gemma4_build setup-gptq --venv <dir>, then --gptq-python")
+    else:
+        pins = checks.parse_pins(REPO_ROOT / "tools" / "gptq" / "requirements.txt", checks.GPTQ_PINS)
+        info = probes.python_info(str(cfg.gptq_python), checks.GPTQ_PINS, cuda=True)
+        if info is None or "error" in info:
+            report.add("fail", "GPTQ environment", f"{cfg.gptq_python} did not run", "rebuild it with setup-gptq")
+        else:
+            wrong = [f"{name} {info['packages'].get(name) or 'MISSING'} (pinned {pins[name]})" for name in pins
+                     if (info["packages"].get(name) or "").split("+")[0] != pins[name].split("+")[0]]
+            if wrong:
+                report.add("fail", "GPTQ environment", "; ".join(wrong), "rebuild with setup-gptq")
+            elif cfg.calibrated and cfg.solver_device == "cuda" and not info.get("cuda"):
+                report.add("fail", "GPTQ environment", f"torch in {cfg.gptq_python} cannot see CUDA",
+                           "pass --solver-device cpu or rebuild the environment with cu130 torch")
+            else:
+                report.add("ok", "GPTQ environment", str(cfg.gptq_python))
+    gpu = probes.gpu()
+    if cfg.calibrated and cfg.solver_device == "cuda":
+        if gpu is None:
+            report.add("fail", "GPU", "nvidia-smi found no NVIDIA GPU",
+                       "pass --solver-device cpu for the exact route, or install the driver")
+        elif gpu.free_mib / 1024 < SOLVER_VRAM_GIB:
+            report.add("fail", "GPU memory", f"{gpu.free_mib / 1024:.1f} GiB free; the solve peaks near 9.2 GiB",
+                       "close whatever uses the GPU and rerun")
+        else:
+            report.add("ok", "GPU", f"{gpu.name}, {gpu.free_mib / 1024:.1f} GiB free")
+    total, available = probes.ram()
+    if cfg.calibrated and available < SOLVER_RAM_GIB * 2**30:
+        report.add("fail", "RAM", f"{available / 2**30:.0f} GiB available; the route wants about {SOLVER_RAM_GIB} GiB",
+                   "close other programs and rerun")
+    else:
+        report.add("ok", "RAM", f"{available / 2**30:.0f} GiB available of {total / 2**30:.0f} GiB")
+    need = WORK_HARD_GIB * 2**30
+    free = probes.disk_free(cfg.work_dir)
+    if free < need:
+        report.add("fail", "disk", f"{cfg.work_dir} has {free / 2**30:.0f} GiB free; the route wants about "
+                   f"{WORK_HARD_GIB} GiB", "free space or choose a bigger work drive")
+    else:
+        report.add("ok", "disk", f"{cfg.work_dir}: {free / 2**30:.0f} GiB free")
+    try:
+        revision, dirty = probes.git_state()
+    except (subprocess.SubprocessError, OSError) as error:
+        report.add("fail", "infernix checkout", f"cannot read the git revision ({error})", "")
+        revision, dirty = "", []
+    if dirty:
+        report.add("fail", "infernix checkout", f"{len(dirty)} tracked file(s) modified",
+                   "commit or stash them: the receipt names the code that ran")
+    else:
+        report.add("ok", "infernix checkout", f"revision {revision[:12]}, clean")
+    return report
+
+
+def run_build26(args, probes) -> int:
+    cfg, server = resolve_config(args)
+    identity = build_identity(cfg)
+    report = preflight26(cfg, probes, identity)
+    print("Preflight")
+    print("\n".join(report.render()))
+    print()
+    if args.check:
+        print(f"{len(report.failed)} check(s) failed." if report.failed else "All checks passed.")
+        return 1 if report.failed else 0
+    steps = build_plan(cfg)
+    print("\n".join(f"  {step.id}: {step.title}" for step in steps))
+    print()
+    if args.dry_run:
+        if report.failed:
+            print(f"Dry run: nothing was written. {len(report.failed)} preflight check(s) above would stop a real run.")
+        else:
+            print("Dry run: nothing was written.")
+        return 0
+    if report.failed:
+        print(f"Not starting: {len(report.failed)} preflight check(s) failed (see the lines marked [FAIL]).",
+              file=sys.stderr)
+        return 1
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("infernix: not a terminal; pass --yes to start without a prompt", file=sys.stderr)
+            return 1
+        if input("Start the build? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Cancelled; nothing was written.")
+            return 1
+    from . import gemma4_build_cli as cli
+
+    serve = cli.ServeSettings(profile="dc26b-general", host=cli.launcher_tools.DEFAULT_HOST,
+                              port=cli.launcher_tools.DEFAULT_PORT, alias="gemma4-26b", context=262144,
+                              kv_dtype="fp8", model_match=cli.launcher_tools.DEFAULT_MODEL_MATCH,
+                              gemma4_qk=cli.launcher_tools.DEFAULT_GEMMA4_QK, server_exe=server,
+                              launcher=cfg.serve)
+    builder = Builder26(cfg, steps, identity, serve, server_exe=server)
+    try:
+        builder.revision = probes.git_state()[0]
+    except (subprocess.SubprocessError, OSError):
+        builder.revision = "unknown"
+    builder.run()
+    removed = builder.cleanup()
+    print()
+    print(f"Done. Artifact: {cfg.artifact}")
+    print(f"      Summary:  {cfg.out_dir / 'BUILD-SUMMARY.md'}")
+    if cfg.serve and server is not None:
+        print(f"      Launcher: {cfg.out_dir / f'serve-{cfg.name}.cmd'}")
+    print("      Work dir removed." if removed else f"      Work dir kept: {cfg.work_dir}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure:
+            reconfigure(encoding="utf-8")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    probes = checks.Probes()
+    try:
+        return run_build26(build26_parser().parse_args(argv), probes)
+    except (ValueError, OSError, BuildError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"infernix: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("infernix: interrupted; rerun the same command to resume", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

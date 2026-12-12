@@ -121,6 +121,9 @@ other commands:
   python -m tools.convert.gemma4_build launcher --artifact F --out FILE.cmd   write a launcher for an existing file
   python -m tools.convert.gemma4_build serve-check --launcher F.cmd   start the launcher's infernix-serve, probe the
                                        OpenAI endpoints, stop it again and write a serving receipt JSON
+  python -m tools.convert.gemma4_build 26b --model DIR --out-dir DIR [--calibration-text F |
+                                       --capture-dir DIR] [--rtn] [--solver-device cuda|cpu]   the one-command
+                                       Gemma 4 26B-A4B builder (calibrated routed-GPTQ or explicit RTN)
 
 Calibration text defaults to the pinned public corpus {CALIBRATION_REPO}@{CALIBRATION_REVISION[:12]}.
 Every shared calibration/evaluation input is hash-checked on each start against gemma4_build_inputs.json; pinned files that
@@ -724,6 +727,10 @@ def main(argv: list[str] | None = None, probes: Probes | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     probes = probes or Probes()
     try:
+        if argv and argv[0] == "26b":
+            from . import gemma4_26b_build as build26
+
+            return build26.main(argv[1:])
         if argv and argv[0] == "setup-gptq":
             return setup_gptq(setup_parser().parse_args(argv[1:]), probes)
         if argv and argv[0] == "serve-check":
