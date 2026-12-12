@@ -729,3 +729,10 @@ def test_q5_activation_recipes_differ_only_in_target_projection_permissions():
         assert a8.recipe.policies[(name, input_name)] == (
             "AllowA8" if name in projections(model) else "A16Only"
         )
+
+
+def test_assistant_hidden_size_follows_the_target(tmp_path):
+    assert check_assistant(assistant_dir(tmp_path, backbone_hidden_size=2816),
+                           backbone_hidden_size=2816)["backbone_hidden_size"] == 2816
+    with pytest.raises(ValueError, match="2816"):
+        check_assistant(assistant_dir(tmp_path, backbone_hidden_size=5376), backbone_hidden_size=2816)

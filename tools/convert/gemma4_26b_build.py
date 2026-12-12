@@ -1195,6 +1195,7 @@ def preflight26(cfg: Build26Config, probes, identity: dict) -> checks.Report:
     report = checks.Report()
     model = cfg.model
     config_path = model / "config.json"
+    text_hidden: int | None = None
     if not config_path.is_file():
         report.add("fail", "model", f"{model} has no config.json", "--model must be a 26B-A4B checkpoint directory")
     else:
@@ -1205,6 +1206,7 @@ def preflight26(cfg: Build26Config, probes, identity: dict) -> checks.Report:
             config = None
         if config is not None:
             text = config.get("text_config", {}) if isinstance(config.get("text_config"), dict) else {}
+            text_hidden = text.get("hidden_size") if isinstance(text.get("hidden_size"), int) else None
             if not text.get("enable_moe_block"):
                 report.add("fail", "model", f"{config_path} does not declare text_config.enable_moe_block",
                            "this builder is the 26B-A4B MoE route; a 31B dense tree uses gemma4_build")
@@ -1215,12 +1217,18 @@ def preflight26(cfg: Build26Config, probes, identity: dict) -> checks.Report:
                 report.add("ok", "model", f"{model}: 26B-A4B MoE, {LAYERS} layers")
     if not (model / "tokenizer.json").is_file():
         report.add("fail", "tokenizer", f"{model / 'tokenizer.json'} is missing", "restore tokenizer.json")
+    if cfg.with_vision and not (model / "processor_config.json").is_file():
+        report.add("fail", "vision", f"{model / 'processor_config.json'} is missing",
+                   "--with-vision needs the source processor_config.json: the converter records its hash")
     if cfg.assistant is not None:
         from .gemma4_q4 import check_assistant
 
         try:
-            check_assistant(cfg.assistant)
-            report.add("ok", "MTP assistant", str(cfg.assistant))
+            if text_hidden is None:
+                raise ValueError("the model's text_config.hidden_size is unreadable, so the MTP assistant's "
+                                 "backbone size cannot be checked")
+            check_assistant(cfg.assistant, backbone_hidden_size=text_hidden)
+            report.add("ok", "MTP assistant", f"{cfg.assistant} (backbone {text_hidden})")
         except (ValueError, OSError) as error:
             report.add("fail", "MTP assistant", str(error), "pass --assistant <dir> or --no-mtp")
     for label, path in (("--out-dir", cfg.out_dir), ("--work-dir", cfg.work_dir)):

@@ -269,8 +269,13 @@ def normalize_config(config: dict) -> dict:
     return result
 
 
-def check_assistant(path: Path) -> dict:
-    """Fail fast on a missing or mismatched MTP assistant; the converter checks full geometry."""
+def check_assistant(path: Path, backbone_hidden_size: int = 5376) -> dict:
+    """Fail fast on a missing or mismatched MTP assistant; the converter checks full geometry.
+
+    The assistant reads the target's K/V through its backbone projection, so it must be the assistant
+    of *this* target: `backbone_hidden_size` defaults to the 31B trunk (5376) and the 26B-A4B route
+    passes its own text hidden size (2816), never the 31B constant.
+    """
     config_path = path / "config.json"
     if not config_path.is_file() or not (
         (path / "model.safetensors").is_file() or (path / "model.safetensors.index.json").is_file()
@@ -279,8 +284,9 @@ def check_assistant(path: Path) -> dict:
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if config.get("architectures") != ["Gemma4AssistantForCausalLM"]:
         raise ValueError(f"{path} is not a Gemma 4 MTP assistant ({config.get('architectures')!r})")
-    if config.get("backbone_hidden_size") != 5376:
-        raise ValueError("MTP assistant backbone_hidden_size must be 5376 (Gemma 4 31B)")
+    if config.get("backbone_hidden_size") != backbone_hidden_size:
+        raise ValueError(f"MTP assistant backbone_hidden_size must be {backbone_hidden_size} "
+                         f"(this model's text hidden size), got {config.get('backbone_hidden_size')!r}")
     return config
 
 

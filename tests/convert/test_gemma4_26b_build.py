@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from dataclasses import replace
+import sys
 
 import pytest
 
@@ -792,3 +793,68 @@ def test_receipt_check_accepts_a_down_only_recipe_receipt(tmp_path):
     builder = Builder26(cfg, build_plan(cfg), build_identity(cfg), None, runner=FakeRunner(),
                         out=lambda m: None)
     b26.check_receipt(builder)
+
+# ---------------------------------------------------------------- optional-component preflight
+
+
+class FakeProbes:
+    """Machine probes with healthy defaults; preflight26 only reads these facts."""
+
+    def python_info(self, python, packages, cuda=False):
+        return {"packages": {name: None for name in packages}, "cuda": False}
+
+    def gpu(self):
+        from tools.convert import gemma4_build_checks as checks
+
+        return checks.GpuInfo("NVIDIA GeForce RTX 5090", 32607, 30000, "12.0")
+
+    def ram(self):
+        return (64 * 2**30, 60 * 2**30)
+
+    def disk_free(self, path):
+        return 500e9
+
+    def git_state(self):
+        return ("a" * 40, [])
+
+
+def optional_args(tmp_path: Path, *, assistant: Path | None, vision: bool = False) -> object:
+    model = make_model(tmp_path / "26b tree")
+    (tmp_path / "calib.txt").write_text("calibration text\n", encoding="utf-8")
+    argv = ["--model", str(model), "--out-dir", str(tmp_path / "out"), "--work-dir", str(tmp_path / "work"),
+            "--yes", "--no-launcher", "--calibration-text", str(tmp_path / "calib.txt"),
+            "--gptq-python", sys.executable]
+    if assistant is None:
+        argv.append("--no-mtp")
+    else:
+        argv += ["--assistant", str(assistant)]
+    if vision:
+        argv.append("--with-vision")
+    return b26.build26_parser().parse_args(argv)
+
+
+def finding(report, what):
+    return next(item for item in report.findings if item.what == what)
+
+
+@pytest.mark.parametrize(("assistant_hidden", "level"), [(2816, "ok"), (5376, "fail")])
+def test_preflight_checks_the_assistant_against_the_target_hidden_size(tmp_path, assistant_hidden, level):
+    assistant = tmp_path / "assistant"
+    assistant.mkdir()
+    (assistant / "config.json").write_text(json.dumps({
+        "architectures": ["Gemma4AssistantForCausalLM"], "backbone_hidden_size": assistant_hidden,
+    }), encoding="utf-8")
+    (assistant / "model.safetensors").write_bytes(b"x")
+    args = optional_args(tmp_path, assistant=assistant)
+    cfg, _ = resolve_config(args)
+    report = b26.preflight26(cfg, FakeProbes(), {})
+    assert finding(report, "MTP assistant").level == level
+
+
+def test_preflight_refuses_vision_without_the_source_processor_config(tmp_path):
+    args = optional_args(tmp_path, assistant=None, vision=True)
+    cfg, _ = resolve_config(args)
+    assert finding(b26.preflight26(cfg, FakeProbes(), {}), "vision").level == "fail"
+    (cfg.model / "processor_config.json").write_text("{}", encoding="utf-8")
+    report = b26.preflight26(cfg, FakeProbes(), {})
+    assert all(item.what != "vision" for item in report.findings)
