@@ -229,7 +229,7 @@ def test_the_cached_capture_plan_is_read_only_and_validates(tmp_path):
     classes = next(step for step in steps if step.id == "classes").argv
     assert classes[classes.index("--results") + 1] == str(results)
     proof = next(step for step in steps if step.id == "producer-proof").argv
-    assert proof[proof.index("--out") + 1] == str(cfg.work("results", "producer-proof.json"))
+    assert proof[proof.index("--out") + 1] == str(results / "producer-proof.json")
     assert proof[proof.index("--results") + 1] == str(results)
 
 

@@ -428,9 +428,9 @@ def build_plan(cfg: Build26Config) -> list[Step]:
                  outputs=(Path(capture_results_arg) / "class-counts.json",)),
             Step("producer-proof", "Prove the production producer matches the captured eager control", 5,
                  [str(cfg.gptq_python), "-m", PROOF_TOOL, "--tree", tree_arg, "--capture", str(capture),
-                  "--results", capture_results_arg, "--out", str(results / "producer-proof.json"),
-                  "--gpu-cap-gib", str(cfg.gpu_cap_gib)],
-                 outputs=(results / "producer-proof.json",)),
+                 "--results", capture_results_arg, "--out", str(Path(capture_results_arg) / "producer-proof.json"),
+                 "--gpu-cap-gib", str(cfg.gpu_cap_gib)],
+                 outputs=(Path(capture_results_arg) / "producer-proof.json",)),
         ]
         steps += _solve_steps(cfg, banks, results, Path(capture_results_arg), Path(tree_arg), capture)
         steps += [
