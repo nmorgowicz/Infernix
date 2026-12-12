@@ -178,6 +178,10 @@ def test_the_fresh_calibrated_plan_runs_the_supported_chain_in_order(tmp_path):
     solve = by_id["solve"].argv
     assert solve[:3] == [str(cfg.gptq_python), "-m", "tools.gptq.wholemodel_solve"]
     assert "--layers" in solve and solve[solve.index("--layers") + 1] == "0-29"
+    # --classes/--proof name the capture run's own results dir; --results is this build's results dir.
+    assert solve[solve.index("--classes") + 1] == str(cfg.work("capture-results", "class-counts.json"))
+    assert solve[solve.index("--proof") + 1] == str(cfg.work("capture-results", "producer-proof.json"))
+    assert solve[solve.index("--results") + 1] == str(cfg.work("results"))
     convert = by_id["convert"].argv
     assert convert[:3] == [cfg.python, "-m", "tools.convert.gemma4_26b"]
     assert convert[convert.index("--expert-bank-dir") + 1] == str(cfg.work("banks", "routed"))
