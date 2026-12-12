@@ -91,9 +91,11 @@ is resized to a 48-pixel grid (16-pixel patches pooled 3 x 3) so that it yields 
   error: gemma4 vision soft-token budget 560 (plus boi/eoi) does not fit the 512-token prefill chunk
   ```
 
-  Chunk 2048 profiles (the 32 GB class) allow every budget; chunk 1024 allows up to 560; the **512-token tiers (24 GB
-  and 16 GB) are limited to 280** (measured on both models: 280 starts at chunk 512; 560 and 1120 are refused at chunk 512,
-  1120 is refused at chunk 1024, 560 starts at chunk 1024).
+  Chunk 2048 profiles allow every budget; chunk 1024 allows up to 560; a **512-token chunk is limited to 280**
+  (measured on both models: 280 starts at chunk 512; 560 and 1120 are refused at chunk 512, 1120 is refused at
+  chunk 1024, 560 starts at chunk 1024). The generated 24 GB and 16 GB launcher profiles (`dc26b-24gb`,
+  `dc26b-16gb`) use chunk 2048 at every context (operator 2026-12-10), so every budget fits them; an explicit
+  smaller `--prefill-chunk` limits the budget again by the ladder above.
 - To ask for 1120: `--vision-max-soft-tokens 1120` at start (needs `--prefill-chunk 2048`), or
   `"vision_max_soft_tokens": 1120` on a request to a server whose cap allows it.
 

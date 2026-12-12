@@ -922,12 +922,12 @@ reference is exactly 0 by construction; every row is measured. Key-only needs on
 | `dc26b-16gb` | auto (startup fit) | FP8 | FP8 | on | **emulated** 16 GB class: 32k cold 56 / 65k cold 64 measured with BF16 KV; key-only is extrapolated |
 
 `python -m tools.convert.gemma4_build launcher --artifact <26B .ninfer> --profile …` writes these; an omitted
-`--profile` on a 26B artifact selects `dc26b-general`, and MTP d1 is the measured draft depth. Chunk 2048 is the
-adopted 26B plan (2026-12-09: greedy ids identical to chunk 512 after the partial-chunk tail fix, and the 32k
-PP/TG pair plus the 24/16 GB fit grid live in
-`docs/plans/20261209-dc26b-chunk-fit-vision.md`); `dc26b-24gb` and `dc26b-16gb` take it at or below 131,072 tokens
-(`dc26b-16gb`'s `auto` resolves to 131,072 there) and keep 512 above, where 262,144 leaves 636 / 352 MiB free at
-2048 and 16 GB TG goes erratic. Explicit flags
+`--profile` on a 26B artifact selects `dc26b-general`. MTP d2 is the default draft depth on every 26B profile
+(operator 2026-12-11; the engine's omitted-count resolution drafts two on the 26B MoE and one on the dense 31B;
+explicit `--draft-tokens 1` is the d1 control). Chunk 2048 is the adopted 26B plan at **every** context
+(operator 2026-12-10, after the width-invariant fixes; the 2026-12-09 adoption history and the 32k PP/TG pair live
+in `docs/plans/20261209-dc26b-chunk-fit-vision.md`); `dc26b-24gb` additionally turns on `--embedding-host` only
+for `auto` context or contexts above 131,072, and `dc26b-16gb` runs the automatic cold-expert tier. Explicit flags
 win; `--no-gemma4-key-only-kv` restores ordinary global K/V and `--gemma4-sliding-kv fp8` restores the smaller ring on
 the BF16 tiers (`--gemma4-sliding-kv bf16` on `dc26b-16gb`). The 16 GB profile asks for `--max-context auto`, so a
 card that cannot hold 262,144 starts at the largest context that fits instead of refusing.

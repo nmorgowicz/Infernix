@@ -137,7 +137,8 @@ measured with the generated command; the FP8 ring costs +2.1 % to +6.7 % KL on t
 [`q4q5-cm2`](../docs/weight-conversion.md#builder-preset-q4q5-cm2-opt-in-not-the-default-and-its-launcher-profiles).
 `--profile dc26b-general|dc26b-rp-quality|dc26b-24gb|dc26b-16gb` are launcher-only profiles of a Gemma 4 26B-A4B routed
 artifact (an omitted `--profile` there selects `dc26b-general`; `build` refuses them because the 26B route has no preset).
-All four use FP8 global KV, FP8 QK and MTP d1; `dc26b-general`, `dc26b-rp-quality` and `dc26b-24gb` keep the BF16
+All four use FP8 global KV, FP8 QK and MTP d2 (operator 2026-12-11; explicit `--draft-tokens 1` is the d1
+control); `dc26b-general`, `dc26b-rp-quality` and `dc26b-24gb` keep the BF16
 sliding ring (the FP8 ring saves only ~70-150 MiB on the 26B and no prompt speed at 131k); `dc26b-16gb` keeps FP8.
 The 26B profiles use chunk 2048; `dc26b-24gb` also emits `--embedding-host` above 131,072 and for auto context
 (operator, 2026-12-10). `dc26b-rp-quality` keeps 131,072 context (262,144 via
