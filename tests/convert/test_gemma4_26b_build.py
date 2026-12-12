@@ -103,7 +103,7 @@ def make_args(tmp_path: Path, **over) -> object:
     model = over.pop("model", None) or make_model(tmp_path / "26b tree")
     argv = ["--model", str(model), "--out-dir", str(tmp_path / "out"), "--no-mtp", "--yes", "--no-launcher"]
     argv += over.pop("extra", [])
-    if "--calibration-text" not in argv and "--rtn" not in argv:
+    if "--calibration-text" not in argv and "--rtn" not in argv and "--capture-dir" not in argv:
         argv += ["--calibration-text", str(tmp_path / "calib.txt")]
         (tmp_path / "calib.txt").write_text("calibration text\n", encoding="utf-8")
     return build26_parser().parse_args(argv)
@@ -292,14 +292,15 @@ def test_rtn_refuses_calibration_inputs(tmp_path):
             ["--model", str(model), "--out-dir", str(tmp_path / "out"), "--no-mtp", "--rtn",
              "--calibration-text", str(tmp_path / "calib.txt")]))
 
-def test_capture_dir_needs_the_same_calibration_text(tmp_path):
+def test_capture_dir_refuses_the_fresh_route_calibration_text(tmp_path):
     model = make_model(tmp_path / "model")
     capture = tmp_path / "cache"
     capture.mkdir()
-    with pytest.raises(ValueError, match="--calibration-text"):
+    with pytest.raises(ValueError, match="rendered calibration text"):
         resolve_config(build26_parser().parse_args(
             ["--model", str(model), "--out-dir", str(tmp_path / "out"), "--no-mtp",
-             "--capture-dir", str(capture)]))
+             "--capture-dir", str(capture), "--capture-results", str(tmp_path / "res"),
+             "--calibration-text", str(tmp_path / "calib.txt")]))
 
 
 def test_capture_dir_needs_the_capture_results_dir(tmp_path):
@@ -309,7 +310,7 @@ def test_capture_dir_needs_the_capture_results_dir(tmp_path):
     with pytest.raises(ValueError, match="--capture-results"):
         resolve_config(build26_parser().parse_args(
             ["--model", str(model), "--out-dir", str(tmp_path / "out"), "--no-mtp",
-             "--calibration-text", str(tmp_path / "calib.txt"), "--capture-dir", str(capture)]))
+             "--capture-dir", str(capture)]))
 
 
 def test_a_coarse_gate_up_format_needs_an_explicit_down_format(tmp_path):
@@ -417,7 +418,6 @@ def test_a_matching_capture_passes_identity(tmp_path):
     capture = make_capture(tmp_path / "cache", model, tree, calib, calib_text=rendered)
     cfg = cfg_for(tmp_path, model=model, extra=["--capture-dir", str(capture),
                                                 "--capture-results", str(make_capture_results(tmp_path / "res"))])
-    cfg = replace(cfg, calibration_text=rendered)
     verify_capture_identity(cfg, capture)
 
 
@@ -437,14 +437,14 @@ def test_a_stale_calibration_text_is_refused(tmp_path):
     rows = calibration_rows(rendered.read_text(encoding="utf-8"), tokenizer, 512, PREFIX_IDS)
     calib = tmp_path / "calib.pt"
     torch.save(torch.tensor(rows, dtype=torch.int32), calib)
-    capture = make_capture(tmp_path / "cache", model, tree, calib, calib_text=rendered)
-    # The user passes a different calibration text: the re-tokenized rows must differ.
+    capture = make_capture(tmp_path / "cache", model, tree, calib)  # no rendered text recorded
+    # The explicit override is a different text: the re-tokenized rows must differ.
     other = tmp_path / "other.txt"
     other.write_text("<bos> " + prefix_text + " " + " ".join(f"w{i:03d}" for i in range(100, 595)),
                      encoding="utf-8")
     cfg = cfg_for(tmp_path, model=model, extra=["--capture-dir", str(capture),
-                                                "--capture-results", str(make_capture_results(tmp_path / "res"))])
-    cfg = replace(cfg, calibration_text=other)
+                                                "--capture-results", str(make_capture_results(tmp_path / "res")),
+                                                "--capture-calib-text", str(other)])
     with pytest.raises(BuildError, match="differ from"):
         verify_capture_identity(cfg, capture)
 

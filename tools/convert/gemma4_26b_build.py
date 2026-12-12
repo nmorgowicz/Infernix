@@ -34,9 +34,9 @@ capture directory is a read-only dependency bundle: every later stage uses the t
 tensor and rendered calibration text that its own receipt names, plus the original capture run's
 results directory, which must be given explicitly with `--capture-results` (the receipt does not
 record it and the builder never guesses a sibling). The capture identity is checked against this
-run's tree, tokenizer, source and the user's `--calibration-text`: the rendered rows are
-re-tokenized and compared to the capture's recorded calibration tensor, so a foreign or stale
-calibration is refused before any expensive work.
+run's tree, tokenizer and source; its recorded rendered calibration text (from the receipt, or
+`--capture-calib-text` for receipts that record none) is re-tokenized and compared to its
+calibration tensor, so a foreign or stale calibration is refused before any expensive work.
 
 `--rtn` skips calibration entirely: the converter packs RTN banks itself (no capture, no solver, no
 postcheck), which is the bring-up route, never a calibrated build.
@@ -193,12 +193,22 @@ def build_identity(cfg: Build26Config) -> dict:
     calibration = None
     if not cfg.rtn:
         if cfg.capture_dir is not None:
+            # The rendered text is the capture's receipt-recorded dependency (or the explicit
+            # override); its hash identifies the calibration rows a resume is reusing.
+            rendered = cfg.capture_calib_text
+            if rendered is None:
+                try:
+                    recorded = _capture_receipt(cfg.capture_dir).get("calib_text")
+                    rendered = Path(recorded) if recorded else None
+                except (BuildError, OSError, ValueError):
+                    rendered = None
             calibration = {"mode": "cached", "capture_dir": str(cfg.capture_dir.resolve()),
                            "capture_results": (str(cfg.capture_results.resolve())
                                                if cfg.capture_results is not None else None),
                            "capture_calib_text": (str(cfg.capture_calib_text.resolve())
                                                   if cfg.capture_calib_text is not None else None),
-                           "calibration_text_sha256": build._hash_or_none(cfg.calibration_text)}
+                           "calib_text_sha256": (sha256_file(rendered)
+                                                 if rendered is not None and rendered.is_file() else None)}
         else:
             calibration = {"mode": "fresh", "calibration_text": str(cfg.calibration_text.resolve()),
                            "calibration_text_sha256": build._hash_or_none(cfg.calibration_text)}
@@ -400,8 +410,8 @@ def build_plan(cfg: Build26Config) -> list[Step]:
                 "capture", "Validate the read-only cached capture against this run's inputs", 1,
                 call=check_cached_capture,
                 note="the capture directory is never written; its tree, calibration tensor and "
-                     "rendered text come from its receipt, and the user's calibration text is "
-                     "re-tokenized and compared to it",
+                     "rendered text come from its receipt, and that rendered text is re-tokenized "
+                     "and compared to the capture's calibration tensor",
             ))
             # The cached route is a read-only dependency bundle: every later stage uses the tree,
             # calibration tensor and rendered text the capture's own receipt names, plus the
@@ -606,11 +616,10 @@ def cached_capture_bundle(cfg: Build26Config) -> dict[str, Path]:
 def verify_capture_identity(cfg: Build26Config, capture: Path) -> None:
     """A cached capture must name this run's tree, tokenizer and calibration rows, or the run refuses.
 
-    The capture directory is read-only: nothing here writes. The tree and calibration paths come from the
-    capture's own receipt, not from this run's work dir, because a cached capture was made elsewhere.
-    The user's `--calibration-text` is compared to the capture, not to the receipt entry it came
-    from: the rendered rows are re-tokenized and compared to the capture's recorded calibration
-    tensor, so a stale or foreign calibration text is refused.
+    The capture directory is read-only: nothing here writes. The tree, calibration tensor and
+    rendered text come from the capture's own receipt, not from this run's work dir, because a
+    cached capture was made elsewhere. The rendered rows are re-tokenized and compared to the
+    capture's recorded calibration tensor, so a stale or foreign calibration text is refused.
     """
     receipt = _capture_receipt(capture)
     tree, calib_pt = _capture_inputs(cfg, capture)
@@ -628,20 +637,19 @@ def verify_capture_identity(cfg: Build26Config, capture: Path) -> None:
         raise BuildError(f"{capture} was captured for different inputs ({', '.join(wrong)}); it is a foreign "
                          "capture for this model/calibration. Point --capture-dir at a capture of this tree, "
                          "or drop it to capture fresh.")
-    # The calibration identity: the user's rendered text must re-tokenize to the capture's tensor.
-    _check_calibration_text(cfg, calib_pt)
+    # The calibration identity: the capture's rendered text must re-tokenize to its tensor. The
+    # rendered text is a receipt-recorded dependency (or the explicit --capture-calib-text
+    # override for old receipts), never the fresh route's raw source text.
+    _check_calibration_text(cfg, cached_capture_bundle(cfg)["calib_text"], calib_pt)
 
 
-def _check_calibration_text(cfg: Build26Config, calib_pt: Path) -> None:
-    """Re-tokenize the user's rendered calibration text and compare it to the capture's tensor.
+def _check_calibration_text(cfg: Build26Config, rendered_text: Path, calib_pt: Path) -> None:
+    """Re-tokenize the capture's rendered calibration text and compare it to its tensor.
 
     This is the non-tautological half of the cached identity: the receipt's `calib_pt_sha256`
     only proves the tensor was not edited after the capture; this proves the tensor is the
-    render of the calibration text this run was given.
+    render of the rendered text the capture names or the user supplied for an old receipt.
     """
-    if cfg.calibration_text is None:
-        raise BuildError("a cached capture needs --calibration-text: the rendered rows it was captured "
-                         "from must be re-tokenized and compared to its calibration tensor")
     import torch
     from tokenizers import Tokenizer
 
@@ -649,7 +657,7 @@ def _check_calibration_text(cfg: Build26Config, calib_pt: Path) -> None:
 
     prefix = [int(value) for value in GEMMA4_CHAT_PREFIX.split(",")]
     tokenizer = Tokenizer.from_file(str(cfg.model / "tokenizer.json"))
-    rows = calibration_rows(cfg.calibration_text.read_text(encoding="utf-8"), tokenizer,
+    rows = calibration_rows(rendered_text.read_text(encoding="utf-8"), tokenizer,
                             CAPTURE_CONTEXT, prefix)
     expected = torch.tensor(rows, dtype=torch.int32)
     stored = torch.load(calib_pt, map_location="cpu")
@@ -658,8 +666,9 @@ def _check_calibration_text(cfg: Build26Config, calib_pt: Path) -> None:
                          f"[rows, {CAPTURE_CONTEXT}]")
     if not torch.equal(stored, expected):
         raise BuildError(f"the calibration text re-tokenizes to rows that differ from {calib_pt}: the "
-                         "cached capture was made from a different calibration. Pass the same "
-                         "--calibration-text, or drop --capture-dir to capture fresh.")
+                         "cached capture was made from a different calibration. Point --capture-dir at "
+                         "the capture made from this text (or pass the matching --capture-calib-text for "
+                         "an old receipt), or drop --capture-dir to capture fresh.")
 
 
 def check_render_receipt(builder: "Builder26") -> None:
@@ -1028,7 +1037,8 @@ def build26_parser():
     add("--expert-format-recipe", type=Path, default=None,
         help="JSON per-layer/role expert format recipe (mutually exclusive with --format/--down-format)")
     add("--calibration-text", type=Path, default=None,
-        help="your UTF-8 calibration source text for a fresh capture (required unless --capture-dir or --rtn)")
+        help="your UTF-8 calibration source text for a fresh capture (required unless --capture-dir or --rtn; "
+             "not used with --capture-dir, whose receipt names the rendered text)")
     add("--capture-dir", type=Path, default=None,
         help="a completed capture directory to reuse (verified against this model's tree/tokenizer/calibration "
              "rows; a foreign capture is refused)")
@@ -1036,7 +1046,7 @@ def build26_parser():
         help="the cached capture's original run results directory (down-precision.json, bit-identity.json); "
              "required with --capture-dir, never guessed")
     add("--capture-calib-text", type=Path, default=None,
-        help="the cached capture's rendered calibration-text file, for receipts that record no calib_text")
+        help="the cached capture's rendered calibration-text file, when its receipt records none")
     add("--rtn", action="store_true",
         help="skip calibration: RTN expert banks packed by the converter (bring-up quality, no quality claim)")
     add("--solver-device", choices=("cuda", "cpu"), default="cuda",
@@ -1084,12 +1094,13 @@ def resolve_config(args) -> tuple[Build26Config, Path | None]:
     if not args.rtn and args.calibration_text is None and args.capture_dir is None:
         raise ValueError("a calibrated build needs --calibration-text <file> (fresh capture) or --capture-dir "
                          "<verified capture directory>; pass --rtn for the uncalibrated bring-up route")
-    if args.capture_dir is not None and args.calibration_text is None:
-        raise ValueError("--capture-dir reuses a capture made from a calibration text; pass the same "
-                         "--calibration-text so its rows can be re-verified")
     if args.capture_dir is not None and args.capture_results is None:
         raise ValueError("--capture-dir needs --capture-results <dir>: the original capture run's results "
                          "directory is not recorded in the capture receipt and is never guessed")
+    if args.capture_dir is not None and args.calibration_text is not None:
+        raise ValueError("--capture-dir reuses the capture's rendered calibration text from its receipt; "
+                         "--calibration-text is the fresh-capture source. Drop it, or pass "
+                         "--capture-calib-text <rendered file> only when the receipt records none.")
     if args.format in COARSE_GATE_UP_FORMATS and args.down_format is None:
         raise ValueError(f"--format {args.format} is a coarse gate/up group; the down role defaults to it, "
                          "which the expert-bank geometry refuses (down's logical K is intermediate=704). "
