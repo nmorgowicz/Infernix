@@ -995,8 +995,9 @@ because the near-tie screen measured only the plain winner's drift; a preregiste
 was then fixed (exact plain top-2 tie, both picks in the other row's top-8, gap bounded by the candidate
 drift over the top-8 union), and the Gate 1 rerun exited 0 for d1/d2/d5. **`--draft-tokens 2` is therefore
 the generated-profile default** on `default`, `q5-quality`, `q5-long-context`, `cm2-32gb` and `cm2-24gb`;
-`memory-16gb` keeps 1 (its qualified layout and validator are d1-only), and the separate 26B launcher profiles stay
-d1 (d1 is the only depth measured on the 26B; see
+`memory-16gb` keeps 1 (its qualified layout and validator are d1-only), and since the operator's
+2026-12-11 decision the separate 26B `dc26b-*` launcher profiles also default to d2 (an explicit
+`--draft-tokens 1` is the d1 control; see
 [gemma4-model.md](maintainer/gemma4-model.md#context-capacity-and-kv-options-fp8v30-artifacts-2026-12-07)). d2 is a
 throughput choice with **no
 fidelity claim**; the per-request/CLI override is unchanged (tooling ledger C18).

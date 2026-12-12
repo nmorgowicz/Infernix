@@ -1064,8 +1064,9 @@ addendum §9.28.1.
 `infernix --gemma4-offload-frames N` is the first dynamic 26B-A4B expert offload: N device expert
 frames over the **shared** `runtime::expert_offload::ExpertResidency`, the mapped artifact records as
 the host backing, and the existing Gemma CPU host expert for the experts without a frame. It is
-opt-in, requires `--no-cuda-graph`, is exclusive with `--gemma4-host-experts`, vision and
-`--stream-experts`, may be combined with `--embedding-host`, and refuses `N` outside
+opt-in, requires `--no-cuda-graph`, is exclusive with `--gemma4-host-experts` and
+`--stream-experts`, may be combined with `--embedding-host` and with `--vision` (the `dc26b-16gb`
+auto-cold ladder prices the vision choice at each rung), and refuses `N` outside
 `[layers, layers × (experts−1)]`.
 MTP drafts are allowed on this tier: the assistant's own layers are dense, and its verification
 call (width `drafts + 1`) is a narrow round the miss assist serves. `0` (the default) leaves the

@@ -2477,6 +2477,15 @@ For `C=--max-concurrency`, total Device StateImage capacity is `C+H`, where `H` 
 storage, not a limit on total process RAM. `--no-prefix-reuse` disables cross-request history reads
 and writes; pause/replay recovery remains available.
 
+### Sampler ranges
+
+Every endpoint, process flag and direct Engine call shares one set of sampler ranges: `temperature`
+`0..10` (`0` is exact argmax), `top_p` and `min_p` `0..1`, `top_k` any non-negative integer (above the
+loaded model's ceiling — `64` for Gemma4, `20` for Qwen — it is clamped to the ceiling and the request
+succeeds; `0` keeps the model's default candidate width), and presence/frequency penalties `-5..5`;
+Chat `repetition_penalty` is accepted only at its neutral `1` (Gemma4 executes it; the other families
+refuse a value other than `1`). Outside a range a request fails with HTTP 400 naming the field.
+
 Run `./build/apps/infernix-serve --help` for the exact option contract.
 
 Serve writes human-readable operational records to stderr using
