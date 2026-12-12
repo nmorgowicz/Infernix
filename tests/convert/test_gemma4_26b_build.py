@@ -175,12 +175,16 @@ def test_the_fresh_calibrated_plan_runs_the_supported_chain_in_order(tmp_path):
     for step_id in ("capture-verify", "classes"):
         argv = by_id[step_id].argv
         assert "--gpu-cap-gib" not in argv, f"{step_id} must not pass --gpu-cap-gib"
+        assert argv[argv.index("--results") + 1] == str(cfg.work("results")), step_id
+    proof = by_id["producer-proof"].argv
+    assert proof[proof.index("--results") + 1] == str(cfg.work("capture-results"))
+    assert proof[proof.index("--out") + 1] == str(cfg.work("results", "producer-proof.json"))
     solve = by_id["solve"].argv
     assert solve[:3] == [str(cfg.gptq_python), "-m", "tools.gptq.wholemodel_solve"]
     assert "--layers" in solve and solve[solve.index("--layers") + 1] == "0-29"
-    # --classes/--proof name the capture run's own results dir; --results is this build's results dir.
-    assert solve[solve.index("--classes") + 1] == str(cfg.work("capture-results", "class-counts.json"))
-    assert solve[solve.index("--proof") + 1] == str(cfg.work("capture-results", "producer-proof.json"))
+    # The capture's results dir is only proof input; this build's analyses and the solver use work/results.
+    assert solve[solve.index("--classes") + 1] == str(cfg.work("results", "class-counts.json"))
+    assert solve[solve.index("--proof") + 1] == str(cfg.work("results", "producer-proof.json"))
     assert solve[solve.index("--results") + 1] == str(cfg.work("results"))
     convert = by_id["convert"].argv
     assert convert[:3] == [cfg.python, "-m", "tools.convert.gemma4_26b"]
@@ -225,12 +229,20 @@ def test_the_cached_capture_plan_is_read_only_and_validates(tmp_path):
     assert verify[verify.index("--calib-text") + 1] == str(rendered)
     assert verify[verify.index("--tree") + 1] == str(tree)
     assert "--gpu-cap-gib" not in verify
-    # The cached run's results directory is read-only: this build's own results land in work/results.
+    # The cached run's results directory is a read-only input: every write lands in work/results,
+    # and only the producer proof reads the cached directory (for down-precision.json).
+    assert verify[verify.index("--results") + 1] == str(cfg.work("results"))
     classes = next(step for step in steps if step.id == "classes").argv
-    assert classes[classes.index("--results") + 1] == str(results)
+    assert classes[classes.index("--results") + 1] == str(cfg.work("results"))
     proof = next(step for step in steps if step.id == "producer-proof").argv
-    assert proof[proof.index("--out") + 1] == str(results / "producer-proof.json")
     assert proof[proof.index("--results") + 1] == str(results)
+    assert proof[proof.index("--out") + 1] == str(cfg.work("results", "producer-proof.json"))
+    solve = next(step for step in steps if step.id == "solve").argv
+    assert solve[solve.index("--classes") + 1] == str(cfg.work("results", "class-counts.json"))
+    assert solve[solve.index("--proof") + 1] == str(cfg.work("results", "producer-proof.json"))
+    for step in steps:
+        for output in step.outputs or ():
+            assert results not in output.parents, f"{step.id} writes {output} into the cached results dir"
 
 
 def test_format_and_recipe_flags_reach_the_solver_and_converter(tmp_path):
@@ -575,7 +587,11 @@ def test_the_runner_executes_the_plan_in_order_and_writes_the_receipts(tmp_path)
                        "tools.gptq.wholemodel_capture", "tools.gptq.wholemodel_capture"]
     state = builder.state["steps"]
     assert all(record["status"] == "done" for record in state.values())
-    assert (cfg.out_dir / f"{cfg.name}.gemma4-26b-build.json").is_file()
+    receipt = json.loads((cfg.out_dir / f"{cfg.name}.gemma4-26b-build.json").read_text(encoding="utf-8"))
+    written = {item["id"]: item for item in receipt["steps"]}
+    # The receipt is written from inside finalize; it must not keep reporting its own step running.
+    assert written["finalize"]["status"] == "done"
+    assert written["finalize"]["seconds"] is not None
     assert (cfg.out_dir / "BUILD-SUMMARY.md").is_file()
 
 

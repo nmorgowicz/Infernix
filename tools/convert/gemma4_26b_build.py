@@ -301,12 +301,12 @@ def _recipe_groups(cfg: Build26Config) -> list[tuple[tuple[int, ...], str, str |
     return spans
 
 
-def _solve_steps(cfg: Build26Config, banks: Path, results: Path, capture_results: Path, tree: Path,
+def _solve_steps(cfg: Build26Config, banks: Path, results: Path, tree: Path,
                  capture: Path) -> list[Step]:
     """One solve step per format group; a uniform build is a single 0-29 step.
 
-    `--classes` and `--proof` name the files the capture run's own results directory holds
-    (class-counts.json, down-precision.json); `--results` is this build's own results directory.
+    `--classes` and `--proof` are this build's own results (the capture's results directory is a
+    read-only input, never where this build writes), and `--results` is the solver's output dir.
     """
     if cfg.expert_format_recipe is not None:
         groups = _recipe_groups(cfg)
@@ -321,7 +321,7 @@ def _solve_steps(cfg: Build26Config, banks: Path, results: Path, capture_results
         span = f"{first}-{last}"
         argv = [str(cfg.gptq_python), "-m", SOLVE_TOOL, "--tree", str(tree), "--capture", str(capture),
                 "--out", str(banks), "--results", str(results), "--classes",
-                str(capture_results / "class-counts.json"), "--proof", str(capture_results / "producer-proof.json"),
+                str(results / "class-counts.json"), "--proof", str(results / "producer-proof.json"),
                 "--layers", span, "--threads", str(cfg.threads), "--gpu-cap-gib",
                 str(cfg.gpu_cap_gib), "--solver-device", cfg.solver_device, "--format", gate_up]
         if down is not None and down != gate_up:
@@ -405,9 +405,10 @@ def build_plan(cfg: Build26Config) -> list[Step]:
             ))
             # The cached route is a read-only dependency bundle: every later stage uses the tree,
             # calibration tensor and rendered text the capture's own receipt names, plus the
-            # original capture run's results directory (given explicitly, never guessed). The
-            # capture's results directory is read-only here: this build's own results land in
-            # work/results, never in the cached run's directory.
+            # original capture run's results directory (given explicitly, never guessed). Only the
+            # producer proof reads that directory (down-precision.json); verify, classes, proof,
+            # solve and every other write land in this build's work/results, so a reused results
+            # directory is never rewritten.
             bundle = cached_capture_bundle(cfg)
             calib_pt_arg = str(bundle["calib_pt"])
             calib_text_arg = str(bundle["calib_text"])
@@ -418,21 +419,21 @@ def build_plan(cfg: Build26Config) -> list[Step]:
                  [str(cfg.gptq_python), "-m", CAPTURE_TOOL, "verify", "--dc", str(cfg.model),
                   "--calib-pt", calib_pt_arg,
                   "--calib-text", calib_text_arg, "--tree", tree_arg, "--out", str(capture),
-                  "--results", capture_results_arg],
-                 outputs=(Path(capture_results_arg) / "capture-verify.json",)),
+                  "--results", str(results)],
+                 outputs=(results / "capture-verify.json",)),
             Step("classes", "Classify the 3,840 expert cells from the capture's router ids", 5,
                  [str(cfg.gptq_python), "-m", CAPTURE_TOOL, "classes", "--dc", str(cfg.model),
                   "--calib-pt", calib_pt_arg,
                   "--calib-text", calib_text_arg, "--tree", tree_arg, "--out", str(capture),
-                  "--results", capture_results_arg],
-                 outputs=(Path(capture_results_arg) / "class-counts.json",)),
+                  "--results", str(results)],
+                 outputs=(results / "class-counts.json",)),
             Step("producer-proof", "Prove the production producer matches the captured eager control", 5,
                  [str(cfg.gptq_python), "-m", PROOF_TOOL, "--tree", tree_arg, "--capture", str(capture),
-                 "--results", capture_results_arg, "--out", str(Path(capture_results_arg) / "producer-proof.json"),
+                 "--results", capture_results_arg, "--out", str(results / "producer-proof.json"),
                  "--gpu-cap-gib", str(cfg.gpu_cap_gib)],
-                 outputs=(Path(capture_results_arg) / "producer-proof.json",)),
+                 outputs=(results / "producer-proof.json",)),
         ]
-        steps += _solve_steps(cfg, banks, results, Path(capture_results_arg), Path(tree_arg), capture)
+        steps += _solve_steps(cfg, banks, results, Path(tree_arg), capture)
         steps += [
             Step("convert", "Assemble the artifact with the solved routed banks (the converter verifies storage)",
                  5, [cfg.python, "-m", CONVERT_TOOL, str(cfg.model), str(cfg.artifact)]
@@ -789,6 +790,15 @@ def render_summary(info: dict) -> str:
 def finalize(builder: "Builder26") -> None:
     cfg = builder.cfg
     cfg.out_dir.mkdir(parents=True, exist_ok=True)
+    # This callable is the receipt writer, so its own state record is still `running` when
+    # build_info composes the steps; mark it done first or the receipt and summary permanently
+    # report finalize as running even though the run completed.
+    record = builder.state["steps"].get("finalize")
+    if record is not None and record.get("status") == "running":
+        record["status"] = "done"
+        started = record.get("started")
+        if started is not None:
+            record["seconds"] = max(0.0, time.time() - time.mktime(time.strptime(started, "%Y-%m-%dT%H:%M:%S")))
     info = build_info(builder)
     write_json(cfg.out_dir / f"{cfg.name}.gemma4-26b-build.json", info)
     (cfg.out_dir / "BUILD-SUMMARY.md").write_text(render_summary(info), encoding="utf-8")
