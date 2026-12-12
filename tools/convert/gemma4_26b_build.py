@@ -10,14 +10,17 @@ postcheck keep doing the work; no stage logic is copied here.
 
 Fresh calibration (the default when `--calibration-text` is given):
   calibration-text  render the source text as 400 chat-prefixed 512-token chunks
-                    (`gemma4_q4 calibration-text`)
-  make-calib        tokenize those chunks into the 400 x 512 int32 rows (.pt) (`make_calib`)
+                    (`gemma4_q4 calibration-text`); the render receipt must show `chunks 400`
+                    and `skipped 0` before anything expensive runs
+  make-calib        tokenize those chunks into the 400 x 512 int32 rows (.pt) (`make_calib`);
+                    the written tensor is re-loaded and checked for dtype, shape and row count
   tree              the 30-layer BF16 text tree (`wholemodel_capture build-tree`)
   capture           320-window activation capture (`wholemodel_capture capture`, resumable shards)
   capture-verify    capture identity and top-8 conservation (`wholemodel_capture verify`)
   classes           per-expert class counts (`wholemodel_capture classes`)
   producer-proof    the pre-bulk producer proof the solve requires
-  solve             routed + all-token GPTQ banks per layer (`wholemodel_solve`)
+  solve             routed + all-token GPTQ banks per layer (`wholemodel_solve`); a recipe is
+                    solved as exact per-format layer groups, never as one span
   convert           assemble the artifact with the solved routed banks (`gemma4_26b`)
   stock             the RTN stock build of the same source (the postcheck's comparison)
   alltoken          the all-token-arm build of the same source (the postcheck's second arm)
@@ -26,18 +29,24 @@ Fresh calibration (the default when `--calibration-text` is given):
   verify            canonical artifact verification (`gemma4_q4 verify`)
   finalize          build receipt, BUILD-SUMMARY.md and the launcher
 
-Cached calibration (`--capture-dir`): the same chain minus calibration-text/make-calib/tree, with the
-capture identity re-verified against the given calibration inputs. A capture directory is only a
-candidate cache: its producer receipt must name this model's tree, tokenizer and calibration rows, or
-the run refuses instead of silently quantizing with foreign activations. The capture directory stays
-read-only; every generated report and manifest lands in the new work area.
+Cached calibration (`--capture-dir`): the same chain minus calibration-text/make-calib/tree. The
+capture directory is a read-only dependency bundle: every later stage uses the tree, calibration
+tensor and rendered calibration text that its own receipt names, plus the original capture run's
+results directory, which must be given explicitly with `--capture-results` (the receipt does not
+record it and the builder never guesses a sibling). The capture identity is checked against this
+run's tree, tokenizer, source and the user's `--calibration-text`: the rendered rows are
+re-tokenized and compared to the capture's recorded calibration tensor, so a foreign or stale
+calibration is refused before any expensive work.
 
 `--rtn` skips calibration entirely: the converter packs RTN banks itself (no capture, no solver, no
 postcheck), which is the bring-up route, never a calibrated build.
 
-Source files are read-only; the artifact and every receipt are new files (never overwritten). The GPTQ
-stages run in their own interpreter (`--gptq-python`, `$INFERNIX_GPTQ_PYTHON`, or `<checkout>/.venv-gptq`);
-the converter runs in the interpreter that started this command.
+Source files are read-only; the artifact and every receipt are new files (never overwritten). The
+GPTQ stages run in their own interpreter (`--gptq-python`, `$INFERNIX_GPTQ_PYTHON`, or
+`<checkout>/.venv-gptq`), pinned against `tools/gptq/requirements.txt` in preflight; the
+converter, the calibration-text render and the canonical verify run in the interpreter that started
+this command. The work dir never contains the output directory, a source or the checkout, so a
+successful cleanup cannot delete a finished artifact.
 """
 
 from __future__ import annotations
@@ -92,7 +101,8 @@ GPTQ26_PINS = ("torch", "transformers", "tokenizers", "safetensors", "compressed
 SOLVER_VRAM_GIB = 12
 SOLVER_RAM_GIB = 40
 # Projected per-artifact/per-tree sizes (measured on the retained Dark-Craving 26B build): the work
-# tree is ~50 GB, the capture ~28 GB, both solver arms ~25 GB, one artifact ~19 GB.
+# tree is ~50 GB, the capture ~28 GB, both solver arms ~25 GB, one artifact ~19 GB. BANKS_GIB is
+# format-aware in `projected_disk` (q5 banks and their artifacts run larger).
 TREE_GIB = 50
 CAPTURE_GIB = 28
 BANKS_GIB = 25
@@ -100,6 +110,9 @@ ARTIFACT_GIB = 19
 DISK_FLOOR_GIB = 100  # keep at least this free on C: and D: after every projected write
 GATE_UP_FORMATS = ("q4_g32_fp16", "q4_g64_fp16", "q4_g128_fp16", "q4_g256_fp16", "q5_g64_fp16")
 DOWN_FORMATS = ("q4_g32_fp16", "q4_g64_fp16", "q5_g64_fp16")
+# The converter's own bank geometry: a coarse gate/up group (g128/g256) is admitted for gate/up
+# only, because down's logical K is intermediate=704, which a coarse group does not divide.
+COARSE_GATE_UP_FORMATS = ("q4_g128_fp16", "q4_g256_fp16")
 
 
 @dataclass
@@ -118,6 +131,8 @@ class Build26Config:
     expert_format_recipe: Path | None
     calibration_text: Path | None
     capture_dir: Path | None
+    capture_results: Path | None  # the cached capture's original run results dir (required with --capture-dir)
+    capture_calib_text: Path | None  # explicit rendered-text override for receipts that lack calib_text
     rtn: bool
     solver_device: str
     threads: int
@@ -156,8 +171,8 @@ class Build26Config:
 
 def protected_inputs(cfg: Build26Config) -> tuple[Path, ...]:
     """Explicit external inputs: a build step may read them, never remove, move or rewrite them."""
-    given = [cfg.model, cfg.assistant, cfg.calibration_text, cfg.capture_dir, cfg.expert_format_recipe,
-             cfg.gptq_python]
+    given = [cfg.model, cfg.assistant, cfg.calibration_text, cfg.capture_dir, cfg.capture_results,
+             cfg.capture_calib_text, cfg.expert_format_recipe, cfg.gptq_python]
     return tuple(Path(path).resolve() for path in given if path is not None)
 
 
@@ -179,6 +194,10 @@ def build_identity(cfg: Build26Config) -> dict:
     if not cfg.rtn:
         if cfg.capture_dir is not None:
             calibration = {"mode": "cached", "capture_dir": str(cfg.capture_dir.resolve()),
+                           "capture_results": (str(cfg.capture_results.resolve())
+                                               if cfg.capture_results is not None else None),
+                           "capture_calib_text": (str(cfg.capture_calib_text.resolve())
+                                                  if cfg.capture_calib_text is not None else None),
                            "calibration_text_sha256": build._hash_or_none(cfg.calibration_text)}
         else:
             calibration = {"mode": "fresh", "calibration_text": str(cfg.calibration_text.resolve()),
@@ -246,11 +265,14 @@ def _expert_method_label(cfg: Build26Config) -> str:
     return f"gptq_{tag}_{cfg.solver_device}"
 
 
-def _recipe_groups(cfg: Build26Config) -> list[tuple[int, int, str, str | None]]:
-    """Contiguous (first, last, gate_up, down) solve groups for an expert-format recipe.
+def _recipe_groups(cfg: Build26Config) -> list[tuple[tuple[int, ...], str, str | None]]:
+    """Exact (layers, gate_up, down) solve groups for an expert-format recipe.
 
-    The solver takes one `--format`/`--down-format` per invocation, so a heterogeneous recipe is solved
-    as one grouped solve per distinct (gate_up, down) pair. A uniform recipe collapses to one group.
+    The solver takes one `--format`/`--down-format` per invocation and one contiguous `--layers`
+    span, so a heterogeneous recipe is solved as one grouped solve per distinct (gate_up, down)
+    pair, each group's layers listed exactly. A group whose layers are not contiguous is split
+    into contiguous runs: never widened into a span that would re-solve another group's layers in
+    the wrong format. A uniform recipe collapses to one group.
     """
     from .gemma4_expert_recipe import load_recipe, resolve_expert_formats
 
@@ -266,9 +288,16 @@ def _recipe_groups(cfg: Build26Config) -> list[tuple[int, int, str, str | None]]
         roles = formats[layer]
         key = (roles["gate_up"], roles["down"])
         groups.setdefault(key, []).append(layer)
-    spans: list[tuple[int, int, str, str | None]] = []
+    spans: list[tuple[tuple[int, ...], str, str | None]] = []
     for (gate_up, down), layers in sorted(groups.items(), key=lambda item: item[1][0]):
-        spans.append((layers[0], layers[-1], gate_up, down))
+        runs: list[list[int]] = []
+        for layer in layers:
+            if runs and layer == runs[-1][-1] + 1:
+                runs[-1].append(layer)
+            else:
+                runs.append([layer])
+        for run in runs:
+            spans.append((tuple(run), gate_up, down))
     return spans
 
 
@@ -277,19 +306,24 @@ def _solve_steps(cfg: Build26Config, banks: Path, results: Path, tree: Path, cap
     if cfg.expert_format_recipe is not None:
         groups = _recipe_groups(cfg)
     else:
-        groups = [(0, LAYERS - 1, cfg.format, cfg.down_format)]
+        groups = [(tuple(range(LAYERS)), cfg.format, cfg.down_format)]
     steps = []
-    for index, (first, last, gate_up, down) in enumerate(groups):
+    for index, (layers, gate_up, down) in enumerate(groups):
+        first, last = layers[0], layers[-1]
+        # The solver takes one inclusive `--layers` span; a noncontiguous group would be widened
+        # into a span that re-solves another group's layers in the wrong format, so it is solved
+        # as exact runs (see `_recipe_groups`), each run one contiguous span.
+        span = f"{first}-{last}"
         argv = [str(cfg.gptq_python), "-m", SOLVE_TOOL, "--tree", str(tree), "--capture", str(capture),
                 "--out", str(banks), "--results", str(results), "--classes",
                 str(results / "class-counts.json"), "--proof", str(results / "producer-proof.json"),
-                "--layers", f"{first}-{last}", "--threads", str(cfg.threads), "--gpu-cap-gib",
+                "--layers", span, "--threads", str(cfg.threads), "--gpu-cap-gib",
                 str(cfg.gpu_cap_gib), "--solver-device", cfg.solver_device, "--format", gate_up]
         if down is not None and down != gate_up:
             argv += ["--down-format", down]
         steps.append(Step(
             "solve" if index == 0 else f"solve-{index}",
-            f"Solve the routed and all-token GPTQ banks for layers {first}-{last} ({gate_up}"
+            f"Solve the routed and all-token GPTQ banks for layers {span} ({gate_up}"
             + (f"/{down} down" if down and down != gate_up else "")
             + f"; {cfg.solver_device})",
             40, argv,
@@ -303,6 +337,10 @@ def build_plan(cfg: Build26Config) -> list[Step]:
     """The ordered steps with their exact commands. Pure: touches no file."""
     tree = cfg.work("tree")
     capture = cfg.capture_dir if cfg.capture_dir is not None else cfg.work("capture")
+    # The capture run's own results directory (it writes down-precision.json and bit-identity.json
+    # there) and this build's results directory are distinct on the cached route: the capture's
+    # directory is a read-only input and must never be written by this build.
+    capture_results = cfg.work("capture-results")
     results = cfg.work("results")
     banks = cfg.work("banks")
     stock = cfg.work("stock") / f"{cfg.name}-stock.ninfer"
@@ -318,7 +356,12 @@ def build_plan(cfg: Build26Config) -> list[Step]:
                       str(cfg.model / "tokenizer.json"), "--source", str(cfg.calibration_text),
                       "--prefix-ids", GEMMA4_CHAT_PREFIX, "--chunks", str(CALIBRATION_CHUNKS),
                       "--ctx-size", str(CAPTURE_CONTEXT), "--out", str(calib_text)],
-                     outputs=(calib_text,)),
+                     outputs=(calib_text,),
+                     note="the render receipt must show chunks 400 and skipped 0; a short render "
+                          "is refused before the tree is built"),
+                Step("check-render", "Check the rendered calibration text has exactly 400 clean rows", 1,
+                     call=check_render_receipt,
+                     note="chunks 400 and skipped 0; a short render is refused before the tree"),
                 Step("make-calib", "Tokenize the rendered chunks into the 400 x 512 int32 rows", 1,
                      [str(cfg.gptq_python), "-m", MAKE_CALIB_TOOL, "--text", str(calib_text),
                       "--tokenizer", str(cfg.model / "tokenizer.json"), "--out", str(calib_pt),
@@ -329,47 +372,62 @@ def build_plan(cfg: Build26Config) -> list[Step]:
                           "--out", str(tree), "--layers", str(LAYERS)],
                      outputs=(tree / "build-receipt.json",),
                      note="an interrupted tree dir is removed and rebuilt; the source is never touched"),
+                Step("check-calib", "Validate the rendered calibration rows before the capture", 1,
+                     call=check_calib_rows,
+                     note="int32 [400, 512], every row starts with the frozen chat prefix; a short or "
+                          "malformed render fails here, not after the capture"),
+            ]
+            calib_pt_arg = str(calib_pt)
+            calib_text_arg = str(calib_text)
+            tree_arg = str(tree)
+            capture_results_arg = str(capture_results)
+            steps += [
+                Step("capture", "Capture the 320-window activation shards (resumable; about 25 min on the GPU)",
+                     30, [str(cfg.gptq_python), "-m", CAPTURE_TOOL, "capture", "--dc", str(cfg.model),
+                          "--calib-pt", calib_pt_arg,
+                          "--calib-text", calib_text_arg, "--tree", tree_arg, "--out", str(capture),
+                          "--results", capture_results_arg, "--gpu-cap-gib", str(cfg.gpu_cap_gib)],
+                     outputs=(capture / "capture-receipt.json",),
+                     note="resumes from complete shards whose producer receipt matches this run"),
             ]
         else:
             steps.append(Step(
                 "capture", "Validate the read-only cached capture against this run's inputs", 1,
                 call=check_cached_capture,
-                note="the capture directory is never written; its tree and calibration come from its receipt",
+                note="the capture directory is never written; its tree, calibration tensor and "
+                     "rendered text come from its receipt, and the user's calibration text is "
+                     "re-tokenized and compared to it",
             ))
-            calib_pt_arg = str(cfg.capture_dir / "calib.pt")
-        if cfg.capture_dir is None:
-            calib_pt_arg = str(cfg.work("calib.pt"))
-            steps += [
-                Step("capture", "Capture the 320-window activation shards (resumable; about 25 min on the GPU)",
-                     30, [str(cfg.gptq_python), "-m", CAPTURE_TOOL, "capture", "--dc", str(cfg.model),
-                          "--calib-pt", calib_pt_arg,
-                          "--calib-text", str(cfg.calibration_text), "--tree", str(tree), "--out", str(capture),
-                          "--results", str(results), "--gpu-cap-gib", str(cfg.gpu_cap_gib)],
-                     outputs=(capture / "capture-receipt.json",),
-                     note="resumes from complete shards whose producer receipt matches this run"),
-            ]
-        else:
-            calib_pt_arg = str(cfg.capture_dir / "calib.pt")
+            # The cached route is a read-only dependency bundle: every later stage uses the tree,
+            # calibration tensor and rendered text the capture's own receipt names, plus the
+            # original capture run's results directory (given explicitly, never guessed). The
+            # capture's results directory is read-only here: this build's own results land in
+            # work/results, never in the cached run's directory.
+            bundle = cached_capture_bundle(cfg)
+            calib_pt_arg = str(bundle["calib_pt"])
+            calib_text_arg = str(bundle["calib_text"])
+            tree_arg = str(bundle["tree"])
+            capture_results_arg = str(bundle["results"])
         steps += [
             Step("capture-verify", "Verify every capture shard against the producer identity", 5,
                  [str(cfg.gptq_python), "-m", CAPTURE_TOOL, "verify", "--dc", str(cfg.model),
                   "--calib-pt", calib_pt_arg,
-                  "--calib-text", str(cfg.calibration_text), "--tree", str(tree), "--out", str(capture),
-                  "--results", str(results)],
+                  "--calib-text", calib_text_arg, "--tree", tree_arg, "--out", str(capture),
+                  "--results", capture_results_arg],
                  outputs=(results / "capture-verify.json",)),
             Step("classes", "Classify the 3,840 expert cells from the capture's router ids", 5,
                  [str(cfg.gptq_python), "-m", CAPTURE_TOOL, "classes", "--dc", str(cfg.model),
                   "--calib-pt", calib_pt_arg,
-                  "--calib-text", str(cfg.calibration_text), "--tree", str(tree), "--out", str(capture),
-                  "--results", str(results)],
+                  "--calib-text", calib_text_arg, "--tree", tree_arg, "--out", str(capture),
+                  "--results", capture_results_arg],
                  outputs=(results / "class-counts.json",)),
             Step("producer-proof", "Prove the production producer matches the captured eager control", 5,
-                 [str(cfg.gptq_python), "-m", PROOF_TOOL, "--tree", str(tree), "--capture", str(capture),
-                  "--results", str(results), "--out", str(results / "producer-proof.json"), "--gpu-cap-gib",
-                  str(cfg.gpu_cap_gib)],
+                 [str(cfg.gptq_python), "-m", PROOF_TOOL, "--tree", tree_arg, "--capture", str(capture),
+                  "--results", capture_results_arg, "--out", str(results / "producer-proof.json"),
+                  "--gpu-cap-gib", str(cfg.gpu_cap_gib)],
                  outputs=(results / "producer-proof.json",)),
         ]
-        steps += _solve_steps(cfg, banks, results, tree, capture)
+        steps += _solve_steps(cfg, banks, results, Path(tree_arg), capture)
         steps += [
             Step("convert", "Assemble the artifact with the solved routed banks (the converter verifies storage)",
                  5, [cfg.python, "-m", CONVERT_TOOL, str(cfg.model), str(cfg.artifact)]
@@ -444,18 +502,59 @@ def check_receipt(builder: "Builder26") -> None:
     if not receipt.get("artifact_id"):
         raise BuildError("converter receipt has no artifact_id")
     provenance = receipt.get("provenance") or {}
-    expected = "mixed" if cfg.expert_format_recipe is not None else cfg.format
-    if provenance.get("expert_format") != expected:
+    # The converter writes the recipe's resolved per-role formats: one format when every layer
+    # agrees, "mixed" only when the role actually varies. Derive the expectation from the same
+    # resolution the converter runs, never a blanket "mixed" for every recipe.
+    expected = _expected_receipt_formats(cfg)
+    if provenance.get("expert_format") != expected[0]:
         raise BuildError(f"converter receipt expert_format is {provenance.get('expert_format')!r}, "
-                         f"expected {expected!r}")
+                         f"expected {expected[0]!r}")
+    if provenance.get("expert_down_format") != expected[1]:
+        raise BuildError(f"converter receipt expert_down_format is {provenance.get('expert_down_format')!r}, "
+                         f"expected {expected[1]!r}")
     if not cfg.artifact.is_file() or cfg.artifact.stat().st_size == 0:
         raise BuildError(f"{cfg.artifact} is missing or empty")
     builder.log(f"receipt ok: {len(files)} files, {payload} payload bytes, artifact {receipt['artifact_id']}")
 
 
+def _expected_receipt_formats(cfg: Build26Config) -> tuple[str, str]:
+    """The (gate_up, down) expert_format strings the converter's receipt must carry.
+
+    The converter (`gemma4_26b`) resolves a recipe per layer and writes the single format when
+    every layer agrees for that role, else "mixed". A uniform recipe and a recipe that varies
+    only the down projection therefore keep their real format names, not a blanket "mixed".
+    """
+    if cfg.expert_format_recipe is None:
+        return cfg.format, cfg.down_format or cfg.format
+    from .gemma4_expert_recipe import load_recipe, resolve_expert_formats
+
+    config = json.loads((cfg.model / "config.json").read_text(encoding="utf-8"))
+    text = config["text_config"] if isinstance(config.get("text_config"), dict) else config
+    doc = load_recipe(cfg.expert_format_recipe, layers=LAYERS, experts=int(text["num_experts"]))
+    formats = resolve_expert_formats(
+        doc, layers=LAYERS, experts=int(text["num_experts"]),
+        hidden=int(text["hidden_size"]), intermediate=int(text["moe_intermediate_size"]),
+    )
+    gate_up = {roles["gate_up"] for roles in formats.values()}
+    down = {roles["down"] for roles in formats.values()}
+    return (gate_up.pop() if len(gate_up) == 1 else "mixed",
+            down.pop() if len(down) == 1 else "mixed")
+
+
+def _capture_receipt(capture: Path) -> dict:
+    receipt_path = capture / "capture-receipt.json"
+    if not receipt_path.is_file():
+        raise BuildError(f"{capture} has no capture-receipt.json: it is not a completed capture directory")
+    receipt = read_json(receipt_path)
+    if receipt.get("complete") is not True:
+        raise BuildError(f"{capture} is not a completed capture (capture-receipt.json says "
+                         f"complete={receipt.get('complete')!r})")
+    return receipt
+
+
 def _capture_inputs(cfg: Build26Config, capture: Path) -> tuple[Path, Path]:
     """The (tree, calib_pt) a cached capture was made from, read from its own receipt."""
-    receipt = read_json(capture / "capture-receipt.json")
+    receipt = _capture_receipt(capture)
     tree = Path(receipt.get("tree") or "")
     calib_pt = Path(receipt.get("calib_pt") or "")
     if not tree.is_dir() or not (tree / "build-receipt.json").is_file():
@@ -466,19 +565,48 @@ def _capture_inputs(cfg: Build26Config, capture: Path) -> tuple[Path, Path]:
     return tree, calib_pt
 
 
+def cached_capture_bundle(cfg: Build26Config) -> dict[str, Path]:
+    """The read-only dependency bundle a cached capture needs: tree, calib tensor, rendered text, results.
+
+    The tree, calibration tensor and rendered calibration text come from the capture's own receipt
+    (`tree`, `calib_pt`, `calib_text`). Receipts written before `calib_text` was recorded may lack
+    it; then the rendered text must be given explicitly with `--capture-calib-text` (never guessed
+    as a sibling). The original capture run's results directory is not recorded by the receipt, so
+    it must be given explicitly with `--capture-results`; the builder never guesses a sibling.
+    """
+    receipt = _capture_receipt(cfg.capture_dir)
+    tree, calib_pt = _capture_inputs(cfg, cfg.capture_dir)
+    calib_text = Path(receipt.get("calib_text") or "") if receipt.get("calib_text") else None
+    if calib_text is None:
+        calib_text = cfg.capture_calib_text
+        if calib_text is None:
+            raise BuildError(f"{cfg.capture_dir}'s capture receipt records no calib_text: pass "
+                             "--capture-calib-text <rendered calibration-text file> so the capture's "
+                             "rendered input is an explicit dependency, not a guessed sibling")
+    results = cfg.capture_results
+    if results is None:
+        raise BuildError(f"--capture-dir {cfg.capture_dir} needs --capture-results <dir>: the original "
+                         "capture run's results directory (down-precision.json, bit-identity.json) is "
+                         "not recorded in the capture receipt and is never guessed")
+    if not (results / "down-precision.json").is_file():
+        raise BuildError(f"--capture-results {results} has no down-precision.json: it is not the "
+                         "original capture run's results directory")
+    if not (results / "bit-identity.json").is_file():
+        raise BuildError(f"--capture-results {results} has no bit-identity.json: it is not the "
+                         "original capture run's results directory")
+    return {"tree": tree, "calib_pt": calib_pt, "calib_text": calib_text, "results": results}
+
+
 def verify_capture_identity(cfg: Build26Config, capture: Path) -> None:
     """A cached capture must name this run's tree, tokenizer and calibration rows, or the run refuses.
 
     The capture directory is read-only: nothing here writes. The tree and calibration paths come from the
     capture's own receipt, not from this run's work dir, because a cached capture was made elsewhere.
+    The user's `--calibration-text` is compared to the capture, not to the receipt entry it came
+    from: the rendered rows are re-tokenized and compared to the capture's recorded calibration
+    tensor, so a stale or foreign calibration text is refused.
     """
-    receipt_path = capture / "capture-receipt.json"
-    if not receipt_path.is_file():
-        raise BuildError(f"{capture} has no capture-receipt.json: it is not a completed capture directory")
-    receipt = read_json(receipt_path)
-    if receipt.get("complete") is not True:
-        raise BuildError(f"{capture} is not a completed capture (capture-receipt.json says "
-                         f"complete={receipt.get('complete')!r})")
+    receipt = _capture_receipt(capture)
     tree, calib_pt = _capture_inputs(cfg, capture)
     producer = receipt.get("producer", {})
     expected = {
@@ -494,15 +622,104 @@ def verify_capture_identity(cfg: Build26Config, capture: Path) -> None:
         raise BuildError(f"{capture} was captured for different inputs ({', '.join(wrong)}); it is a foreign "
                          "capture for this model/calibration. Point --capture-dir at a capture of this tree, "
                          "or drop it to capture fresh.")
+    # The calibration identity: the user's rendered text must re-tokenize to the capture's tensor.
+    _check_calibration_text(cfg, calib_pt)
+
+
+def _check_calibration_text(cfg: Build26Config, calib_pt: Path) -> None:
+    """Re-tokenize the user's rendered calibration text and compare it to the capture's tensor.
+
+    This is the non-tautological half of the cached identity: the receipt's `calib_pt_sha256`
+    only proves the tensor was not edited after the capture; this proves the tensor is the
+    render of the calibration text this run was given.
+    """
+    if cfg.calibration_text is None:
+        raise BuildError("a cached capture needs --calibration-text: the rendered rows it was captured "
+                         "from must be re-tokenized and compared to its calibration tensor")
+    import torch
+    from tokenizers import Tokenizer
+
+    from tools.gptq.make_calib import calibration_rows
+
+    prefix = [int(value) for value in GEMMA4_CHAT_PREFIX.split(",")]
+    tokenizer = Tokenizer.from_file(str(cfg.model / "tokenizer.json"))
+    rows = calibration_rows(cfg.calibration_text.read_text(encoding="utf-8"), tokenizer,
+                            CAPTURE_CONTEXT, prefix)
+    expected = torch.tensor(rows, dtype=torch.int32)
+    stored = torch.load(calib_pt, map_location="cpu")
+    if stored.dtype != torch.int32 or stored.ndim != 2 or stored.shape[1] != CAPTURE_CONTEXT:
+        raise BuildError(f"{calib_pt} is {stored.dtype} {tuple(stored.shape)}, expected int32 "
+                         f"[rows, {CAPTURE_CONTEXT}]")
+    if not torch.equal(stored, expected):
+        raise BuildError(f"the calibration text re-tokenizes to rows that differ from {calib_pt}: the "
+                         "cached capture was made from a different calibration. Pass the same "
+                         "--calibration-text, or drop --capture-dir to capture fresh.")
+
+
+def check_render_receipt(builder: "Builder26") -> None:
+    """The fresh route's first gate: the render receipt shows exactly 400 clean chunks, zero skipped.
+
+    `calibration-text` silently skips chunks that do not re-encode cleanly, and `make_calib` does
+    not enforce the row count, so a short render would only surface at `capture` (after the tree
+    was built). This refuses it before the tree, with an actionable message.
+    """
+    cfg = builder.cfg
+    receipt_path = cfg.work("calibration-text.json")
+    if not receipt_path.is_file():
+        raise BuildError(f"calibration-text wrote no receipt at {receipt_path}: the render did not "
+                         "complete; rerun the build")
+    receipt = read_json(receipt_path)
+    chunks, skipped = receipt.get("chunks"), receipt.get("skipped")
+    if chunks != CALIBRATION_CHUNKS or skipped != 0:
+        raise BuildError(f"calibration-text rendered {chunks} chunks with {skipped} skipped; the "
+                         f"capture needs exactly {CALIBRATION_CHUNKS} clean rows. Use a longer or "
+                         "cleaner source text (or fewer chunks) and rerun.")
+    builder.log(f"render ok: {chunks} chunks, {skipped} skipped")
+
+
+def check_calib_rows(builder: "Builder26") -> None:
+    """The fresh route's pre-capture gate: the rendered rows are exactly 400 clean int32 512-token rows.
+
+    `calibration-text` silently skips chunks that do not re-encode cleanly and `make_calib` does
+    not enforce the row count, so a short render would only surface at `capture` (after the tree
+    was built). This checks the render receipt and the written tensor before the capture starts.
+    """
+    cfg = builder.cfg
+    calib_text = cfg.work("calibration-text.txt")
+    calib_pt = cfg.work("calib.pt")
+    receipt_path = calib_text.with_suffix(".json")
+    if not receipt_path.is_file():
+        raise BuildError(f"calibration-text wrote no receipt at {receipt_path}: the render did not "
+                         "complete; rerun the build")
+    receipt = read_json(receipt_path)
+    chunks, skipped = receipt.get("chunks"), receipt.get("skipped")
+    if chunks != CALIBRATION_CHUNKS or skipped != 0:
+        raise BuildError(f"calibration-text rendered {chunks} chunks with {skipped} skipped; the "
+                         f"capture needs exactly {CALIBRATION_CHUNKS} clean rows. Use a longer or "
+                         "cleaner source text (or fewer chunks) and rerun.")
+    import torch
+
+    if not calib_pt.is_file():
+        raise BuildError(f"{calib_pt} is missing: make-calib did not write the calibration tensor")
+    stored = torch.load(calib_pt, map_location="cpu")
+    if stored.dtype != torch.int32 or tuple(stored.shape) != (CALIBRATION_CHUNKS, CAPTURE_CONTEXT):
+        raise BuildError(f"{calib_pt} is {stored.dtype} {tuple(stored.shape)}, expected int32 "
+                         f"[{CALIBRATION_CHUNKS}, {CAPTURE_CONTEXT}]")
+    prefix = [int(value) for value in GEMMA4_CHAT_PREFIX.split(",")]
+    head = torch.tensor(prefix, dtype=torch.int32).expand(CALIBRATION_CHUNKS, -1)
+    if not torch.equal(stored[:, : len(prefix)], head):
+        raise BuildError(f"{calib_pt} rows do not all start with the frozen chat prefix")
+    builder.log(f"calibration rows ok: int32 {tuple(stored.shape)}, {skipped} skipped")
 
 
 def check_cached_capture(builder: "Builder26") -> None:
     """The cached-route 'capture' step: validate the read-only capture without writing to it."""
     cfg = builder.cfg
     capture = cfg.capture_dir
-    tree, calib_pt = _capture_inputs(cfg, capture)
+    bundle = cached_capture_bundle(cfg)
     verify_capture_identity(cfg, capture)
-    builder.log(f"cached capture ok: tree {tree}, calibration {calib_pt}")
+    builder.log(f"cached capture ok: tree {bundle['tree']}, calibration {bundle['calib_pt']}, "
+                f"text {bundle['calib_text']}, results {bundle['results']}")
 
 
 # ---------------------------------------------------------------- finalize
@@ -689,7 +906,14 @@ class Builder26:
             if path.exists():
                 self.remove(path)
             elif step.id == "tree" and path.parent.exists() and not path.parent.is_symlink():
-                self.remove(path.parent)
+                # build-tree refuses an existing out dir, so an interrupted tree (killed after the
+                # step exited 0 but before the state was saved) is pruned. Only a directory this
+                # build owns is pruned: the tree dir must be inside this build's own work dir, so a
+                # reused tree, capture, results, checkout or output can never be deleted.
+                work = self.cfg.work_dir.resolve()
+                parent = path.parent.resolve()
+                if parent == work or work in parent.parents:
+                    self.remove(path.parent)
         self._log_path = self.cfg.work("logs", f"{index:02d}-{step.id}.log")
         started = time.time()
         self.out(f"[{index}/{total}] {step.id}: {step.title}; log {self._log_path}")
@@ -735,8 +959,23 @@ class Builder26:
                 raise BuildError(message) from error
 
     def cleanup(self) -> bool:
+        """Delete this build's own work dir after success; returns whether it did.
+
+        The work dir never contains the output directory, a source or the checkout (resolve_config
+        refuses those), so a successful cleanup cannot delete a finished artifact.
+        """
         if not self.cfg.keep_work:
-            build.remove_path(self.cfg.work_dir.resolve())
+            work = self.cfg.work_dir.resolve()
+            protected = [self.cfg.out_dir.resolve(), self.cfg.model.resolve(), REPO_ROOT.resolve()]
+            if self.cfg.assistant:
+                protected.append(self.cfg.assistant.resolve())
+            if self.cfg.capture_dir is not None:
+                protected += [self.cfg.capture_dir.resolve()]
+                if self.cfg.capture_results is not None:
+                    protected.append(self.cfg.capture_results.resolve())
+            if any(work == item or work in item.parents for item in protected):
+                raise BuildError(f"refusing to delete {work}: it contains the output, a source or the checkout")
+            build.remove_path(work)
             return True
         return False
 
@@ -778,6 +1017,11 @@ def build26_parser():
     add("--capture-dir", type=Path, default=None,
         help="a completed capture directory to reuse (verified against this model's tree/tokenizer/calibration "
              "rows; a foreign capture is refused)")
+    add("--capture-results", type=Path, default=None,
+        help="the cached capture's original run results directory (down-precision.json, bit-identity.json); "
+             "required with --capture-dir, never guessed")
+    add("--capture-calib-text", type=Path, default=None,
+        help="the cached capture's rendered calibration-text file, for receipts that record no calib_text")
     add("--rtn", action="store_true",
         help="skip calibration: RTN expert banks packed by the converter (bring-up quality, no quality claim)")
     add("--solver-device", choices=("cuda", "cpu"), default="cuda",
@@ -828,10 +1072,18 @@ def resolve_config(args) -> tuple[Build26Config, Path | None]:
     if args.capture_dir is not None and args.calibration_text is None:
         raise ValueError("--capture-dir reuses a capture made from a calibration text; pass the same "
                          "--calibration-text so its rows can be re-verified")
+    if args.capture_dir is not None and args.capture_results is None:
+        raise ValueError("--capture-dir needs --capture-results <dir>: the original capture run's results "
+                         "directory is not recorded in the capture receipt and is never guessed")
+    if args.format in COARSE_GATE_UP_FORMATS and args.down_format is None:
+        raise ValueError(f"--format {args.format} is a coarse gate/up group; the down role defaults to it, "
+                         "which the expert-bank geometry refuses (down's logical K is intermediate=704). "
+                         "Pass --down-format q4_g32_fp16, q4_g64_fp16 or q5_g64_fp16.")
     name = safe_name(args.name) if args.name else safe_name(f"{model.name}-26b")
     work_dir = (args.work_dir or out_dir / f"work-{name}").resolve()
-    if work_dir == out_dir:
-        raise ValueError("--work-dir must not be the output directory itself")
+    if work_dir == out_dir or work_dir in out_dir.parents:
+        raise ValueError("--work-dir must not be the output directory or contain it; a successful cleanup "
+                         "deletes the work dir, so the artifact must live outside it")
     for label, path in (("--out-dir", out_dir), ("--work-dir", work_dir)):
         if path == model or model in path.parents:
             raise ValueError(f"{label} {path} is inside the source model directory; the source is only ever read")
@@ -841,7 +1093,10 @@ def resolve_config(args) -> tuple[Build26Config, Path | None]:
         format=args.format, down_format=args.down_format,
         expert_format_recipe=args.expert_format_recipe.resolve() if args.expert_format_recipe else None,
         calibration_text=args.calibration_text.resolve() if args.calibration_text else None,
-        capture_dir=args.capture_dir.resolve() if args.capture_dir else None, rtn=args.rtn,
+        capture_dir=args.capture_dir.resolve() if args.capture_dir else None,
+        capture_results=args.capture_results.resolve() if args.capture_results else None,
+        capture_calib_text=args.capture_calib_text.resolve() if args.capture_calib_text else None,
+        rtn=args.rtn,
         solver_device=args.solver_device, threads=args.threads, gpu_cap_gib=args.gpu_cap_gib,
         device=args.device, gptq_python=(args.gptq_python or default_gptq_python()).absolute(),
         keep_work=args.keep_work, serve=not args.no_launcher, mtp_weights=args.mtp_weights,
@@ -862,15 +1117,47 @@ def resolve_config(args) -> tuple[Build26Config, Path | None]:
     return cfg, server
 
 
+def _bank_scale(cfg: Build26Config) -> float:
+    """The bank/artifact size multiplier of this build's formats, from the real bank geometry.
+
+    q4_g64 is the measured baseline (BANKS_GIB/ARTIFACT_GIB); q5_g64 carries a 5-bit code plus a
+    high plane, so its banks and every artifact built from them run larger. Coarse gate/up groups
+    are smaller than g64. The scale is derived from the actual contract, never a constant that
+    omits a large real product.
+    """
+    from tools.convert.gemma4_experts import expert_bank_contract
+
+    gate_up = cfg.format
+    down = cfg.down_format or cfg.format
+    if cfg.expert_format_recipe is not None:
+        from .gemma4_expert_recipe import load_recipe, resolve_expert_formats
+
+        config = json.loads((cfg.model / "config.json").read_text(encoding="utf-8"))
+        text = config["text_config"] if isinstance(config.get("text_config"), dict) else config
+        doc = load_recipe(cfg.expert_format_recipe, layers=LAYERS, experts=int(text["num_experts"]))
+        formats = resolve_expert_formats(
+            doc, layers=LAYERS, experts=int(text["num_experts"]),
+            hidden=int(text["hidden_size"]), intermediate=int(text["moe_intermediate_size"]),
+        )
+        gate_up = next(iter({roles["gate_up"] for roles in formats.values()}))
+        down = next(iter({roles["down"] for roles in formats.values()}))
+    contract = expert_bank_contract(gate_up, (128, 2816, 704), down)
+    baseline = expert_bank_contract("q4_g64_fp16", (128, 2816, 704), "q4_g64_fp16")
+    return contract.layer_bytes / baseline.layer_bytes
+
+
 def projected_disk(cfg: Build26Config) -> dict[str, int]:
     """Bytes each drive must hold for this build, so preflight can keep the 100 GiB floors on C: and D:."""
     gib = 2**30
-    work = TREE_GIB + CAPTURE_GIB + BANKS_GIB + 2 * ARTIFACT_GIB + 2  # tree+capture+banks+stock+alltoken+slack
+    scale = _bank_scale(cfg) if cfg.calibrated else 1.0
+    banks = BANKS_GIB * scale
+    artifact = ARTIFACT_GIB * scale
+    work = TREE_GIB + CAPTURE_GIB + banks + 2 * artifact + 2  # tree+capture+banks+stock+alltoken+slack
     if cfg.capture_dir is not None:
-        work = BANKS_GIB + 2 * ARTIFACT_GIB + 2  # the capture is reused, not rewritten
+        work = banks + 2 * artifact + 2  # the capture is reused, not rewritten
     if not cfg.calibrated:
         work = ARTIFACT_GIB + 2
-    out = ARTIFACT_GIB + 1  # the routed artifact plus receipts/summary
+    out = artifact + 1  # the routed artifact plus receipts/summary
     needs: dict[str, int] = {}
     for path, amount in ((cfg.work_dir, work * gib), (cfg.out_dir, out * gib)):
         drive = path.drive.upper().rstrip("\\") or path.anchor
@@ -918,9 +1205,31 @@ def preflight26(cfg: Build26Config, probes, identity: dict) -> checks.Report:
     if cfg.calibration_text is not None and not cfg.calibration_text.is_file():
         report.add("fail", "calibration text", f"{cfg.calibration_text} not found",
                    "pass your own UTF-8 calibration source text file")
-    if cfg.capture_dir is not None and not (cfg.capture_dir / "capture-receipt.json").is_file():
-        report.add("fail", "capture dir", f"{cfg.capture_dir} has no capture-receipt.json",
-                   "point --capture-dir at a completed capture directory")
+    if cfg.capture_dir is not None:
+        if not (cfg.capture_dir / "capture-receipt.json").is_file():
+            report.add("fail", "capture dir", f"{cfg.capture_dir} has no capture-receipt.json",
+                       "point --capture-dir at a completed capture directory")
+        else:
+            try:
+                bundle = cached_capture_bundle(cfg)
+            except BuildError as error:
+                report.add("fail", "capture dir", str(error), "give the explicit dependency the message names")
+            else:
+                report.add("ok", "capture dir", f"{cfg.capture_dir}: tree {bundle['tree']}, "
+                           f"calibration {bundle['calib_pt']}, results {bundle['results']}")
+    if cfg.calibrated and cfg.gptq_python is not None:
+        tool_pins = checks.parse_pins(REPO_ROOT / "tools" / "gptq" / "requirements.txt", GPTQ26_PINS)
+        for name in ("torch", "tokenizers"):
+            if name not in tool_pins:
+                report.add("fail", "toolchain", f"tools/gptq/requirements.txt pins no {name}",
+                           "the pinned GPTQ environment must match the native modules' imports")
+    toolchain = probes.python_info(sys.executable, ("tokenizers",), cuda=False)
+    if toolchain is None or "error" in toolchain or not toolchain["packages"].get("tokenizers"):
+        report.add("fail", "toolchain", f"{sys.executable} cannot import tokenizers",
+                   "the calibration-text render, convert and verify run in this interpreter; use one with "
+                   "tokenizers installed")
+    else:
+        report.add("ok", "toolchain", f"{sys.executable}: tokenizers {toolchain['packages']['tokenizers']}")
     if cfg.gptq_python is None or not Path(cfg.gptq_python).is_file():
         report.add("fail", "GPTQ environment", f"no interpreter at {cfg.gptq_python}",
                    "python -m tools.convert.gemma4_build setup-gptq --venv <dir>, then --gptq-python")

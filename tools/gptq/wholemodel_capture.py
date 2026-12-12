@@ -477,6 +477,7 @@ def capture(args: argparse.Namespace) -> int:
         "producer": producer,
         "tree": str(tree),
         "calib_pt": str(calib_pt),
+        "calib_text": str(args.calib_text),
         "rows": CALIB_WINDOWS,
         "shard_windows": args.shard_windows,
         "layers": list(LAYERS),
