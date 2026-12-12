@@ -740,8 +740,9 @@ layers flipped near-tie greedy argmaxes - so greedy MTP did not reproduce plain 
 width-invariant decode/verification route: `fp8_dense::launch_invariant` runs the eight-column K-split
 schedule at every width for the five 26B text shapes that register it (`[8192,2816]`, `[9216,2816]`,
 `[2816,4096]`, `[2816,8192]`, `[262144,2816]`; the drafter registers nothing), the 31B's six Q4 trunk
-projections take `q4g32_gemv_t1_multi` (the one-column GEMV's arithmetic for up to eight columns, with
-each group's weight word decoded once per row and reused for every column), its FP8 head
+projections take `q4g32_tc8` (the verify round's own tensor-core kernel, whose K schedule never mixes
+columns, run at every width one eight-column slice at a time, so the one-column decode and every verify
+width share one accumulation order), its FP8 head
 `[262144,5376]` takes `fp8_dense::launch_gemv_multi` (the same construction over the one-column GEMV
 that head already ran, so plain decode's bits do not move and the verify columns reproduce them), its
 six Q5 trunk projections (`[16384,5376]`, `[18432,5376]`, `[43008,5376]`, `[5376,8192]`,
@@ -750,14 +751,30 @@ once per column at five to eight (the sliced 5..8-column MMA reduces K with tens
 keep the one-column order), and a narrow
 attention call (at most eight columns) passes the one-column chunk count as its plan. Every other
 width, format and policy keeps the artifact's route, so prompt prefill is untouched. `mtp`, the
-default, resolves to `on` only when the artifact carries an MTP component and the text hidden size is
-2,816 (the 26B-A4B; the 31B's 5,376 route is built but stays opt-in until its speed gate passes),
+default, resolves to `on` when the artifact carries an MTP component and the text hidden size is
+2,816 (the 26B-A4B) or 5,376 (the 31B),
 keyed on the artifact rather than on this run's
 `--spec`, so a plain decode and a verify forward of the same file take one route; non-Gemma loads and
 other hidden sizes stay `off`, and the shape registry inside the projection is the final gate. It is
-exact - the weights, KV codecs and logits dtype are unchanged; on the 31B decode's bits do not move
-at all, on the 26B they move once onto the K-split route. `off` reproduces the width-dispatched bits.
+exact - the weights, KV codecs and logits dtype are unchanged; on the 31B plain decode's bits move
+once onto the shared tensor-core route (on G32 the on/off full-vocabulary KL is 0.0, max logprob diff
+one ulp), on the 26B they move once onto the K-split route. `off` reproduces the width-dispatched bits.
 Gates, cost and the decision: tooling `docs/plans/20261209-dc26b-mtp-width-invariance.md`.
+
+The 31B's 5,376 route was first built as a multi-column GEMV (`q4g32_gemv_t1_multi`, branch
+`research/gemma4-31b-decode-invariant`, 2026-12-09) that kept the one-column GEMV's arithmetic but
+failed the 2 % MTP TG speed gate (-5.5..-8.5 % in the reworked round); it was replaced by the shared
+tensor-core kernel `q4g32_tc8` and the GEMV family removed (engine `42816113c`), which passed the gate
+and became the default. Named tests of the changed code (not run during this source-only documentation
+task): the synthetic op tests `infernix_linear_q4_g32_a16_test` (its `q4_g32_column_invariance` case),
+`infernix_linear_fp8_a16_test` (its `fp8_a16_column_invariance` case, including `[262144,5376]`) and
+`infernix_linear_gemma4_q5_a16_test` (its `q5_trunk_column_invariance` case) need no artifact; the
+real-artifact tests `infernix_gemma4_31b_mtp_width_columns_real_test`,
+`infernix_gemma4_26b_mtp_width_columns_real_test`, `infernix_gemma4_mtp_real_test` (31B) and
+`infernix_gemma4_26b_mtp_real_test` (26B) skip (77) without `INFERNIX_GEMMA4_ARTIFACT` (the 31B
+width-columns test also accepts `INFERNIX_GEMMA4_31B_MTP_ARTIFACT`). The separate prompt-processing
+split-K option below is covered by `infernix_gemma4_chunk_tail_real_test` (default `off` arm) and
+`infernix_gemma4_chunk_tail_q4_split_k_real_test` (the `identity-split` arm), both real-artifact.
 
 **31B Q4 A8 prefill width invariance (operator decision, 2026-12-10).** The default `--gemma4-q4-a8-split-k off`
 uses the same fused/baked W4A8 math with an unsplit K schedule, so chunk width no longer changes the trunk GEMM's
