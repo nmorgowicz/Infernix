@@ -9,6 +9,7 @@ run the CLI or HTTP server.
 |---|---|
 | [Gemma 4 conversion guide](gemma4-guide.md) | plain-language beginner path: the 3-command quick path for 31B and 26B-A4B, what conversion and calibration do (and do not) do, how quality is measured, measured costs, hardware tiers and open gaps |
 | [Gemma 4 selection, profiles and general-use start](gemma4-selection-guide.md) | per-family capabilities, the six 31B launcher profiles and the four 26B-A4B `dc26b-*` ones with override precedence, conversion versus qualification, card-class evidence and limits |
+| [Gemma 4 on 16 GB or 24 GB](gemma4-on-16gb-or-24gb.md) | simulated capacity, profile choices and checks for testing on physical cards |
 | [Gemma 4 image input](gemma4-vision.md) | `--vision`, building or grafting a vision file (`--vision-tower q8\|fp8\|bf16`), `--vision-offload`, the 70–1120 image token budget (measured latency, KV and the prefill-chunk rule), VRAM per tier, known limits (26B-A4B routing sensitivity on image prompts) |
 | [Launcher](launcher.md) | the web interface and model-switching endpoint: downloads, model folders, model configurations, dashboard, chat, usage, updates, connecting coding tools |
 | [CLI](cli.md) | text, chat-history, image/video input, output streams, sampling, MTP, and common runtime options |

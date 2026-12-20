@@ -15,7 +15,8 @@ On this page: [Summary by workload](#summary-by-workload) ·
 [Metric glossary](#metric-glossary) · [Conditions and identities](#conditions-and-identities) ·
 [26B speed](#26b-speed) · [26B router arms](#26b-router-arms-exact-vs-default) ·
 [26B quality](#26b-quality-c512) · [31B speed](#31b-speed) ·
-[31B quality](#31b-quality-google-references) · [Blind prose](#blind-prose-exploratory) ·
+[31B quality](#31b-quality-google-references) ·
+[31B roleplay calibration](#31b-roleplay-calibration) · [Blind prose](#blind-prose-exploratory) ·
 [Offload finding](#offload-host-tier-finding-26b-16-gb-emulated) ·
 [Limits and exclusions](#limits-and-exclusions)
 
@@ -49,6 +50,9 @@ On this page: [Summary by workload](#summary-by-workload) ·
 - **31B quality (Google references, controlled pass A):** within that instrument the order is
   q5-g64 closest to the BF16 reference, then Basalt, then mixed-A, then best-medium, on all three
   corpora.
+- **[31B roleplay calibration](#31b-roleplay-calibration):** changing the GPTQ calibration text
+  reduced mean KL on 36 held-out roleplay threads from 0.05381 to 0.03830 without increasing
+  file size. The result on general English was inconclusive.
 
 ## Metric glossary
 
@@ -292,6 +296,42 @@ the regenerated reference producer's numerics (the reference producer (`llama.dl
 descriptive same-reference rows per instrument; cross-instrument and cross-engine rows are not
 pooled; the verifier's refusal applies.
 
+## 31B roleplay calibration
+
+On a modified Wicked Stuff 31B checkpoint (`diode-s15-t005`), I tested whether the text used
+to calibrate GPTQ affects fidelity on roleplay. Both conversions used `best-medium` (Q4 groups
+of 32), the same BF16 source and the same assistant. Only the calibration text changed.
+The default remains general English.
+
+| Calibration | Artifact SHA-256 prefix | File size (bytes) | Mean KL | Top-1 disagreement | ΔNLL vs reference |
+|---|---|---:|---:|---:|---:|
+| General English | `11347ddc` | 18,405,559,556 | 0.05381 | 11.35% | +0.01008 |
+| Roleplay forums | `f8f5e5ec` | 18,405,493,764 | 0.03830 | 9.58% | −0.00037 |
+
+**Result.** Mean KL was 28.8% lower with forum calibration. It was lower on all 36 threads.
+The roleplay file was 65,792 bytes smaller, less than 0.001% of the package. The paired KL
+ratio was 0.7118 (95% interval 0.6818 to 0.7378), with a difference of −0.01551
+(−0.01730 to −0.01378). I resampled whole threads 4,000 times, keeping the two scores paired.
+
+**How I measured it.** I drew the confirmation set after selecting the recipe, excluding
+528 previously used thread URLs in addition to the development and long-context exclusions.
+No 60-character text overlap was found in the exclusion check. The draw used seed
+`r3-confirmation-20261129` and redistributed the quota for the quests category, which lacked
+enough unused threads. The result covers 69 windows and 22,183 scored positions.
+
+I rescored both files with the same `infernix-perplexity` binary (`871e4ca5`), using
+512-token windows, stride 256, prefill chunk 128, FP8 KV and QK and BF16 logits. The score is
+full-vocabulary KL(reference ‖ conversion). The reference (`b10704cb`) came from a Q8 conversion
+of that same modified checkpoint via libllama, **not** from unquantized BF16 weights.
+These are the author's November 29 measurements; the raw texts and per-position scores
+aren't distributed here.
+
+**Scope.** On a separate 65k test (16 windows, last 1,024 positions each), the paired ratio was
+0.8474 (0.7948 to 0.9041). The general-English estimate went the other way, but the interval
+included no change. These results describe prefill fidelity on one fine-tune, not human preference
+or generation quality. The fine-tune's training data may include forum text. See the
+[conversion guide](../gemma4-guide.md) for calibration options.
+
 ## Blind prose (exploratory)
 
 `evidence/dc26b-perf-20261212/blind-prose/ai-controls/closeout.md`: the AI prose-preference
@@ -367,21 +407,25 @@ measurements were recorded in the author's non-public evidence repository and ar
 Same RTX 5090 and the same PR-build CLI (`3f4f5c89…c0b8`); six paired seeds 20261201-20261206 (fixed arm first for
 odd seeds, adaptive first for even), 512 sampled tokens per run, all 96 runs finished with no OOM or spill line. Arms:
 fixed `--draft-tokens 2` against the profiles' adaptive defaults (26B 6 drafts / 0.9 floor; 31B 3 / 0.9). **The 31B
-artifact differs from the three-seed run**: best-medium (Google assistant, Q4_G32 GPTQ, English calibration,
-`c1dc6c30…`), not the diode file — do not pool the two studies' 31B rows. Requested contexts held their full KV
-capacity (4,096 / 33,792 / 66,560 / 132,096 tokens); prompt-processing ratios stayed near one (largest, 26B 2k:
-1.077 [0.956, 1.213]).
+artifact differs from the three-seed run**: the original published Wicked Stuff 31B checkpoint,
+`best-medium` (Google assistant, Q4_G32 GPTQ, English calibration, `c1dc6c30…`), not the modified
+checkpoint. Prompt lengths were 2,054 / 32,774 / 65,542 / 131,078 tokens; the corresponding
+KV capacities were 4,096 / 33,792 / 66,560 / 132,096 tokens.
 
-| Model | Context | Fixed d2 TG (tok/s) | Adaptive TG (tok/s) | Adaptive / fixed |
-|---|---|---:|---:|---|
-| 26B | 2k | 288.7 | 303.5 | +5.1 % [1.006, 1.098] — resolved |
-| 26B | 32k | 260.1 | 280.6 | +7.7 % [0.964, 1.203] — unresolved |
-| 26B | 65k | 238.4 | 241.0 | +1.0 % [0.939, 1.086] — unresolved |
-| 26B | 131k | 206.3 | 200.2 | −3.1 % [0.923, 1.018] — unresolved, point estimate slower |
-| 31B best-medium | 2k | 132.5 | 143.2 | +8.0 % [1.013, 1.152] — resolved |
-| 31B best-medium | 32k | 113.9 | 117.0 | +2.5 % [0.932, 1.126] — unresolved |
-| 31B best-medium | 65k | 98.8 | 107.3 | +8.7 % [1.000, 1.182] — interval reaches 1.000 |
-| 31B best-medium | 131k | 78.7 | 82.1 | +4.3 % [0.967, 1.126] — unresolved |
+| Model | Context | Fixed d2 TG (tok/s) | Adaptive TG (tok/s) | Adaptive / fixed | Fixed d2 PP (tok/s) | Adaptive PP (tok/s) |
+|---|---|---:|---:|---|---:|---:|
+| 26B | 2k | 288.7 | 303.5 | +5.1 % [1.006, 1.098] — resolved | 13,448.6 | 14,412.4 |
+| 26B | 32k | 260.1 | 280.6 | +7.7 % [0.964, 1.203] — unresolved | 12,545.6 | 12,605.4 |
+| 26B | 65k | 238.4 | 241.0 | +1.0 % [0.939, 1.086] — unresolved | 10,864.0 | 10,893.8 |
+| 26B | 131k | 206.3 | 200.2 | −3.1 % [0.923, 1.018] — unresolved, point estimate slower | 7,931.4 | 7,939.5 |
+| 31B best-medium | 2k | 132.5 | 143.2 | +8.0 % [1.013, 1.152] — resolved | 6,902.6 | 7,030.5 |
+| 31B best-medium | 32k | 113.9 | 117.0 | +2.5 % [0.932, 1.126] — unresolved | 4,474.6 | 4,470.4 |
+| 31B best-medium | 65k | 98.8 | 107.3 | +8.7 % [1.000, 1.182] — interval reaches 1.000 | 3,408.3 | 3,364.4 |
+| 31B best-medium | 131k | 78.7 | 82.1 | +4.3 % [0.967, 1.126] — unresolved | 2,250.3 | 2,235.2 |
+
+PP and TG are six-seed means. The TG intervals are paired Student-t intervals on per-seed
+adaptive/fixed ratios. All PP ratio intervals included 1. The earlier three-seed runs are
+not pooled into this table.
 
 Current reading: adaptive was clearly faster only at 2k, on both models. **The three-seed 26B 32k "resolved" gain did
 not survive six seeds.** At 131k the 26B point estimate sits below 1 in both studies (−5.6 %, then −3.1 %); this is a

@@ -110,6 +110,24 @@ device and never falls back. The converter's default device is likewise `cuda` (
 `--device cpu` for the converter itself, a slower exact route), `--rtn` skips the 26B capture,
 GPU solve and postcheck, and the 31B GPTQ and IQ3 routes run their measurement stages on a GPU.
 
+## Continuing turns: what reuses the prefix and what recomputes it
+
+A chat that appends each new turn to the same history resumes from the state the lane still
+holds, copying nothing, or else from a snapshot in the server's RAM cache: a short follow-up
+at a long context reaches its first token in a fraction of a second.
+`--no-fast-path free-cache-resume` turns this off and resumes only at whole prefill chunks:
+bit-identical to a cold prefill, but each turn recomputes up to one chunk.
+
+A frontend that re-renders text around the history on every request breaks this chain at the
+earliest re-rendered token. A system prompt added after the last message (post-history
+instructions, an author's note) or an entry injected at a depth inside the history makes the
+next prompt diverge there: the server snapshots exactly at that point and recomputes from it —
+cheap when the injected text trails the history, expensive when an entry is injected deep,
+because the whole history behind it is recomputed and no cache avoids that. A macro that
+changes text in front of the history (a `{{roll}}` or `{{random}}` in the system block) makes
+every turn a full prefill. The cache is host-memory only and not persisted across server
+restarts ([serving](serving.md)).
+
 ## Supported sources and matching assistants
 
 Every supported recipe starts from a read-only BF16 Hugging Face checkpoint tree whose
@@ -325,7 +343,10 @@ not:
   not that the arms are equivalent.
 
 Perplexity is derived from per-token NLL on a fixed corpus; the metrics need not move together
-(lower KL with higher top-1 disagreement is possible). Prose quality is a separate instrument:
+(lower KL with higher top-1 disagreement is possible). To reproduce historical Q4 scores, check
+whether the run used `INFERNIX_TMP_Q4_EXACT=1` for W4A8 prefill. It isn't required for serving.
+See [Gemma 4 benchmark tools](maintainer/gemma4-benchmarks.md) for the commands and scoring protocol. Prose quality is a
+separate instrument:
 the companion tooling repo's blinded judges are documented with their sensitivity and null gates
 there; no human-rated roleplay quality exists in the
 record yet. Before comparing two numbers, the tooling repo's validation checklist lists
@@ -378,15 +399,18 @@ up to 3 drafts, floor 0.9**; `dc26b-general`, `dc26b-rp-quality` and `dc26b-24gb
 with adaptive drafting. An explicit `--draft-tokens N` or `--spec-min-p` always wins, and a number alone is
 a fixed depth (`--draft-tokens 1` is the d1 control, `2` the old fixed 26B default). Fixed d2 was an
 operator decision of 2026-12-11 for the 26B (the 31B equivalent came from the same measured screen); a d2 round can commit
-three outputs (two accepted drafts plus a bonus). **What the measurements show.** The speed, fit and quality
-tables in this repository were measured before the adaptive defaults with fixed-depth settings (d2 on the
-26B, d1/d2 on the 31B). On this branch's build, adaptive drafting was then compared with fixed d2 on an RTX 5090
-(three seeds, 512 generated tokens, sampled decoding, prompts of 2k to 131k tokens): **only the 26B at a 32k prompt was
-clearly faster (about +11 %)**. Everywhere else, including the 31B at every length, the two are the same within
-measurement noise. The 26B at 65k and 131k averaged slightly lower with adaptive drafting, but within noise, so no
-speedup and no slowdown is claimed. Prompt reading speed is unchanged. The full table is on the
-[cross-engine page](performance/gemma4.md#adaptive-mtp-versus-fixed-d2-pr-build-32-gb-card); no adaptive speed was
-measured on a 16 or 24 GB tier. For correctness, adaptive drafting passed the full sampled-distribution test for the 26B
+three outputs (two accepted drafts plus a bonus).
+
+**What the measurements show.** The [six-seed comparison](performance/gemma4.md#six-seed-paired-re-run-2026-12-18)
+on a single RTX 5090 found a clear generation speed advantage over two fixed drafts only at 2k:
+5.1% on 26B and 8.0% on 31B. Longer prompts were inconclusive, including the 26B 32k gain in
+the [earlier three-seed run](performance/gemma4.md#adaptive-mtp-versus-fixed-d2-pr-build-32-gb-card).
+At 131k the 26B estimate was 3.1% slower, but the interval also includes a speedup. We found
+no clear change in prompt processing. The intervals capture seed variation, not session drift.
+For sustained 131k use, compare the adaptive launcher with `--draft-tokens 2` and no probability
+floor. The speed comparison used a 32 GB card without a simulated memory limit.
+
+For correctness, adaptive drafting passed the sampled-distribution test for the 26B
 on this build: no detected change in what the model writes, at that test's resolution (a total-variation error of about
 0.05-0.15; a pass is not a proof of equality). The
 [selection guide's depth closeout](gemma4-selection-guide.md#draft-depth-guidance-closeout-2026-12-01)
