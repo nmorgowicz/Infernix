@@ -41,6 +41,15 @@ infernix_add_test(infernix_perplexity_evaluation_test CPU
 target_include_directories(infernix_perplexity_evaluation_test PRIVATE
   ${PROJECT_SOURCE_DIR}/apps/perplexity)
 
+infernix_add_test(infernix_perplexity_kl_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_perplexity_kl.cpp"
+          ${PROJECT_SOURCE_DIR}/apps/perplexity/kl.cpp
+          ${PROJECT_SOURCE_DIR}/apps/perplexity/evaluation.cpp
+  LIBRARIES infernix::json Threads::Threads)
+
+target_include_directories(infernix_perplexity_kl_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/apps/perplexity)
+
 # The quality tools' outputs against their inputs (RX-72): a refused output leaves the reference it named intact.
 infernix_add_test(infernix_quality_outputs_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_quality_outputs.cpp"
@@ -171,6 +180,7 @@ infernix_add_test(infernix_reasoning_store_test CPU
 infernix_add_test(infernix_console_stats_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_console_stats.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
+target_include_directories(infernix_console_stats_test PRIVATE ${PROJECT_SOURCE_DIR}/apps/cli)
 
 infernix_add_test(infernix_launcher_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_launcher.cpp"
@@ -264,6 +274,12 @@ infernix_add_test(infernix_http_server_stop_test CPU
 # answered; a generation server refusing /v1/score (scoring_not_enabled).
 infernix_add_test(infernix_http_scoring_routes_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_scoring_routes.cpp"
+  LIBRARIES infernix_serve infernix_product_logging)
+
+# /v1/decide against a model that applies no token constraint (Gemma4): generated questions refused up front as a 400,
+# readouts served as before, the server serving after the refusals, over loopback HTTP.
+infernix_add_test(infernix_http_decide_refusal_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_decide_refusal.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
 # Streaming requests refused before their stream starts (queue answers, a context overflow), over

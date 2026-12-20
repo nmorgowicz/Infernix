@@ -17,6 +17,8 @@ ownership contracts are defined in [Engine architecture](../docs/maintainer/engi
   Linear and fused Linear suites are separated by their supported weight/activation paths;
 - `runtime/` — scheduler fairness, cache resource policy, capacity and context-cost calculations;
 - `bench/ttft/` — HTTP measurements, campaign orchestration and workload construction;
+- `eval/` — held-out roleplay corpus tool: cleaning rules, deterministic selection, shingle check, corpus hash and
+  download verification on synthetic fixtures;
 - root C++ tests — core storage, public API, serving protocols, logging, benchmark reports and
   causal-scoring evaluation;
 - root `test_*.py` — corpus measurement consumption, and the schema-version agreement between
@@ -203,7 +205,11 @@ keeps the looped run's bits, one pass gives the adapter run's readouts). `infern
 `INFERNIX_TEST_LORA` and `INFERNIX_TEST_ABLATE` (a sidecar) beside `INFERNIX_TEST_LOOP_ADAPTER`, alone or together.
 `infernix_http_scoring_routes_test` covers a `--causal-scoring`
 server's routes over loopback HTTP (generation refused, `/v1/score` answered) and `infernix_score_schema_test` the
-`/v1/score` request and response.
+`/v1/score` request and response. `infernix_http_decide_refusal_test` runs `/v1/decide` over loopback HTTP against a
+backend whose model applies no token constraint (Gemma4): a `number` or `scalar` (and, in `infernix_decide_schema_test`,
+a `point` or `box`) is refused as HTTP 400 `question_type_unsupported` before any question of the request is asked, a
+readout beside it refuses the whole request, readouts answer exactly as a constraint-capable backend answers them and
+the server keeps answering after the refusals.
 
 `infernix_softmax_attention_test --causal-only` runs both D256 geometries and all five KV types;
 `--kv-dtype bf16|int8|fp8|nvfp4|k8v4` selects the same complete causal suite for one type, and
@@ -214,6 +220,44 @@ server's routes over loopback HTTP (generation refused, `/v1/score` answered) an
 cases of one unsharded invocation. `--geometry d256-h24-kv4|d256-h16-kv2|d256-h32-kv2` and
 `--columns LO-HI` keep only the causal cases of that geometry and of calls of LO to HI columns per
 row; a temporary switch's entry uses them to run only the calls its switch reaches.
+
+Gemma attention uses `infernix_ops_gemma4_attention_test` with members `gemma4_attention`
+and `gemma4_fp8_kv`: sliding D256 and global D512 attention against independent FP64
+oracles, including paged-cache holes, empty rows and changed-position Graph replay.
+The FP8 suite also checks cache encoding/append and explicit FP8-QK. Six CTest entries
+cover the default and `--split 0|1` arms; each arm runs in a fresh process because temporary
+switches are immutable after first use. `--segments 1..13` forces a D512 prefill split count
+before that snapshot (`INFERNIX_TMP_GEMMA4_ATTN_SPLIT_K`: 0 auto, 1 unsplit).
+
+```bash
+ctest --test-dir build -R '^infernix_gemma4_(attention|fp8_kv)(_split[01])?_test$' \
+  -j1 --output-on-failure
+./build/tests/infernix_ops_gemma4_attention_test gemma4_fp8_kv \
+  --benchmark --chunks 128,512,640,1024 --histories 8192,32768,131072
+```
+
+The manual benchmark emits CUDA-event samples/medians and kernel-resource diagnostics for
+36 synthetic cells (four chunks, three histories, BF16 KV / FP8 KV with BF16-QK / FP8-QK).
+The 128-token cells also check sampled outputs against every visible key in an FP64
+reference. These are attention-Op measurements, not model-serving throughput or quality.
+
+The real Gemma cold-cache regression is `infernix_gemma4_program_real_test`
+([source](models/gemma4/test_program_real.cpp)). Set `INFERNIX_GEMMA4_ARTIFACT` to an
+existing Gemma 4 text artifact and `INFERNIX_TMP_Q4_EXACT=1`; it skips (77) without
+the artifact variable and downloads nothing. Run it alone:
+
+```bash
+ctest --test-dir build -C Release -R '^infernix_gemma4_program_real_test$' -j1 --output-on-failure
+```
+
+It checks pending-output abort/stale capabilities, pause/root replay, and real
+partial-forward recovery after an 18-page sliding ring wraps. Layer-work fault injection
+uses eager execution: counting CUDA checks on one Graph replay cannot place a fault
+inside its captured layers. Scoring checks candidate/target alignment and recovery of
+full selected logits after a failed forward. The public Engine section retains default
+Graphs and verifies a request queued behind an injected memory shortage plus withdrawal
+of a non-finite decode result; subsequent requests must return their reference tokens.
+This is not prefix-cache, assistant/MTP, grammar, media or long-context qualification.
 
 The lossless route's exact Python oracles (`tests/ops/lossless_cr_oracle.py`, which evaluates on every
 core, and `lossless_ops_oracle.py`) keep their deterministic output in `build/tests/oracle-cache/`, keyed by

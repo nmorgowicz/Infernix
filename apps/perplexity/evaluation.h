@@ -17,7 +17,7 @@ struct WindowPlan {
 };
 
 [[nodiscard]] std::vector<WindowPlan> plan_windows(std::size_t tokens, std::uint32_t context,
-                                                   std::uint32_t stride);
+                                                   std::uint32_t stride, std::uint32_t score_tail = 0);
 
 // A log-probability is log(p) with p <= 1, but one rounded from FP32 (a logit minus a log-sum-exp) can land a few
 // units in the last place above 0 (about 1e-7 at unit scale, more where the logits are large). More than this is no

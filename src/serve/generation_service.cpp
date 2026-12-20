@@ -433,6 +433,22 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     engine_options.device                   = options.device;
     engine_options.max_context              = options.max_context;
     engine_options.max_context_auto         = options.max_context_auto;
+    engine_options.gemma4_key_only_kv        = options.gemma4_key_only_kv;
+    engine_options.gemma4_sliding_kv         = options.gemma4_sliding_kv;
+    engine_options.gemma4_q5_prefill         = options.gemma4_q5_prefill;
+    engine_options.gemma4_fp8_prefill_split_k = options.gemma4_fp8_prefill_split_k;
+    engine_options.gemma4_moe_prefill        = options.gemma4_moe_prefill;
+    engine_options.gemma4_moe_kernel         = options.gemma4_moe_kernel;
+    engine_options.gemma4_decode_invariant   = options.gemma4_decode_invariant;
+    engine_options.gemma4_q4_a8_split_k = options.gemma4_q4_a8_split_k;
+    engine_options.gemma4_decode_expert = options.gemma4_decode_expert;
+
+    engine_options.gemma4_offload_frames     = options.gemma4_offload_frames;
+    engine_options.gemma4_prefill_cold       = options.gemma4_prefill_cold;
+    engine_options.gemma4_prefill_cold_auto  = options.gemma4_prefill_cold_auto;
+    engine_options.embedding_host            = options.embedding_host;
+    engine_options.allow_shared_memory       = options.allow_shared_memory;
+    engine_options.shared_memory_placement   = options.shared_memory_placement;
     engine_options.rope_yarn_factor          = options.rope_yarn_factor;
     engine_options.kv_capacity              = options.kv_capacity;
     engine_options.vram_headroom_bytes      = options.vram_headroom_bytes;
@@ -450,6 +466,7 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     engine_options.max_pending_requests     = options.max_pending_requests;
     engine_options.pending_timeout_ms       = options.pending_timeout_ms;
     engine_options.prefill_chunk            = options.prefill_chunk;
+    engine_options.prefill_chunk_auto       = options.prefill_chunk_auto;
     engine_options.original_int8_prefill_kernel = options.original_int8_prefill_kernel;
     engine_options.prefill_split_workspace_mib  = options.prefill_split_workspace_mib;
     engine_options.original_nvfp4_prefill_kernel = options.original_nvfp4_prefill_kernel;
@@ -460,11 +477,13 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     engine_options.fast_path_candidates          = options.fast_path_candidates;
     engine_options.fast_path_exclusions          = options.fast_path_exclusions;
     engine_options.kv_cache                  = options.kv_cache;
+    engine_options.gemma4_qk                 = options.gemma4_qk;
     engine_options.kv_window_cache           = options.kv_window_cache;
     engine_options.logits_dtype              = options.logits_dtype;
     engine_options.enable_vision             = options.enable_vision;
     engine_options.vision_offload            = options.vision_offload;
     engine_options.vision_max_merged_tokens  = options.vision_max_merged_tokens;
+    engine_options.vision_max_soft_tokens    = options.vision_max_soft_tokens;
     engine_options.use_cuda_graph            = options.use_cuda_graph;
     engine_options.speculative              = options.speculative;
     engine_options.context_cache            = options.context_cache;
@@ -490,6 +509,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     engine_ = std::make_unique<infernix::Engine>(
         make_engine_options(options_, std::move(startup_observer), std::move(diagnostic_observer)));
     resolve_model_defaults(options_, engine_->load_summary().architecture);
+    options_.max_top_k = engine_->sampling_defaults().max_top_k;
     // Always kept: the `req#N done` line names a miss's kind and counts, the request JSONL carries the whole
     // record. The divergence windows are the JSONL's alone, so without it none is decoded (RX-29). The bytes, not
     // the validated text: a window starts and ends on a token, so its first and last character are usually cut, and
@@ -691,6 +711,9 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
             .cancellation = CancellationView(is_cancelled),
         };
         infernix::PreparedPrompt prompt = engine_->prepare(std::move(input), control);
+        // Finalize prompt-side selection before budgets, protocol input usage and prompt-id logs.
+        // submit applies the same operation idempotently for direct Engine callers.
+        engine_->apply_tool_choice(prompt, request_options.tool_choice);
         check_preparation_control(prepared.lifetime->deadline, is_cancelled,
                                   queue_retry_after_seconds());
         const SettledThinking thinking =
@@ -801,7 +824,7 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
             .cancellation = CancellationView(is_cancelled),
         };
         const int prompt_tokens =
-            static_cast<int>(engine_->count_tokens(std::move(input), control));
+            static_cast<int>(engine_->count_tokens(std::move(input), control, request.tool_choice));
         check_preparation_control(deadline, is_cancelled, queue_retry_after_seconds());
         return prompt_tokens;
     } catch (const ApiException&) { throw; } catch (const infernix::RequestError& exception) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "infernix/kv_format.h"
+#include "infernix/ops/gemma4_cache.h"
 
 #include <array>
 #include <chrono>
@@ -10,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -26,6 +28,170 @@ inline constexpr std::size_t kMaximumExplicitPromptCacheMarkers  = 4;
 inline constexpr std::size_t kMaximumPromptMediaBytes = 256ULL << 20;
 inline constexpr std::size_t kDefaultMediaCacheBytes  = 1ULL << 30;
 inline constexpr std::size_t kDefaultMediaLiveBytes   = 2ULL << 30;
+
+[[nodiscard]] inline ops::Gemma4QkMode parse_gemma4_qk(std::string_view value) {
+    if (value == "bf16") { return ops::Gemma4QkMode::BFloat16; }
+    if (value == "fp8") { return ops::Gemma4QkMode::Fp8; }
+    throw std::invalid_argument("--gemma4-qk must be bf16 or fp8");
+}
+
+[[nodiscard]] inline const char* gemma4_qk_name(ops::Gemma4QkMode mode) {
+    return mode == ops::Gemma4QkMode::Fp8 ? "fp8" : "bf16";
+}
+
+[[nodiscard]] inline const char* gemma4_qk_scope(ops::Gemma4QkMode mode) {
+    return mode == ops::Gemma4QkMode::Fp8
+        ? "global D512 MMA tokens>=64: fp8 QK; tokens<64: unchanged BF16 SIMT; sliding D256 unchanged; V BF16-expanded, P hi+lo"
+        : "BF16 QK including FP8-cache expansion; small SIMT and sliding D256 unchanged";
+}
+
+// --gemma4-sliding-kv: the Gemma4 sliding rings' format, bf16 (default) or the opt-in FP8 ring.
+[[nodiscard]] inline KvCacheStorage parse_gemma4_sliding_kv(std::string_view value) {
+    if (value == "bf16") { return KvCacheStorage::BFloat16; }
+    if (value == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
+    throw std::invalid_argument("--gemma4-sliding-kv must be bf16 or fp8");
+}
+
+// --gemma4-q5-prefill: native Q5 trunk calls of 64+ columns. a16 preserves the artifact's
+// A16Only/AllowA8 policy; fp8 enables the existing row-E4M3 bake even on an A16Only artifact.
+// int8-g32 / int8-g64 use exact stored codes and INT8 activations scaled per 32 / 64 K values.
+// All opt-ins are lossy. Narrow decode and MTP verification retain native Q5 A16.
+enum class Gemma4Q5Prefill : std::uint8_t { A16, Fp8, Int8G32, Int8G64 };
+
+[[nodiscard]] inline Gemma4Q5Prefill parse_gemma4_q5_prefill(std::string_view value) {
+    if (value == "a16") { return Gemma4Q5Prefill::A16; }
+    if (value == "fp8") { return Gemma4Q5Prefill::Fp8; }
+    if (value == "int8-g32") { return Gemma4Q5Prefill::Int8G32; }
+    if (value == "int8-g64") { return Gemma4Q5Prefill::Int8G64; }
+    throw std::invalid_argument("--gemma4-q5-prefill must be a16, fp8, int8-g32 or int8-g64");
+}
+
+[[nodiscard]] inline const char* gemma4_q5_prefill_name(Gemma4Q5Prefill mode) {
+    switch (mode) {
+    case Gemma4Q5Prefill::A16: return "a16";
+    case Gemma4Q5Prefill::Fp8: return "fp8";
+    case Gemma4Q5Prefill::Int8G32: return "int8-g32";
+    case Gemma4Q5Prefill::Int8G64: return "int8-g64";
+    }
+    return "a16";
+}
+
+// --gemma4-moe-prefill: the 26B-A4B routed experts' wide-call activation precision. a16 (default)
+// keeps the exact grouped integer route; int8-g32/int8-g64 quantize the activation per 32/64 K
+// values and run the grouped s8 tensor-core GEMM (lossy; the weights stay exact). Narrow
+// decode/MTP calls and a bank whose group size differs from the mode stay A16.
+enum class Gemma4MoePrefill : std::uint8_t { A16, Int8G32, Int8G64 };
+
+// The routed-expert prefill gate/up schedule: `grouped` is the stock grid; `wide` is the persistent
+// dynamic-tile schedule of the same arithmetic (bit for bit).
+enum class Gemma4MoeKernel : std::uint8_t { Grouped, Wide };
+
+[[nodiscard]] inline Gemma4MoeKernel parse_gemma4_moe_kernel(std::string_view value) {
+    if (value == "grouped") { return Gemma4MoeKernel::Grouped; }
+    if (value == "wide") { return Gemma4MoeKernel::Wide; }
+    throw std::invalid_argument("--gemma4-moe-prefill-kernel must be grouped or wide");
+}
+
+[[nodiscard]] inline Gemma4MoePrefill parse_gemma4_moe_prefill(std::string_view value) {
+    if (value == "a16") { return Gemma4MoePrefill::A16; }
+    if (value == "int8-g32") { return Gemma4MoePrefill::Int8G32; }
+    if (value == "int8-g64") { return Gemma4MoePrefill::Int8G64; }
+    throw std::invalid_argument("--gemma4-moe-prefill must be a16, int8-g32 or int8-g64");
+}
+
+[[nodiscard]] inline const char* gemma4_moe_prefill_name(Gemma4MoePrefill mode) {
+    switch (mode) {
+    case Gemma4MoePrefill::A16: return "a16";
+    case Gemma4MoePrefill::Int8G32: return "int8-g32";
+    case Gemma4MoePrefill::Int8G64: return "int8-g64";
+    }
+    return "a16";
+}
+// --gemma4-fp8-prefill-split-k: controls the clustered K reduction for wide FP8 A16 prefill.
+// off (default) uses the ordinary A16 GEMM; on preserves the previous faster K-split route where
+// the launch grid benefits from it.
+enum class Gemma4Fp8PrefillSplitK : std::uint8_t { Off, On };
+
+[[nodiscard]] inline Gemma4Fp8PrefillSplitK parse_gemma4_fp8_prefill_split_k(std::string_view value) {
+    if (value == "off") { return Gemma4Fp8PrefillSplitK::Off; }
+    if (value == "on") { return Gemma4Fp8PrefillSplitK::On; }
+    throw std::invalid_argument("--gemma4-fp8-prefill-split-k must be off or on");
+}
+
+[[nodiscard]] inline const char* gemma4_fp8_prefill_split_k_name(Gemma4Fp8PrefillSplitK mode) {
+    return mode == Gemma4Fp8PrefillSplitK::On ? "on" : "off";
+}
+
+
+
+// --gemma4-decode-invariant: whether the Gemma 4 decode and MTP-verification calls (at most eight
+// columns) compute a column exactly as a one-column decode of the same prefix does. A projection
+// takes its registered column-invariant route (the 26B's FP8 A16 shapes, the 31B's Q4 trunk and FP8
+// head) and a narrow attention call keeps the one-column context split, so a K-column verification
+// of a greedy round reproduces plain decode's bits instead of differing in the last ulps (which flips
+// near-tie argmaxes over 30-60 layers). off preserves the width-dispatched routes; on selects the
+// invariant ones; mtp (default) selects them on a Gemma 4 text artifact at hidden 2,816 (26B-A4B) or
+// 5,376 (31B) that carries an MTP assistant (the shapes that register the route), for plain decode as
+// well as MTP rounds. Opt-in arithmetic: it changes decode's bits from the artifact's default
+// routes, exactly once, and is exact (no lossy step).
+enum class Gemma4DecodeInvariant : std::uint8_t { Off, On, Mtp };
+
+[[nodiscard]] inline Gemma4DecodeInvariant parse_gemma4_decode_invariant(std::string_view value) {
+    if (value == "off") { return Gemma4DecodeInvariant::Off; }
+    if (value == "on") { return Gemma4DecodeInvariant::On; }
+    if (value == "mtp") { return Gemma4DecodeInvariant::Mtp; }
+    throw std::invalid_argument("--gemma4-decode-invariant must be off, on or mtp");
+}
+
+[[nodiscard]] inline const char* gemma4_decode_invariant_name(Gemma4DecodeInvariant mode) {
+    switch (mode) {
+    case Gemma4DecodeInvariant::Off: return "off";
+    case Gemma4DecodeInvariant::On: return "on";
+    case Gemma4DecodeInvariant::Mtp: return "mtp";
+    }
+    return "off";
+}
+// --gemma4-q4-a8-split-k: selects the legacy token-count-dependent split-K schedule for the 31B
+// Q4 trunk's A8 prefill GEMMs. off (default) keeps one fixed K reduction order at every width.
+enum class Gemma4Q4A8SplitK : std::uint8_t { Off, On };
+
+[[nodiscard]] inline Gemma4Q4A8SplitK parse_gemma4_q4_a8_split_k(std::string_view value) {
+    if (value == "off") { return Gemma4Q4A8SplitK::Off; }
+    if (value == "on") { return Gemma4Q4A8SplitK::On; }
+    throw std::invalid_argument("--gemma4-q4-a8-split-k must be on or off");
+}
+
+[[nodiscard]] inline const char* gemma4_q4_a8_split_k_name(Gemma4Q4A8SplitK mode) {
+    return mode == Gemma4Q4A8SplitK::On ? "on" : "off";
+}
+
+// --gemma4-decode-expert: the narrow (decode/MTP verify, 1..8 columns) routed-expert gate/up and down projections.
+// mma (default) runs the exact int8 tensor-core evaluation on group-64 Q4/Q5 banks and keeps the stock
+// kernel for every other layout; stock is the opt-out. Output bits are identical either way.
+enum class Gemma4DecodeExpert : std::uint8_t { Stock, Mma };
+
+[[nodiscard]] inline Gemma4DecodeExpert parse_gemma4_decode_expert(std::string_view value) {
+    if (value == "stock") { return Gemma4DecodeExpert::Stock; }
+    if (value == "mma") { return Gemma4DecodeExpert::Mma; }
+    throw std::invalid_argument("--gemma4-decode-expert must be stock or mma");
+}
+
+[[nodiscard]] inline const char* gemma4_decode_expert_name(Gemma4DecodeExpert mode) {
+    return mode == Gemma4DecodeExpert::Mma ? "mma" : "stock";
+}
+
+
+inline void validate_gemma4_qk(ops::Gemma4QkMode mode, bool gemma4, KvCacheStorage storage) {
+    if (mode != ops::Gemma4QkMode::BFloat16 && mode != ops::Gemma4QkMode::Fp8) {
+        throw std::invalid_argument("invalid Gemma4 QK mode");
+    }
+    if (mode == ops::Gemma4QkMode::Fp8 && (!gemma4 || storage != KvCacheStorage::Fp8E4M3Row256)) {
+        throw std::invalid_argument(
+            "--gemma4-qk fp8 requires a Gemma4 artifact with --kv-dtype fp8; it is not supported with "
+            "other KV formats (bf16 QK is the default) or other model families");
+    }
+}
+
 // Physical Host memory Infernix leaves free for the OS and other programs after its weights, experts,
 // n-gram table and caches, when --ram-free-mib is not given: 4 GiB since 2026-11-13 (the owner's choice, once the RAM
 // plans counted the CUDA kernel images, 4.5 GiB they had missed, so that the 8 GiB reserve of before actually stayed
@@ -462,6 +628,8 @@ enum class ProposalHead : std::uint8_t {
 
 // Where the Vision tower's weights live between encodes (--vision-offload).
 enum class VisionOffload : std::uint8_t { Auto, On, Off };
+// --shared-memory-placement: with --allow-shared-memory, which allocations keep the resident VRAM.
+enum class SharedMemoryPlacement : std::uint8_t { RuntimeResident, Blind };
 
 enum class SpeculativeBackend : std::uint8_t {
     None,
@@ -864,12 +1032,87 @@ struct EngineOptions {
     EnginePurpose purpose              = EnginePurpose::Generation;
     int device                         = 0;
     std::uint32_t max_context          = 2048; // Logical ceiling of one request or score window.
-    // --max-context auto: the Engine raises max_context at startup to the largest context whose smallest
-    // reservation resolves beside the weights (as Engine::plan reports it), bounded by the model's positions,
-    // so one request may fill the KV pool. Qwen3.5-family generation whose experts stay in VRAM (offloaded
-    // experts and Qwen3.8-Flash-Next share the VRAM with their expert cache, which it would starve).
-    // max_context is the search's starting point; options() then report the resolved value.
-    bool max_context_auto              = false;
+    // --max-context auto: resident Qwen3.5 sizes to its KV cache, bounded by native positions.
+    // Gemma4 treats max_context as an upper ceiling (at most 131072/native), requires automatic
+    // KV capacity, fits resident free VRAM page-aligned and refuses below 9216 tokens.
+    // Engine::options() reports the resolved context; explicit numeric contexts never shrink.
+    bool max_context_auto = false;
+    // Gemma4 only, opt-in: global FP8 K planes alone; reconstruct V from K. Sliding KV follows gemma4_sliding_kv.
+    bool gemma4_key_only_kv = false;
+    // Gemma4 only (--gemma4-sliding-kv): the sliding rings' K/V format. BF16 (default), or the opt-in FP8 ring
+    // (FP8 E4M3 K and V, one FP16 scale per D256 row; needs --kv-dtype fp8). Other families refuse fp8.
+    KvCacheStorage gemma4_sliding_kv = KvCacheStorage::BFloat16;
+    // Gemma4 native Q5 trunk: default preserves artifact routing; fp8 enables the row-E4M3 bake,
+    // int8-g* select groupwise INT8 activations. Lossy opt-ins; other families/lossless refuse them.
+    Gemma4Q5Prefill gemma4_q5_prefill = Gemma4Q5Prefill::A16;
+    // Gemma4 (--gemma4-fp8-prefill-split-k on|off): opt in to clustered K-split prefill;
+    // off (default) keeps the A16 GEMM route stable across call widths.
+    Gemma4Fp8PrefillSplitK gemma4_fp8_prefill_split_k = Gemma4Fp8PrefillSplitK::Off;
+    // Gemma4 26B-A4B routed experts (--gemma4-moe-prefill): the wide-call activation precision.
+    // int8-g64 (default) quantizes per 64 K values and runs the grouped s8 tensor cores; a16 is the
+    // exact grouped integer route (the opt-out). int8-g* quantize per 32/64 K values and run
+    // the grouped s8 tensor-core GEMM. Lossy activation-only opt-ins; weights stay exact.
+    Gemma4MoePrefill gemma4_moe_prefill = Gemma4MoePrefill::Int8G64;
+    // Gemma4 26B-A4B (--gemma4-moe-prefill-kernel): the INT8 gate/up prefill schedule. At the
+    // 32-pair tile the grid tiling keeps more CTAs resident than the persistent wave, so grouped is
+    // the default; wide stays as the bit-identical alternative (evidence 2026-12-13).
+    Gemma4MoeKernel gemma4_moe_kernel = Gemma4MoeKernel::Grouped;
+    // Gemma4 (--gemma4-decode-invariant off|on|mtp): width-invariant decode and verification (the
+    // registered dense projection routes and the attention context split). mtp (default) applies it on
+    // a Gemma 4 text artifact at hidden 2,816 (26B-A4B) or 5,376 (31B) that carries an MTP assistant,
+    // plain decode included so both schedules of that artifact share one route.
+    Gemma4DecodeInvariant gemma4_decode_invariant = Gemma4DecodeInvariant::Mtp;
+    // Gemma4 31B Q4 A8 prefill: off (default) uses the width-invariant unsplit K schedule; on
+    // restores the artifact's split-K schedule.
+    Gemma4Q4A8SplitK gemma4_q4_a8_split_k = Gemma4Q4A8SplitK::Off;
+    // Gemma4 26B-A4B (--gemma4-decode-expert): the narrow-call routed-expert gate/up and down projections.
+    Gemma4DecodeExpert gemma4_decode_expert = Gemma4DecodeExpert::Mma;
+
+    // Gemma4 26B-A4B only, experimental (--gemma4-host-experts N): the lowest N experts of every routed
+    // bank execute on the CPU host tier (the bank bytes remain read-only in the artifact) and the device
+    // holds only the resident [N, 128) records. 0 is the resident route, unchanged.
+    std::uint32_t gemma4_host_experts = 0;
+    // Gemma4 26B-A4B only, experimental (--gemma4-offload-frames N): N device expert frames in the shared
+    // ExpertResidency tier, with the expert records read from the artifact on demand; experts without a frame
+    // execute on the CPU host tier. 0 keeps every route unchanged. Opt-in, eager, and refused with vision/
+    // graphs/static prefixes. MTP drafts run (the assistant is dense; the verification call takes the miss
+    // assist).
+    std::uint32_t gemma4_offload_frames = 0;
+    // Gemma4 26B-A4B only, experimental (--gemma4-prefill-cold FILE), with --gemma4-offload-frames: the prefill
+    // turns copy every layer's non-resident experts to the device as a double-buffered layer bank on a copy
+    // stream and run them on the GPU, so a prompt hands nothing to the CPU and admits/evicts no frame. FILE
+    // lists each layer's cold experts (one `layer <index> <count> <id>...` line per routed layer); its
+    // complement is the home (decode) set the frames are seeded with, and the frames must number
+    // layers * (experts - cold). Empty (default) keeps the per-call host handoff. Requires --no-cuda-graph.
+    std::filesystem::path gemma4_prefill_cold;
+    // Gemma4 26B-A4B only (--gemma4-prefill-cold auto:<dir|file,file,...>): the startup picks the fewest cold
+    // experts (a rung of the ladder named here: the directory's cold-64/72/80 lists or the listed files) whose
+    // plan leaves the margin free beside the weights, the vision choice and the KV for --max-context, and derives
+    // --gemma4-offload-frames from it. Mutually exclusive with gemma4_prefill_cold and gemma4_offload_frames; the
+    // resolved file and frames are in Engine::options(). Empty (default) is off.
+    std::string gemma4_prefill_cold_auto;
+    // Gemma4 26B-A4B only, experimental (--gemma4-decode-assist off): the dynamic frame tier's decode and
+    // verification miss assist. On, a narrow call's missing experts are split by a measured rule between a
+    // pinned CPU team (bit-exact host arithmetic) and a shared device staging area read by the resident
+    // kernels, with the copies running while the CPU computes. Off keeps the per-call serial host handoff.
+    bool gemma4_decode_assist = true;
+    // Staging records of the decode assist (one shared buffer; layers run serially). 0 selects the engine
+    // default (16).
+    std::uint32_t gemma4_decode_stage = 16;
+    // Host worker threads of the assist's CPU team. 0 selects physical cores - 1, at most 16.
+    std::uint32_t gemma4_decode_threads = 0;
+    // Device share of the assist's miss pairs: "auto" (measured split), "cpu" (none), "device" (all, up to
+    // the staging records), or a fraction in [0, 1].
+    std::string gemma4_decode_share = "auto";
+    // Route-count-driven LFRU promotion at decode round boundaries (the frame tier's existing policy).
+    // Off sets the per-layer admission budget to 0.
+    bool gemma4_decode_promote = true;
+    // Gemma4 only, opt-in (--allow-shared-memory): start even when weights plus runtime do not fit the free resident
+    // VRAM; what does not fit is placed in shared GPU memory (system RAM over PCIe) and the Engine reports how much.
+    // Off: a startup that would spill is refused. shared_memory_placement says which allocations get the resident
+    // memory: the runtime state (ring, KV, workspace) first, or whatever the driver places first (the weights).
+    bool allow_shared_memory = false;
+    SharedMemoryPlacement shared_memory_placement = SharedMemoryPlacement::RuntimeResident;
     // Startup-fixed runtime YaRN override, finite [1,4]; 1 preserves native RoPE.
     // Extends only the allowed ceiling, never max_context itself or artifact metadata.
     float rope_yarn_factor             = 1.0F;
@@ -904,10 +1147,12 @@ struct EngineOptions {
     bool prefill_groups                = true;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
-    // Prompt tokens per prefill call, a multiple of 128; 0 takes the model's default: 16,384 for
-    // Qwen3.8-Flash-Next (its exact-route prefill measured identical across chunks), 1,024
-    // otherwise.
+    // Prompt tokens per prefill call, a multiple of 128; 0 takes the model's default:
+    // Gemma4 128, Qwen with offloaded experts 16,384, otherwise 1,024.
     std::uint32_t prefill_chunk        = 0;
+    // Gemma4 only: choose the largest 2048/1024/512/256/128 chunk that fits the complete
+    // requested context and VRAM headroom. Separate from 0 (unset), never reduces max_context.
+    bool prefill_chunk_auto = false;
     // INT8 KV prefills with the fast prompt-attention kernel and rounds prefill_chunk down to whole
     // prompt-attention waves. True selects the original INT8 prompt kernel at the requested chunk;
     // it requires the INT8 KV cache.
@@ -996,7 +1241,7 @@ struct EngineOptions {
     // Every route stays column- and request-invariant. Other artifacts, the reproducible route and the lossless route
     // refuse it.
     bool q8_weights                    = false;
-    // Qwen3.5-family artifacts (--embedding-host): keep the token embedding in pinned host memory and
+    // Qwen3.5-family, Inkling 2 and Gemma 4 artifacts (--embedding-host): keep the token embedding in pinned host memory and
     // gather its rows zero-copy, as artifacts with offloaded experts already do, so its VRAM (1.18 GiB on
     // the 27B) goes to the KV and prefix caches. Same bits; a prefill chunk reads its rows over the link.
     bool embedding_host                = false;
@@ -1026,6 +1271,8 @@ struct EngineOptions {
     // them.
     std::vector<FastPath> fast_path_exclusions;
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
+    // Gemma4 global-layer QK precision (--gemma4-qk); fp8 needs --kv-dtype fp8. Other families refuse fp8.
+    ops::Gemma4QkMode gemma4_qk        = ops::Gemma4QkMode::BFloat16;
     // Inkling 2's sliding-window rings (--kv-window-dtype): BFloat16, Bf16Packed or Int8Group64. Empty (auto): BFloat16
     // under kv_cache BFloat16, Bf16Packed under Bf16Packed, Int8Group64 under every other format. Other artifacts
     // refuse a value.
@@ -1080,6 +1327,10 @@ struct EngineOptions {
     VisionOffload vision_offload = VisionOffload::Auto;
     // Upper bound on merged tokens per vision item; zero leaves the compiled limit.
     std::uint32_t vision_max_merged_tokens = 32768;
+    // Gemma 4 only (--vision-max-soft-tokens): the image soft-token budget, one of 70, 140, 280, 560 or 1120.
+    // Zero leaves the artifact's default (280). A budget above the prefill chunk is refused at startup; Qwen
+    // bounds images with vision_max_merged_tokens and refuses this one.
+    std::uint32_t vision_max_soft_tokens = 0;
     bool use_cuda_graph                    = true;
     ContextCacheOptions context_cache;
     ContextCostOptions context_cost;
@@ -1095,17 +1346,26 @@ enum class SamplingMode : std::uint8_t {
 // Immutable model-owned values used when a request does not override a sampling field. Seed is
 // deliberately excluded: it is an execution choice rather than a model recommendation.
 struct SamplingPreset {
-    float temperature       = 0.0F;
-    std::int32_t top_k      = 0;
-    float top_p             = 1.0F;
-    float min_p             = 0.0F;
-    float presence_penalty  = 0.0F;
-    float frequency_penalty = 0.0F;
+    float temperature        = 0.0F;
+    std::int32_t top_k       = 0;
+    float top_p              = 1.0F;
+    float min_p              = 0.0F;
+    float presence_penalty   = 0.0F;
+    float frequency_penalty  = 0.0F;
+    float repetition_penalty = 1.0F; // 1 (the default) disables it; counts are prompt-inclusive
 };
 
 struct ModelSamplingDefaults {
     SamplingPreset thinking;
     SamplingPreset non_thinking;
+    // Largest top_k this model's sampling pipeline serves: 20 for the fast pipeline (Qwen), 64 for
+    // the wide one (Gemma 4). An explicit top_k above it is clamped to it; a request's top_k of 0
+    // resolves to the model's default candidate width (20, or the preset's top_k of a wide model).
+    std::int32_t max_top_k = 20;
+    // Whether this model's sampling pipeline implements the multiplicative repetition penalty. A
+    // request that sets a non-neutral value for a model without it is refused at resolution rather
+    // than silently ignored.
+    bool supports_repetition_penalty = false;
     // The family samples the whole vocabulary for top_k 0 (with top_p 1 and min_p 0; candidates JM-40): its draws,
     // speculative ones included, all go through a sampler that takes the whole domain. Otherwise top_k 0 means the
     // sampler's 20-candidate cap.
@@ -1116,6 +1376,16 @@ struct ModelSamplingDefaults {
     }
 };
 
+// Largest request temperature and additive presence/frequency penalty magnitude: twice the
+// front-end temperature ceiling (5) and 2.5 times its additive penalty sliders (+-2).
+inline constexpr float kMaxSamplingTemperature = 10.0F;
+inline constexpr float kMaxSamplingPenalty     = 5.0F;
+// Multiplicative repetition has its own positive, reciprocal-symmetric domain: at most 100x
+// scaling in either direction, including repeat rewards below 1. Double constants preserve the
+// decimal input bounds before conversion; native FP32 inputs use their nearest FP32 endpoints.
+inline constexpr double kMinRepetitionPenalty = 0.01;
+inline constexpr double kMaxRepetitionPenalty = 100.0;
+
 // Public request-side overrides. std::nullopt means "use the registered model/mode default";
 // explicit zero remains a real override (including temperature=0 for exact argmax).
 struct SamplingOverrides {
@@ -1125,18 +1395,21 @@ struct SamplingOverrides {
     std::optional<float> min_p;
     std::optional<float> presence_penalty;
     std::optional<float> frequency_penalty;
+    std::optional<float> repetition_penalty;
     std::optional<std::uint64_t> seed;
 };
 
 // Complete parameters after Engine resolution. Target runtimes consume only this type.
 struct ResolvedSamplingParameters {
-    float temperature       = 0.0F;
-    std::int32_t top_k      = 20; // [1,20]; 0 (no limit) only on a family whose defaults declare full_vocabulary
-    float top_p             = 1.0F;
-    float min_p             = 0.0F;
-    float presence_penalty  = 0.0F;
-    float frequency_penalty = 0.0F;
-    std::uint64_t seed      = 0;
+    float temperature        = 0.0F;
+    // [0 if the model's defaults declare full_vocabulary, else 1, max_top_k]; 0 is no limit.
+    std::int32_t top_k       = 20;
+    float top_p              = 1.0F;
+    float min_p              = 0.0F;
+    float presence_penalty   = 0.0F;
+    float frequency_penalty  = 0.0F;
+    float repetition_penalty = 1.0F; // 1 (the default) disables it
+    std::uint64_t seed       = 0;
 };
 
 enum class OutputChannel : std::uint8_t {
@@ -1540,6 +1813,9 @@ struct PromptOptions {
     // JSON object of template parameters. Unset typed fields leave template defaults intact.
     std::string chat_template_kwargs_json;
     bool add_vision_id = false;
+    // Gemma 4: the request's image soft-token budget (vision_max_soft_tokens), one of 70/140/280/560/1120 and
+    // clamped to the server's --vision-max-soft-tokens cap. Unset uses the profile's budget.
+    std::optional<std::uint32_t> vision_max_soft_tokens;
     std::vector<std::string> tool_jsons;
     // Declarations the prompt does not list (deferred tools). Tool-call parsing, selection and
     // constraints cover them after tool_jsons, in this order, while the template's tool section
@@ -1745,9 +2021,10 @@ struct VisionImageBudget {
 struct PromptSummary {
     bool starts_in_reasoning    = false;
     // The model may open reasoning in its output although the prompt does not start in it, whatever the request's
-    // thinking options (Inkling 2: its thinking blocks open mid-turn, and its lowest effort still thinks), so the
-    // turn's thinking controls (ThinkingControlOptions) apply to every request. False for the Qwen families, whose
-    // prompts start in reasoning exactly when they think.
+    // thinking options (Inkling 2: its thinking blocks open mid-turn, and its lowest effort still thinks; Gemma 4: a
+    // prompt that ends at the generation opener lets the model open its own thought channel), so the turn's thinking
+    // controls (ThinkingControlOptions) apply to every request. False for the Qwen families, whose prompts start in
+    // reasoning exactly when they think.
     bool opens_reasoning        = false;
     // Output positions a thinking budget needs past itself: what closes a thinking block the budget ends (the
     // frontend's control, --thinking-budget-message or its canonical one, and Inkling 2's block header) and one model
@@ -1971,6 +2248,12 @@ struct PreparationControl {
 struct GenerationTimings {
     double prepare_seconds     = 0.0;
     double first_token_seconds = 0.0;
+    // The vision tower's GPU window (Gemma 4, Qwen 3.5, Qwen 4, Inkling 2). Whether it is a disjoint
+    // phase or a subset of prefill_seconds is a per-family property the owning Program states here
+    // (Gemma 4 nests the encode inside its prefill call's measured span; Qwen 3.5 subtracts its window
+    // from the wall it reports; Qwen 4 and Inkling 2 keep the default and their windows are disjoint).
+    // Consumers that total the phases must not add vision_seconds to prefill_seconds when it is set.
+    bool vision_in_prefill       = false;
     double vision_seconds      = 0.0;
     double prefill_seconds     = 0.0;
     double decode_seconds      = 0.0;
@@ -2142,11 +2425,13 @@ struct ConstraintObservation {
     std::uint64_t mask_upload_bytes = 0;
 };
 
-// A root start, or a prefix-cache snapshot: a previous generation's endpoint, or a prefill tap.
+// A root start, or a prefix-cache snapshot: a previous generation's endpoint, or a prefill tap; or
+// (Gemma 4 with free-cache-resume) the state the lane still holds from its previous request.
 enum class PrefixReusePath : std::uint8_t {
     Root,
     HybridEndpoint,
     HybridSnapshot,
+    LaneResident,
 };
 
 enum class AdmissionFallbackReason : std::uint8_t {
@@ -2207,6 +2492,87 @@ struct ExpertCacheTotals {
     std::uint64_t promotions = 0; // experts copied into frames by the cache policy
     std::uint64_t landed     = 0; // staged misses adopted into frames
     std::uint64_t cpu_served = 0; // misses computed by the CPU expert team
+};
+
+// The experimental Gemma 4 26B static CPU expert prefix (--gemma4-host-experts): the device router's
+// actual selected slots, split by where they executed. `layers` is indexed by text-layer number.
+struct Gemma4HostLayerStats {
+    std::uint64_t calls        = 0;
+    std::uint64_t host_slots   = 0;
+    std::uint64_t resident_slots = 0;
+};
+struct Gemma4HostExpertTotals {
+    // Offload route only: the dynamic expert-frame tier's placement and copy evidence. The static
+    // prefix leaves these zero. `routed`/`hits`/`promotions` are the shared ExpertResidency's exact
+    // cumulative counters; `promotion_bytes` is the record bytes those promotions issued.
+    bool offload                   = false;
+    std::uint32_t frames_requested = 0;
+    std::uint32_t frames_backed    = 0;
+    std::uint32_t offload_layers   = 0;
+    std::uint64_t frame_bytes      = 0;
+    std::uint64_t table_bytes      = 0;
+    std::uint64_t routed           = 0;
+    std::uint64_t hits             = 0;
+    std::uint64_t promotions       = 0;
+    std::uint64_t promotion_bytes  = 0;
+    std::uint64_t route_upload_bytes = 0;
+    std::uint32_t host_experts     = 0;
+    std::uint32_t resident_experts = 0;
+    // Exact bytes: the host prefix records (mapped read-only, not copied) and the compact resident
+    // bank DeviceBuffers. `prepared_weights_bytes` includes those bank bytes plus other prepared
+    // device weights (row scales) that MemorySummary.weights now counts.
+    std::uint64_t host_mapped_bytes = 0;
+    std::uint64_t resident_bank_bytes = 0;
+    std::uint64_t prepared_weights_bytes = 0;
+    std::uint64_t host_slots       = 0;
+    std::uint64_t resident_slots   = 0;
+    std::uint64_t d2h_bytes        = 0;
+    std::uint64_t h2d_bytes        = 0;
+    std::uint64_t host_syncs       = 0;
+    // Prefill layer bank (--gemma4-prefill-cold), diagnostic counters. `bank_cold` is the cold experts
+    // per layer, `bank_slab_bytes` one device slab (two are doubled-buffered), `bank_device_bytes`
+    // both slabs and the slot table, and `bank_pinned_bytes` the pinned host copy. `bank_copies`,
+    // `bank_copy_bytes`, `bank_copy_us` and `bank_exposed_wait_us` measure the schedule: the copy
+    // engine's busy time and the compute stalls before a layer's experts. `prefill_device_calls` is
+    // the number of block calls that ran entirely on the device from a bank. These describe this
+    // feature's traffic; rate claims use the engine's phase timings.
+    std::uint32_t bank_cold = 0;
+    std::uint64_t bank_slab_bytes = 0;
+    std::uint64_t bank_device_bytes = 0;
+    std::uint64_t bank_pinned_bytes = 0;
+    std::uint64_t bank_refresh_bytes = 0;
+    std::uint64_t bank_copies = 0;
+    std::uint64_t bank_copy_bytes = 0;
+    std::uint64_t bank_copy_us = 0;
+    std::uint64_t bank_exposed_wait_us = 0;
+    std::uint64_t bank_waits = 0;
+    std::uint64_t prefill_device_calls = 0;
+    std::uint64_t bank_rounds_unserved = 0;
+    // Decode/verification miss assist (--gemma4-decode-assist; with --gemma4-offload-frames). `assist_pairs`
+    // counts the narrow calls' host-miss (column, slot) pairs; `assist_cpu_pairs` ran on the pinned CPU team,
+    // `assist_device_pairs` on staged device records (`assist_device_experts` unique copies). `assist_copy_us`
+    // is copy-engine busy time between stream events, `assist_cpu_us` the summed per-pair CPU service time,
+    // `assist_cpu_wall_us` the phase's wall time and `assist_threads` the team size. `assist_cpu_only`,
+    // `assist_partial` and `assist_device_all` are call counts by split shape; `assist_stage_bytes` is the
+    // staging allocation. These describe the assist's traffic; results do not depend on the split.
+    std::uint64_t assist_calls = 0;
+    std::uint64_t assist_pairs = 0;
+    std::uint64_t assist_cpu_pairs = 0;
+    std::uint64_t assist_device_pairs = 0;
+    std::uint64_t assist_device_experts = 0;
+    std::uint64_t assist_copy_bytes = 0;
+    std::uint64_t assist_copy_us = 0;
+    std::uint64_t assist_cpu_us = 0;
+    std::uint64_t assist_cpu_wall_us = 0;
+    std::uint64_t assist_threads = 0;
+    std::uint64_t assist_calls_cpu_only = 0;
+    std::uint64_t assist_calls_partial = 0;
+    std::uint64_t assist_calls_device_all = 0;
+    std::uint64_t assist_stage_bytes = 0;
+    double assist_dma_bytes_per_second = 0.0;
+    double assist_cpu_task_us = 0.0;
+    std::uint64_t staged_slots = 0;
+    std::array<Gemma4HostLayerStats, 128> layers{};
 };
 
 // --dynamic-ablation on (docs/ablate.md): a request's refusal-gate decision. The gate scores each of the prompt's user
@@ -2312,6 +2678,10 @@ struct ScoreOptions {
     // kMaximumScoreLogitPositions) whose whole logits vector ScoreResult::logits returns, for exact
     // comparisons (IQS-2 reference conformance).
     std::vector<std::uint32_t> logits_positions;
+    // Gemma4 diagnostic schedule: prefill tokens [0,first_target), then feed each
+    // teacher-forced suffix token alone, retaining that window's KV state. Position 0
+    // is still the final prefill distribution; positions 1+ exercise incremental decode.
+    bool incremental = false;
     // Every layer's hidden state at the last prompt token (the position before first_target, whose next-token
     // distribution is scored position 0): ScoreResult::hidden_states (tools/ablate's capture). Not on the lossless
     // route.
@@ -2325,6 +2695,32 @@ struct ScoreOptions {
     // ScoreResult::top_ids (one a position, logprobs and top_logprobs empty): a token-frequency measurement over
     // millions of positions (tools/freq_corpus). Excludes top_k, candidates and logits_positions.
     bool argmax_only = false;
+    // Test/diagnostic only: receives every MoE layer's actual router top-k ids for every processed
+    // column of the call (the 26B-A4B route only; never called for a dense model), layer and expert
+    // counts included. Setting it forces an eager prefill and one host copy per layer call; it is
+    // never set on a production path and never changes arithmetic. The span lives only for the
+    // callback and holds columns x ids().size()/columns ids, column-major.
+    using RouteObserver = std::function<void(std::uint32_t layer, std::uint32_t experts,
+                                             std::span<const std::uint32_t> ids,
+                                             std::uint32_t columns)>;
+    RouteObserver route_observer;
+    // Test/diagnostic only: receives every named intermediate tensor of the capture column at
+    // every layer, BF16 widened exactly and integer stages as their numeric value. Setting it
+    // forces an eager prefill; it is never set on a production path and never changes arithmetic.
+    using StageObserver = std::function<void(std::uint32_t layer, std::string_view stage,
+                                             std::span<const float> values)>;
+    StageObserver stage_observer;
+    // With stage_observer: pass every column (token-major flatten) instead of the capture column.
+    bool stage_full_columns = false;
+    // With stage_observer: the input position (within the scored tokens, at most tokens.size()-2)
+    // whose stages are captured. Unset keeps the default capture column, the last input position
+    // (tokens.size()-2). Test/diagnostic only; never set on a production path.
+    std::optional<std::uint32_t> stage_capture_position;
+    // Test/diagnostic only, 26B-A4B route only (any other model rejects it): evaluate both FFN
+    // GeGLU sites with the pinned HF two-round boundary (BF16 activation, then BF16 product)
+    // instead of the native canonical one-round boundary. Forces an eager prefill and is never set
+    // on a production path.
+    bool gemma4_hf_two_round_geglu = false;
     // The prompt part (tokens before first_target) is a chat template's rendering (/v1/score's apply_chat_template):
     // under --dynamic-ablation on Inkling 2's gate reads the end of each of its user messages and decides whether the
     // window is scored with the sidecar's cut (ScoreResult::ablation_gate). A raw prompt, and every prompt on the Qwen
@@ -2376,6 +2772,19 @@ struct ExpertCacheMemorySummary {
     std::uint32_t kv_backed_pages   = 0;
     std::uint32_t kv_capacity_pages = 0;
     std::uint64_t kv_backed_bytes   = 0;
+};
+
+// Present only for Gemma4's mixed global/sliding cache. Payloads include scale planes and all
+// allocated pool pages, but exclude ring checkpoint snapshots and workspace.
+struct Gemma4KvMemorySummary {
+    KvCacheStorage requested          = KvCacheStorage::BFloat16;
+    KvCacheStorage global             = KvCacheStorage::BFloat16;
+    KvCacheStorage sliding            = KvCacheStorage::BFloat16;
+    ops::Gemma4QkMode qk_mode         = ops::Gemma4QkMode::BFloat16;
+    // The experimental key-only global layout: V planes are absent and attention rebuilds V from K.
+    bool global_key_only              = false;
+    std::uint64_t global_payload_bytes  = 0;
+    std::uint64_t sliding_payload_bytes = 0;
 };
 
 // The memory a Program holds now, by category (RuntimeStats::memory; serving.md, the JSON telemetry's `memory`).
@@ -2445,6 +2854,14 @@ struct MemorySummary {
     std::uint32_t kv_capacity_page_groups     = 0;
     std::uint32_t kv_capacity_max_page_groups = 0;
     KvCacheStorage kv_cache                   = KvCacheStorage::BFloat16;
+    // Present only for Gemma4's mixed global/sliding cache.
+    std::optional<Gemma4KvMemorySummary> gemma4_kv;
+    // Present only for the 26B static CPU prefix (--gemma4-host-experts).
+    std::optional<Gemma4HostExpertTotals> gemma4_host_experts;
+    // Device weight bytes prepared outside the materialized arena (the static CPU prefix's compact
+    // resident bank, and row scales). Already included in `weights`; subtract this when adding
+    // `weights` and `runtime_reservation_bytes` so the plan is not double counted.
+    std::uint64_t prepared_weights_bytes = 0;
     ArenaMemorySummary weights;
     // Beside the weights' arena: the DFlash2 drafter's proposal-head screen, and a LoRA adapter's factors (--lora).
     std::size_t draft_screen_bytes = 0;
@@ -2457,9 +2874,17 @@ struct MemorySummary {
     std::size_t runtime_reservation_bytes         = 0;
     std::size_t available_after_weights_bytes     = 0;
     std::size_t available_after_startup_bytes     = 0;
+    // --allow-shared-memory: device bytes the driver placed in shared system memory, estimated as allocated bytes
+    // missing from the drop in free VRAM while the weights and then the runtime state were allocated.
+    std::uint64_t shared_memory_weights_bytes     = 0;
+    std::uint64_t shared_memory_runtime_bytes     = 0;
     std::size_t vram_headroom_bytes               = 0;
     std::size_t planned_slack_bytes               = 0;
     std::size_t workspace_logical_peak_bytes      = 0;
+    // Gemma 4 26B D512 FP8 value shadow: one capacity-sized BF16 V plane the Program holds beside the
+    // workspace arena and charges in runtime_reservation_bytes; 0 when automatic admission kept the
+    // pinned in-tile expansion. It is scratch, not KV payload.
+    std::size_t gemma4_value_shadow_bytes          = 0;
     // The CUDA Graph memory the KV sizing set aside. Qwen4 with resident experts and a topped-up pool
     // (--kv-capacity auto): the startup capture's measured bytes plus the reserve kept for the graphs not yet captured.
     std::size_t cuda_graph_allowance_bytes        = 0;
@@ -2502,7 +2927,11 @@ struct EnginePlanShortfall {
 // Engine::plan's device memory. Empty optionals are quantities the architecture does not have.
 struct EnginePlanVram {
     // The dense weights' device arena (with offloaded experts: everything but the routed experts).
+    // The 26B static CPU-prefix route also counts its prepared compact resident bank here.
     std::uint64_t weights_bytes = 0;
+    // Of weights_bytes, prepared outside the materialized arena and already inside the Program's
+    // runtime reservation; subtract it when summing weights and reservation.
+    std::uint64_t prepared_weights_bytes = 0;
     // The KV cache's payload and token capacity as the start would size them (0 when nothing fits).
     std::uint64_t kv_bytes  = 0;
     std::uint32_t kv_tokens = 0;
@@ -2522,9 +2951,14 @@ struct EnginePlanVram {
     std::optional<std::uint32_t> page_group_tokens;
     std::optional<std::uint64_t> workspace_bytes;
     std::optional<std::uint64_t> graph_allowance_bytes;
+    // Gemma 4 26B D512 FP8 value shadow: the dedicated BF16 V scratch the start admitted beside the
+    // workspace (0/empty when it fell back to the pinned in-tile expansion).
+    std::optional<std::uint64_t> value_shadow_bytes;
     // Offloaded experts: the VRAM expert cache's frames and bytes.
     std::optional<std::uint64_t> expert_cache_bytes;
     std::optional<std::uint32_t> expert_frames;
+    // Gemma 4 --gemma4-prefill-cold auto: the cold experts per layer the startup picked.
+    std::optional<std::uint32_t> prefill_cold_per_layer;
     // Beside the weights' arena: the DFlash2 drafter's proposal-head screen (Qwen3.5 family), and the adapters, a
     // LoRA adapter's factors (--lora, Qwen3.5 dense) and an ablation sidecar's direction (--ablate, every model); their
     // per-call workspace is in workspace_bytes. Empty when the start has none.
@@ -2532,6 +2966,9 @@ struct EnginePlanVram {
     // --spec dspine's head-write table (the drafter's rank x the vocabulary in BF16), read every round (DR-581).
     std::optional<std::uint64_t> dspine_head_write_bytes;
     std::optional<std::uint64_t> adapter_bytes;
+    // Gemma 4 --vision: the resident tower and the image encoder's workspace the start charges beside the weights
+    // (nothing with --vision-offload on, whose tower lives in pinned RAM). Empty when the start has no vision.
+    std::optional<std::uint64_t> vision_bytes;
     // Left free for the display and other programs (--vram-headroom-mib or the automatic headroom).
     std::uint64_t headroom_bytes = 0;
     // Everything planned on the device (weights, the draft screen, the adapter, the Program's reservation, expert
@@ -2721,6 +3158,8 @@ struct RuntimeStats {
     // The VRAM expert cache of an offloaded-expert model (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B);
     // absent otherwise.
     std::optional<ExpertCacheTotals> expert_cache;
+    // The Gemma 4 26B static CPU prefix when --gemma4-host-experts is active; absent otherwise.
+    std::optional<Gemma4HostExpertTotals> gemma4_host_experts;
 
     // What the Program holds now, by category (MemoryUsage).
     MemoryUsage memory;
@@ -2956,6 +3395,9 @@ struct LoadSummary {
     // EngineOptions::ablate_sidecar_path: the sidecar applied, as "<sidecar file>: <format, direction, lanes cut,
     // provenance>" (the startup log's line); empty without one.
     std::string ablate_sidecar;
+    // EngineOptions::gemma4_prefill_cold_auto: the pick as "<cold> per layer, <frames> frames (<left> MiB left,
+    // margin <margin> MiB)" (the startup log's line); empty without auto.
+    std::string gemma4_cold_auto;
     // EngineOptions::dynamic_ablation: the sidecar's cut applies only to the requests its gate sends to it.
     bool dynamic_ablation = false;
     std::string cuda_sync_mode;

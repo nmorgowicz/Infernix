@@ -79,6 +79,20 @@ foreach(op IN LISTS infernix_op_tests)
     LIBRARIES infernix_ops)
 endforeach()
 
+
+# Gemma 4 vision encoder ops: each Op is its own CTest cell. They link the vision tower archive
+# (infernix_gemma4_ops) rather than all of infernix_ops, so a fresh build only compiles the Gemma 4
+# families. The four prep passes share one FP64 oracle source.
+foreach(op IN ITEMS attention scale_patches axial_rope pool rmsnorm)
+  set(source test_gemma4_vision_prep.cpp)
+  if(op STREQUAL "attention")
+    set(source test_gemma4_vision_attention.cpp)
+  endif()
+  infernix_add_family_op_test(infernix_gemma4_vision_${op}_test FAMILY gemma4_vision
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/${source}"
+    LIBRARIES infernix_gemma4_ops)
+endforeach()
+
 # GGUF expert banks through the layer route (frames, zero-copy, staged and forked misses) against the
 # exact host expert, bit for bit.
 infernix_add_family_op_test(infernix_offloaded_moe_ggml_test FAMILY offloaded_moe
@@ -402,6 +416,16 @@ infernix_add_family_op_test(infernix_speculative_round_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_round.cpp"
   LIBRARIES infernix_ops)
 
+add_test(NAME infernix_sampling_repetition_test
+  COMMAND ${infernix_sampling_test_COMMAND} --repetition-only)
+add_test(NAME infernix_speculative_repetition_test
+  COMMAND ${infernix_speculative_round_test_COMMAND} --repetition-only)
+add_test(NAME infernix_speculative_repetition_fp32_test
+  COMMAND ${infernix_speculative_round_test_COMMAND} --fp32-logits --repetition-only)
+set_tests_properties(infernix_sampling_repetition_test infernix_speculative_repetition_test
+  infernix_speculative_repetition_fp32_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu")
+
+
 infernix_add_family_op_test(infernix_speculative_tree_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_speculative_tree.cpp"
   LIBRARIES infernix_ops)
@@ -475,6 +499,10 @@ include("${CMAKE_CURRENT_LIST_DIR}/linear/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_add/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_pair/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_swiglu/tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/gemma4_small_tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/gemma4_q4_tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/gemma4_fp8_tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/gemma4_attention_tests.cmake")
 
 foreach(kv_dtype bf16 int8 fp8 nvfp4 k8v4)
   add_test(NAME infernix_softmax_attention_wide_${kv_dtype}_test
@@ -601,6 +629,13 @@ infernix_add_family_op_test(infernix_offloaded_moe_cpu_test FAMILY offloaded_moe
 # Canonical W4A16 arithmetic and its CPU route (experts without activation scales); host-only.
 infernix_add_family_op_test(infernix_offloaded_moe_a16_cpu_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_a16_cpu.cpp"
+  LIBRARIES infernix_offloaded_moe_cpu)
+
+# The expert gate-function axis (canonical_math.h GateFunction): GeGLU_tanh against FP64, SwiGLU's bits
+# and goldens unchanged, and the exact W4A16 CPU route under both gates at both registered geometries.
+# Host-only; no GeGLU geometry is registered or admitted (gate_admitted).
+infernix_add_family_op_test(infernix_offloaded_moe_gate_cpu_test FAMILY moe_gate
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_gate_cpu.cpp"
   LIBRARIES infernix_offloaded_moe_cpu)
 
 # The two-term A4 activations of W4A16 experts (expert-a4-residual-decode) and their CPU route against
@@ -793,3 +828,9 @@ infernix_add_family_op_test(infernix_inkling2_vision_test FAMILY inkling2
 
 # The family executables of every op test above (infernix_ops_<family>_test).
 infernix_finish_op_families()
+
+# The public Op headers expose cudaStream_t, and this family links a CUDA-only archive, so the
+# test executable needs the toolkit headers on its C++ compile line (CUDA targets get them from
+# their CUDA sources; this executable has none).
+target_include_directories(infernix_ops_gemma4_vision_test PRIVATE
+  ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})

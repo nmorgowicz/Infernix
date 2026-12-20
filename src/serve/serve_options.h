@@ -83,9 +83,20 @@ struct ServeOptions {
     std::filesystem::path route_trace;            // empty => no trace written
     float rope_yarn_factor             = 1.0F;
     std::uint32_t max_context          = 8192;
-    // --max-context auto (EngineOptions::max_context_auto): the Engine sizes the context at startup; the
-    // resolved value is engine_options().max_context.
-    bool max_context_auto              = false;
+    // Engine sizes the context at startup; the resolved value is engine_options().max_context.
+    bool max_context_auto = false;
+    bool gemma4_key_only_kv = false;
+    KvCacheStorage gemma4_sliding_kv = KvCacheStorage::BFloat16; // Gemma4 only: the sliding rings' format
+    Gemma4Q5Prefill gemma4_q5_prefill = Gemma4Q5Prefill::A16; // Gemma4 native Q5: artifact policy or FP8/INT8 prefill
+    Gemma4Fp8PrefillSplitK gemma4_fp8_prefill_split_k = Gemma4Fp8PrefillSplitK::Off;
+    Gemma4MoePrefill gemma4_moe_prefill = Gemma4MoePrefill::Int8G64; // Gemma4 26B routed experts: A16 or INT8 activation prefill
+    Gemma4MoeKernel gemma4_moe_kernel = Gemma4MoeKernel::Grouped; // Gemma4 26B INT8 prefill gate/up schedule: grouped (grid, default) or wide (persistent)
+    Gemma4DecodeInvariant gemma4_decode_invariant = Gemma4DecodeInvariant::Mtp; // Gemma4: width-invariant decode/verify
+    Gemma4Q4A8SplitK gemma4_q4_a8_split_k = Gemma4Q4A8SplitK::Off;
+    Gemma4DecodeExpert gemma4_decode_expert = Gemma4DecodeExpert::Mma; // Gemma4 26B narrow-call expert gate/up+down kernel
+
+    bool allow_shared_memory = false; // Gemma4 only: start with the shortfall in shared GPU memory
+    SharedMemoryPlacement shared_memory_placement = SharedMemoryPlacement::RuntimeResident;
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(8192);
     // --kv-capacity given (without it the parser sets the default above: auto with the prefix cache or
     // --max-context auto, else max_context), for refuse_unsupported_options.
@@ -98,6 +109,10 @@ struct ServeOptions {
     bool a8_activations            = false; // EngineOptions::a8_activations
     bool q8_weights                = false; // EngineOptions::q8_weights
     bool embedding_host            = false; // EngineOptions::embedding_host
+    // --gemma4-offload-frames N / --gemma4-prefill-cold FILE: the 26B-A4B dynamic expert-frame tier.
+    std::uint32_t gemma4_offload_frames = 0; // EngineOptions::gemma4_offload_frames; 0 = off
+    std::filesystem::path gemma4_prefill_cold; // EngineOptions::gemma4_prefill_cold; empty = none
+    std::string gemma4_prefill_cold_auto;      // --gemma4-prefill-cold auto:<spec>: EngineOptions::gemma4_prefill_cold_auto
     bool head_screens              = true;  // EngineOptions::head_screens (--no-head-screens)
     std::uint32_t max_concurrency      = 1;
     // --decision-lanes: lanes beside max_concurrency that only /v1/decide questions take
@@ -130,6 +145,7 @@ struct ServeOptions {
     // then refused. Values below the admission requirement are raised to it at startup.
     std::uint32_t max_http_clients = 64;
     std::uint32_t prefill_chunk        = 0; // 0: the model's default (EngineOptions)
+    bool prefill_chunk_auto = false; // Gemma4 only; 0 remains the model's default
     bool original_int8_prefill_kernel  = false;
     std::uint32_t prefill_split_workspace_mib = kDefaultPrefillSplitWorkspaceMiB;
     bool original_nvfp4_prefill_kernel = false;
@@ -163,6 +179,7 @@ struct ServeOptions {
     std::size_t response_store_max_bytes   = kDefaultResponseStoreBytes;
     int device                             = 0;
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
+    ops::Gemma4QkMode gemma4_qk            = ops::Gemma4QkMode::BFloat16;
     std::optional<KvCacheStorage> kv_window_cache; // EngineOptions::kv_window_cache (--kv-window-dtype; empty: auto)
     LogitsDtype logits_dtype               = LogitsDtype::FP32;
     SpeculativeOptions speculative;
@@ -171,6 +188,9 @@ struct ServeOptions {
     bool enable_vision                     = false;
     VisionOffload vision_offload                    = VisionOffload::Auto;
     std::uint32_t vision_max_merged_tokens = 32768;
+    // Gemma 4 (--vision-max-soft-tokens): the image soft-token cap, one of 70/140/280/560/1120; 0 uses the
+    // artifact's default (280). A budget whose span does not fit the prefill chunk is refused at startup.
+    std::uint32_t vision_max_soft_tokens = 0;
     bool use_cuda_graph                    = true;
     bool allow_prefix_reuse                = true;
     std::optional<bool> enable_thinking;
@@ -215,9 +235,9 @@ struct ServeOptions {
     infernix::ReasoningLoopAction reasoning_loop = infernix::ReasoningLoopAction::Off;
     // --tool-loop-guard on|off: the cross-turn tool-loop guard (tool_loop_guard.h; off by default).
     bool tool_loop_guard = false;
-    // --end-in-thinking refuse|allow: whether a turn may end while its thinking is open (refuse by default:
-    // ThinkingControlOptions::end_turn_in_thinking off).
-    bool end_turn_in_thinking = false;
+    // --end-in-thinking refuse|allow: whether a turn may end while its thinking is open (unset: refuse,
+    // ThinkingControlOptions::end_turn_in_thinking off). Gemma 4 refuses it at startup (nothing reads it there).
+    std::optional<bool> end_turn_in_thinking;
     int default_max_tokens = kDefaultMaxTokens;
     bool enable_cors       = false; // send permissive CORS headers for browser UIs
     bool log_colours       = false; // --log-colours on|off: colour the console stats lines
@@ -241,6 +261,9 @@ struct ServeOptions {
     // Process-level explicit overrides layered between registered model/mode defaults and request
     // fields. An omitted seed is replaced per request with a fresh random seed.
     SamplingOverrides sampling_overrides;
+    // The sampler's candidate ceiling for the loaded model (20 for the fast pipeline, 64 for the wide one);
+    // set from the model's sampling defaults at construction.
+    int max_top_k = 20;
     bool greedy                 = false; // --greedy: force temperature 0 (exact argmax)
     product::LogLevel log_level = product::LogLevel::Info;
     std::string log_file; // --log-file PATH: duplicate log records to a plain file beside the console

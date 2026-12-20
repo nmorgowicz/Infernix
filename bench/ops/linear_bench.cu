@@ -240,6 +240,8 @@ const char* qtype_name(QType qtype) {
     switch (qtype) {
     case QType::Q4_G64_FP16:
         return "Q4";
+    case QType::Q4_G32_FP16:
+        return "Q4G32";
     case QType::Q5_G64_FP16:
         return "Q5";
     case QType::Q6_G64_FP16:
@@ -275,6 +277,7 @@ const char* policy_name(LinearPolicy policy) {
 QType parse_qtype(std::string_view text) {
     const std::string value = lower(text);
     if (value == "q4" || value == "q4_g64_fp16") { return QType::Q4_G64_FP16; }
+    if (value == "q4_g32" || value == "q4_g32_fp16") { return QType::Q4_G32_FP16; }
     if (value == "q5" || value == "q5_g64_fp16") { return QType::Q5_G64_FP16; }
     if (value == "q6" || value == "q6_g64_fp16") { return QType::Q6_G64_FP16; }
     if (value == "q8" || value == "q8_g32_fp16") { return QType::Q8_G32_FP16; }

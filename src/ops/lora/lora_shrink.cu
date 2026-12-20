@@ -1188,7 +1188,7 @@ void launch_stream(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cudaSt
 
 template <int NT, int G>
 void launch_split_as(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cudaStream_t stream, int ranks) {
-    constexpr auto kernel = lora_shrink_split_kernel<NT, G>;
+    static constexpr auto kernel = lora_shrink_split_kernel<NT, G>;
     // The largest K (kMaxRanks * kMaxGroupsPerRank groups) sets the attribute once.
     constexpr int kMaxBytes = (G * 4 + kMaxRanks * kMaxGroupsPerRank) * NT * 32 * 16;
     static bool configured  = [] { // names the kernel itself, as launch_stream's (MSVC 14.44 C2326)

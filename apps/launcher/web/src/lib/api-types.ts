@@ -170,7 +170,7 @@ export interface ModelConfig {
   context_length: number;
   /** --max-context auto: the server sizes the context at startup. */
   context_auto: boolean;
-  /** The artifact has a vision tower and these parameters enable it (--vision): images can be sent. */
+  /** The artifact has a vision tower (its component); whether images can be sent also needs --vision in args. */
   vision: boolean;
   updated_at: UnixMs | null;
 }
@@ -217,6 +217,10 @@ export interface ModelArtifact {
     spec_values: string[];
     /** Whether it takes --max-context auto. */
     context_auto: boolean;
+    /** Whether --prefill-chunk accepts auto rather than only a number. */
+    prefill_auto: boolean;
+    /** Maximum sampling top-k; zero keeps the model's default width/cap. */
+    max_top_k: number;
   };
   offloaded_experts: boolean;
   /** Qwen3.8-Flash-Next and Qwen4-35B-A3B: need an n-gram volume and take --draft-model. */
@@ -460,6 +464,8 @@ export interface FitPlan {
   max_context: number | null;
   /** KV capacity in tokens across all requests, as sized (when kv_tokens_max is set: the least the start gives). */
   kv_tokens: number | null;
+  /** The cold experts per layer `--gemma4-prefill-cold auto:` picked (Gemma 4 26B expert-frame tier). */
+  prefill_cold_per_layer: number | null;
   /** A start that sizes its KV once its CUDA graphs are captured: the most it can reach. null otherwise. */
   kv_tokens_max: number | null;
   error: string | null;

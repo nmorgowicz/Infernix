@@ -46,7 +46,27 @@ struct Options {
     std::uint32_t max_new        = 128;
     float rope_yarn_factor       = 1.0F;
     std::uint32_t max_context    = 2048;
-    bool max_context_auto        = false; // --max-context auto (EngineOptions::max_context_auto)
+    bool max_context_auto = false; // Engine sizes the context at startup; Gemma4 caps at 131072/native
+    bool gemma4_key_only_kv = false;
+    KvCacheStorage gemma4_sliding_kv = KvCacheStorage::BFloat16; // Gemma4 only: the sliding rings' format
+    Gemma4Q5Prefill gemma4_q5_prefill = Gemma4Q5Prefill::A16; // Gemma4 native Q5: artifact policy or FP8/INT8 prefill
+    Gemma4Fp8PrefillSplitK gemma4_fp8_prefill_split_k = Gemma4Fp8PrefillSplitK::Off;
+    Gemma4MoePrefill gemma4_moe_prefill = Gemma4MoePrefill::Int8G64; // Gemma4 26B routed experts: A16 or INT8 activation prefill
+    Gemma4DecodeInvariant gemma4_decode_invariant = Gemma4DecodeInvariant::Mtp; // Gemma4: width-invariant decode/verify
+    Gemma4Q4A8SplitK gemma4_q4_a8_split_k = Gemma4Q4A8SplitK::Off;
+    Gemma4DecodeExpert gemma4_decode_expert = Gemma4DecodeExpert::Mma; // Gemma4 26B narrow-call expert gate/up+down kernel
+
+    std::uint32_t gemma4_host_experts = 0; // experimental 26B-A4B CPU host tier; 0 = resident route
+    std::uint32_t gemma4_offload_frames = 0; // experimental 26B-A4B dynamic frame tier; 0 = off
+    std::filesystem::path gemma4_prefill_cold; // experimental 26B-A4B prefill layer bank; empty = off
+    std::string gemma4_prefill_cold_auto;      // --gemma4-prefill-cold auto:<spec>; empty = off
+    bool gemma4_decode_assist = true;          // experimental 26B-A4B decode/verify miss assist
+    std::uint32_t gemma4_decode_stage = 16;    // assist staging records (shared device buffer)
+    std::uint32_t gemma4_decode_threads = 0;   // assist CPU workers; 0 = physical cores - 1, max 16
+    std::string gemma4_decode_share = "auto";  // assist split: auto | cpu | device | [0,1]
+    bool gemma4_decode_promote = true;         // between-token LFRU promotion (existing policy)
+    bool allow_shared_memory = false; // Gemma4 only: start with the shortfall in shared GPU memory
+    SharedMemoryPlacement shared_memory_placement = SharedMemoryPlacement::RuntimeResident;
     KvCapacityPolicy kv_capacity = KvCapacityPolicy::explicit_capacity(2048);
     bool kv_capacity_explicit    = false; // --kv-capacity given (else the parser's default above)
     std::optional<std::size_t> vram_headroom_bytes; // empty: the model's automatic headroom
@@ -59,9 +79,11 @@ struct Options {
     bool embedding_host            = false; // EngineOptions::embedding_host
     bool head_screens              = true;  // EngineOptions::head_screens (--no-head-screens)
     std::uint32_t prefill_chunk  = 0; // 0: the model's default (EngineOptions)
+    bool prefill_chunk_auto = false; // Gemma4 only; 0 remains the model's default
     int device                   = 0;
 
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
+    ops::Gemma4QkMode gemma4_qk = ops::Gemma4QkMode::BFloat16;
     std::optional<KvCacheStorage> kv_window_cache; // EngineOptions::kv_window_cache (--kv-window-dtype; empty: auto)
     LogitsDtype logits_dtype = LogitsDtype::FP32;
     // INT8 KV prefills with the fast prompt kernel unless the original kernel is selected.
@@ -81,6 +103,8 @@ struct Options {
     bool enable_vision                     = false;
     VisionOffload vision_offload                    = VisionOffload::Auto;
     std::uint32_t vision_max_merged_tokens = 32768;
+    // Gemma 4 (--vision-max-soft-tokens): 70/140/280/560/1120; 0 uses the artifact's default (280).
+    std::uint32_t vision_max_soft_tokens = 0;
     bool use_cuda_graph                    = true;
 
     bool raw_output      = false;

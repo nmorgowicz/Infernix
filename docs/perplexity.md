@@ -133,6 +133,60 @@ the parts before it writes.
 runs can be told to have scored the same tokens, and the execution settings include `loop_passes`,
 `loop_default_passes` and `loop_cd_omega` as the Engine resolved them.
 
+For chat-tuned models, `--full-vocab-prefix-ids id,id,...` prepends an explicit, unscored chat prefix to
+**every** independent window, including ordinary NLL and `--save-top-tokens` / `--kl-reference` runs.
+The prefix is included in the Engine context allocation and each saved window's token fingerprint;
+a comparison with a different prefix is refused before scoring that window. The report records
+`execution.prefix_ids`, and context buckets count the prefix among the preceding tokens. Use the same
+prefix, chunk, logits precision, KV and QK settings for both arms. Bare-prose measurements are not
+interchangeable with this protocol.
+
+On Gemma 4, `--gemma4-key-only-kv` opts into reconstructing global V from FP8 K, and `--gemma4-sliding-kv fp8`
+into storing the sliding ring's K and V as FP8 with one scale per row. Each is a separate lossy cache arm,
+recorded as `execution.gemma4_key_only_kv` and `execution.gemma4_sliding_kv`; neither improves weight
+precision. Compare each against ordinary FP8 (BF16 ring) on the **same artifact**, with the chat prefix
+retained. A top-token reference measures a lower bound on full KL, not the full-vocabulary KL of a `.nklref`
+reference.
+
+`--score-window-tail N` bounds reference size by scoring only the last `min(N, original target count)`
+targets of each otherwise unchanged window (`0`, the default, retains all targets). It does **not**
+shorten the input or reset the long-context history. Reports identify `execution.score_window_tail` and
+the actual scored/unscored counts. Nonzero tails are also part of the full-vocabulary reference protocol;
+top-token references already bind their target ranges. A tail-only result is a distinct sampled-position
+protocol, never the whole-corpus PPL or a replacement for the ordinary short-context qualification.
+
+For **Gemma4 incremental decode** use `--incremental`, optionally with `--score-window-tail N`.
+Each window still resets independently, but now prefills only through the first target's predictor,
+then teacher-forces one ground-truth token per forward with retained KV. Position zero is the final
+prefill distribution; only positions 1+ exercise single-token decode. Reports record `execution.incremental`;
+full-vocabulary caches additionally bind `scoring_schedule=prefill-then-one-token/1`, refusing old
+block-prefill references. NLL and full-vocabulary modes support this schedule; top-token caches do not.
+The explicit-token Q8 reference writer inherits the schedule and prefill chunk from the native protocol.
+Compare identical prefix IDs, windows and targets to the model's own reference, and report final-prefill
+and true incremental positions separately. Changing prefill precision changes the KV state inherited
+by decode even when every decode kernel remains A16; a matched narrow-prefix control distinguishes
+that history effect from changed decode arithmetic. See [bounded Q5 evidence](maintainer/gemma4-q5-prefill.md).
+
+On the 26B-A4B text artifact only, `--gemma4-host-experts N` is an experimental static CPU offload:
+the lowest N expert ids of every routed layer run on the CPU from the artifact's memory-mapped
+(once-verified) bank, the device keeps experts `[N,128)` in a compact bank, and each block performs one
+explicit D2H handoff plus bounded H2D results. It requires `--no-cuda-graph` and refuses MTP/vision,
+non-BF16 KV and the generic host/stream placement flags. It is a placement correctness arm, not a
+throughput or quality claim, and the resident `N=0` route is the default. See the engine's
+[26B host tier](maintainer/gemma4-model.md#experimental-26b-host-expert-tier-static-cpu-prefix-2026-12-02).
+
+On the 26B-A4B text artifact only, `--route-counts FILE` writes the actual per-layer, per-expert
+top-8 router-id counts of every processed column. It reads the existing device router ids after each
+MoE block (no logits, activations or expert outputs are dumped), forces an eager prefill so a graph
+cannot hide the call, and is a diagnostic, not a score. `--window-limit N` scores only the first N
+windows of the selected corpus, for a bounded, reproducible route sample. The JSON records the
+artifact, corpus, schedule, per-layer processed-column counts and 30 x 128 counts; a column counts
+each token occurrence, so overlapping windows count each time, and the last input token of a window
+is a target and is not processed. The last layer is skipped on non-predicting prefill chunks, so its
+processed-column count is legitimately lower. Counts are static and conditional on this artifact and
+schedule: they are not cache hits, expert traffic, prefetch or a timing measurement, and they do not
+transfer to another artifact or schedule without re-running the instrument.
+
 `--save-tokens FILE` writes each scored window's input tokens, targets and fingerprint as JSON, so an
 external evaluator can write a `--kl-reference` file for the same windows
 (`tools/flash_next/fp64_kl_reference.py` does so with the FP64 reference forward of

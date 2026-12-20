@@ -11,10 +11,10 @@
 namespace infernix::launcher {
 namespace {
 
-
 // Options that need something of the artifact.
-constexpr std::array<std::string_view, 6> kNeedsVision = {"--vision",          "--vision-offload",  "--vision-max-merged",
-                                                          "--media-cache-mib", "--media-live-mib", "--media-preprocess-threads"};
+constexpr std::array<std::string_view, 7> kNeedsVision = {
+    "--vision",          "--vision-offload",           "--vision-max-merged", "--vision-max-soft-tokens",
+    "--media-cache-mib", "--media-live-mib", "--media-preprocess-threads"};
 
 // infernix-serve's non-negative int (serve_options.cpp parse_nonnegative_int: strtol, so "00", "+0" and "-0" are 0):
 // true for a valid non-zero count. An invalid value is left for the server to refuse, not read as an offload.
@@ -78,6 +78,7 @@ ModelKind model_kind(const ScannedModel& model) {
     }
     if (model.model_type == "qwen4_exp_text" || model.model_type == "qwen4_moe_text") { return ModelKind::FlashNext; }
     if (model.model_type == "inkling2_loop_text") { return ModelKind::Inkling2; }
+    if (model.model_type == "gemma4_text") { return ModelKind::Gemma4; }
     return ModelKind::Unknown;
 }
 
@@ -87,6 +88,7 @@ std::string_view option_model_name(const ScannedModel& model) {
     if (model.model_type == "qwen4_exp_text") { return "flash-next"; }
     if (model.model_type == "qwen4_moe_text") { return "qwen4-moe"; }
     if (model.model_type == "inkling2_loop_text") { return "inkling2"; }
+    if (model.model_type == "gemma4_text") { return "gemma4"; }
     return {};
 }
 
@@ -109,9 +111,12 @@ bool supports_option(const OptionTable& table, const ScannedModel& model, std::s
     if (flag == "--draft-model" && !model.accepts_draft_model) { return false; }
     if (flag == "--lm-head-draft" || flag == "--no-lm-head-draft") {
         // On Inkling its proposal/token_rank parameter, and a drafter it shortlists for (DSpark or a DFlash2 companion:
-        // the Engine refuses the flag without one).
-        return model.has_proposal && (kind != ModelKind::Inkling2 || model.has_dspark || model.has_draft_companion);
+        // the Engine refuses the flag without one). Gemma keeps its explicit one-draft MTP profile.
+        return kind != ModelKind::Gemma4 && model.has_proposal &&
+               (kind != ModelKind::Inkling2 || model.has_dspark || model.has_draft_companion);
     }
+    // A vision option needs the artifact's component. Gemma 4's tower is opt-in like Qwen's and Inkling 2's, so
+    // the same gate applies; the artifact without the component refuses every one of them.
     if (std::find(kNeedsVision.begin(), kNeedsVision.end(), flag) != kNeedsVision.end() && !model.has_vision) {
         return false;
     }
@@ -123,6 +128,7 @@ bool supports_option(const OptionTable& table, const ScannedModel& model, std::s
 std::vector<std::string> spec_values(const ScannedModel& model) {
     std::vector<std::string> values = {"off", "auto"};
     if (model.has_mtp) { values.emplace_back("mtp"); }
+    if (model_kind(model) == ModelKind::Gemma4) { return values; }
     if (model.has_dflash) { values.emplace_back("dflash"); }
     // A drafter artifact is a DFlash2 companion except on the Qwen3.8-27B, whose is a DSpine drafter, and on
     // Qwen4-35B-A3B, which takes a DSpine2 drafter beside its bundled DFlash2 one (drafter_fits).
@@ -191,7 +197,10 @@ nlohmann::json option_support_json(const OptionTable& table, const ScannedModel&
     for (const std::string_view flag : {"--expert-a4-activations", "--a16-activations", "--lm-head-draft"}) {
         note(flag);
     }
-    return {{"unsupported", unsupported}, {"spec_values", spec_values(model)}, {"context_auto", supports_context_auto(model)}};
+    const bool gemma = model_kind(model) == ModelKind::Gemma4;
+    return {{"unsupported", unsupported}, {"spec_values", spec_values(model)},
+            {"context_auto", supports_context_auto(model)}, {"prefill_auto", gemma},
+            {"max_top_k", gemma ? 64 : 20}};
 }
 
 } // namespace infernix::launcher

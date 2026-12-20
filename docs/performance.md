@@ -35,6 +35,12 @@ NInfer and Ignis, and the drafters. Qwen4-35B-A3B has no row either: its figures
 `infernix_decode_quality_gen` decode rates, plain and drafted, one to eight requests) are in its guide's
 [Drafting](qwen4-35b-a3b.md#drafting) section; this page's serving battery has not been run on it.
 
+Gemma 4 also has no row: its measurements are cross-engine reductions (infernix against Basalt,
+ninfer-all and llama.cpp on native CLI lanes, not this page's HTTP serving battery), published on
+the [Gemma 4 cross-engine comparison](performance/gemma4.md) page, with the separate dated
+[Gemma 4 31B vs Basalt campaign](performance/engine-comparison.md#gemma-4-31b-infernix-and-basalt)
+section for the Google-checkpoint 31B serving/fidelity work.
+
 Qwen3.8 and Qwen3.6-35B-A3B C=1 corpus points also supply their single-request phase tables.
 The Qwen3.6-27B NVFP4 MTP3 phase table comes from a corpus C=1 point whose full makespan is
 not published here. Qwen3.8 measurements use FP8 E4M3 row-256 KV; the Qwen3.6 measurements

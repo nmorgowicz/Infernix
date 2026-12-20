@@ -165,6 +165,8 @@ const char* prefix_reuse_path_name(infernix::PrefixReusePath path) {
         return "hybrid_endpoint";
     case infernix::PrefixReusePath::HybridSnapshot:
         return "hybrid_snapshot";
+    case infernix::PrefixReusePath::LaneResident:
+        return "lane_resident";
     }
     return "unknown";
 }
@@ -215,6 +217,7 @@ Json sampler_json(const infernix::ResolvedSamplingParameters& sampling) {
                 {"min_p", sampling.min_p},
                 {"presence_penalty", sampling.presence_penalty},
                 {"frequency_penalty", sampling.frequency_penalty},
+                {"repetition_penalty", sampling.repetition_penalty},
                 {"seed", sampling.seed}};
 }
 
@@ -224,7 +227,8 @@ Json preset_json(const infernix::SamplingPreset& preset) {
                 {"top_k", preset.top_k},
                 {"min_p", preset.min_p},
                 {"presence_penalty", preset.presence_penalty},
-                {"frequency_penalty", preset.frequency_penalty}};
+                {"frequency_penalty", preset.frequency_penalty},
+                {"repetition_penalty", preset.repetition_penalty}};
 }
 
 Json overrides_json(const infernix::SamplingOverrides& overrides) {
@@ -234,6 +238,7 @@ Json overrides_json(const infernix::SamplingOverrides& overrides) {
                 {"min_p", nullptr},
                 {"presence_penalty", nullptr},
                 {"frequency_penalty", nullptr},
+                {"repetition_penalty", nullptr},
                 {"seed", nullptr}};
     if (overrides.temperature) { result["temperature"] = *overrides.temperature; }
     if (overrides.top_p) { result["top_p"] = *overrides.top_p; }
@@ -241,6 +246,7 @@ Json overrides_json(const infernix::SamplingOverrides& overrides) {
     if (overrides.min_p) { result["min_p"] = *overrides.min_p; }
     if (overrides.presence_penalty) { result["presence_penalty"] = *overrides.presence_penalty; }
     if (overrides.frequency_penalty) { result["frequency_penalty"] = *overrides.frequency_penalty; }
+    if (overrides.repetition_penalty) { result["repetition_penalty"] = *overrides.repetition_penalty; }
     if (overrides.seed) { result["seed"] = *overrides.seed; }
     return result;
 }
@@ -264,6 +270,8 @@ Json request_json(const RequestLogContext& context) {
                 {"stream", context.stream},
                 {"message_count", context.message_count},
                 {"media_item_count", context.media_item_count},
+                {"vision_max_soft_tokens",
+                 context.vision_max_soft_tokens ? Json(*context.vision_max_soft_tokens) : Json(nullptr)},
                 {"requested_output_tokens", context.requested_output_tokens},
                 {"requested_output_tokens_source",
                  context.requested_output_tokens_client_set ? "client" : "server_default"},
@@ -316,6 +324,8 @@ Json rejected_request_json(const RequestRejectionLogContext& context) {
                 {"stream", context.stream},
                 {"message_count", context.message_count},
                 {"media_item_count", context.media_item_count},
+                {"vision_max_soft_tokens",
+                 context.vision_max_soft_tokens ? Json(*context.vision_max_soft_tokens) : Json(nullptr)},
                 {"requested_output_tokens", context.requested_output_tokens},
                 {"requested_output_tokens_source",
                  context.requested_output_tokens_client_set ? "client" : "server_default"},
@@ -617,6 +627,13 @@ std::string format_server_start_json(
              {"lossless", engine_options.lossless},
              {"log_stats_interval_ms", options.log_stats_interval_ms},
              {"kv_cache", kv_cache_json_name(engine_options.kv_cache)},
+             {"gemma4_qk", infernix::gemma4_qk_name(engine_options.gemma4_qk)},
+             {"gemma4_q5_prefill", infernix::gemma4_q5_prefill_name(engine_options.gemma4_q5_prefill)},
+             {"gemma4_moe_prefill", infernix::gemma4_moe_prefill_name(engine_options.gemma4_moe_prefill)},
+             {"gemma4_decode_invariant",
+              infernix::gemma4_decode_invariant_name(engine_options.gemma4_decode_invariant)},
+             {"gemma4_fp8_prefill_split_k",
+              infernix::gemma4_fp8_prefill_split_k_name(engine_options.gemma4_fp8_prefill_split_k)},
              {"kv_window_cache", product::kv_window_dtype_name(engine_options.kv_window_cache)},
              {"logits_dtype", product::logits_dtype_name(engine_options.logits_dtype)},
              {"vision", engine_options.enable_vision},
@@ -677,6 +694,21 @@ std::string format_server_start_json(
              {"cuda_graph_measured_bytes", memory.cuda_graph_measured_bytes},
              {"cuda_graph_excess_absorbed", memory.cuda_graph_excess_absorbed},
              {"kv_payload_bytes", memory.kv_payload_bytes}};
+    if (memory.gemma4_value_shadow_bytes != 0) {
+        record["memory"]["gemma4_value_shadow_bytes"] = memory.gemma4_value_shadow_bytes;
+    }
+    if (memory.gemma4_kv) {
+        const auto& kv = *memory.gemma4_kv;
+        record["memory"]["gemma4_kv"] =
+            Json{{"requested", kv_cache_json_name(kv.requested)},
+                 {"global", kv_cache_json_name(kv.global)},
+                 {"sliding", kv_cache_json_name(kv.sliding)},
+                 {"qk_mode", infernix::gemma4_qk_name(kv.qk_mode)},
+                 {"qk_scope", infernix::gemma4_qk_scope(kv.qk_mode)},
+                 {"global_key_only", kv.global_key_only},
+                 {"global_payload_bytes", kv.global_payload_bytes},
+                 {"sliding_payload_bytes", kv.sliding_payload_bytes}};
+    }
     record["environment"] =
         Json{{"device", environment.device},
              {"gpu_name", environment.gpu_name},

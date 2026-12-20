@@ -164,7 +164,7 @@ Do not bring RDC back:
   `!__CUDACC_RDC__` (under RDC the q8-dual-int8 consumers spilled: Dense8 pp4096 22.8K -> 13.7K tok/s).
 - Until 2026-12-11 the archives used RDC, with these kernels in a separate non-RDC archive. The relocatable copies
   were 257 MiB of the 393 MiB `infernix-serve.exe`, and the device link of the Ops archive took 87 s and 4.4 GiB
-  (over 46 GB under CUDA 13.5 with `-lineinfo`, nmorgowicz/Infernix `01a687ae`).
+  (over 46 GB under CUDA 13.5 with `-lineinfo`, development build `01a687ae`).
 
 One small archive is the exception: `infernix_ops_relocatable` (`infernix_cuda_relocatable_archive`) compiles the
 units whose families list them under it with separable compilation and its own device link, because whole-program

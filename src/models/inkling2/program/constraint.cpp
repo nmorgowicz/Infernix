@@ -182,7 +182,7 @@ void ProgramImpl::launch_sample(std::size_t rows, std::span<const std::int32_t> 
             Tensor out(static_cast<std::int32_t*>(sampled_.p) + first, DType::I32, {count});
             const Tensor positions(static_cast<std::int32_t*>(positions_.p) + first, DType::I32, {count});
             ops::sample(in, out, vocab_, static_cast<const ops::SamplingConfig*>(configs_.p) + first, positions, purpose,
- sampling_, device_.stream, !o_.lossless);
+ sampling_, device_.stream, ops::kSamplingFastTopK, !o_.lossless);
         }
         CUDA_CHECK(cudaMemcpyAsync(host_sampled_, sampled_.p, 4 * rows, cudaMemcpyDeviceToHost, device_.stream));
     }

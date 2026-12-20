@@ -909,7 +909,7 @@ void test_growth_room() {
                 size_expert_frames(card(28 * kGiB, DisplayState::Headless), demand(fixed, 20)).frame_bytes,
             "NVML's figures do not size the frames");
     const VramSnapshot nominal = nominal_snapshot(measured, 758 * kMiB);
-    require(nominal.physical_used == 0 && nominal.physical_free == 0, "the nominal launch carries no NVML figures");
+    require(nominal.physical_used == 0 && !nominal.physical_free, "the nominal launch carries no NVML figures");
     const std::string line = size_expert_frames(measured, demand(fixed, 20)).describe();
     require(line.find("every process uses 4129 MiB, 28058 free (NVML)") != std::string::npos,
             "the sizing line names NVML's figures: " + line);

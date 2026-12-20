@@ -79,6 +79,7 @@ public:
         std::uint64_t decode_routed = 0; // routed and hits of decode and verification rounds only
         std::uint64_t decode_hits   = 0;
         std::uint64_t promotions = 0; // expert copies issued
+        std::uint64_t promotion_bytes = 0; // record bytes those copies read (bank records, not CSF tables)
         std::uint64_t lent_frames    = 0; // frames lent now (in their pools' frames)
         std::uint64_t lend_evictions   = 0; // lowest-score experts evicted to lend frames, since start
         std::uint64_t lend_relocations = 0; // experts moved out of lent runs by device copies, since start

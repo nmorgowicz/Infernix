@@ -25,8 +25,9 @@ enum class OptionModel : std::uint8_t {
     FlashNext,          // qwen4_exp_text: Qwen3.8-Flash-Next
     Qwen4Moe,           // qwen4_moe_text: Qwen4-35B-A3B (experts resident, or offloaded by option)
     Inkling2,           // inkling2_loop_text
+    Gemma4,             // gemma4_text
 };
-inline constexpr std::size_t kOptionModels = 6;
+inline constexpr std::size_t kOptionModels = 7;
 
 using OptionModels = std::uint32_t;
 [[nodiscard]] constexpr OptionModels option_models(OptionModel model) noexcept {
@@ -37,6 +38,7 @@ inline constexpr OptionModels kQwen35Models = option_models(OptionModel::Qwen35D
                                               option_models(OptionModel::Qwen35MoeOffloaded);
 inline constexpr OptionModels kQwen4Models = option_models(OptionModel::FlashNext) | option_models(OptionModel::Qwen4Moe);
 inline constexpr OptionModels kQwenModels  = kQwen35Models | kQwen4Models;
+inline constexpr OptionModels kGemmaModels = option_models(OptionModel::Gemma4);
 
 [[nodiscard]] std::string_view option_model_name(OptionModel model) noexcept;
 

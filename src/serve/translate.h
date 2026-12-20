@@ -66,16 +66,6 @@ ContractDeclarations contract_declarations(const GenerationRequest& req);
 // Engine tool-schema error back to the request.
 std::vector<std::string> tool_declaration_params(const GenerationRequest& req);
 
-// The sampler's candidates: the largest top_k the Engine takes, and what it cuts to on the models whose top_k 0 is
-// not the whole vocabulary.
-inline constexpr int kMaximumTopK = 20;
-
-// Whether a request's top_k is above the sampler's candidates, so it samples among kMaximumTopK. Clients set values
-// such as 40, 50 or 64 as a matter of course; they are narrowed rather than refused.
-[[nodiscard]] inline bool narrows_top_k(const SamplingParams& sampling) {
-    return sampling.top_k && *sampling.top_k > kMaximumTopK;
-}
-
 // Build public request options (output budget, thinking, stop policy, sampler). The
 // sampler is resolved from the request's SamplingParams over the server defaults;
 // --greedy on the server forces exact argmax regardless of the request. Prefix-reuse
@@ -125,8 +115,9 @@ infernix::ThinkingControlOptions thinking_controls(const GenerationRequest& req,
 // What a request's thinking is once its prompt is prepared (GenerationService): `requested` is what
 // to_request_options set. A prompt that cannot think (one that neither starts in reasoning nor lets the model open
 // it, PromptSummary) runs without a budget; a thinking request's budget is settled against its effective output
-// limit (settle_thinking_budget). A model that opens reasoning in its output (Inkling 2) thinks at its lowest effort
-// too, so a request sent with thinking off gets a thinking request's controls and runs at effort `none`.
+// limit (settle_thinking_budget). A model that opens reasoning in its output (Inkling 2, and Gemma 4 from a
+// generation opener) thinks at its lowest effort too, so a request sent with thinking off gets a thinking request's
+// controls and runs at effort `none`.
 struct SettledThinking {
     bool enabled = false; // the request may think (the request logs' thinking)
     infernix::ThinkingControlOptions controls;

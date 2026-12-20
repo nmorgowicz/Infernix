@@ -1091,7 +1091,15 @@ export function ModelConfigurePage() {
   // What this model takes is the launcher's table (option_support), the same one its launches apply.
   const shown = (flag: string) => available(flag) && !model.option_support.unsupported.includes(flag);
   const formSections = FORM_SECTIONS.map((section) => {
-      const controls = section.controls.filter((control) => shown(control.flag));
+      const controls = section.controls.filter((control) => shown(control.flag)).map((control): Control => {
+        if (control.flag === "--prefill-chunk" && control.kind === "auto" && !model.option_support.prefill_auto) {
+          return { ...control, kind: "number", min: 128, step: 128 };
+        }
+        if (control.flag === "--top-k" && control.kind === "number") {
+          return { ...control, max: model.option_support.max_top_k };
+        }
+        return control;
+      });
       const fields = (section.fields ?? []).filter(shown);
       const flags = [...fields, ...controls.map((control) => control.flag)];
       return { section, controls, fields, setCount: flags.filter((flag) => hasFlag(args, flag, takesValue)).length };

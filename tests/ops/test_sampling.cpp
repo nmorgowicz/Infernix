@@ -22,6 +22,8 @@
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -49,8 +51,9 @@ struct RunResult {
 bool same_config(const ops::SamplingConfig& a, const ops::SamplingConfig& b) {
     return a.temperature == b.temperature && a.top_k == b.top_k && a.top_p == b.top_p &&
            a.min_p == b.min_p && a.presence_penalty == b.presence_penalty &&
-           a.frequency_penalty == b.frequency_penalty && a.seed == b.seed &&
-           a.token_counts == b.token_counts && a.mask.words == b.mask.words &&
+           a.frequency_penalty == b.frequency_penalty && a.repetition_penalty == b.repetition_penalty &&
+           a.seed == b.seed && a.token_counts == b.token_counts && a.prompt_counts == b.prompt_counts &&
+           a.mask.words == b.mask.words &&
            a.mask.stride == b.mask.stride && a.nonfinite == b.nonfinite && a.reasoning_close == b.reasoning_close &&
            a.reasoning_ends[0] == b.reasoning_ends[0] && a.reasoning_ends[1] == b.reasoning_ends[1] &&
            a.reasoning_withheld == b.reasoning_withheld;
@@ -108,13 +111,19 @@ std::vector<int> greedy_oracle(const std::vector<float>& logits, int physical_ro
 Distribution distribution_oracle(const std::vector<float>& column, int token_domain,
                                  const ops::SamplingConfig& config,
                                  const std::vector<int>* counts         = nullptr,
-                                 const std::vector<std::uint32_t>* mask = nullptr) {
+                                 const std::vector<std::uint32_t>* mask = nullptr,
+                                 int capacity = ops::kSamplingFastTopK,
+                                 const std::vector<int>* prompt_counts = nullptr) {
     std::vector<Candidate> candidates;
     candidates.reserve(token_domain);
     for (int token = 0; token < token_domain; ++token) {
         if (mask && !((*mask)[token / 32] & (1u << (token % 32)))) { continue; }
         const int count = counts == nullptr ? 0 : (*counts)[static_cast<std::size_t>(token)];
         double adjusted = static_cast<double>(column[static_cast<std::size_t>(token)]);
+        const int prompt = prompt_counts == nullptr ? 0 : (*prompt_counts)[static_cast<std::size_t>(token)];
+        if (count > 0 || prompt > 0) {
+            adjusted = adjusted > 0 ? adjusted / config.repetition_penalty : adjusted * config.repetition_penalty;
+        }
         if (count > 0) { adjusted -= static_cast<double>(config.presence_penalty); }
         adjusted -= static_cast<double>(config.frequency_penalty) * static_cast<double>(count);
         candidates.push_back({adjusted, token});
@@ -124,8 +133,8 @@ Distribution distribution_oracle(const std::vector<float>& column, int token_dom
         return a.token < b.token;
     });
 
-    int cap = 20;
-    if (config.top_k > 0 && config.top_k < 20) { cap = config.top_k; }
+    int cap = capacity;
+    if (config.top_k > 0 && config.top_k < capacity) { cap = config.top_k; }
     cap = std::min(cap, static_cast<int>(candidates.size()));
     candidates.resize(static_cast<std::size_t>(cap));
 
@@ -176,7 +185,8 @@ RunResult run_batch(const std::vector<float>& logits, int physical_rows, int tok
                     std::vector<ops::SamplingConfig> configs,
                     const std::vector<int>& logical_positions, int purpose,
                     const std::vector<std::vector<int>>& initial_counts = {},
-                    DType logits_dtype = DType::BF16, std::optional<bool> declare_full = std::nullopt) {
+                    DType logits_dtype = DType::BF16, std::optional<bool> declare_full = std::nullopt,
+                    int capacity = ops::kSamplingFastTopK) {
     const int batch = static_cast<int>(configs.size());
     const bool full = declare_full.value_or(any_full_vocabulary(configs));
     if (batch <= 0 || logical_positions.size() != configs.size() ||
@@ -213,11 +223,11 @@ RunResult run_batch(const std::vector<float>& logits, int physical_rows, int tok
     Tensor out_tensor(device_out.data(), DType::I32, {batch});
     Tensor positions_tensor(device_positions.p, DType::I32, {batch});
     const std::size_t workspace_bytes =
-        ops::sampling_workspace_capacity_bytes(token_domain, batch, batch);
+        ops::sampling_workspace_capacity_bytes(token_domain, batch, batch, capacity);
     WorkspaceArena workspace(std::max<std::size_t>(256, workspace_bytes));
     ops::sample(logits_tensor, out_tensor, token_domain,
                 static_cast<const ops::SamplingConfig*>(device_configs.p), positions_tensor,
-                purpose, workspace, nullptr, full);
+                purpose, workspace, nullptr, capacity, full);
     cuda_synchronize();
 
     RunResult result;
@@ -256,7 +266,7 @@ RunResult run_homogeneous_batch(const std::vector<float>& logits, int physical_r
                                 int token_domain, int batch, ops::SamplingConfig config,
                                 int first_position, int purpose,
                                 const std::vector<int>* initial_counts = nullptr,
-                                DType logits_dtype = DType::BF16) {
+                                DType logits_dtype = DType::BF16, int capacity = ops::kSamplingFastTopK) {
     std::vector<ops::SamplingConfig> configs(static_cast<std::size_t>(batch), config);
     std::vector<int> positions(static_cast<std::size_t>(batch));
     for (int row = 0; row < batch; ++row) {
@@ -267,12 +277,15 @@ RunResult run_homogeneous_batch(const std::vector<float>& logits, int physical_r
         row_counts.assign(static_cast<std::size_t>(batch), *initial_counts);
     }
     return run_batch(logits, physical_rows, token_domain, std::move(configs), positions, purpose,
-                     row_counts, logits_dtype);
+                     row_counts, logits_dtype, capacity);
 }
 
+// per_row, when given, replaces the homogeneous `config` with one config per batch row.
 RunResult run_repeated(const std::vector<float>& column, int token_domain, int total, int batch,
                        ops::SamplingConfig config, int position, int purpose,
-                       DType logits_dtype = DType::BF16) {
+                       DType logits_dtype = DType::BF16, int capacity = ops::kSamplingFastTopK,
+                       const std::vector<ops::SamplingConfig>* per_row = nullptr,
+                       const std::vector<int>* initial_counts = nullptr) {
     if (batch <= 0 || total <= 0 || total % batch != 0) {
         throw std::invalid_argument("repeated sample count must be a positive batch multiple");
     }
@@ -282,6 +295,21 @@ RunResult run_repeated(const std::vector<float>& column, int token_domain, int t
     DeviceBuffer device_logits                  = to_device(input_bytes);
     GuardedDeviceBuffer collected(static_cast<std::size_t>(total) * sizeof(std::int32_t));
     std::vector<ops::SamplingConfig> configs(static_cast<std::size_t>(batch), config);
+    if (per_row != nullptr) { configs = *per_row; }
+    // Independent row histories, reset before each draw: a distribution fixture represents a fixed
+    // public sampler state, not a sequence whose frequency/repetition membership changes as it runs.
+    std::vector<int> histories;
+    std::unique_ptr<DeviceBuffer> device_histories;
+    if (initial_counts != nullptr) {
+        histories.reserve(static_cast<std::size_t>(batch) * token_domain);
+        for (int row = 0; row < batch; ++row) {
+            histories.insert(histories.end(), initial_counts->begin(), initial_counts->end());
+        }
+        device_histories = std::make_unique<DeviceBuffer>(histories.size() * sizeof(int));
+        for (int row = 0; row < batch; ++row) {
+            configs[row].token_counts = static_cast<int*>(device_histories->p) + row * token_domain;
+        }
+    }
     const std::vector<ops::SamplingConfig> expected_configs = configs;
     DeviceBuffer device_configs                             = to_device(configs);
     std::vector<int> positions(static_cast<std::size_t>(total));
@@ -290,17 +318,20 @@ RunResult run_repeated(const std::vector<float>& column, int token_domain, int t
 
     Tensor logits_tensor(device_logits.p, logits_dtype, {physical_rows, batch});
     const std::size_t workspace_bytes =
-        ops::sampling_workspace_capacity_bytes(token_domain, batch, batch);
+        ops::sampling_workspace_capacity_bytes(token_domain, batch, batch, capacity);
     WorkspaceArena workspace(std::max<std::size_t>(256, workspace_bytes));
 
     for (int produced = 0; produced < total; produced += batch) {
+        if (device_histories) {
+            device_histories->copy_from_host(histories.data(), histories.size() * sizeof(int));
+        }
         auto* out = static_cast<std::int32_t*>(collected.data()) + produced;
         auto* pos = static_cast<std::int32_t*>(device_positions.p) + produced;
         Tensor out_tensor(out, DType::I32, {batch});
         Tensor positions_tensor(pos, DType::I32, {batch});
         ops::sample(logits_tensor, out_tensor, token_domain,
                     static_cast<const ops::SamplingConfig*>(device_configs.p), positions_tensor,
-                    purpose, workspace, nullptr, config.full_vocabulary);
+                    purpose, workspace, nullptr, capacity, config.full_vocabulary);
     }
     cuda_synchronize();
 
@@ -1538,12 +1569,308 @@ int increment_licensed_counts_contract() {
     return failures;
 }
 
+// Candidate ids spread over the whole vocabulary: neighbours land in different 512-token
+// partial tiles and different merge groups, so the exact-truncation checks cross every stage.
+std::vector<int> scattered_ids(int token_domain, int count) {
+    count            = std::min(count, (token_domain - 2) / 2);
+    const int stride = std::max(2, (token_domain - 2) / count);
+    std::vector<int> ids(static_cast<std::size_t>(count));
+    for (int j = 0; j < count; ++j) {
+        ids[static_cast<std::size_t>(j)] = 1 + j * stride + (j * 37) % (stride / 2 + 1);
+    }
+    return ids;
+}
+
+// flat: every candidate has the same logit, so top_k keeps the k lowest ids (the tie-break) and
+// the kept set is uniform. Graded: distinct decreasing logits give an uneven distribution whose
+// support edge is the k-th ranked token.
+std::vector<float> topk_column(int physical_rows, int token_domain, const std::vector<int>& ids,
+                               bool flat) {
+    std::vector<float> column(static_cast<std::size_t>(physical_rows), -20.0f);
+    for (std::size_t j = 0; j < ids.size(); ++j) {
+        column[static_cast<std::size_t>(ids[j])] = flat ? 3.0f : 3.0f - 0.0371f * static_cast<float>(j);
+    }
+    if (physical_rows > token_domain) {
+        column[static_cast<std::size_t>(token_domain)]      = 100.0f;
+        column[static_cast<std::size_t>(physical_rows) - 1] = 200.0f;
+    }
+    round_to_bf16(column);
+    return column;
+}
+
+int wide_topk_case(int physical_rows, int token_domain, int top_k, bool flat, int total,
+                   int batch = 8, DType dtype = DType::BF16) {
+    const std::vector<int> ids      = scattered_ids(token_domain, 100);
+    const std::vector<float> column = topk_column(physical_rows, token_domain, ids, flat);
+    ops::SamplingConfig config;
+    config.temperature = 1.0f;
+    config.top_k       = top_k;
+    config.seed        = 424200u + static_cast<unsigned>(top_k);
+    const Distribution oracle =
+        distribution_oracle(column, token_domain, config, nullptr, nullptr, ops::kSamplingMaxTopK);
+    const std::size_t expected_support = static_cast<std::size_t>(
+        top_k <= 0 ? ops::kSamplingMaxTopK : std::min(top_k, static_cast<int>(ops::kSamplingMaxTopK)));
+    if (oracle.tokens.size() != expected_support) {
+        std::cerr << "wide top-k oracle fixture has unexpected support " << oracle.tokens.size()
+                  << '\n';
+        return 1;
+    }
+    const RunResult result = run_repeated(column, token_domain, total, batch, config, 5000,
+                                          ops::kSamplePurposeDecode, dtype, ops::kSamplingMaxTopK);
+    const std::string label = std::string("wide sample ") + (dtype == DType::FP32 ? "FP32 " : "BF16 ") +
+                              "top_k=" + std::to_string(top_k) + (flat ? " flat" : " graded") +
+                              " domain=" + std::to_string(token_domain) +
+                              " B=" + std::to_string(batch);
+    return result.integrity_failures + verify_distribution(label.c_str(), result.tokens, oracle);
+}
+
+int wide_topk_exactness_contract() {
+    int failures          = 0;
+    constexpr int samples = 32768;
+    for (const bool flat : {true, false}) {
+        // Multi-block routes: smallest multi-block shape, a mid shape, the Qwen vocabulary with
+        // padded physical rows, and Gemma's vocabulary.
+        for (const int top_k : {21, 33, 64}) {
+            failures += wide_topk_case(257, 257, top_k, flat, samples);
+            failures += wide_topk_case(1030, 1027, top_k, flat, samples);
+            failures += wide_topk_case(248320, 248077, top_k, flat, samples);
+            failures += wide_topk_case(262144, 262144, top_k, flat, samples);
+        }
+        for (const int top_k : {22, 32, 47, 63}) {
+            failures += wide_topk_case(262144, 262144, top_k, flat, samples);
+        }
+        // Requests above the capacity and top_k=0 keep the full 64 candidates.
+        failures += wide_topk_case(262144, 262144, 100, flat, samples);
+        failures += wide_topk_case(262144, 262144, 0, flat, samples);
+        // Single-block route (domain at most one tile).
+        failures += wide_topk_case(200, 200, 40, flat, samples);
+    }
+    // The largest multi-block vocabulary (32 groups x 32 partials: the final merge tile is
+    // exactly full), with batch 1 and 4.
+    failures += wide_topk_case(524288, 524288, 64, true, 8192, 4);
+    failures += wide_topk_case(524288, 524288, 64, false, 8192, 1);
+    // FP32 logits take the same wide pipeline.
+    failures += wide_topk_case(262144, 262144, 64, false, samples, 8, DType::FP32);
+    failures += wide_topk_case(1030, 1027, 40, true, samples, 8, DType::FP32);
+    return failures;
+}
+
+// Beyond the multi-block route (more than 16 lanes, or a vocabulary above 524288 tokens) the
+// wide pipeline streams tiles through a single block per row; it must stay exact.
+int wide_topk_fallback_contract() {
+    int failures = 0;
+    for (const int domain : {4097, 248077, 600000}) {
+        for (const bool flat : {true, false}) {
+            const int batch = domain == 600000 ? 8 : 17;
+            failures += wide_topk_case(domain + 3, domain, 40, flat, batch * 256, batch);
+        }
+    }
+    failures += wide_topk_case(4100, 4097, 40, false, 17 * 256, 17, DType::FP32);
+    return failures;
+}
+
+// Rows with different top_k share one wide launch; each keeps its own exact prefix.
+int wide_topk_heterogeneous_contract() {
+    int failures       = 0;
+    const int top_ks[] = {1, 5, 20, 21, 33, 40, 63, 64};
+    for (const int domain : {257, 248077}) {
+        const std::vector<int> ids      = scattered_ids(domain, 100);
+        const std::vector<float> column = topk_column(domain + 3, domain, ids, false);
+        std::vector<ops::SamplingConfig> configs(8);
+        std::vector<Distribution> oracles;
+        for (int row = 0; row < 8; ++row) {
+            configs[static_cast<std::size_t>(row)].temperature = 1.0f;
+            configs[static_cast<std::size_t>(row)].top_k       = top_ks[row];
+            configs[static_cast<std::size_t>(row)].seed        = 90001u + static_cast<unsigned>(row);
+            oracles.push_back(distribution_oracle(column, domain,
+                                                  configs[static_cast<std::size_t>(row)], nullptr,
+                                                  nullptr, ops::kSamplingMaxTopK));
+        }
+        constexpr int total    = 65536;
+        const RunResult result = run_repeated(column, domain, total, 8, configs[0], 100,
+                                              ops::kSamplePurposeDecode, DType::BF16,
+                                              ops::kSamplingMaxTopK, &configs);
+        failures += result.integrity_failures;
+        for (int row = 0; row < 8; ++row) {
+            std::vector<int> mine;
+            for (std::size_t i = static_cast<std::size_t>(row); i < result.tokens.size(); i += 8) {
+                mine.push_back(result.tokens[i]);
+            }
+            const std::string label = "wide mixed-batch row top_k=" + std::to_string(top_ks[row]) +
+                                      " domain=" + std::to_string(domain);
+            failures += verify_distribution(label.c_str(), mine,
+                                            oracles[static_cast<std::size_t>(row)]);
+        }
+    }
+    return failures;
+}
+
+// A row with top_k <= 20 draws the same token from the 20-wide and the 64-wide pipeline.
+int fast_topk_unchanged_contract() {
+    int failures = 0;
+    for (const int domain : {257, 4097, 248077}) {
+        const std::vector<int> ids      = scattered_ids(domain, 100);
+        const std::vector<float> column = topk_column(domain + 3, domain, ids, false);
+        for (const int top_k : {1, 5, 13, 20}) {
+            ops::SamplingConfig config;
+            config.temperature   = 0.9f;
+            config.top_k         = top_k;
+            config.top_p         = 0.97f;
+            config.seed          = 31337u + static_cast<unsigned>(top_k);
+            const RunResult fast = run_repeated(column, domain, 1024, 8, config, 7000,
+                                                ops::kSamplePurposeDecode, DType::BF16,
+                                                ops::kSamplingFastTopK);
+            const RunResult wide = run_repeated(column, domain, 1024, 8, config, 7000,
+                                                ops::kSamplePurposeDecode, DType::BF16,
+                                                ops::kSamplingMaxTopK);
+            failures += fast.integrity_failures + wide.integrity_failures;
+            const std::string label = "top_k=" + std::to_string(top_k) +
+                                      " 20-wide equals 64-wide domain=" + std::to_string(domain);
+            failures += verify_exact(label.c_str(), wide.tokens, fast.tokens);
+        }
+    }
+    return failures;
+}
+
+int capacity_query_contract() {
+    int failures      = 0;
+    const auto expect = [&](bool ok, const char* what) {
+        if (!ok) {
+            std::cerr << "capacity query contract failed: " << what << '\n';
+            ++failures;
+        }
+    };
+    constexpr int wide = ops::kSamplingMaxTopK;
+    expect(ops::sampling_workspace_capacity_bytes(257, 1, 1) ==
+               ops::sampling_workspace_capacity_bytes(257, 1, 1, ops::kSamplingFastTopK),
+           "default capacity is the 20-wide pipeline");
+    expect(ops::sampling_workspace_capacity_bytes(248077, 8, 8, wide) >
+               ops::sampling_workspace_capacity_bytes(248077, 8, 8),
+           "the wide pipeline needs more workspace");
+    expect(ops::sampling_workspace_capacity_bytes(256, 1, 16, wide) == 0 &&
+               ops::sampling_workspace_capacity_bytes(257, 17, 17, wide) == 0,
+           "wide single-block and lane limits");
+    // Multi-block vocabulary ceilings: 25 groups x 25 partials x 512 and 32 x 32 x 512.
+    expect(ops::sampling_workspace_capacity_bytes(320000, 1, 1) != 0 &&
+               ops::sampling_workspace_capacity_bytes(320001, 1, 1) == 0,
+           "20-wide multi-block ceiling");
+    expect(ops::sampling_workspace_capacity_bytes(524288, 1, 1, wide) != 0 &&
+               ops::sampling_workspace_capacity_bytes(524289, 1, 1, wide) == 0,
+           "64-wide multi-block ceiling");
+    for (const int bad : {0, 1, 19, 21, 32, 65, -64}) {
+        try {
+            (void)ops::sampling_workspace_capacity_bytes(257, 1, 1, bad);
+            std::cerr << "sampling workspace accepted capacity " << bad << '\n';
+            ++failures;
+        } catch (const std::invalid_argument&) {}
+    }
+    return failures;
+}
+
+// Direct winner probes distinguish single-factor, sign and order mistakes without reproducing the
+// device arithmetic. A candidate with raw 8 and count 7 takes 8/2=4, not 8/2^7; a negative -2
+// takes -4, not -1. Prompt occurrences must not enter the additive frequency/presence basis.
+int repetition_contract() {
+    int failures = 0;
+    struct Probe {
+        float raw, other, repetition, presence, frequency;
+        int generated, prompt, winner;
+    };
+    const Probe probes[] = {
+        {8, 3, 2, 0, 0, 7, 0, 0},
+        {8, 4.5f, 2, 0, 0, 0, 7, 1},
+        {-2, -3, 2, 0, 0, 0, 7, 1},
+        {8, 2.5f, 2, 1, 0.5f, 2, 7, 1},
+        {8, 3.5f, 2, 1, 1, 0, 7, 0},
+        {-2, -1.5f, 0.5f, 0, 0, 3, 4, 0},
+        {0, -1, 100, 0, 0, 1, 0, 0},
+        {8, 4.5f, 1, 0, 0, 7, 7, 0},
+    };
+    for (const auto dtype : {DType::BF16, DType::FP32}) {
+        for (const int capacity : {ops::kSamplingFastTopK, ops::kSamplingMaxTopK}) {
+            for (const int domain : {8, 257, 262144}) {
+                for (const auto& probe : probes) {
+                    std::vector<float> column(domain, -1000);
+                    column[0] = probe.raw; column[1] = probe.other;
+                    std::vector<int> generated(domain, 0), prompt(domain, 0);
+                    generated[0] = probe.generated; prompt[0] = probe.prompt;
+                    auto device_prompt = to_device(prompt);
+                    ops::SamplingConfig config;
+                    config.repetition_penalty = probe.repetition;
+                    config.presence_penalty = probe.presence;
+                    config.frequency_penalty = probe.frequency;
+                    config.prompt_counts = static_cast<int*>(device_prompt.p);
+                    for (const float temperature : {0.0f, 0.8f}) {
+                        config.temperature = temperature; config.top_k = 1;
+                        const auto result = run_homogeneous_batch(column, domain, domain, 1, config,
+                            17, ops::kSamplePurposeDecode, &generated, dtype, capacity);
+                        failures += result.integrity_failures;
+                        failures += verify_exact("repetition sign/distinct/order greedy or top1", result.tokens,
+                                                 {probe.winner});
+                        auto expected = generated; ++expected[probe.winner];
+                        failures += verify_exact("repetition commit counts", result.counts.front(), expected);
+                    }
+                    failures += verify_exact("repetition prompt read-only",
+                        from_device<int>(device_prompt, prompt.size()), prompt);
+                }
+            }
+            // Represented, exactly binary logits keep the independent FP64 oracle separate from
+            // kernel rounding. Reset generated histories for every trial, including count-zero ids.
+            const std::vector<float> column{2, 1.5f, 1, 0.5f, 0, -0.5f, -1, -2};
+            for (const float repetition : {0.01f, 0.5f, 1.0f, 1.05f, 1.2f, 5.0f, 100.0f}) {
+                for (const int basis : {0, 1, 2}) {
+                    const std::vector<int> generated{0, 0, 4, 0, 0, 2, 0, 0};
+                    const std::vector<int> prompt{7, 0, 3, 0, 0, 0, 0, 5};
+                    auto device_prompt = to_device(prompt);
+                    ops::SamplingConfig config;
+                    config.temperature = 0.8f; config.top_k = 6;
+                    config.top_p = 0.95f; config.min_p = 0.02f;
+                    config.repetition_penalty = repetition;
+                    config.presence_penalty = 0.25f; config.frequency_penalty = 0.125f;
+                    config.prompt_counts = basis != 1 ? static_cast<int*>(device_prompt.p) : nullptr;
+                    const auto* counts = basis != 0 ? &generated : nullptr;
+                    const auto expected = distribution_oracle(column, 8, config, counts, nullptr, capacity,
+                                                               basis != 1 ? &prompt : nullptr);
+                    const auto result = run_repeated(column, 8, 8192, 16, config, 19,
+                        ops::kSamplePurposeDecode, dtype, capacity, nullptr, counts);
+                    failures += result.integrity_failures;
+                    failures += verify_distribution("repetition FP64 fixed-history law", result.tokens, expected);
+                }
+            }
+            // Neutral repetition must ignore even populated prompt history and preserve RNG/token
+            // bytes, also while the existing additive penalty path is active.
+            const std::vector<int> prompt(8, 9), generated(8, 2);
+            auto device_prompt = to_device(prompt);
+            ops::SamplingConfig neutral;
+            neutral.temperature = 0.8f; neutral.top_k = 6; neutral.seed = 171;
+            for (const bool additive : {false, true}) {
+                neutral.presence_penalty = additive ? 0.25f : 0;
+                neutral.frequency_penalty = additive ? 0.125f : 0;
+                neutral.prompt_counts = nullptr;
+                const auto a = run_repeated(column, 8, 256, 16, neutral, 19,
+                    ops::kSamplePurposeDecode, dtype, capacity, nullptr, &generated);
+                neutral.prompt_counts = static_cast<int*>(device_prompt.p);
+                const auto b = run_repeated(column, 8, 256, 16, neutral, 19,
+                    ops::kSamplePurposeDecode, dtype, capacity, nullptr, &generated);
+                failures += a.integrity_failures + b.integrity_failures;
+                failures += verify_exact("neutral repetition token/RNG identity", a.tokens, b.tokens);
+            }
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(sampling) {
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--repetition-only") {
+        const int failures = repetition_contract();
+        std::cout << (failures == 0 ? "PASS" : "FAIL") << " repetition sampling contract\n";
+        return failures == 0 ? 0 : 1;
     }
 
     int failures            = 0;
@@ -1569,6 +1896,11 @@ INFERNIX_OP_TEST(sampling) {
     failures += low_temperature_tie_contract();
     failures += zero_weight_tail_contract();
     failures += real_shape_distribution_contract();
+    failures += capacity_query_contract();
+    failures += wide_topk_exactness_contract();
+    failures += wide_topk_heterogeneous_contract();
+    failures += wide_topk_fallback_contract();
+    failures += fast_topk_unchanged_contract();
     failures += fp32_greedy_contract();
     failures += fp32_distribution_contract();
     failures += rng_key_contract();

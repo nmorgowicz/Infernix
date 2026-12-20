@@ -1600,6 +1600,7 @@ ParsedPromptFields parse_prompt_fields(const Json& body, const RequestLimits& li
     out.prompt.generation.tool_choice.parallel &= out.parallel_tool_calls;
     parse_reasoning(body, out.prompt);
     parse_loop_passes(body, out.prompt.generation);
+    parse_vision_max_soft_tokens(body, out.prompt.generation);
     parse_text(body, out.prompt.generation);
     parse_truncation(body);
     parse_preserve_thinking(body, out.prompt);
@@ -1806,8 +1807,8 @@ OpenAIResponsesCreateRequest parse_openai_responses_create_request(const Json& b
     }
 
     if (const std::optional<double> temperature = optional_number(body, "temperature")) {
-        if (*temperature < 0.0 || *temperature > 2.0) {
-            bad_request("temperature must be in [0,2]", "temperature");
+        if (*temperature < 0.0 || *temperature > static_cast<double>(infernix::kMaxSamplingTemperature)) {
+            bad_request("temperature must be in [0,10]", "temperature");
         }
         out.prompt.generation.sampling.temperature = *temperature;
     }

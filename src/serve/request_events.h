@@ -33,6 +33,8 @@ struct RequestLogContext {
     std::size_t media_item_count            = 0;
     int requested_output_tokens             = 0;
     bool requested_output_tokens_client_set = false;
+    // The request's own image budget (vision_max_soft_tokens), unset when it asks for the server's.
+    std::optional<std::uint32_t> vision_max_soft_tokens;
     std::size_t tool_count                  = 0;
     ToolChoice tool_choice;
     bool has_tool_history = false;
@@ -45,7 +47,7 @@ struct RequestLogContext {
     // (serve/reasoning_store.h); unset on the other protocols.
     std::optional<ReasoningRestore> reasoning;
     infernix::ResolvedSamplingParameters sampling;
-    // The request's top_k where it was above the sampler's candidates (narrows_top_k); unset otherwise.
+    // The request's top_k where it was above the sampler's candidates; unset otherwise.
     std::optional<int> narrowed_top_k;
     double acquisition_seconds = 0.0;
     infernix::PromptPreparationStats preparation;
@@ -85,6 +87,7 @@ struct RequestRejectionLogContext {
     std::size_t media_item_count            = 0;
     int requested_output_tokens             = 0;
     bool requested_output_tokens_client_set = false;
+    std::optional<std::uint32_t> vision_max_soft_tokens;
     std::size_t tool_count                  = 0;
     ToolChoice tool_choice;
     bool has_tool_history = false;

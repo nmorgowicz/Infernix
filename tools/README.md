@@ -21,6 +21,8 @@ Python tools are independent of CMake; there is no `INFERNIX_BUILD_TOOLS` option
 | Compare engines' output quality against the exact model with llama.cpp's KL statistics: list, run (resumable) and report one weight set's reference, honest-rounding twin, Infernix arms and other engines | `python -m tools.quality.engine_compare plan\|run\|report CONFIG`; engine adapters in `tools/quality/engines/`; [method](../docs/quality.md) |
 | Certify the engine against the numerical acceptance policy (IQS-2): plan and run the regime, decide stored runs, run the end-to-end checks and the reference conformance | `python -m tools.quality.certify plan\|run\|certificate`, `tools.quality.iqs decide\|disclose\|certificate`, `tools.quality.iqs_e2e`, `tools.quality.shadow`; [policy](../docs/maintainer/model-quality.md#6-numerical-acceptance-policy-and-fast-paths) |
 | Build the IQS-2 certification corpus from its public sources | `python -I tools/quality/iqs_corpus.py --sources DIR --existing eval/corpora --out eval/corpora/iqs-1` |
+| Rebuild the held-out roleplay-forum KL corpus from its pinned public dataset revision, check it against calibration and earlier evaluation texts and compare its published SHA-256 (evaluation only) | `python -m tools.eval.roleplay_heldout fetch\|build\|check`; [`eval/roleplay_heldout/`](eval/roleplay_heldout/); [guide](../docs/roleplay-heldout.md) |
+| Select thread-disjoint roleplay-forum calibration text for importance matrices from the same pinned dataset (a camp only, never committed), check it against every evaluation and calibration text and join two rendered chunk files | `python -m tools.eval.roleplay_calibration build\|check\|mix`; [`eval/roleplay_calibration/`](eval/roleplay_calibration/); [guide](../docs/roleplay-heldout.md#calibration-text) |
 | Measure external Serve TTFT | [`bench/ttft/`](bench/ttft/README.md) |
 | Exercise a resident HTTP server | [`smoke/serve_contract.py`](smoke/serve_contract.py) |
 | Exercise thinking preservation through a managed server | [`smoke/serve_thinking_preservation.py`](smoke/serve_thinking_preservation.py) |
@@ -89,6 +91,74 @@ python3 -m tools.artifact.inspect out/qwen3_6_27b.ninfer --objects
 Recipes, mixed sources, custom methods, resources and sharding are described in the
 [conversion guide](../docs/weight-conversion.md). Numeric formats, layouts and framing are defined
 by the references linked from the [documentation map](../docs/README.md).
+
+### Gemma sliding-ring memory policy
+
+The `python -m tools.convert.gemma4_build` build and `launcher` commands accept
+`--gemma4-sliding-kv bf16|fp8`. Compatible global-FP8 roleplay routes default to FP8 rings, including general and
+`q5-long-context`; `q5-quality` pins the BF16 ring regardless of global KV (below), except that a launcher generated
+for a mixed Q4/Q5 artifact (mixed-A) with `--profile` omitted keeps the ring following global KV. Explicit BF16 ring
+wins; global BF16 resolves an omitted ring to BF16. BF16 QK changes compute only, not storage.
+Native Engine/CLI defaults remain BF16. For an existing artifact, generate a BF16-storage opt-out:
+
+```text
+py -3.11 -m tools.convert.gemma4_build launcher --artifact <model.ninfer> --serve <absolute-infernix-serve-path> --out <new-launcher.cmd> --gemma4-sliding-kv bf16
+```
+
+FP8 rings need a compatible server and global `--kv-dtype fp8`; key-only globals are a separate explicit
+choice. Add `--profile memory-16gb` only for its supported IQ3_XXS/key-only contract (adaptive MTP, up to 3 drafts, with an MTP-off fallback; the vision-capable compact `forum-iq3-16gb-compact` file is simulated on 16 GB only, see [the small-card guide](../docs/gemma4-on-16gb-or-24gb.md)); the separate 26B 24/16 GB
+launcher profiles also add key-only by default (operator, 2026-12-07; `--no-gemma4-key-only-kv` reverts).
+Every planning/fallback stage preserves the ring option, and `serve-check` records it in its effective profile.
+The tooling checkout's thin `infernix_gemma.py` frontend forwards the same flag unchanged.
+Current staged-ring savings are ~587 MiB reservation /620 MiB process at chunk2048 and ~563 /596 MiB
+at chunk512. Current BF16/FP8 speed is near parity, not the historical old-kernel penalty; numerical
+fidelity still changes. See [measurements and remaining-evidence registration](../docs/maintainer/gemma4-benchmarks.md#fp8-sliding-ring).
+
+`--gemma4-q5-prefill a16|fp8|int8-g32|int8-g64` is independent of stored weights. Q5 builds and
+existing native-Q5 launcher generation select `q5-quality` when `--profile` is omitted: **INT8 g64**
+prefill, BF16 sliding ring pinned regardless of global KV (2026-11-28 fidelity follow-up), auto context,
+chunk2048, top-k64, no implicit key-only KV. The pin costs plain-Q5 capacity: no measured Q5 MTP d1 start on a 32 GB
+card reached 131k with either ring, and measured auto starts resolved 98,688 tokens with the BF16 ring against
+101,632-104,128 with the FP8 ring (87,616-89,216 BF16-ring in the same-session adoption starts).
+A launcher for a mixed Q4/Q5 artifact keeps the FP8 ring: at class B mixed-A resolves 64,256 tokens with it versus
+51,264 with BF16 (1.9 GiB desktop overhead, `--plan`, chunk 512).
+`q5-long-context` keeps the compatible FP8-ring policy. Explicit compute/ring choices win; explicit
+`--profile default` and other tiers retain A16 artifact policy. Narrow decode/MTP stays A16.
+FP8 QK remains the roleplay/prose choice, measurably less faithful than BF16; maximum-fidelity/coding/tools
+launchers can explicitly select `--gemma4-qk bf16 --gemma4-q5-prefill a16` (the BF16 ring is already
+`q5-quality`'s pinned default), and `--gemma4-sliding-kv fp8` restores the smaller FP8 ring.
+`--profile cm2-32gb|cm2-24gb` are the **opt-in** profiles of the mixed `q4q5-cm2` artifact (never selected by detection; `launcher`
+refuses a non-mixed artifact; `--preset q4q5-cm2` builds default to `cm2-32gb`). Both use INT8-g64 Q5 prefill, FP8 QK, FP8 global
+KV, adaptive MTP (3 / 0.9 by default; the measured numbers here were d1 or d2 runs), auto context, top-k 64 and no key-only KV, and carry the roleplay thinking defaults `--default-thinking-budget 8192`
+and `--default-max-tokens 16384` (per-request overridable; the answer room lowers the budget where the output limit leaves less).
+`cm2-32gb` **pins the BF16 ring** (it costs C-M2 no context at 32 GB: 131,072
+measured with the generated command; the FP8 ring costs +2.1 % to +6.7 % KL on this recipe), chunk 2048, headroom 1,024 MiB;
+`cm2-24gb` follows global KV (FP8 ring), chunk 512, headroom 64 MiB (ballast-emulated 24 GB starts: 30,656-42,496 tokens, never
+65,536; key-only 56,320-78,016 and the only route to 65k). 16 GB cannot hold the weights. Details:
+[`q4q5-cm2`](../docs/weight-conversion.md#builder-preset-q4q5-cm2-opt-in-not-the-default-and-its-launcher-profiles).
+`--profile dc26b-general|dc26b-rp-quality|dc26b-24gb|dc26b-16gb` are launcher-only profiles of a Gemma 4 26B-A4B routed
+artifact (an omitted `--profile` there selects `dc26b-general`; `build` refuses them because the 26B route has no preset).
+All four use FP8 global KV and FP8 QK; MTP is adaptive 6 / 0.9 on `dc26b-general`, `dc26b-rp-quality` and `dc26b-24gb` (the engine default for a resident CUDA-graph 26B) and fixed d2 on `dc26b-16gb`, whose expert frames were never qualified with adaptive drafting (fixed d2: operator 2026-12-11; explicit `--draft-tokens 1` is the d1
+control); `dc26b-general`, `dc26b-rp-quality` and `dc26b-24gb` keep the BF16
+sliding ring (the FP8 ring saves only ~70-150 MiB on the 26B and no prompt speed at 131k); `dc26b-16gb` keeps FP8.
+The 26B profiles use chunk 2048; `dc26b-24gb` also emits `--embedding-host` above 131,072 and for auto context
+(operator, 2026-12-10). `dc26b-rp-quality` keeps 131,072 context (262,144 via
+`--context`); `dc26b-general` asks for 262,144; `dc26b-24gb` (262,144, ballast-emulated) and `dc26b-16gb`
+(auto-fitted context) store key-only global KV.
+`dc26b-16gb` additionally runs the dynamic expert-frame tier: it emits `--no-cuda-graph
+--gemma4-prefill-cold auto:<tools/convert/gemma4-cold-profiles>`, and the engine picks the fewest offloaded experts
+at startup (cold 64, else 72, else 80 of the shipped `dc26b-cold-{64,72,80}.txt` lists; frames 1,920 / 1,680 / 1,440
+are derived, not emitted) that leave the free-VRAM margin at the requested context and vision setting (1 GiB at chunk
+2048 above 131,072 tokens, else 500 MiB); `--plan` and the startup log report the pick. A plain
+`--gemma4-prefill-cold <profile>` (with its frames, e.g. cold 56 → 2,160) replaces auto; the launcher also emits
+`--embedding-host`, because the routed experts alone exceed a 16 GB card; `--gemma4-prefill-cold` and
+`--embedding-host` on the launcher CLI override the default. Measured short KL general/RP/fresh: FP8
+0.0034/0.0033/0.0033, key-only 0.0039/0.0032/0.0033, FP8 ring
+0.0096/0.0065/0.0066. Details:
+[gemma4-model.md](../docs/maintainer/gemma4-model.md#context-capacity-and-kv-options-fp8v30-artifacts-2026-12-07).
+See the [Q5 defaults and lower-VRAM ladder](../docs/weight-conversion.md#native-gptq5-group64-explicit-a16a8-permissions)
+for exact commands, measured costs and quality limits. Q5 is not resident-fit on a 16 GB card.
+
 
 ## Benchmark orchestration
 

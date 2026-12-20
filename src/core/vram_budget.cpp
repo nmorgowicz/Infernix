@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -80,12 +81,12 @@ public:
         return memory.total - memory.reserved;
     }
 
-    // The device's memory in use and free over every process (nvmlDeviceGetMemoryInfo_v2); false unknown.
-    [[nodiscard]] bool memory_info(std::uint64_t& used, std::uint64_t& free) const {
+    // Preserve an unknown reading separately from a known full device (zero free bytes).
+    [[nodiscard]] bool memory_info(std::uint64_t& used, std::optional<std::uint64_t>& free) const {
         if (device_ == nullptr || memory_ == nullptr) { return false; }
         MemoryV2 memory{};
         memory.version = static_cast<unsigned>(sizeof(MemoryV2)) | (2U << 24U);
-        if (memory_(device_, &memory) != 0) { return false; }
+        if (memory_(device_, &memory) != 0 || memory.free > memory.total) { return false; }
         used = memory.used;
         free = memory.free;
         return true;
@@ -133,7 +134,8 @@ private:
 
 class DeviceSource final : public VramBudgetSource {
 public:
-    DeviceSource(int device, bool past_budget) : device_(device) {
+    DeviceSource(int device, bool past_budget, bool resident_only)
+        : device_(device), resident_only_(resident_only) {
         if (cudaGetDeviceProperties(&props_, device) != cudaSuccess) {
             throw std::runtime_error("VRAM budget: cannot read the device's properties");
         }
@@ -183,6 +185,7 @@ public:
         }
         out.device_free  = free_bytes;
         out.device_total = total_bytes;
+        out.cuda_free = free_bytes;
 #ifdef _WIN32
         // An adapter's output list is a snapshot of its factory: recreate both after a hot-plug.
         if (factory_ != nullptr && !factory_->IsCurrent()) {
@@ -210,6 +213,10 @@ public:
                                           ? static_cast<std::size_t>(out.local_budget - out.local_usage)
                                           : 0;
                 }
+                if (!budget_gap_) {
+                    budget_gap_ = out.device_total > info.Budget ? out.device_total - info.Budget : 0;
+                }
+                out.budget_gap = budget_gap_;
             }
             if (shared_ != 0 && SUCCEEDED(adapter_->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info))) {
                 out.shared_system  = shared_;
@@ -231,7 +238,7 @@ public:
         // A successful reading of zero free memory on a full card is a reading (the cap below then applies), not an
         // unknown (DR-201); an all-zero answer (a driver path that succeeds without filling the record) still is.
         const bool physical_known = nvml_->memory_info(out.physical_used, out.physical_free) &&
-                                    out.physical_used + out.physical_free != 0;
+                                    out.physical_used + out.physical_free.value_or(0) != 0;
         // Free memory never exceeds what NVML finds free over every process: the OS budget does not see another
         // process's VRAM, so past the budget (whose allowance is the card's usable memory less the budget, read
         // once) the budget less this process's usage counted other programs' memory as this process's to take
@@ -239,8 +246,8 @@ public:
         // expert frames then left ~180 MiB of the card free, and VRAM pressure from another program put the W4A4
         // row-pair decode into a slow state that outlasted the process). Startup sizing, the frames' growth and
         // the pressure check all read it here.
-        if (physical_known && out.physical_free < out.device_free) {
-            out.device_free = static_cast<std::size_t>(out.physical_free);
+        if (physical_known && out.physical_free && *out.physical_free < out.device_free) {
+            out.device_free = static_cast<std::size_t>(*out.physical_free);
         }
         const int active = nvml_->display_active();
         if (out.outputs > 0 || active == 1) {
@@ -252,6 +259,7 @@ public:
         } else {
             out.display = DisplayState::Unknown;
         }
+        if (resident_only_) { out.device_free = static_cast<std::size_t>(resident_vram_free(out)); }
         return out;
     }
 
@@ -314,7 +322,9 @@ private:
     std::unique_ptr<DxcoreAdapter> dxcore_; // WSL2 only
 #endif
     int device_ = 0;
+    bool resident_only_ = false;
     std::uint64_t allowance_ = 0; // past the budget (measured at open); 0: the OS budget as reported
+    std::optional<std::uint64_t> budget_gap_; // card total less the OS budget at the first reading
     bool several_devices_ =
         false; // more than one CUDA device visible (Windows: free memory from DXGI)
     cudaDeviceProp props_{};
@@ -324,11 +334,17 @@ private:
 
 class FakeSource final : public VramBudgetSource {
 public:
-    explicit FakeSource(std::function<VramSnapshot()> fake) : fake_(std::move(fake)) {}
-    VramSnapshot query() override { return fake_(); }
+    FakeSource(std::function<VramSnapshot()> fake, bool resident_only)
+        : fake_(std::move(fake)), resident_only_(resident_only) {}
+    VramSnapshot query() override {
+        auto out = fake_();
+        if (resident_only_) { out.device_free = static_cast<std::size_t>(resident_vram_free(out)); }
+        return out;
+    }
 
 private:
     std::function<VramSnapshot()> fake_;
+    bool resident_only_ = false;
 };
 
 } // namespace
@@ -399,6 +415,17 @@ std::uint64_t SpillGuard::end(std::uint64_t bytes, std::uint64_t pinned_bytes) {
     return spill_shortfall(before_.device_free, after_.device_free, bytes);
 }
 
+std::uint64_t SpillGuard::end_without_host_allocation(std::uint64_t bytes) {
+    const auto shortfall = end(bytes);
+    // A step that page-locks no host memory leaves this process's shared system memory use flat unless the
+    // driver really placed device allocations there; other programs drifting free memory do not move it.
+    if (shortfall != 0 && before_.shared_system != 0 && after_.shared_system != 0 &&
+        after_.nonlocal_usage <= before_.nonlocal_usage + kSpillToleranceBytes) {
+        return 0;
+    }
+    return shortfall;
+}
+
 std::string SpillGuard::readings(std::uint64_t bytes) const {
     const auto mib = [](std::uint64_t value) { return std::to_string(value >> 20) + " MiB"; };
     std::string out = "free device memory " + mib(before_.device_free) + " before and " + mib(after_.device_free) +
@@ -415,19 +442,39 @@ std::string SpillGuard::readings(std::uint64_t bytes) const {
         out += "; this process's shared system memory use " + mib(before_.nonlocal_usage) + " before and " +
                mib(after_.nonlocal_usage) + " after";
     }
-    if (before_.physical_free != 0 || after_.physical_free != 0) {
-        out += "; free over every process " + mib(before_.physical_free) + " before and " + mib(after_.physical_free) +
+    if (before_.physical_free || after_.physical_free) {
+        out += "; free over every process " + mib(before_.physical_free.value_or(0)) + " before and " + mib(after_.physical_free.value_or(0)) +
                " after (NVML)";
     }
     return out;
 }
 
-std::unique_ptr<VramBudgetSource> open_vram_budget_source(int device, bool past_budget) {
+std::uint64_t resident_vram_free(const VramSnapshot& snapshot) noexcept {
+    auto free = snapshot.cuda_free.value_or(snapshot.device_free);
+    auto physical = snapshot.physical_free;
+    if (snapshot.has_budget) {
+        const auto budget = snapshot.local_budget > snapshot.budget_allowance
+                                ? snapshot.local_budget - snapshot.budget_allowance : 0;
+        free = std::min(free, budget > snapshot.local_usage ? budget - snapshot.local_usage : 0);
+        // WDDM's process budget is smaller than the card. Keep that withheld gap physically
+        // free too: budget-free alone misses ballast, while raw NVML free includes the gap.
+        // The OS budget shrinks to this process's usage plus what is physically free once device
+        // memory fills (RTX 5090 under a 15.6 GiB ballast: 31,419 MiB at open, 17,154 MiB after the
+        // weights), so the gap is the one latched at open, not total less the current budget.
+        const auto withheld = snapshot.budget_gap ? *snapshot.budget_gap
+                              : snapshot.device_total > budget ? snapshot.device_total - budget : 0;
+        if (physical) { *physical = *physical > withheld ? *physical - withheld : 0; }
+    }
+    if (physical) { free = std::min(free, *physical); }
+    return free;
+}
+
+std::unique_ptr<VramBudgetSource> open_vram_budget_source(int device, bool past_budget, bool resident_only) {
     {
         const std::lock_guard<std::mutex> lock(fake_mutex());
-        if (fake_source()) { return std::make_unique<FakeSource>(fake_source()); }
+        if (fake_source()) { return std::make_unique<FakeSource>(fake_source(), resident_only); }
     }
-    return std::make_unique<DeviceSource>(device, past_budget);
+    return std::make_unique<DeviceSource>(device, past_budget, resident_only);
 }
 
 std::uint64_t vram_budget_source_generation() noexcept { return g_fake_generation.load(std::memory_order_acquire); }

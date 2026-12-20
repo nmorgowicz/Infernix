@@ -40,6 +40,8 @@ inline QuantizedGeometry quantized_geometry(QType qtype) {
     switch (qtype) {
     case QType::Q4_G64_FP16:
         return {64, 0};
+    case QType::Q4_G32_FP16:
+        return {32, 0};
     case QType::Q5_G64_FP16:
         return {64, 8};
     case QType::Q6_G64_FP16:
@@ -75,8 +77,7 @@ inline std::uint64_t align_up(std::uint64_t value, std::uint64_t alignment) {
 // Each group generates a signed logical code once; low/high planes encode those same codes.
 static __global__ void fill_row_split_kernel(std::uint8_t* low, std::uint8_t* high, __half* scales,
                                              std::uint64_t groups, int k, int padded_k, int bits,
-                                             std::uint64_t seed, float extent) {
-    const int group_size = bits == 8 ? 32 : 64;
+                                             int group_size, std::uint64_t seed, float extent) {
     const int limit      = (1 << (bits - 1)) - 1;
     const int high_bytes = bits == 5 ? 8 : bits == 6 ? 16 : 0;
     for (auto g = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x; g < groups;
@@ -91,8 +92,9 @@ static __global__ void fill_row_split_kernel(std::uint8_t* low, std::uint8_t* hi
                     : 0;
             codes[j] = static_cast<unsigned>(code) & ((1U << bits) - 1);
         }
-        for (int j = 0; j < 32; ++j)
-            low[g * 32 + j] =
+        const int low_bytes = group_size * bits / 8 - high_bytes;
+        for (int j = 0; j < low_bytes; ++j)
+            low[g * low_bytes + j] =
                 bits == 8 ? codes[j] : (codes[2 * j] & 15) | ((codes[2 * j + 1] & 15) << 4);
         for (int j = 0; j < high_bytes; ++j) {
             unsigned packed    = 0;
@@ -217,8 +219,14 @@ inline PackedQuantizedWeight make_row_split_weight(QType qtype, std::int32_t n, 
     const std::uint64_t groups = detail::checked_mul(
         static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(padded_k / geometry.group_size),
         "benchmark weight group count overflow");
-    const std::uint64_t low_bytes =
-        detail::checked_mul(groups, 32, "benchmark low plane size overflow");
+    const int bits = (qtype == QType::Q4_G64_FP16 || qtype == QType::Q4_G32_FP16) ? 4
+                     : qtype == QType::Q5_G64_FP16 ? 5
+                     : qtype == QType::Q6_G64_FP16 ? 6
+                                                   : 8;
+    const std::uint64_t low_bytes = detail::checked_mul(
+        groups, static_cast<std::uint64_t>(geometry.group_size * bits / 8 -
+                                           static_cast<int>(geometry.high_bytes_per_group)),
+        "benchmark low plane size overflow");
     const std::uint64_t high_bytes =
         detail::checked_mul(groups, static_cast<std::uint64_t>(geometry.high_bytes_per_group),
                             "benchmark high plane size overflow");
@@ -243,15 +251,11 @@ inline PackedQuantizedWeight make_row_split_weight(QType qtype, std::int32_t n, 
         scale_bytes,
     };
     fill_bytes(result.storage.p, 0, result.storage.bytes);
-    const int bits = qtype == QType::Q4_G64_FP16   ? 4
-                     : qtype == QType::Q5_G64_FP16 ? 5
-                     : qtype == QType::Q6_G64_FP16 ? 6
-                                                   : 8;
     detail::fill_row_split_kernel<<<detail::launch_grid(groups), 256>>>(
         static_cast<std::uint8_t*>(result.storage.p),
         high_bytes ? static_cast<std::uint8_t*>(result.storage.p) + high_offset : nullptr,
         reinterpret_cast<__half*>(static_cast<std::uint8_t*>(result.storage.p) + scale_offset),
-        groups, k, padded_k, bits, seed, extent);
+        groups, k, padded_k, bits, static_cast<int>(geometry.group_size), seed, extent);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 

@@ -116,6 +116,20 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--expert-pin-mib"},
     ServeOptionArity{"--expert-csf", false},
     ServeOptionArity{"--kv-dtype"},
+    ServeOptionArity{"--gemma4-qk"},
+    ServeOptionArity{"--gemma4-key-only-kv", false},
+    ServeOptionArity{"--gemma4-sliding-kv"},
+    ServeOptionArity{"--gemma4-q5-prefill"},
+    ServeOptionArity{"--gemma4-moe-prefill"},
+    ServeOptionArity{"--gemma4-fp8-prefill-split-k"},
+    ServeOptionArity{"--gemma4-moe-prefill-kernel"},    ServeOptionArity{"--gemma4-decode-invariant"},
+    ServeOptionArity{"--gemma4-q4-a8-split-k"},
+    ServeOptionArity{"--gemma4-decode-expert"},
+
+    ServeOptionArity{"--gemma4-offload-frames"},
+    ServeOptionArity{"--gemma4-prefill-cold"},
+    ServeOptionArity{"--allow-shared-memory", false},
+    ServeOptionArity{"--shared-memory-placement"},
     ServeOptionArity{"--kv-window-dtype"},
     ServeOptionArity{"--logits-dtype"},
     ServeOptionArity{"--spec"},
@@ -141,6 +155,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--vision", false},
     ServeOptionArity{"--vision-offload"},
     ServeOptionArity{"--vision-max-merged"},
+    ServeOptionArity{"--vision-max-soft-tokens"},
     ServeOptionArity{"--no-cuda-graph", false},
     ServeOptionArity{"--no-prefix-reuse", false},
     ServeOptionArity{"--lm-head-draft", false},
@@ -161,6 +176,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--min-p"},
     ServeOptionArity{"--presence-penalty"},
     ServeOptionArity{"--frequency-penalty"},
+    ServeOptionArity{"--repetition-penalty"},
     ServeOptionArity{"--seed"},
     ServeOptionArity{"--greedy", false},
     ServeOptionArity{"--log-level"},
@@ -202,7 +218,7 @@ int parse_nonnegative_int(const char* text, const char* label) {
     return static_cast<int>(value);
 }
 
-float parse_float_in(const char* text, const char* label, float lo, float hi) {
+float parse_float_in(const char* text, const char* label, double lo, double hi) {
     char* end          = nullptr;
     const double value = std::strtod(text, &end);
     if (end == text || *end != '\0' || !(value >= lo) || !(value <= hi)) {
@@ -337,11 +353,11 @@ std::string serve_usage_text(const char* argv0) {
            "                             plan's error says why), 1 no plan could be made\n"
            "\n"
            "MODEL & CONTEXT\n"
-           "  --max-context N|auto       max context tokens per request (default 8192); auto\n"
-           "                             sizes it at startup to the largest the KV cache\n"
-           "                             holds beside the weights (Qwen3.5-family models\n"
-           "                             whose experts stay in VRAM, e.g. the 27Bs), so one\n"
-           "                             request may fill the KV cache\n"
+           "  --max-context N|auto       max context tokens per request (default 8192)\n"
+           "                             numeric stays fixed; auto sizes resident Qwen3.5\n"
+           "                             to its KV cache. Gemma4 fits resident VRAM less\n"
+           "                             headroom, page aligned, 9216..131072/native and\n"
+           "                             needs --kv-capacity auto\n"
            "  --max-concurrency N        max concurrent sequences, 1-8 (default 1)\n"
            "  --decision-lanes N         N more lanes that only /v1/decide questions take, so a\n"
            "                             decision never waits for a generating request; each\n"
@@ -350,11 +366,12 @@ std::string serve_usage_text(const char* argv0) {
            "  --prefill-groups on|off    on (default): prompts admitted together prefill their\n"
            "                             last units in one call where the model admits it, so\n"
            "                             the set finishes sooner and the last one's first token\n"
-           "                             comes earlier, the first ones' later; off: one per call\n"
-           "  --prefill-chunk N          prefill chunk size in tokens, multiple of 128\n"
-           "                             (default 16384 with offloaded experts; 4096 on\n"
-           "                             Inkling 2 and on Qwen4-35B-A3B with resident\n"
-           "                             experts; 1024 otherwise)\n"
+           "                             comes earlier, the first ones' later; off: one per call;\n"
+           "                             no effect on Gemma 4\n"
+           "  --prefill-chunk N|auto     prefill chunk size in tokens, multiple of 128\n"
+           "                             (auto is Gemma4-only; default: Gemma4 128, 16384\n"
+           "                             with offloaded experts, 4096 on Inkling 2 and on\n"
+           "                             Qwen4-35B-A3B with resident experts, 1024 otherwise)\n"
            "  --use-original-int8-prefill-kernel\n"
            "                             prefill INT8 KV with the original prompt kernel at\n"
            "                             the requested chunk (default: the fast kernel, chunk\n"
@@ -556,7 +573,7 @@ std::string serve_usage_text(const char* argv0) {
            "  --context-cost-presets F   Qwen3.5 models: runtime context-cost preset file\n"
            "                             (overrides matching compiled-in values; the Qwen4\n"
            "                             family and Inkling 2 refuse it)\n"
-           "  --ablate FILE              runtime ablation sidecar\n"
+           "  --ablate FILE              runtime ablation sidecar, every model but Gemma4\n"
            "                             (docs/ablate.md): one .safetensors\n"
            "                             file of a direction and per-layer alpha tables;\n"
            "                             each cut layer removes the direction's component from\n"
@@ -644,6 +661,62 @@ std::string serve_usage_text(const char* argv0) {
            "                             BF16; bf16p stores bf16's values in 23 % fewer bytes (12\n"
            "                             bits a value; same output as bf16; a request with a KV\n"
            "                             row it cannot pack fails)\n"
+           "  --gemma4-qk M              bf16 (default) | fp8: Gemma4 global-layer attention QK\n"
+           "                             precision; fp8 needs --kv-dtype fp8 on a Gemma4\n"
+           "                             artifact and is refused for other model families\n"
+           "  --gemma4-key-only-kv       Gemma4 only: global FP8 K alone, reconstruct V\n"
+           "                             (approximate, default off; needs --kv-dtype fp8)\n"
+           "  --gemma4-sliding-kv M      bf16 (default) | fp8: Gemma4 sliding-window ring K/V\n"
+           "                             format; fp8 stores FP8 K and V with one scale per row\n"
+           "                             (about half the ring; approximate; needs --kv-dtype fp8)\n"
+           "  --gemma4-moe-prefill M     a16 (default) | int8-g32 | int8-g64: 26B-A4B routed\n"
+           "                             experts at 64+ columns; a16 is the exact grouped integer\n"
+           "                             route, int8-g* quantize the activation per 32/64 values of K\n"
+           "                             and use the s8 tensor cores (lossy, weights exact). Narrow\n"
+           "                             decode/MTP calls stay A16; needs a matching bank group.\n"
+           "  --gemma4-moe-prefill-kernel M  grouped (default) | wide: the INT8 gate/up prefill\n"
+           "                             schedule; grouped is the grid tiling (more resident CTAs\n"
+           "                             at the 32-pair tile); wide is the persistent dynamic-tile\n"
+           "                             grid of the same arithmetic (bit for bit).\n"
+           "  --gemma4-decode-invariant M  off | on | mtp (default): Gemma4 decode and MTP-verification\n"
+           "                             calls of at most 8 columns run each projection's\n"
+           "                             column-invariant route and the one-column attention split, so a\n"
+           "                             verify round reproduces plain decode's bits. mtp applies it on\n"
+           "                             a Gemma 4 text artifact at hidden 2,816 (26B-A4B) or 5,376\n"
+           "                             (31B) that carries an MTP assistant (plain decode included);\n"
+           "                             off is the width-dispatched route.\n"
+           "  --gemma4-q4-a8-split-k M  off (default): width-invariant unsplit 31B Q4 A8 prefill;\n"
+           "                             on restores the legacy split-K route.\n"
+           "  --gemma4-decode-expert M  mma (default) | stock: the narrow decode/MTP routed-expert gate/up+down\n"
+           "                             kernel; mma runs group-64 Q4/Q5 banks on int8 tensor cores (same\n"
+           "                             output bits), other layouts stay stock; stock is the opt-out.\n"
+
+           "  --gemma4-q5-prefill M      a16 (default) | fp8 | int8-g32 | int8-g64: native Q5 trunk\n"
+           "                             calls of 64+ columns; a16 preserves artifact policy; fp8 bakes\n"
+           "                             row-E4M3, int8-g* use groupwise INT8 activations (lossy opt-ins).\n"
+           "                             Narrow decode/MTP verification stays A16; artifact unchanged.\n"
+           "  --gemma4-fp8-prefill-split-k M  off (default) | on: dense FP8 prefill K-split; off\n"
+           "                             preserves call-width-invariant outputs; on restores old route.\n"
+           "  --gemma4-offload-frames N  experimental 26B-A4B only: N device expert frames in the\n"
+           "                             shared ExpertResidency tier; framed experts run on the GPU,\n"
+           "                             the rest on the CPU host tier from the mapped artifact.\n"
+           "                             Requires --no-cuda-graph; at least one frame per routed layer.\n"
+           "                             0 (default) is off\n"
+           "  --gemma4-prefill-cold F    experimental 26B-A4B only, with --gemma4-offload-frames: the\n"
+           "                             prompt turn copies each layer's non-resident experts as one\n"
+           "                             double-buffered device bank and runs them on the GPU. F lists\n"
+           "                             each layer's cold experts ('gemma4-prefill-cold 1' header, then\n"
+           "                             'layer <i> <count> <expert>...'); the rest seed the decode frames.\n"
+           "                             auto:<dir|F,F,...> picks the fewest cold experts (the dir's\n"
+           "                             cold-64/72/80 lists) that leave the VRAM margin beside the\n"
+           "                             weights, vision and KV for --max-context, and derives\n"
+           "                             --gemma4-offload-frames; give it neither a file nor frames\n"
+           "  --allow-shared-memory      Gemma4 only: when weights plus runtime do not fit the free\n"
+           "                             VRAM start anyway, the shortfall in shared GPU memory\n"
+           "                             (system RAM over PCIe: much slower; default off = refuse)\n"
+           "  --shared-memory-placement P  runtime (default) | blind: with --allow-shared-memory,\n"
+           "                             keep the KV/ring/workspace resident and spill weights, or\n"
+           "                             leave the placement to the driver\n"
            "  --kv-window-dtype T        Inkling 2's sliding windows (the last 1,088 positions of\n"
            "                             its 40 sliding visits, 170 MiB a lane as bf16): auto\n"
            "                             (default: bf16 under --kv-dtype bf16, bf16p under bf16p,\n"
@@ -754,7 +827,11 @@ std::string serve_usage_text(const char* argv0) {
            "                             --lm-head-draft) or Qwen4-35B-A3B's DSpine2\n"
            "  --draft-tokens N|auto      drafts per round: mtp 1-7 (Qwen3.5/3.6 1-5),\n"
            "                             dflash/dflash2/dspine 1-15 (Qwen3.8-Flash-Next\n"
-           "                             dflash2 1-7)\n"
+           "                             dflash2 1-7). Gemma 4 with --spec mtp and no N and\n"
+           "                             no --spec-min-p drafts its qualified default:\n"
+           "                             adaptive (--draft-tokens 6 --spec-min-p 0.9) on the\n"
+           "                             resident 26B MoE with CUDA graphs, two on the 26B\n"
+           "                             MoE elsewhere, one on the 31B\n"
            "                               N     every round drafts and verifies N\n"
            "                               auto  mtp: each round picks 0-7 from recent\n"
            "                                     acceptance; dflash/dflash2: each round\n"
@@ -779,7 +856,16 @@ std::string serve_usage_text(const char* argv0) {
            "                             --draft-tokens N only) and Qwen3.8-Flash-Next dflash2:\n"
            "                             one-request rounds verify drafts only up to the\n"
            "                             first below probability P, 0-1 (default 0 = all);\n"
-           "                             Flash-Next mtp with auto cuts by cumulative acceptance\n"
+           "                             Flash-Next mtp with auto cuts by cumulative acceptance.\n"
+           "                             Gemma 4 (CUDA graphs, resident experts): only the\n"
+           "                             measured pairs, 26B-A4B --draft-tokens 6 and dense\n"
+           "                             31B --draft-tokens 3, each with --spec-min-p 0.9,\n"
+           "                             adaptive drafting: a round drafts up to N and stops at\n"
+           "                             the first draft whose draft-head probability is at or\n"
+           "                             below 0.9 (kept), verifying the drafts made; same\n"
+           "                             output law, seeded sampled output differs from fixed\n"
+           "                             depths. Other values, frames and host experts are\n"
+           "                             refused\n"
            "  --draft-tree-nodes auto|LIST\n"
            "                             dflash2 (and Qwen4's dspine): verify a small tree of\n"
            "                             alternative drafts each round instead of a single\n"
@@ -833,6 +919,10 @@ std::string serve_usage_text(const char* argv0) {
            "                             (default auto: on with offloaded experts, else\n"
            "                             off); on requires --vision\n"
            "  --vision-max-merged N      bound merged vision tokens, 64-32768 (default 32768)\n"
+           "  --vision-max-soft-tokens N  Gemma 4 image soft-token budget: 70, 140, 280, 560 or 1120\n"
+           "                             (default: the artifact's 280). A budget (plus the two image\n"
+           "                             markers) must fit the prefill chunk; a request's\n"
+           "                             vision_max_soft_tokens field is clamped to this cap\n"
            "  --media-cache-mib N        retained decoded-media cache\n"
            "                             (default 1024; 0 disables)\n"
            "  --media-live-mib N         cap on live BF16 patch payloads (default 2048)\n"
@@ -841,12 +931,14 @@ std::string serve_usage_text(const char* argv0) {
            "\n"
            "SAMPLING (defaults come from the loaded model + thinking mode; server flags\n"
            "and request fields override individual values)\n"
-           "  --temperature F            sampling temperature (0-2)\n"
+           "  --temperature F            sampling temperature (0-10)\n"
            "  --top-p F                  nucleus probability (0-1)\n"
-           "  --top-k N                  keep the top N tokens (0-20)\n"
+           "  --top-k N                  candidate count; above the model's ceiling (Gemma4 64,\n"
+           "                               Qwen 20) it is clamped; 0 uses Gemma preset or Qwen 20\n"
            "  --min-p F                  minimum token probability (0-1)\n"
-           "  --presence-penalty F       -2 to 2\n"
-           "  --frequency-penalty F      -2 to 2\n"
+           "  --presence-penalty F       -5 to 5\n"
+           "  --frequency-penalty F      -5 to 5\n"
+           "  --repetition-penalty F     Gemma multiplicative penalty (0.01-100; 1 is off)\n"
            "  --seed N                   fixed random seed\n"
            "  --greedy                   force temperature 0 (exact argmax)\n"
            "  --no-thinking              disable the thinking mode (enabled by default)\n"
@@ -954,6 +1046,7 @@ void refuse_unsupported_options(const ServeOptions& options, std::string_view ar
         : architecture == "Qwen4ExpForCausalLM"   ? infernix::option_models(OptionModel::FlashNext)
         : architecture == "Qwen4MoeForCausalLM"   ? infernix::option_models(OptionModel::Qwen4Moe)
         : architecture == "Inkling2LoopForCausalLM" ? infernix::option_models(OptionModel::Inkling2)
+        : architecture == "Gemma4ForCausalLM"     ? infernix::option_models(OptionModel::Gemma4)
                                                     : infernix::OptionModels{0};
     if (possible == 0) { return; }
     const std::string_view prefix = possible == infernix::option_models(OptionModel::Inkling2) ? "Inkling 2: " : "";
@@ -964,6 +1057,8 @@ void refuse_unsupported_options(const ServeOptions& options, std::string_view ar
         {"--preserve-thinking", options.preserve_thinking.has_value()},
         {"--tolerant-tool-calls", options.tolerant_tool_calls == true},
         {"--tool-parameter-names", options.tool_parameter_names == ToolParameterNames::Declared},
+        {"--cache-next-turn-ms", options.context_cache.hybrid.next_turn_prefill_quiet.has_value()},
+        {"--end-in-thinking", options.end_turn_in_thinking.has_value()},
     };
     infernix::refuse_given_options(given, possible, prefix);
 }
@@ -1090,6 +1185,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.prefill_groups = mode == "on";
             continue;
         }
+        // Split dispatch groups to stay below MSVC's nested-block limit as options grow.
+        bool handled = true;
         if (arg == "--host") {
             options.host = require_value("--host");
         } else if (arg == "--port") {
@@ -1131,12 +1228,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.rope_yarn_factor =
                 parse_float_in(require_value("--rope-yarn-factor"), "rope-yarn-factor", 1.0F, 4.0F);
         } else if (arg == "--max-context") {
-            const char* value        = require_value("--max-context");
-            options.max_context_auto = std::string_view(value) == "auto";
-            if (!options.max_context_auto) {
-                options.max_context =
-                    static_cast<std::uint32_t>(parse_nonnegative_int(value, "max-context"));
-            }
+            const auto context = require_value("--max-context");
+            options.max_context_auto = std::string_view(context) == "auto";
+            options.max_context = options.max_context_auto ? 131072U : static_cast<std::uint32_t>(
+                parse_nonnegative_int(context, "max-context"));
         } else if (arg == "--kv-capacity") {
             options.kv_capacity  = parse_kv_capacity(require_value("--kv-capacity"));
             options.kv_capacity_explicit = true;
@@ -1164,10 +1259,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.max_http_clients = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--max-http-clients"), "max-http-clients"));
         } else if (arg == "--prefill-chunk") {
-            options.prefill_chunk = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--prefill-chunk"), "prefill-chunk"));
-            if (options.prefill_chunk == 0) {
-                throw std::invalid_argument("--prefill-chunk must be a positive multiple of 128");
+            const auto chunk = require_value("--prefill-chunk");
+            options.prefill_chunk_auto = std::string_view(chunk) == "auto";
+            options.prefill_chunk = options.prefill_chunk_auto ? 0U : static_cast<std::uint32_t>(
+                parse_nonnegative_int(chunk, "prefill-chunk"));
+            if (!options.prefill_chunk_auto && options.prefill_chunk == 0) {
+                throw std::invalid_argument("--prefill-chunk must be auto or a positive multiple of 128");
             }
         } else if (arg == "--use-original-int8-prefill-kernel") {
             options.original_int8_prefill_kernel = true;
@@ -1445,8 +1542,59 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 }
                 options.expert_pin_bytes = mib << 20;
             }
-        } else if (arg == "--kv-dtype") {
+        } else {
+            handled = false;
+        }
+        if (handled) { continue; }
+        if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_dtype(require_value("--kv-dtype"));
+        } else if (arg == "--gemma4-qk") {
+            options.gemma4_qk = parse_gemma4_qk(require_value("--gemma4-qk"));
+        } else if (arg == "--gemma4-key-only-kv") {
+            options.gemma4_key_only_kv = true;
+        } else if (arg == "--gemma4-sliding-kv") {
+            options.gemma4_sliding_kv = parse_gemma4_sliding_kv(require_value("--gemma4-sliding-kv"));
+        } else if (arg == "--gemma4-q5-prefill") {
+            options.gemma4_q5_prefill = parse_gemma4_q5_prefill(require_value("--gemma4-q5-prefill"));
+        } else if (arg == "--gemma4-fp8-prefill-split-k") {
+            options.gemma4_fp8_prefill_split_k =
+                parse_gemma4_fp8_prefill_split_k(require_value("--gemma4-fp8-prefill-split-k"));
+        } else if (arg == "--gemma4-moe-prefill") {
+            options.gemma4_moe_prefill = parse_gemma4_moe_prefill(require_value("--gemma4-moe-prefill"));
+        } else if (arg == "--gemma4-moe-prefill-kernel") {
+            options.gemma4_moe_kernel = parse_gemma4_moe_kernel(require_value("--gemma4-moe-prefill-kernel"));
+        } else if (arg == "--gemma4-decode-invariant") {
+            options.gemma4_decode_invariant = parse_gemma4_decode_invariant(require_value("--gemma4-decode-invariant"));
+        } else if (arg == "--gemma4-q4-a8-split-k") {
+            options.gemma4_q4_a8_split_k = parse_gemma4_q4_a8_split_k(require_value("--gemma4-q4-a8-split-k"));
+        } else if (arg == "--gemma4-decode-expert") {
+            options.gemma4_decode_expert = parse_gemma4_decode_expert(require_value("--gemma4-decode-expert"));
+
+        } else if (arg == "--gemma4-offload-frames") {
+            options.gemma4_offload_frames = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--gemma4-offload-frames"), "gemma4-offload-frames"));
+        } else if (arg == "--gemma4-prefill-cold") {
+            const std::string cold = require_value("--gemma4-prefill-cold");
+            if (cold.starts_with("auto:")) {
+                options.gemma4_prefill_cold_auto = cold.substr(5);
+                if (options.gemma4_prefill_cold_auto.empty()) {
+                    throw std::invalid_argument(
+                        "--gemma4-prefill-cold auto: needs a directory of cold lists or a comma-separated list of files");
+                }
+            } else {
+                options.gemma4_prefill_cold = cold;
+            }
+        } else if (arg == "--allow-shared-memory") {
+            options.allow_shared_memory = true;
+        } else if (arg == "--shared-memory-placement") {
+            const std::string mode = require_value("--shared-memory-placement");
+            if (mode == "runtime") {
+                options.shared_memory_placement = SharedMemoryPlacement::RuntimeResident;
+            } else if (mode == "blind") {
+                options.shared_memory_placement = SharedMemoryPlacement::Blind;
+            } else {
+                throw std::invalid_argument("--shared-memory-placement must be runtime or blind");
+            }
         } else if (arg == "--kv-window-dtype") {
             options.kv_window_cache = product::parse_kv_window_dtype(require_value("--kv-window-dtype"));
         } else if (arg == "--logits-dtype") {
@@ -1548,6 +1696,13 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument("--vision-max-merged must be in [64, 32768]");
             }
             options.vision_max_merged_tokens = merged;
+        } else if (arg == "--vision-max-soft-tokens") {
+            const std::uint32_t soft =
+                parse_nonnegative_int(require_value("--vision-max-soft-tokens"), "vision-max-soft-tokens");
+            if (soft != 70 && soft != 140 && soft != 280 && soft != 560 && soft != 1120) {
+                throw std::invalid_argument("--vision-max-soft-tokens must be one of 70, 140, 280, 560 or 1120");
+            }
+            options.vision_max_soft_tokens = soft;
         } else if (arg == "--no-cuda-graph") {
             options.use_cuda_graph = false;
         } else if (arg == "--no-prefix-reuse") {
@@ -1589,24 +1744,30 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--claude-code-usage-compat") {
             options.claude_code_usage_compat = true;
         } else if (arg == "--temperature") {
-            options.sampling_overrides.temperature =
-                parse_float_in(require_value("--temperature"), "temperature", 0.0f, 2.0f);
+            options.sampling_overrides.temperature = parse_float_in(
+                require_value("--temperature"), "temperature", 0.0f, infernix::kMaxSamplingTemperature);
         } else if (arg == "--top-p") {
             options.sampling_overrides.top_p =
                 parse_float_in(require_value("--top-p"), "top-p", 0.0f, 1.0f);
         } else if (arg == "--top-k") {
-            const int top_k = parse_nonnegative_int(require_value("--top-k"), "top-k");
-            if (top_k > 20) { throw std::invalid_argument("top-k must be in [0,20]"); }
-            options.sampling_overrides.top_k = top_k;
+            // Above the loaded model's ceiling Engine clamps it, as it does a request's top_k.
+            options.sampling_overrides.top_k =
+                parse_nonnegative_int(require_value("--top-k"), "top-k");
         } else if (arg == "--min-p") {
             options.sampling_overrides.min_p =
                 parse_float_in(require_value("--min-p"), "min-p", 0.0f, 1.0f);
         } else if (arg == "--presence-penalty") {
-            options.sampling_overrides.presence_penalty = parse_float_in(
-                require_value("--presence-penalty"), "presence-penalty", -2.0f, 2.0f);
+            options.sampling_overrides.presence_penalty =
+                parse_float_in(require_value("--presence-penalty"), "presence-penalty",
+                               -infernix::kMaxSamplingPenalty, infernix::kMaxSamplingPenalty);
         } else if (arg == "--frequency-penalty") {
-            options.sampling_overrides.frequency_penalty = parse_float_in(
-                require_value("--frequency-penalty"), "frequency-penalty", -2.0f, 2.0f);
+            options.sampling_overrides.frequency_penalty =
+                parse_float_in(require_value("--frequency-penalty"), "frequency-penalty",
+                               -infernix::kMaxSamplingPenalty, infernix::kMaxSamplingPenalty);
+        } else if (arg == "--repetition-penalty") {
+            options.sampling_overrides.repetition_penalty =
+                parse_float_in(require_value("--repetition-penalty"), "repetition-penalty",
+                               infernix::kMinRepetitionPenalty, infernix::kMaxRepetitionPenalty);
         } else if (arg == "--seed") {
             options.sampling_overrides.seed = parse_u64(require_value("--seed"), "seed");
         } else if (arg == "--greedy") {
@@ -1760,6 +1921,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     product::validate_speculative_cli_options(options.speculative);
     if (options.vision_offload == VisionOffload::On && !options.enable_vision) {
         throw std::invalid_argument("--vision-offload on requires --vision");
+    }
+    if (options.vision_max_soft_tokens != 0 && !options.enable_vision) {
+        throw std::invalid_argument("--vision-max-soft-tokens requires --vision");
     }
     if (options.ngram_native_sessions && options.speculative.ngram_archive_bytes == 0) {
         throw std::invalid_argument("--ngram-native-sessions requires --ngram-archive-mib");

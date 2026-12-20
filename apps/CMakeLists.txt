@@ -62,6 +62,7 @@ add_executable(infernix-perplexity
   perplexity/main.cpp
   perplexity/corpus.cpp
   perplexity/evaluation.cpp
+  perplexity/kl.cpp
   perplexity/distribution.cpp
   perplexity/output_paths.cpp)
 infernix_internal_includes(infernix-perplexity)

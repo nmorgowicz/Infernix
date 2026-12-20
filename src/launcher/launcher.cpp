@@ -718,7 +718,9 @@ Json Launcher::model_config_json(const std::string& config_id, const ScannedMode
             {"customized", named || args != defaults || alias != def_alias || !env.empty()},
             {"context_length", advertised_context(config_id, model, args)},
             {"context_auto", context_auto(args)},
-            {"vision", model.has_vision && has_flag(args, "--vision")},
+            // The artifact's capability, as the design's rev-3 launcher rule states: the component is the badge,
+            // --vision is the user's choice (the running instance's modalities report whether it is on).
+            {"vision", model.has_vision},
             {"updated_at", stored && stored->updated_at ? Json(*stored->updated_at) : Json(nullptr)}};
 }
 
@@ -915,6 +917,7 @@ AblationRun Launcher::ablation_run_for(const std::string& config_id) {
     Args args                = effective_args(id, *model, scan);
     strip_managed_flags(args, takes);
     remove_flag(args, "--ablate", takes); // a fit measures the plain model
+    apply_model_launch_defaults(args, *model);
     remove_flag(args, "--dynamic-ablation", takes); // serve refuses it without --ablate
     AblationRun run;
     run.config_id  = id;
@@ -1170,6 +1173,7 @@ Router::Loaded Launcher::load_model(const std::string& key) {
     const TakesValue takes   = [&serve](std::string_view flag) { return serve.takes_value(flag); };
     Args args                = effective_args(key, *model, scan);
     strip_managed_flags(args, takes);
+    apply_model_launch_defaults(args, *model);
     const std::string alias = effective_alias(key, *model, scan);
 
     LaunchSpec spec;

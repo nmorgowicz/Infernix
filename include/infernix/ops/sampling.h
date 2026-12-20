@@ -30,6 +30,12 @@ enum SamplePurpose : std::int32_t {
     kSamplePurposeDSpine2Proposal = 9,
 };
 
+// Candidate capacities of the sampling pipeline. kSamplingFastTopK is the original 20-wide
+// pipeline; kSamplingMaxTopK is the wide pipeline that serves top_k 21..64. Each sampling launch
+// and its workspace query select exactly one of the two as `top_k_capacity`.
+inline constexpr std::int32_t kSamplingFastTopK = 20;
+inline constexpr std::int32_t kSamplingMaxTopK  = 64;
+
 // Borrowed round operand. Positions are contiguous packed vocabulary masks; null disables it.
 // Each consumed position must have at least one legal token. The caller carries dead-end status
 // separately and supplies a safe filler for dead/unreachable speculative positions.
@@ -42,13 +48,23 @@ struct SamplingMask {
 // [token_domain] committed generated-token occurrence-count array used by both penalties.
 struct SamplingConfig {
     float temperature          = 0.0f; // <= 0 => greedy argmax over allowed tokens
-    std::int32_t top_k         = 20;   // runtime contract is [1,20]; Op defensively caps otherwise
+    std::int32_t top_k         = 20;   // honored in [1,top_k_capacity]; see sample()
     float top_p                = 1.0f; // >= 1 => disabled
     float min_p                = 0.0f; // <= 0 => disabled
     float presence_penalty     = 0.0f;
     float frequency_penalty    = 0.0f;
+    // llama.cpp-compatible multiplicative repetition penalty (1 = off): a candidate whose
+    // prompt-inclusive count is positive takes the sign-aware factor once
+    // (x > 0 ? x / repetition_penalty : x * repetition_penalty, llama.cpp llama-sampler.cpp
+    // apply), before the presence/frequency subtractions, on the raw logit before top-k and
+    // temperature.
+    float repetition_penalty   = 1.0f;
     unsigned long long seed    = 0;
     std::int32_t* token_counts = nullptr; // device [token_domain] i32, or null
+    // Optional device [token_domain] i32 occurrence counts of the request's prompt tokens (the
+    // prompt-inclusive history basis of repetition_penalty), or null. Never mutated by the Op:
+    // generated tokens enter token_counts, whose contents the penalty adds to prompt_counts.
+    std::int32_t* prompt_counts = nullptr;
     SamplingMask mask;
     // Optional device-addressable I32 (pinned host memory serves under UVA), or null: the Op sets
     // it to 1 when the row's selection has no finite value, and never clears it. See sample().
@@ -80,10 +96,12 @@ struct SamplingConfig {
 // Caller-owned transient capacity for every parallel sampling-lane count in the inclusive
 // interval. For sample(), one lane is one batch row; speculative acceptance uses the same
 // workspace substrate for its verification columns. token_domain is the fixed route profile.
-// Invalid profiles or intervals throw; a legal single-block route returns zero.
-[[nodiscard]] std::size_t sampling_workspace_capacity_bytes(std::int32_t token_domain,
-                                                            std::int32_t min_lanes,
-                                                            std::int32_t max_lanes);
+// top_k_capacity selects the pipeline (kSamplingFastTopK or kSamplingMaxTopK; anything else
+// throws) and must equal the value later passed to sample(); the wide pipeline needs more
+// workspace. Invalid profiles or intervals throw; a legal single-block route returns zero.
+[[nodiscard]] std::size_t sampling_workspace_capacity_bytes(
+    std::int32_t token_domain, std::int32_t min_lanes, std::int32_t max_lanes,
+    std::int32_t top_k_capacity = kSamplingFastTopK);
 
 /**
  * Produces one token id per independent request row. `logits` is contiguous FP32 or BF16
@@ -96,16 +114,27 @@ struct SamplingConfig {
  * For row b with configs[b].temperature<=0:
  *
  * With either greedy or positive-temperature sampling, let
- * c_v=configs[b].token_counts[v] (or zero when the pointer is null):
+ * c_v=configs[b].token_counts[v] and p_v=c_v+configs[b].prompt_counts[v] (each term zero when its
+ * pointer is null):
  *
  *   adjusted_v = float(logits[v,b])
- *                - configs[b].presence_penalty * (c_v > 0)
- *                - configs[b].frequency_penalty * c_v.
+ *   if p_v > 0:
+ *       adjusted_v = adjusted_v > 0 ? adjusted_v / configs[b].repetition_penalty
+ *                                   : adjusted_v * configs[b].repetition_penalty
+ *   adjusted_v -= configs[b].presence_penalty * (c_v > 0)
+ *   adjusted_v -= configs[b].frequency_penalty * c_v
+ *
+ * (llama.cpp's penalties order: the sign-aware multiplicative factor once per candidate whose
+ * prompt-inclusive count is positive, then the additive penalties; both before top-k/top-p/min-p
+ * and temperature, and in greedy mode.)
  *
  * A greedy row selects min argmax_v adjusted_v and skips filters and RNG. Candidates for a
  * positive-temperature row are sorted by adjusted_v descending with lower token id breaking
- * ties. Per-row top_k
- * in [1,19] keeps that many candidates; top_k<=0 or top_k>=20 keeps min(20,token_domain).
+ * ties. Per-row top_k in [1,top_k_capacity-1] keeps that many candidates; top_k<=0 or
+ * top_k>=top_k_capacity keeps min(top_k_capacity,token_domain). Truncation is exact: the kept
+ * set is the first top_k entries of that order, so a row whose top_k is at most 20 draws the
+ * same token from the 20-wide and the 64-wide pipeline. `top_k_capacity` is kSamplingFastTopK
+ * or kSamplingMaxTopK and must match the workspace query.
  * Candidate weights are exp(adjusted_v/temperature-max), max the best candidate's adjusted_v/temperature; where
  * that quotient reaches 2^16 in magnitude or is not finite (a tiny temperature), they are evaluated as
  * exp((adjusted_v - adjusted_best)/temperature), the same weights with the best candidate's rounding left out, so
@@ -143,7 +172,8 @@ struct SamplingConfig {
  */
 void sample(const Tensor& logits, Tensor& out, std::int32_t token_domain,
             const SamplingConfig* configs, const Tensor& logical_positions, std::int32_t purpose,
-            WorkspaceArena& workspace, cudaStream_t stream, bool full_vocabulary_rows = false);
+            WorkspaceArena& workspace, cudaStream_t stream,
+            std::int32_t top_k_capacity = kSamplingFastTopK, bool full_vocabulary_rows = false);
 
 // Adds every id in the contiguous non-empty I32 token_ids vector to the contiguous I32
 // [token_domain] committed count array. IDs must be in [0,token_domain).

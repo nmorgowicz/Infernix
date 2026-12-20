@@ -1,6 +1,7 @@
 #include "ops/linear/fp8/fp8_dispatch.h"
 #include "ops/linear/fp8/fp8_shapes.h"
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/linear/fp8/shapes/gemma4_a8.h"
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -10,7 +11,17 @@ namespace {
 // fp8_e4m3fn_row_bf16 problems, and fp8_e4m3fn_row_f32 ones (their kernels read FP32 row words).
 const std::array kShapes{&kFp8N14336K5120, &kFp8N16384K5120, &kFp8N34816K5120, &kFp8N5120K6144,
                          &kFp8N5120K17408,  &kFp8N248320K5120, &kFp8N16384K2560, &kFp8N13312K2560,
-                         &kFp8N2560K6144,   &kFp8N1280K2560,   &kFp8N2560K640};
+                         &kFp8N2560K6144,   &kFp8N1280K2560,   &kFp8N2560K640,
+                         // Gemma 4 31B: trunk, vocabulary table and head, assistant projections.
+                         &kFp8N16384K5376,  &kFp8N18432K5376,  &kFp8N43008K5376, &kFp8N5376K8192,
+                         &kFp8N5376K16384,  &kFp8N5376K21504,  &kFp8N262144K5376, &kFp8N262144K1024,
+                         &kFp8N1024K10752,  &kFp8N5376K1024,   &kFp8N8192K1024,  &kFp8N16384K1024,
+                         &kFp8N1024K8192,   &kFp8N1024K16384,
+                         // Gemma 4 26B-A4B assistant (hidden 1,024).
+                         &kFp8N4096K1024,   &kFp8N1024K4096,
+                         // Gemma 4 26B-A4B text attention and head (hidden 2,816).
+                         &kFp8N8192K2816,   &kFp8N9216K2816,
+                         &kFp8N2816K4096,   &kFp8N2816K8192, &kFp8N262144K2816};
 const std::array kF32Shapes{&kFp8F32N3072K1024, &kFp8F32N248320K3072};
 
 const Fp8LinearShape* find_shape(QType qtype, std::int32_t n, std::int32_t k) noexcept {
@@ -139,7 +150,14 @@ void fp8_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPoli
         const auto scratch = allocate_fp8_a8_pair_workspace(*workspace, x.ne[1], weight.k);
         return shape.pair(x, weight, out, scratch, stream);
     }
-    if (!takes_a8(shape, policy, x.ne[1], x.ne[1])) return shape.a16(x, weight, out, stream);
+    if (!takes_a8(shape, policy, x.ne[1], x.ne[1])) {
+        if (has_route(routes, LinearRoutes::Gemma4Fp8NoKSplit)) {
+            if (shape.a16_no_ksplit == nullptr)
+                throw std::invalid_argument("fp8 linear: shape has no Gemma4 non-split prefill route");
+            return shape.a16_no_ksplit(x, weight, out, stream);
+        }
+        return shape.a16(x, weight, out, stream);
+    }
     if (workspace == nullptr)
         throw std::invalid_argument("fp8 A8 linear requires caller workspace");
     auto scope         = workspace->scope();
@@ -147,5 +165,29 @@ void fp8_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPoli
         *workspace, x.ne[1], weight.k,
         shape.partial_capacity_bytes ? shape.partial_capacity_bytes(x.ne[1]) : 0);
     shape.a8(x, weight, out, scratch, stream);
+}
+
+void fp8_dispatch_ready(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
+                        std::uint8_t* codes, float* scales, WorkspaceArena* workspace,
+                        cudaStream_t stream) {
+    validate_fp8_weight(weight, "fp8 linear");
+    if (codes == nullptr || scales == nullptr || workspace == nullptr) {
+        throw std::invalid_argument("fp8 ready: codes, scales, and workspace are required");
+    }
+    if (weight.qtype != QType::FP8_E4M3FN_ROW_BF16 || weight.n != 5376 || weight.k != 21504) {
+        throw std::invalid_argument("fp8 ready: only the gemma down projection is prequantized");
+    }
+    if (x.ne[1] <= 0) throw std::invalid_argument("fp8 ready: T must be positive");
+    if (out.dtype == DType::FP32) throw std::invalid_argument("fp8 ready: FP32 output is unsupported");
+    const auto& shape = resolve_shape(weight.qtype, weight.n, weight.k, policy);
+    if (!allows_a8(policy) || !shape.uses_a8(x.ne[1], x.ne[1])) {
+        throw std::invalid_argument("fp8 ready: this call is not on the A8 route");
+    }
+    auto scope         = workspace->scope();
+    const auto partial = shape.partial_capacity_bytes ? shape.partial_capacity_bytes(x.ne[1]) : 0;
+    float* partials    = partial != 0
+                             ? static_cast<float*>(workspace->alloc_bytes(partial, 256).data)
+                             : nullptr;
+    gemma4_fp8::launch_down_ready(x, weight, out, Fp8A8Workspace{codes, scales, partials}, stream);
 }
 } // namespace infernix::ops::detail

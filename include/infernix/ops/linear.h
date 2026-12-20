@@ -44,6 +44,8 @@ enum class LinearPolicy : std::uint8_t {
     /// E4M3 route (the parent's static scale, else one per token). A projection that does not register such a
     /// route rejects this policy.
     A8Only,
+    /// Gemma 4 31B Q4 A8 trunk only: same AllowA8 route with a fixed, unsplit K accumulation schedule.
+    A8Unsplit,
 };
 
 /**
@@ -95,6 +97,18 @@ enum class LinearRoutes : std::uint16_t {
     /// reproducible route; it takes precedence over GgmlBf16Wide where both are set, and is independent of
     /// GgmlA8 (which decides the calls of 1-31 columns).
     GgmlA8Wide = 512,
+    /// q5-int8-g32: native Q5_G64_FP16 projections of the six Gemma 4 31B trunk shapes (query/key/value, gate/up and
+    /// the three output matrices) of 64 or more columns run on the stored exact five-bit codes (no weight bake) and
+    /// INT8 activations quantized per token and 32 values of K (scale max|x| / 127, round-half-even, clamp +-127):
+    /// m16n8k32 s8 tensor-core dots are exact in int32 per 32-value group, and FP32 applies the activation scale
+    /// and then the stored FP16 group-64 scale per group in ascending K order. LOSSY and opt-in
+    /// (`--gemma4-q5-prefill int8-g32`), under every policy except A16ColumnInvariant (which ignores every flag); calls
+    /// of fewer columns and every other problem run their exact routes. Needs the workspace overload and
+    /// linear_q5_int8_prefill_workspace_bytes().
+    Q5Int8G32 = 4096,
+    /// q5-int8-g64: q5-int8-g32 with the activation scale per 64 values of K (the weights' group): the integer dot
+    /// of both 32-value halves is chained in one int32 and scaled once, half the scale work.
+    Q5Int8G64 = 8192,
     /// q8-dual-int8: Q8 projections of an admitted problem (ops/linear/q8/q8_dual_int8_ops.h: K >= 2,048 and
     /// N >= 1,024) on int8 tensor cores with each activation encoded per 32 values of K as a 16-bit fixed point under
     /// a power-of-two scale (two int8 limbs: exact for values within 2^8 of the group's largest), each group's exact
@@ -105,6 +119,7 @@ enum class LinearRoutes : std::uint16_t {
     /// under a power-of-two scale). LOSSY and opt-in, never on the reproducible route; it takes precedence over
     /// Q8DualInt8 where both are set.
     Q8Int8 = 2048,
+    Gemma4Fp8NoKSplit = 16384, ///< Gemma4 dense FP8 A16 prefill without the former clustered K split.
 };
 
 [[nodiscard]] constexpr LinearRoutes operator|(LinearRoutes a, LinearRoutes b) noexcept {
@@ -116,14 +131,17 @@ enum class LinearRoutes : std::uint16_t {
 }
 
 [[nodiscard]] constexpr bool valid_linear_routes(LinearRoutes routes) noexcept {
-    return (static_cast<std::uint16_t>(routes) & ~std::uint16_t{4095}) == 0;
+    constexpr std::uint16_t kBoth = static_cast<std::uint16_t>(LinearRoutes::Q5Int8G32) |
+                                    static_cast<std::uint16_t>(LinearRoutes::Q5Int8G64);
+    const auto bits = static_cast<std::uint16_t>(routes);
+    return (bits & ~std::uint16_t{32767}) == 0 && (bits & kBoth) != kBoth;
 }
 
 [[nodiscard]] constexpr bool valid_linear_policy(LinearPolicy policy) noexcept {
     return policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8 ||
            policy == LinearPolicy::AllowA4 || policy == LinearPolicy::A16ColumnInvariant ||
            policy == LinearPolicy::AllowA4Residual || policy == LinearPolicy::AllowA8Residual ||
-           policy == LinearPolicy::A8Only;
+           policy == LinearPolicy::A8Only || policy == LinearPolicy::A8Unsplit;
 }
 
 // 8-bit activations at every width (the projection's A8 route, whatever the call's width).
@@ -147,7 +165,8 @@ enum class LinearRoutes : std::uint16_t {
 }
 
 [[nodiscard]] constexpr bool allows_a8(LinearPolicy policy) noexcept {
-    return policy == LinearPolicy::AllowA8 || policy == LinearPolicy::AllowA4;
+    return policy == LinearPolicy::AllowA8 || policy == LinearPolicy::AllowA4 ||
+           policy == LinearPolicy::A8Unsplit;
 }
 
 [[nodiscard]] constexpr bool allows_a4(LinearPolicy policy) noexcept {
@@ -181,6 +200,22 @@ enum class LinearRoutes : std::uint16_t {
 [[nodiscard]] bool linear_fp32_output(QType qtype) noexcept;
 
 /**
+ * Widens a native Q5_G64_FP16 RowSplit matrix to row-scaled E4M3FN for an A8 projection.
+ * For signed five-bit code q and stored binary16 group scale d, v = fl32(q * d), with no
+ * intermediate BF16 cast. For each row, m = max |v|, s = bf16_ru(fl32(m / 448)) (1 for an
+ * all-zero row), r = fl32(1 / FP32(s)), and codes = e4m3_rn_satfinite(fl32(v * r)).
+ * Each fl32 operation is round-to-nearest-even. This uses the actual decoded maximum,
+ * not the Q4 bake's bound or its different multiplication order. LOSSY: E4M3 rounds v again.
+ *
+ * `weight` has positive N, K divisible by 64, padded K divisible by 128, finite FP16 scales
+ * and aligned device-visible planes. `codes` is contiguous 8-byte-aligned U8 [K,N] and
+ * `row_scales` contiguous 2-byte-aligned BF16 [N]; neither output overlaps any input or the
+ * other output. Writes exactly those outputs on `stream`, capture-safe, no allocation or scratch.
+ * This transform alone does not admit a new Linear problem or change its activation permission.
+ */
+void q5_widen_e4m3(const Weight& weight, Tensor& codes, Tensor& row_scales, cudaStream_t stream);
+
+/**
  * The transient bytes LinearRoutes::F16Accumulate needs for a call of `tokens` columns of K =
  * `input_rows` (the FP16-encoded activation and its column scales). linear_workspace_capacity_bytes()
  * and gdn_input_proj_workspace_capacity_bytes() include it wherever an interval reaches the route; a
@@ -196,6 +231,22 @@ enum class LinearRoutes : std::uint16_t {
  */
 [[nodiscard]] std::size_t linear_fp8_a8_pair_block32_workspace_bytes(std::int32_t input_rows,
                                                                      std::int32_t tokens);
+
+/**
+ * Whether `routes` (LinearRoutes::Q5Int8G32 or Q5Int8G64) runs a call of `tokens` columns of `w` on the INT8
+ * prefill route: a native Q5_G64_FP16 RowSplit matrix of one of the six Gemma 4 31B trunk shapes and at least 64
+ * columns.
+ */
+[[nodiscard]] bool linear_q5_int8_prefill_selected(const Weight& w, std::int32_t tokens, LinearRoutes routes) noexcept;
+
+/**
+ * The transient bytes the INT8 prefill route takes for any call of up to `tokens` columns of a `[output_rows,
+ * input_rows]` Q5_G64_FP16 matrix: the INT8 activations and their group scales padded to 128-token tiles. Zero when
+ * `routes` has no INT8 flag, the shape is not one of the six registered trunk shapes or `tokens` is below 64.
+ * linear_workspace_capacity_bytes() does not include it (it takes no routes): the caller adds this.
+ */
+[[nodiscard]] std::size_t linear_q5_int8_prefill_workspace_bytes(std::int32_t output_rows, std::int32_t input_rows,
+                                                                 std::int32_t tokens, LinearRoutes routes);
 
 /**
  * @brief Applies a bias-free matrix projection independently to every input column.
@@ -239,7 +290,8 @@ enum class LinearRoutes : std::uint16_t {
  * problems register the five non-vocabulary FP8 geometries and accept every positive T. Q8 also
  * registers the DFlash2 drafters' feature projections `[5120,25600]` and `[2560,12800]` at every
  * positive T. BF16 registers the text problems `[14336,5120]`,
- * `[5120,6144]` and `[256,5120]` and the Vision tower problems `[1152,1536]`, `[3456,1152]`,
+ * `[5120,6144]`, `[256,5120]`, `[2112,2816]` and `[2816,2112]` (the Gemma 4 26B-A4B dense GeGLU
+ * branch) and the Vision tower problems `[1152,1536]`, `[3456,1152]`,
  * `[1152,1152]`, `[4304,1152]`, `[1152,4304]`, `[4608,4608]`, `[2560,4608]` and `[5120,4608]`,
  * each at every positive T. Text and MTP packed-weight problems accept every positive column
  * extent T. Registered packed-weight Vision problems accept raw-patch P in `{4,8,...,131072}` or
@@ -271,7 +323,8 @@ enum class LinearRoutes : std::uint16_t {
  * activation quantization to NVFP4 at every positive T. The selected route depends only on the
  * registered problem, T and `routes`. A16ColumnInvariant makes each column's result independent of
  * the call's width and other columns, on every registered problem: a problem with a dedicated
- * column-invariant route (linear_column_invariant_route: FP8's text problems, Q8 [248320, 5120],
+ * column-invariant route (linear_column_invariant_route: FP8's text problems, the q4 fp16 family's
+ * six Gemma 4 31B trunk projections, Q8 [248320, 5120],
  * Q6 [248320, 5120], [248320, 2048] and [34816, 5120], bf16_p12, and every BF16 problem whose
  * one-column route is the skinny GEMV, which then serves every T in launches of up to 16 columns)
  * runs one A16 route for every T; any other runs its exact A16 route once per column (T = 1 each).
@@ -374,5 +427,27 @@ inline constexpr std::int32_t kQsaGroupSegments = 6;
                                               LinearRoutes routes = LinearRoutes::Exact) noexcept;
 void linear_qsa_group(const Tensor& x, const Weight& w, Tensor* const* parts, LinearPolicy policy,
                       WorkspaceArena& workspace, cudaStream_t stream, LinearRoutes routes = LinearRoutes::Exact);
+
+/**
+ * Gemma-4 A8 prefill with a ready activation. The producer (the GeGLU that writes FP8 codes and
+ * per-column scales) already quantized `x`; `codes` is `[K,T]` E4M3 and `scales` holds one FP32 scale
+ * per column. Admits a Q4_G32/G128/G256_FP16 trunk weight on a fused-A8 shape, or the
+ * FP8_E4M3FN_ROW_BF16 5376x21504 down projection, under an A8 policy; linear_takes_a8_ready() says
+ * whether a weight and token count has this route (else the caller runs linear() on BF16 `x`).
+ */
+void linear_a8_ready(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
+                     std::uint8_t* codes, float* scales, WorkspaceArena& workspace,
+                     cudaStream_t stream);
+[[nodiscard]] bool linear_takes_a8_ready(const Weight& w, std::int32_t tokens, LinearPolicy policy);
+
+// Exact persistent bytes linear_prepare_a8_rows() allocates for this weight; zero
+// when it leaves the weight unchanged. Reads geometry only, never weight payloads.
+[[nodiscard]] std::size_t linear_a8_rows_bytes(const Weight& w) noexcept;
+/**
+ * For a Q4_G32/G128/G256_FP16 weight the fused A8 prefill serves, derive its BF16 row multipliers once
+ * into `storage` and point w.row_scales at them; every other weight is left unchanged. `storage` must
+ * outlive `w`. Finishes before return (it synchronizes `stream`); a load-time call, never a request-time one.
+ */
+void linear_prepare_a8_rows(Weight& w, DeviceBuffer& storage, cudaStream_t stream);
 
 } // namespace infernix::ops

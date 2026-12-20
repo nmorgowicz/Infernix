@@ -15,9 +15,11 @@ constexpr OptionModels kMoeOff   = option_models(OptionModel::Qwen35MoeOffloaded
 constexpr OptionModels kFlash    = option_models(OptionModel::FlashNext);
 constexpr OptionModels kQwen4Moe = option_models(OptionModel::Qwen4Moe);
 constexpr OptionModels kInkling  = option_models(OptionModel::Inkling2);
+constexpr OptionModels kGemma    = option_models(OptionModel::Gemma4);
 // Models whose routed experts are, or may be, held off the GPU: the 122B, Flash-Next, Qwen4-35B-A3B (its FP8 artifact,
 // and its NVFP4 ones with an expert option).
 constexpr OptionModels kOffload = kMoeOff | kFlash | kQwen4Moe;
+constexpr OptionModels kNotGemma = kQwenModels | kInkling;
 
 constexpr std::string_view kResidentExperts = "applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM";
 constexpr std::string_view kQwenPromptKernel =
@@ -111,24 +113,56 @@ constexpr std::array kRules = {
     OptionRule{"--ngram-session-mib", kQwen35Models, 0, "", nullptr},
     OptionRule{"--ngram-native-sessions", kQwen35Models, 0, "", nullptr},
     // Memory: Flash-Next pins no embedding (it reads none on the host), and the offloaded Qwen3.5 pins it anyway.
-    OptionRule{"--embedding-host", kDense | kMoe | kInkling, 0, "", nullptr},
+    OptionRule{"--embedding-host", kDense | kMoe | kInkling | kGemma, 0, "", nullptr},
     // Numerics and routes. Inkling 2 has no RoPE (it refuses YaRN) and no head screens; the Qwen3.5 MoE heads have no
     // screen. Inkling 2's fast paths are registered by its configuration, not selected by name in the launcher.
     OptionRule{"--rope-yarn-factor", kQwenModels, 0, "", nullptr},
     OptionRule{"--no-head-screens", kDense | kQwen4Models, 0, "", nullptr},
     OptionRule{"--fast-path", kQwenModels, 0, "", nullptr},
-    OptionRule{"--no-fast-path", kQwenModels, 0, "", nullptr},
-    // The Qwen4 family runs its decode rounds as CUDA graphs (validate_engine_options).
-    OptionRule{"--no-cuda-graph", kQwen35Models | kInkling, 0, "", nullptr},
+    OptionRule{"--no-fast-path", kQwenModels | kGemma, 0, "", nullptr},
+    // The Qwen4 family runs its decode rounds as CUDA graphs (validate_engine_options); Gemma 4's host tier needs eager.
+    OptionRule{"--no-cuda-graph", kQwen35Models | kInkling | kGemma, 0, "", nullptr},
+    // Gemma 4's own route and precision switches.
+    OptionRule{"--gemma4-qk", kGemma, 0, "", nullptr},
+    OptionRule{"--gemma4-key-only-kv", kGemma, 0, "", nullptr},
+    OptionRule{"--gemma4-sliding-kv", kGemma, 0, "", nullptr},
+    OptionRule{"--gemma4-q5-prefill", kGemma, 0, "", nullptr},
+    OptionRule{"--gemma4-moe-prefill", kGemma, 0, "", nullptr},
+    OptionRule{"--gemma4-moe-prefill-kernel", kGemma, 0, "", nullptr},
+    OptionRule{"--gemma4-fp8-prefill-split-k", kGemma, 0, "", nullptr},
+    OptionRule{"--gemma4-decode-invariant", kGemma, 0, "", nullptr},
+    OptionRule{"--gemma4-q4-a8-split-k", kGemma, 0, "", nullptr},
+    OptionRule{"--gemma4-decode-expert", kGemma, 0, "", nullptr},
+    OptionRule{"--gemma4-offload-frames", kGemma, 0, "", nullptr},
+    OptionRule{"--gemma4-prefill-cold", kGemma, 0, "", nullptr},
+    OptionRule{"--allow-shared-memory", kGemma, 0, "", nullptr},
+    OptionRule{"--shared-memory-placement", kGemma, 0, "", nullptr},
+    OptionRule{"--repetition-penalty", kGemma, 0, "", nullptr},
+    // Options Gemma 4 refuses (validate_gemma4_options), excluded from its Configure form.
+    OptionRule{"--a8-activations", kNotGemma, 0, "", nullptr},
+    OptionRule{"--ablate", kNotGemma, 0, "", nullptr},
+    OptionRule{"--decision-lanes", kNotGemma, 0, "", nullptr},
+    OptionRule{"--reproducible", kNotGemma, 0, "", nullptr},
+    OptionRule{"--lossless", kNotGemma, 0, "", nullptr},
+    OptionRule{"--ssd-context-gib", kNotGemma, 0, "", nullptr},
+    OptionRule{"--ssd-context-dir", kNotGemma, 0, "", nullptr},
+    OptionRule{"--prefix-cache-file", kNotGemma, 0, "", nullptr},
+    OptionRule{"--prefix-cache-save-mins", kNotGemma, 0, "", nullptr},
+    OptionRule{"--ssd-context-gib-per-hour", kNotGemma, 0, "", nullptr},
+    OptionRule{"--cache-taps-per-request", kNotGemma, 0, "", nullptr},
+    OptionRule{"--cache-tap-ladder", kNotGemma, 0, "", nullptr},
+    OptionRule{"--cache-tap-min-gap", kNotGemma, 0, "", nullptr},
+    OptionRule{"--vision-max-merged", kNotGemma, 0, "", nullptr},
+    OptionRule{"--vision-max-soft-tokens", kGemma, 0, "", nullptr},
     // Speculative decoding: DFlash2 companions (Flash-Next, Qwen4-35B-A3B, Inkling 2) and DSpine (the dense 27B); one
     // drafter's min-p cut on the Qwen families; the refusal gate (Inkling 2, the dense 27B, the Qwen4 family).
     OptionRule{"--draft-model", kDense | kQwen4Models | kInkling, 0, "", nullptr},
-    OptionRule{"--spec-min-p", kQwenModels, 0, "", nullptr},
+    OptionRule{"--spec-min-p", kQwenModels | kGemma, 0, "", nullptr},
     OptionRule{"--dynamic-ablation", kDense | kQwen4Models | kInkling, 0, "", nullptr},
     // infernix-serve's own (thinking and tools): Inkling 2's template has an effort instead of preserve_thinking, its
     // output session has no loop guard or tolerant tool-call parsing, and its constrained tool route has no
     // parameter-name policy. The server checks them (serve::refuse_unsupported_options).
-    OptionRule{"--preserve-thinking", kQwenModels, kInkling,
+    OptionRule{"--preserve-thinking", kQwenModels | kGemma, kInkling,
                "is a Qwen chat template option; Inkling 2's template renders the history's reasoning as given", nullptr},
     OptionRule{"--tolerant-tool-calls", kQwenModels, kInkling,
                "on recovers malformed Qwen tool calls; Inkling 2's tool-call parser has no tolerant mode", nullptr},
@@ -136,8 +170,15 @@ constexpr std::array kRules = {
                "declared limits the Qwen constrained tool route's parameter names; Inkling 2's constrained route has no "
                "such policy",
                nullptr},
-    OptionRule{"--reasoning-loop", kQwenModels, kInkling,
+    OptionRule{"--reasoning-loop", kQwenModels | kGemma, kInkling,
                "stop and conclude: Inkling 2 has no reasoning-loop guard (use off)", nullptr},
+    // infernix-serve's own (prefix cache, thinking): the Gemma frontend throws on the next-turn pass and its output
+    // session reads end-in-thinking nowhere; the server refuses both at startup (serve::refuse_unsupported_options).
+    OptionRule{"--cache-next-turn-ms", kNotGemma, kGemma,
+               "sizes the idle next-turn prefill's quiet period; Gemma 4's frontend has no next-turn cache preparation",
+               nullptr},
+    OptionRule{"--end-in-thinking", kNotGemma, kGemma,
+               "lets a turn end while its thinking is open; Gemma 4's output session reads it nowhere", nullptr},
 };
 
 static_assert([] {
@@ -148,7 +189,7 @@ static_assert([] {
 }(), "an option is enforced on a model it applies to");
 
 constexpr std::array<std::string_view, kOptionModels> kNames = {"qwen35-dense", "qwen35-moe", "qwen35-moe-offloaded",
-                                                                "flash-next",   "qwen4-moe",  "inkling2"};
+                                                                "flash-next",   "qwen4-moe",  "inkling2", "gemma4"};
 
 } // namespace
 

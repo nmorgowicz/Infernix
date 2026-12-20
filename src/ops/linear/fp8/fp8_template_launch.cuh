@@ -128,4 +128,18 @@ void launch_fp8_a8_mma(const Fp8A8OperandsT<Scale>& p, Output output, Epilogue e
             launch.template operator()<false>();
     });
 }
+
+// A16ColumnInvariant: the one-column GEMV's arithmetic for 1..Columns columns (a static K schedule).
+template <int Columns, class Schedule, class Scale = __nv_bfloat16>
+void launch_fp8_a16_gemv_multi(const Fp8A16OperandsT<Scale>& p, LinearBf16Output output,
+                               cudaStream_t stream) {
+    validate_fp8_operands<Schedule>(p);
+    if (p.tokens <= 0 || p.tokens > Columns || p.rows % Schedule::kBlockRows ||
+        p.k % (kWarpSize * Schedule::kValuesPerLane) != 0) {
+        throw std::invalid_argument("FP8 multi GEMV requires 1..Columns tokens and complete row/K tiles");
+    }
+    CUDA_CHECK(pdl::launch_consumer({dim3(p.rows / Schedule::kBlockRows), dim3(Schedule::kThreads), 0, stream},
+                                    fp8_a16_gemv_multi_kernel<Schedule, Columns, Scale>, p.x, p.codes,
+                                    p.scales, output, p.rows, p.tokens));
+}
 } // namespace infernix::ops::detail

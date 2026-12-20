@@ -12,8 +12,9 @@ namespace infernix::ops {
  *   position[d,p] = sum_{c=0..3} table[d,indices[c,p]] * weights[c,p]
  *   ideal[d,p]    = x[d,p] + position[d,p].
  *
- * table is contiguous BF16 [D,R], indices is contiguous I32 [4,P] with values in [0,R), weights
- * is contiguous FP32 [4,P], and x is contiguous BF16 [D,P]. The oracle evaluates `ideal` naively in
+ * table is contiguous BF16 [D,R], indices is contiguous I32 [P,4] read patch-major
+ * (control = patch * 4 + corner, values in [0,R)), weights is contiguous FP32 [P,4] in the same
+ * order, and x is contiguous BF16 [D,P]. The oracle evaluates `ideal` naively in
  * FP64 from the represented inputs. The updated BF16 x is promoted and compared directly with that
  * result; output storage rounding belongs to the Op's numerical criterion, not the oracle.
  * Production routes may choose their natural accumulator and staging precision. Inputs must not

@@ -85,6 +85,25 @@ constexpr Registration kSwitches[] = {
     // Diagnostic (2026-10-29): =<MB/s>; the artifact read queues (core/direct_read_queue.cpp) hold each finished read
     // until a device of that rate would have delivered it, to measure the SSD tier on a slower drive. Same bits.
     {"INFERNIX_TMP_SSD_MBPS", Scope::All, Kind::Value, "2026-10-29"},
+    // Gemma q4_g32/g128/g256 W4A8 prefill (ops/linear/q4/q4_g32_route.h, q4_exact_prefill): =1 sends the
+    // Gemma trunk shapes to the exact route (E4M3 codes, FP32 group scales; deterministic) from 128 tokens
+    // instead of the fused/baked row-scaled routes. The scoring A/B arm; the default is unchanged.
+    {"INFERNIX_TMP_Q4_EXACT", Scope::Gemma4, Kind::Flag, "2026-12-15"},
+    // Gemma D512 prefill split-K diagnostic: 0 keeps wave-aware selection; 1..13
+    // forces the segment count (ops/launcher/gemma4_attention_mma_d512.cu).
+    {"INFERNIX_TMP_GEMMA4_ATTN_SPLIT_K", Scope::Gemma4, Kind::Value, "2026-12-15"},
+    // Gemma attention diagnostic plan overrides (ops/launcher/gemma4_attention.cu).
+    {"INFERNIX_TMP_GEMMA4_ATTN_PLAN", Scope::Gemma4, Kind::Value, "2026-12-15"},
+    // Gemma attention diagnostic trace (ops/launcher/gemma4_attention.cu).
+    {"INFERNIX_TMP_GEMMA4_ATTN_TRACE", Scope::Gemma4, Kind::Flag, "2026-12-15"},
+    // Gemma D512 packed decode experimental arm (ops/launcher/gemma4_attention_decode_d512_packed.cu).
+    {"INFERNIX_TMP_GEMMA4_ATTN_PACKED", Scope::Gemma4, Kind::Flag, "2026-12-15"},
+    // Gemma 26B-A4B narrow router projection (ops/gemma4_moe/moe_block.cu): =1 restores the exact
+    // serial FP32 projection order for eligible narrow cells (rows <= 8, hidden 2816, 128 experts,
+    // grouped split, aligned base); the default is the parallel fixed-tree reduction (16 lanes per
+    // expert, fixed shuffle tree), which differs from the serial order only in FP32 reduction order
+    // (measured: tg-router-tree and tg-router-seeds studies).
+    {"INFERNIX_TMP_GEMMA4_ROUTER_EXACT", Scope::Gemma4, Kind::Flag, "2026-12-15"},
 };
 constexpr std::size_t kCount = std::size(kSwitches);
 
@@ -268,6 +287,9 @@ std::string describe(Scope scope) {
     const bool offload_families = (static_cast<unsigned>(scope) & static_cast<unsigned>(Scope::All)) != 0;
     if (offload_families) { (void)continuing_prompt(); }
     std::string out;
+    if ((static_cast<unsigned>(scope) & static_cast<unsigned>(Scope::Gemma4)) != 0) {
+        (void)integer("INFERNIX_TMP_GEMMA4_ATTN_SPLIT_K", 0, 0, 13);
+    }
     for (std::size_t i = 0; i < kCount; ++i) {
         if ((static_cast<unsigned>(kSwitches[i].scope) & static_cast<unsigned>(scope)) == 0) { continue; }
         if (kSwitches[i].kind == Kind::Flag) { (void)flag(kSwitches[i].name); }

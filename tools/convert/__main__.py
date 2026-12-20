@@ -21,6 +21,7 @@ from .refresh import refresh
 from .proposal import DEFAULT_RANKING, add_official_proposal, add_token_rank
 from . import dspine, dspine2, inkling2_loop, qwen4
 from .screen import add_screen_heads
+from .gemma4 import build_model as build_gemma4
 from .qwen3_5 import build_model
 from .recipe import Recipe
 from .sources.safetensors import SafetensorsSource
@@ -294,11 +295,16 @@ def main(argv=None):
                                  "options")
         inkling = inkling2_loop.is_inkling2_loop(base.config)
         is_qwen4 = qwen4.is_qwen4(base.config)
+        gemma4 = (base.config.get("architectures") or [""])[0] == "Gemma4ForConditionalGeneration"
         companion = "text" not in components and components not in (("dspine",), ("dspine2",))
         if graft_paths and (is_qwen4 or companion or args.gguf):
-            raise ValueError("--graft copies a drafter into a Qwen3.5 artifact converted from its checkpoint")
+            raise ValueError("--graft copies a component into a Qwen3.5 or Gemma 4 artifact converted from its checkpoint")
         if set(graft_paths) & (set(components) | set(paths)):
-            raise ValueError("a grafted drafter is not also converted (--components) or sourced (--source)")
+            raise ValueError("a grafted component is not also converted (--components) or sourced (--source)")
+        if gemma4 and set(graft_paths) - {"vision"}:
+            raise ValueError("Gemma 4 grafts only the vision component")
+        if not gemma4 and set(graft_paths) & {"vision"}:
+            raise ValueError("--graft vision applies to a Gemma 4 conversion")
         grafts = [
             Graft.read(stack.enter_context(Artifact(path)), component)
             for component, path in graft_paths.items()
@@ -401,7 +407,19 @@ def main(argv=None):
                 raise ValueError("--ngram-out applies only to Qwen4 sources")
             if args.ngram_reuse is not None:
                 raise ValueError("--ngram-reuse applies only to Qwen4 sources")
-            if gguf_store is not None:
+            if gemma4:
+                if gguf_store is not None:
+                    raise ValueError("a Gemma 4 conversion reads a Hugging Face checkpoint, not --gguf")
+                model = build_gemma4(
+                    base,
+                    components=components,
+                    companions={key: sources[key] for key in ("mtp",) if key in components},
+                    resource_overrides=overrides,
+                    grafted={graft.component: graft.record for graft in grafts},
+                )
+                for graft in grafts:
+                    model.resources.update(graft.read_resources())
+            elif gguf_store is not None:
                 from . import qwen3_5_gguf
 
                 model = qwen3_5_gguf.build_model(

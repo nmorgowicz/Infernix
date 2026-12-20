@@ -47,6 +47,18 @@ routed experts stay resident in VRAM when they fit; and `Inkling2LoopForCausalLM
 `inkling2_loop`), which stays resident in VRAM. The implementation targets `sm_120a` and is tuned on
 NVIDIA GeForce RTX 5090.
 
+The `gemma4` branch also implements Gemma 4 text generation and causal scoring (`Gemma4ForCausalLM`):
+the dense 31B and the 26B-A4B MoE, each with one execution lane, its BF16-source MTP assistant, native/GGUF
+weight routes, BF16/FP8 global KV and QK, opt-in key-only globals, profile-selected BF16/FP8 sliding rings, and
+Host-only checkpoints. Images are opt-in on both sizes: a build-embedded or grafted vision tower plus
+`--vision` (see [image input](docs/gemma4-vision.md)); video and audio inputs are refused. Gemma's
+supported profiles and conversion presets live
+in [weight conversion](docs/weight-conversion.md).
+Research presets, including
+`iq3-xxs-feedback`, retain their stated qualification limits. Shared Qwen NVFP4 kernels,
+runtime LoRA/ablation and hidden-state capture do not automatically support Gemma; its
+loader, dispatch and option contracts remain authoritative.
+
 Generation uses one GPU, one resident model, one to eight resident execution lanes fixed at startup,
 bounded FIFO ingress with finite bypass, one bounded priority class (`/v1/decide` decisions, which
 queue and prefill first within that bound and may have reserved lanes), resource-pressure preemption

@@ -111,6 +111,42 @@ def test_the_support_table_names_only_server_options() -> None:
     assert not re.search(r"^\s*when:", form, re.M), "options.ts gates a control by model: use the option table"
 
 
+def test_the_generated_cm2_profile_commands_use_only_options_the_desktop_launcher_offers_for_gemma() -> None:
+    """A cm2-32gb / cm2-24gb launcher imported into the desktop launcher (Import script) must keep every flag: each is a server
+    option with a Configure control and, where option_support.cpp gates it by model, one the Gemma 4 rule includes."""
+    sys.path.insert(0, str(ROOT))
+    from tools.convert import gemma4_build_launcher as launcher
+
+    serve, form = serve_options(), form_controls()
+    gates = {
+        match.group(1): match.group(2)
+        for match in re.finditer(
+            r'OptionRule\{"(--[a-z0-9-]+)",\s*([^,]+),',
+            (ROOT / "src" / "runtime" / "contract" / "option_table.cpp").read_text(encoding="utf-8"),
+        )
+    }
+    launcher_set = string_list(FORM_OPTIONS, "LAUNCHER_FLAGS")
+    emitted: set[str] = set()
+    for name in launcher.CM2_PROFILES:
+        for key_only in (False, True):
+            profile = launcher.ServeProfile(profile=name, gemma4_key_only_kv=key_only, gemma4_sliding_kv="fp8" if key_only else None)
+            argv = launcher.serve_argv(Path("serve.exe"), Path("a.ninfer"), profile, mtp=True, vision=False)
+            emitted |= {word for word in argv[2:] if word.startswith("--")}
+    for flag in ("--gemma4-sliding-kv", "--gemma4-q5-prefill", "--gemma4-qk", "--gemma4-key-only-kv", "--prefill-chunk",
+                 "--vram-headroom-mib", "--top-k", "--spec", "--draft-tokens", "--spec-min-p", "--max-context"):
+        assert flag in emitted, f"the cm2 profiles no longer emit {flag}"
+    split_k_flag = "--gemma4-fp8-prefill-split-k"
+    assert split_k_flag in form, f"{split_k_flag} has no Configure control"
+    assert "kGemma" in gates.get(split_k_flag, ""), f"{split_k_flag} is not supported by Gemma 4"
+    for flag in sorted(emitted):
+        assert flag in serve, f"{flag} is not an infernix-serve option"
+        assert flag in form or flag in launcher_set, f"{flag} has no Configure control and is not launcher-set"
+        # --device-snapshot-slots 0 is emitted by every generated Gemma CMD profile; the desktop launcher already drops it
+        # for Gemma (its Rule is Qwen3.5-only) and names the drop in the preview, which this change does not alter.
+        if flag in gates and flag != "--device-snapshot-slots":
+            assert "kGemma" in gates[flag], f"option_support.cpp does not offer {flag} to Gemma 4"
+
+
 def test_every_tooltip_states_its_default() -> None:
     """A control's tooltip (`help`) says what the server does without the option: its default value, or that it is off or
     unset until set (the page adds what the model's default configuration sets, from its default_args)."""

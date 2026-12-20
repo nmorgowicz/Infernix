@@ -33,10 +33,13 @@ from .methods import (
     cast_direct,
     cast_exact,
     grouped_absmax,
+    grouped_absmax_emulated,
     grouped_mse,
+    grouped_mse_search,
     fp8_row_maxabs,
     import_encoded,
     import_ggml_rows,
+    q4_g32_qat,
     nvfp4_absmax,
     nvfp4_mse,
 )
@@ -53,6 +56,7 @@ class Selection:
     method: object
     source: LogicalSource
     parameters: dict
+    down_format: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +213,7 @@ class Recipe:
         parameters=None,
         activation_policy=None,
         rows=None,
+        down_format=None,
     ) -> None:
         if isinstance(method, str):
             try:
@@ -241,7 +246,7 @@ class Recipe:
                 begin, end = first * width, last * width
             physical = any(
                 value is not None
-                for value in (format, layout, method, source, parameters)
+                for value in (format, layout, method, source, parameters, down_format)
             )
             if rows is not None and not physical:
                 raise ValueError(
@@ -272,6 +277,7 @@ class Recipe:
                         ("method", method),
                         ("source", source),
                         ("parameters", parameters),
+                        ("down_format", down_format),
                     ):
                         if value is not None:
                             changes[key] = (
@@ -355,8 +361,8 @@ class Recipe:
         def compatible(items):
             first = items[0][1]
             return all(
-                (value.format, value.layout, value.method, value.parameters)
-                == (first.format, first.layout, first.method, first.parameters)
+                (value.format, value.layout, value.method, value.parameters, value.down_format)
+                == (first.format, first.layout, first.method, first.parameters, first.down_format)
                 for _, value in items
             )
 
@@ -373,7 +379,7 @@ class Recipe:
             first = sources[0].shape
             direct = isinstance(get_format(items[0][1].format), DirectFormat)
             if len(sources) == 1:
-                if direct or len(first) == 2:
+                if direct or len(first) == 2 or items[0][1].layout == "gemma4_expert_rs_k64_v1":
                     return first, sources
                 return (prod(first[:-1]), first[-1]) if first else (1, 1), sources
             if all(len(source.shape) == 1 for source in sources):
@@ -399,9 +405,10 @@ class Recipe:
             dims, sources = parent_shape(items, chosen)
             selection = items[0][1]
             layout = selection.layout or default_layout(selection.format)
-            encoded_size(layout, selection.format, dims)
+            encoded_size(layout, selection.format, dims, selection.down_format)
             spec = TensorSpec(
-                f"weight/{len(weights):06d}", dims, selection.format, layout
+                f"weight/{len(weights):06d}", dims, selection.format, layout,
+                selection.down_format,
             )
             inputs = tuple(
                 MethodInput(
@@ -470,10 +477,13 @@ class Recipe:
             cast_direct,
             cast_exact,
             grouped_absmax,
+            grouped_absmax_emulated,
             grouped_mse,
+            grouped_mse_search,
             fp8_row_maxabs,
             import_encoded,
             import_ggml_rows,
+            q4_g32_qat,
             nvfp4_absmax,
             nvfp4_mse,
         )

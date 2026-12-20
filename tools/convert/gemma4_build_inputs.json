@@ -1,0 +1,150 @@
+{
+  "schema": "infernix.gemma4-build-inputs/v1",
+  "policy": {
+    "raw_corpora_committed": false,
+    "reason": "the forum text is CC-BY-4.0 forum members' writing (305 MB as raw parquet) and the public calibration text is a 20 MB derivative; only manifests and tooling are committed, every corpus is rebuilt from its pinned source",
+    "verification": "SHA-256 of every cached input on every builder start; a missing or wrong pinned file is rehydrated from its pinned source (a wrong file is kept as <name>.rejected-<sha8>); an explicit external input is never removed, moved or rewritten by a build step"
+  },
+  "inputs": {
+    "public-calibration": {
+      "role": "calibration: the default importance-matrix corpus of the IQ3 presets (generic English)",
+      "license": "MIT (dataset card)",
+      "source": {
+        "kind": "huggingface-dataset",
+        "repo": "eaddario/imatrix-calibration",
+        "revision": "e87ed55dcba9d9c3a3e41539f3e728e981b1daa4",
+        "file": "combined_en_large.parquet",
+        "url": "https://huggingface.co/datasets/eaddario/imatrix-calibration/resolve/e87ed55dcba9d9c3a3e41539f3e728e981b1daa4/combined_en_large.parquet",
+        "bytes": 12083615,
+        "sha256": "8a804421c074713aaa537a35da8bdb12e93b94b44344c09a9942d047c25d6e03"
+      },
+      "derived": {
+        "file": "calibration/source.txt (or any file passed as --calibration-text)",
+        "bytes": 20360187,
+        "sha256": "82b7e7804f2486a34c23feef43c5356e542724102321cd53c52e2c4d0c316c8a",
+        "code": "tools.convert.gemma4_build.export_author_text",
+        "recipe": "parquet `content` column joined by newlines, CP437 round trip, UTF-8 BOM, CRLF line ends (byte-exact replay of the campaign export)",
+        "seed": null
+      },
+      "rehydrate": "python -m tools.convert.gemma4_build_inputs fetch --public-calibration FILE"
+    },
+    "roleplay-forum-raw": {
+      "role": "source of every roleplay corpus (calibration, Hessian windows, held-out evaluation)",
+      "license": "CC-BY-4.0",
+      "attribution": "Forum scrapes collected and published by lemonilia (https://huggingface.co/datasets/lemonilia/roleplaying-forums-raw, revision 6ba79e71d8266428eee590f634bf77aedead39b9, licence CC-BY-4.0). The posts are the forum members' writing.",
+      "source": {
+        "kind": "huggingface-dataset",
+        "repo": "lemonilia/roleplaying-forums-raw",
+        "revision": "6ba79e71d8266428eee590f634bf77aedead39b9",
+        "url": "https://huggingface.co/datasets/lemonilia/roleplaying-forums-raw",
+        "files": [
+          {
+            "stratum": "elliquiy-nonadult",
+            "file": "elliquiy-nonadult-rp-original--2023-03--original.parquet",
+            "bytes": 12265108,
+            "sha256": "23b6ca6dfe0cef642d7494a79f75ed1e749b6a871aeaa9d1e54005ca319669b7",
+            "markup": "elliquiy"
+          },
+          {
+            "stratum": "elliquiy-oneshots",
+            "file": "elliquiy-one-shots-one-shot-stories-original--2023-03--original.parquet",
+            "bytes": 56665691,
+            "sha256": "f2bc0c128b24a7f54950c6b2736fb146ade0592af74cd614bf3b2b19cf59096d",
+            "markup": "elliquiy"
+          },
+          {
+            "stratum": "bluemoon-group",
+            "file": "bluemoon-group-roleplays--2023-03--original.parquet",
+            "bytes": 19059302,
+            "sha256": "3d12223d2f70600c60d63161d8f6bbcea7883dbd3c1391fdde3019b6fa4ca574",
+            "markup": "xenforo"
+          },
+          {
+            "stratum": "bluemoon-fanbased-1x1",
+            "file": "bluemoon-fanbased-roleplays-1x1--2023-03--original.parquet",
+            "bytes": 128188336,
+            "sha256": "8ac2465334c1ae846cfb704435b5854ab1ed77c4685d7b03d493c2d20974c2ea",
+            "markup": "xenforo"
+          },
+          {
+            "stratum": "rpnation-quests",
+            "file": "RPNation--roleplays--quests.parquet",
+            "bytes": 8766436,
+            "sha256": "a8fcf34fc6d4c2c2389afc0a9b56e7750e9c6c0f685a557b63d8f1556f7770c4",
+            "markup": "xenforo"
+          },
+          {
+            "stratum": "rpnation-1x1",
+            "file": "RPNation--roleplays--one-on-one--part-1.parquet",
+            "bytes": 84288490,
+            "sha256": "fc8c0c3d60952138c93280cbcab5cc5ac9092fc371fb71feb56e8583defe92e9",
+            "markup": "xenforo"
+          }
+        ]
+      },
+      "rehydrate": "python -m tools.convert.gemma4_build_inputs fetch --rp-raw DIR"
+    },
+    "roleplay-calibration-corpus": {
+      "role": "calibration: RP Hessian windows of the feedback preset and the roleplay imatrix corpus",
+      "derived_from": "roleplay-forum-raw",
+      "corpus_id": "ninfer-rp-forum-calibration-v1",
+      "code": {
+        "selection": "tools/eval/roleplay_calibration/corpus.py",
+        "cleaning": "tools/eval/roleplay_heldout/cleaning.py",
+        "selection_version": "rp-calibration-selection/1",
+        "filter_version": "rp-forum-filters/1"
+      },
+      "seed": "20261130",
+      "quotas": {
+        "elliquiy-nonadult": 72,
+        "elliquiy-oneshots": 72,
+        "bluemoon-group": 72,
+        "bluemoon-fanbased-1x1": 72,
+        "rpnation-quests": 24,
+        "rpnation-1x1": 72
+      },
+      "reserve": 12,
+      "published_corpus_sha256": "2232e11f81f74c2f5284f576c8ed553501f5a7b03976dc46dd8d91a6c63506a2",
+      "published_source_sha256": "334f9918a7b2b9b8eaf55c77ee22589d2f4f1757706bb1fc248e31236e666a88",
+      "reproduces_when": "the --rp-against texts remove no candidate thread (the shingle check replaces a removed thread by the next one in hash order, which is a different corpus); rp-corpus/provenance.json holds the hashes of the corpus a build actually made",
+      "committed": false
+    },
+    "roleplay-heldout-fresh": {
+      "role": "evaluation only (never calibration): the 36-thread fresh held-out corpus",
+      "derived_from": "roleplay-forum-raw",
+      "corpus_id": "ninfer-rp-forum-fresh-v1",
+      "code": {
+        "selection": "tools/eval/roleplay_heldout/corpus.py",
+        "cleaning": "tools/eval/roleplay_heldout/cleaning.py",
+        "selection_version": "rp-fresh-selection/1",
+        "filter_version": "rp-forum-filters/1"
+      },
+      "seed": "20261125",
+      "per_stratum": 6,
+      "published_corpus_sha256": "61ea33b9e0ac6901078e035b044efc4d8f68ae783d73ae2a7414e84e8d465cc5",
+      "rebuild": "python -m tools.eval.roleplay_heldout build --raw DIR --out DIR",
+      "committed": false
+    },
+    "roleplay-camp-evaluation-texts": {
+      "role": "evaluation texts passed as --rp-against (the earlier development, long-context and confirmation sets): thread-disjointness inputs of every roleplay corpus",
+      "pinned": false,
+      "recorded": "the builder hashes every --rp-against file on every start and stores the per-input aggregate in <work>/inputs-manifest.json and the build receipt; a text that changes after the corpus was drawn is refused on resume",
+      "thread_exclusion_lists": "committed_files (URL lists of the sets whose text is not committed)",
+      "committed": false
+    }
+  },
+  "committed_files": {
+    "tools/eval/roleplay_heldout/excluded_threads.json": {
+      "bytes": 4871,
+      "sha256": "b7d1a6a8dd1d67857dc85098587b8b6cb901e5f5632ee53b2367434c91875965"
+    },
+    "tools/eval/roleplay_calibration/fresh_heldout_threads.json": {
+      "bytes": 2301,
+      "sha256": "6f962f69384390c3a9d796c41eba8ca23f77bd8cc7a74fb880f54dd940df8be4"
+    },
+    "tools/eval/roleplay_calibration/calibration_threads.json": {
+      "bytes": 24341,
+      "sha256": "8102c9a9db5dbd5f4003efcac335e93607e042143665791a04847d160065707c"
+    }
+  }
+}

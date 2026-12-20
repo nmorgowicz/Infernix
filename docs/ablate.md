@@ -1,7 +1,8 @@
 # Ablation sidecars
 
 `--ablate FILE` removes one direction from a model's residual writes at runtime (directional ablation, the technique
-behind "abliterated" models), on every architecture Infernix runs: Qwen3.5 and Qwen3.6/3.8 dense (the 27Bs), Qwen3.5-MoE
+behind "abliterated" models), on every architecture Infernix runs except Gemma 4 (the dense text route refuses it at startup):
+Qwen3.5 and Qwen3.6/3.8 dense (the 27Bs), Qwen3.5-MoE
 (the 35B-A3B, the 122B-A10B), Qwen3.8-Flash-Next and Inkling 2 Mini. The artifact is unchanged: the engine reads a small sidecar at
 startup, and without the flag nothing loads and nothing is hooked. A sidecar fitted to the refusal direction removes
 the model's refusals while the rest of its behaviour stays close to the original; [examples/ablate](../examples/ablate)

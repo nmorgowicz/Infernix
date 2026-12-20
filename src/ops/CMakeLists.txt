@@ -2,7 +2,7 @@
 add_library(infernix_ops STATIC)
 infernix_internal_includes(infernix_ops)
 infernix_cuda_archive(infernix_ops)
-target_link_libraries(infernix_ops PUBLIC infernix_core)
+target_link_libraries(infernix_ops PUBLIC infernix_core PRIVATE infernix_gemma4_ops)
 # Units listed by their families under infernix_ops_relocatable: same options, relocatable device code.
 add_library(infernix_ops_relocatable STATIC)
 infernix_internal_includes(infernix_ops_relocatable)
@@ -24,6 +24,19 @@ endif()
 # the NVFP4 8-bit rings and causal attention, the f16-accumulate split-register launches and the q8-dual-int8
 # GEMM. Relocatable device code makes ptxas discard that contract, so those kernels' sources assert
 # !__CUDACC_RDC__; the CUDA archives are built without it (cmake/InfernixTargets.cmake).
+
+# Gemma-4 ops. A separate non-RDC archive: every translation unit here is self-contained: its
+# launcher is a host function, and it calls no device code defined in another translation unit.
+add_library(infernix_gemma4_ops STATIC)
+infernix_internal_includes(infernix_gemma4_ops)
+infernix_cuda_archive(infernix_gemma4_ops)
+target_link_libraries(infernix_gemma4_ops PRIVATE infernix_core infernix_cuda_runtime CUDA::cuda_driver)
+include("${CMAKE_CURRENT_LIST_DIR}/gemma4_small_ops.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/gemma4_vision_ops.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/gemma4_q4.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/gemma4_fp8.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/gemma4_attention.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/gemma4_moe/sources.cmake")
 
 include(basic_sources.cmake)
 include("${CMAKE_CURRENT_LIST_DIR}/attn_input_proj/sources.cmake")

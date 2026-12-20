@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <map>
 #include <set>
 #include <string>
 
@@ -76,16 +77,36 @@ Args default_args(const OptionTable& table, const LibraryScan& scan, const Scann
     } else if (model.native_context != 0) {
         add("--max-context", std::to_string(std::min<std::uint64_t>(model.native_context, 262144)));
     }
-    add("--max-concurrency", "2");
-    add("--kv-dtype", "int8");
+    // Gemma4 runs one lane and stores KV as BF16 or FP8 only (INT8 is refused); every other family keeps 2 lanes, INT8.
+    const bool gemma4 = model.model_type == "gemma4_text";
+    add("--max-concurrency", gemma4 ? "1" : "2");
+    add("--kv-dtype", gemma4 ? "fp8" : "int8");
+    if (gemma4) {
+        add("--prefill-chunk", "auto");
+        add("--logits-dtype", "bf16");
+        add("--no-prefix-reuse");
+        // The assistant's operator profile. The 26B MoE (its artifact carries num_experts) names no depth: the Engine
+        // drafts adaptively on its resident CUDA-graph route and two fixed drafts elsewhere (frames, host experts,
+        // --no-cuda-graph), whichever this start's options make it; a saved or typed --draft-tokens always wins. The
+        // dense 31B keeps one-draft rounds; without the assistant, plain decode.
+        if (model.has_mtp) {
+            add("--spec", "mtp");
+            if (!model.num_experts) { add("--draft-tokens", "1"); }
+        } else {
+            add("--spec", "off");
+        }
+    }
 
     // Speculative decoding: the Engine picks the drafter measured fastest for the artifact.
     // Inkling 2's DFlash2 companion only for an artifact without the bundled DSpark drafter, which won the agentic replay
     // against it (2026-11-26, docs/inkling2-mini.md); the user may still choose it (--draft-model).
-    const ScannedDrafter* drafter =
-        model.accepts_draft_model && !(inkling && model.has_dspark) ? best_drafter(scan, model) : nullptr;
+    const ScannedDrafter* drafter = !gemma4 && model.accepts_draft_model &&
+                                            !(inkling && model.has_dspark)
+                                        ? best_drafter(scan, model)
+                                        : nullptr;
     // Inkling 2: auto drafts with DSpark when the artifact bundles it, else with a companion, else plainly.
-    if (has_drafter_component || drafter != nullptr || inkling) {
+    // Gemma keeps its explicit MTP profile (two drafts on the 26B MoE, one on the dense 31B).
+    if (!gemma4 && (has_drafter_component || drafter != nullptr || inkling)) {
         add("--spec", "auto");
         add("--draft-tokens", "auto");
     }
@@ -99,10 +120,20 @@ Args default_args(const OptionTable& table, const LibraryScan& scan, const Scann
     }
 
     add("--preserve-thinking");
-    add("--tolerant-tool-calls", "on");
+    if (!gemma4) { add("--tolerant-tool-calls", "on"); }
     // Agent clients queue several requests; let them wait for a lane instead of failing.
     add("--pending-timeout-ms", "900000");
     return args;
+}
+
+void apply_model_launch_defaults(Args& args, const ScannedModel& model) {
+    if (model_kind(model) != ModelKind::Gemma4 || has_flag(args, "--gemma4-sliding-kv") ||
+        flag_value(args, "--kv-dtype") != "fp8") {
+        return;
+    }
+    args.reserve(args.size() + 2);
+    args.emplace_back("--gemma4-sliding-kv");
+    args.emplace_back("fp8");
 }
 
 std::string default_alias(const LibraryScan& scan, const ScannedModel& model,

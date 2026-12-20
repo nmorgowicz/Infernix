@@ -195,6 +195,8 @@ MemorySummary with_kv_capacity(MemorySummary summary, const KvCapacityResolution
     summary.runtime_reservation_bytes         = resolution.runtime_reservation_bytes;
     summary.available_after_weights_bytes     = resolution.available_after_weights_bytes;
     summary.available_after_startup_bytes     = resolution.available_after_startup_bytes;
+    summary.shared_memory_weights_bytes        = resolution.shared_memory_weights_bytes;
+    summary.shared_memory_runtime_bytes        = resolution.shared_memory_runtime_bytes;
     summary.vram_headroom_bytes               = resolution.automatic_headroom_bytes;
     summary.planned_slack_bytes               = resolution.planned_slack_bytes;
     return summary;

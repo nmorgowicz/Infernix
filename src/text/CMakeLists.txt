@@ -1,5 +1,7 @@
 add_library(infernix_text STATIC
   unicode.cpp
+  reasoning_loop.cpp
+  thinking_tracker.cpp
   tokenizer.cpp
   ${PROJECT_SOURCE_DIR}/third_party/utf8proc/utf8proc.c
 )

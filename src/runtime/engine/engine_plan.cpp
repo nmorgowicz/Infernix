@@ -74,14 +74,17 @@ std::uint64_t planned_start_device_bytes(std::uint64_t weights_bytes, std::uint6
 }
 
 std::uint64_t planned_beside_weights_bytes(const EnginePlanVram& vram) noexcept {
-    return vram.draft_screen_bytes.value_or(0) + vram.dspine_head_write_bytes.value_or(0) + vram.adapter_bytes.value_or(0);
+    return vram.draft_screen_bytes.value_or(0) + vram.dspine_head_write_bytes.value_or(0) + vram.adapter_bytes.value_or(0) +
+           vram.vision_bytes.value_or(0);
 }
 
 std::optional<KvCapacityResolution> plan_capacity(EnginePlan& plan, const KvCapacityPolicy& policy,
                                                   const SequenceCapacityCurve& curve,
                                                   std::size_t free_after_weights, std::size_t headroom) {
     EnginePlanVram& vram           = plan.vram;
-    vram.minimum_reservation_bytes = curve.minimum_device_reservation_bytes;
+    const std::uint64_t minimum_overlap =
+        std::min(vram.prepared_weights_bytes, curve.minimum_device_reservation_bytes);
+    vram.minimum_reservation_bytes = curve.minimum_device_reservation_bytes - minimum_overlap;
     vram.bytes_per_page_group      = curve.bytes_per_additional_main_page_group;
     vram.page_group_tokens         = curve.main_page_tokens;
     // resolve_kv_capacity applies the headroom to an automatic capacity only.
@@ -89,7 +92,10 @@ std::optional<KvCapacityResolution> plan_capacity(EnginePlan& plan, const KvCapa
     try {
         const KvCapacityResolution resolution = resolve_kv_capacity(policy, curve, free_after_weights, headroom);
         vram.kv_tokens     = resolution.resolved_tokens;
-        vram.planned_bytes = vram.weights_bytes + planned_beside_weights_bytes(vram) + resolution.runtime_reservation_bytes;
+        const std::uint64_t overlap = std::min(vram.prepared_weights_bytes,
+                                               static_cast<std::uint64_t>(resolution.runtime_reservation_bytes));
+        vram.planned_bytes = vram.weights_bytes + planned_beside_weights_bytes(vram) +
+                             resolution.runtime_reservation_bytes - overlap;
         const std::uint64_t used =
             static_cast<std::uint64_t>(resolution.runtime_reservation_bytes) + vram.headroom_bytes;
         vram.left_bytes = free_after_weights > used ? free_after_weights - used : 0;
@@ -98,7 +104,8 @@ std::optional<KvCapacityResolution> plan_capacity(EnginePlan& plan, const KvCapa
         if (const auto* shortfall = dynamic_cast<const KvCapacityShortfall*>(&refusal)) { vram.shortfall = shortfall->figures(); }
         vram.kv_tokens     = 0;
         vram.kv_bytes      = 0;
-        vram.planned_bytes = vram.weights_bytes + planned_beside_weights_bytes(vram) + curve.minimum_device_reservation_bytes;
+        vram.planned_bytes = vram.weights_bytes + planned_beside_weights_bytes(vram) +
+                             curve.minimum_device_reservation_bytes - minimum_overlap;
         vram.left_bytes    = 0;
         plan_refuse(plan, refusal.what());
         return std::nullopt;

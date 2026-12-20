@@ -197,6 +197,8 @@ export function sameArgs(a: readonly string[], b: readonly string[]): boolean {
 export const KNOWN_SWITCHES: ReadonlySet<string> = new Set([
   "--any-model-name",
   "--vram-past-budget",
+  "--gemma4-key-only-kv",
+  "--allow-shared-memory",
   "--expert-csf",
   "--reproducible",
   "--lossless",

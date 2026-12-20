@@ -5,6 +5,10 @@ the repository root. It covers short text, chat history, images, video, mixed mu
 hard thinking problems, long decode, and four long-context lengths. This is an operator-facing
 example set, not a second correctness framework.
 
+Model scope: the fixtures run on the Qwen routes and Inkling 2 Mini; Gemma 4 (31B and 26B-A4B) reads the
+image cases from a vision-carrying artifact with `--vision` but refuses every video case
+([Gemma 4 image input](../../docs/gemma4-vision.md)).
+
 [`manifest.json`](manifest.json) lists the frozen comparison cases, their intended observations,
 recommended runtime budgets, and prepared-prompt token counts. Standalone exploratory prompts may
 also live beside them when they deliberately have no frozen output oracle.
@@ -60,6 +64,10 @@ for CASE in image_chart image_natural video_temporal multi_image_compare \
 done
 ```
 
+The `video_temporal` and `mixed_image_video` fixtures need a Qwen route or Inkling 2 Mini: Gemma 4 refuses
+video on every build. Gemma 4 accepts the image fixtures from a vision-carrying artifact with `--vision`
+([Gemma 4 image input](../../docs/gemma4-vision.md)).
+
 The controlled observations are:
 
 | Case | Expected observation |
@@ -98,8 +106,9 @@ $CLI "$MODEL" --messages examples/cli/messages/reasoning_jacobian_counterexample
 ```
 
 The logic grid has one solution and must end with `CHECK=4606`. The multimodal case reads independent
-facts from two images and one video, then must end with `CHECKSUM=2238`. The Jacobian prompt is a
-standalone exact-proof stress case without a frozen model-output oracle, so it is intentionally not
+facts from two images and one video (the video is Qwen/Inkling-only; Gemma 4 refuses video; see
+[Gemma 4 image input](../../docs/gemma4-vision.md)), then must end with `CHECKSUM=2238`. The Jacobian prompt
+is a standalone exact-proof stress case without a frozen model-output oracle, so it is intentionally not
 part of the comparison manifest.
 
 ## Long decode

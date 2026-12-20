@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <string>
 #include <string_view>
 
 namespace infernix::models {
@@ -93,6 +94,42 @@ struct LoadOptions {
     // Qwen4 --a8-activations with fast paths: a GGUF import's hyper-connection matrices are repacked to Q8 at load
     // (execution::Parameters' hc_q8), so its mixers stay BF16 for that repack; every other artifact's mixers pack.
     bool hc_q8_repack = false;
+    // Gemma4 (EngineOptions::gemma4_q5_prefill): the native Q5 trunk projections' compute at 64 or more columns.
+    Gemma4Q5Prefill gemma4_q5_prefill = Gemma4Q5Prefill::A16;
+    // Gemma4 (EngineOptions::gemma4_fp8_prefill_split_k): clustered K-split on dense FP8 prefill.
+    Gemma4Fp8PrefillSplitK gemma4_fp8_prefill_split_k = Gemma4Fp8PrefillSplitK::Off;
+    // Gemma4 26B-A4B (EngineOptions::gemma4_moe_prefill): the routed experts' wide-call activation precision.
+    Gemma4MoePrefill gemma4_moe_prefill = Gemma4MoePrefill::Int8G64;
+    // Gemma4 26B-A4B (--gemma4-moe-prefill-kernel): the INT8 gate/up prefill schedule. At the
+    // 32-pair tile the grid tiling keeps more CTAs resident than the persistent wave, so grouped is
+    // the default; wide remains selectable and bit-identical (evidence 2026-12-13).
+    Gemma4MoeKernel gemma4_moe_kernel = Gemma4MoeKernel::Grouped;
+    // Gemma4 (EngineOptions::gemma4_decode_invariant): width-invariant decode and verification routes.
+    // mtp resolves at load to on for a Gemma 4 text artifact at hidden 2,816 (26B-A4B) or 5,376 (31B)
+    // that carries an MTP assistant, whether or not this run enables --spec, so plain decode and the
+    // verify round share it.
+    Gemma4DecodeInvariant gemma4_decode_invariant = Gemma4DecodeInvariant::Mtp;
+    Gemma4Q4A8SplitK gemma4_q4_a8_split_k = Gemma4Q4A8SplitK::Off;
+    Gemma4DecodeExpert gemma4_decode_expert = Gemma4DecodeExpert::Mma;
+
+    // Gemma4 26B-A4B only (EngineOptions::gemma4_host_experts): experts [0, N) of every routed bank are
+    // executed by the CPU host tier from the artifact's bank bytes (read-only mapping), and the device
+    // keeps only the resident [N, 128) records in a compact bank. 0 is the resident route, unchanged.
+    std::uint32_t gemma4_host_experts = 0;
+    // Gemma4 26B-A4B only (EngineOptions::gemma4_offload_frames): N device expert frames in the shared
+    // ExpertResidency tier, dynamic promotions from the artifact's host records, unframed experts on the
+    // CPU host tier. 0 keeps both existing routes unchanged.
+    std::uint32_t gemma4_offload_frames = 0;
+    // Gemma4 26B-A4B only (EngineOptions::gemma4_prefill_cold): the prefill layer bank's cold-expert
+    // profile; empty keeps the per-call host handoff.
+    std::filesystem::path gemma4_prefill_cold;
+    // Gemma4 26B-A4B only (EngineOptions::gemma4_decode_assist): the frame tier's decode/verify miss
+    // assist; its staging records, CPU team size, split override and between-token promotion switch.
+    bool gemma4_decode_assist = true;
+    std::uint32_t gemma4_decode_stage = 16;
+    std::uint32_t gemma4_decode_threads = 0;
+    std::string gemma4_decode_share = "auto";
+    bool gemma4_decode_promote = true;
     // Qwen4 --a8-activations or --expert-a4-activations with fast paths: the attention blocks' BF16 parents of an
     // artifact with Q8 dense projections get a Q8 copy (execution::Parameters' parent_q8).
     bool parent_q8 = false;
@@ -158,15 +195,23 @@ struct LoadOptions {
 }
 
 // --vision-offload auto: on for Qwen4, whose expert cache lends the encode window's device
-// memory (design §19.3.2); off for Qwen3.5, which borrows it from an evictable weight ladder.
-[[nodiscard]] constexpr bool resolve_vision_offload(VisionOffload mode, Architecture architecture) noexcept {
-    return mode == VisionOffload::On || (mode == VisionOffload::Auto && architecture == Architecture::Qwen4);
+// memory (design §19.3.2); off for Qwen3.5, which borrows it from an evictable weight ladder. Gemma 4's auto is
+// the upstream rule generalized (gemma4 vision design §5): overlay only when the resident plan does not fit, which
+// only the planner can tell, so it passes `vision_resident_fits`.
+[[nodiscard]] constexpr bool resolve_vision_offload(VisionOffload mode, Architecture architecture,
+                                                    bool vision_resident_fits = true) noexcept {
+    return mode == VisionOffload::On ||
+           (mode == VisionOffload::Auto &&
+            (architecture == Architecture::Qwen4 ||
+             (architecture == Architecture::Gemma4 && !vision_resident_fits)));
 }
 
-[[nodiscard]] inline LoadOptions load_options(const EngineOptions& options, Architecture architecture) {
+[[nodiscard]] inline LoadOptions load_options(const EngineOptions& options, Architecture architecture,
+                                             bool vision_resident_fits = true) {
     return {.purpose                  = options.purpose,
             .vision                   = options.enable_vision,
-            .vision_offload           = resolve_vision_offload(options.vision_offload, architecture),
+            .vision_offload           = resolve_vision_offload(options.vision_offload, architecture,
+                                                               vision_resident_fits),
             .vision_max_merged_tokens = options.vision_max_merged_tokens,
             .speculative              = options.speculative.backend,
             .proposal_head            = options.speculative.proposal_head,
@@ -209,6 +254,32 @@ struct LoadOptions {
                          !options.lossless,
             .hc_q8_repack    = architecture == Architecture::Qwen4 && options.a8_activations && !options.lossless &&
                             options.fast_paths,
+            .gemma4_q5_prefill = architecture == Architecture::Gemma4 ? options.gemma4_q5_prefill : Gemma4Q5Prefill::A16,
+            .gemma4_fp8_prefill_split_k =
+                architecture == Architecture::Gemma4 ? options.gemma4_fp8_prefill_split_k
+                                                     : Gemma4Fp8PrefillSplitK::Off,
+            .gemma4_moe_prefill =
+                architecture == Architecture::Gemma4 ? options.gemma4_moe_prefill : Gemma4MoePrefill::A16,
+            .gemma4_moe_kernel =
+                architecture == Architecture::Gemma4 ? options.gemma4_moe_kernel : Gemma4MoeKernel::Grouped,
+            .gemma4_decode_invariant =
+                architecture == Architecture::Gemma4 ? options.gemma4_decode_invariant : Gemma4DecodeInvariant::Off,
+            .gemma4_q4_a8_split_k =
+                architecture == Architecture::Gemma4 ? options.gemma4_q4_a8_split_k : Gemma4Q4A8SplitK::Off,
+            .gemma4_decode_expert =
+                architecture == Architecture::Gemma4 ? options.gemma4_decode_expert : Gemma4DecodeExpert::Stock,
+            .gemma4_host_experts = architecture == Architecture::Gemma4 ? options.gemma4_host_experts : 0,
+            .gemma4_offload_frames = architecture == Architecture::Gemma4 ? options.gemma4_offload_frames : 0,
+            .gemma4_prefill_cold =
+                architecture == Architecture::Gemma4 ? options.gemma4_prefill_cold : std::filesystem::path{},
+            .gemma4_decode_assist =
+                architecture == Architecture::Gemma4 ? options.gemma4_decode_assist : false,
+            .gemma4_decode_stage = architecture == Architecture::Gemma4 ? options.gemma4_decode_stage : 0,
+            .gemma4_decode_threads = architecture == Architecture::Gemma4 ? options.gemma4_decode_threads : 0,
+            .gemma4_decode_share =
+                architecture == Architecture::Gemma4 ? options.gemma4_decode_share : std::string{"auto"},
+            .gemma4_decode_promote =
+                architecture == Architecture::Gemma4 ? options.gemma4_decode_promote : false,
             .parent_q8       = architecture == Architecture::Qwen4 &&
                          (options.a8_activations || options.expert_a4_activations) && !options.lossless &&
                          options.fast_paths,

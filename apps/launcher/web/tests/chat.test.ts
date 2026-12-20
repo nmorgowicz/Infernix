@@ -447,12 +447,14 @@ export async function run(): Promise<string[]> {
   // DR-126: the transcript credits the model that answered (a route can pin another one) and DR-415: a chat naming no
   // model while none is loaded goes to the default model.
   {
-    const config = (id: string, alias: string, vision: boolean) => ({ id, alias, vision, name: alias });
-    const library = { models: [{ key: "k", configs: [config("k", "alpha", true), config("k@2", "beta", false)] }] } as unknown as Library;
+    const config = (id: string, alias: string, vision: boolean, args: string[]) => ({ id, alias, vision, args, name: alias });
+    const configs = [config("k", "alpha", true, ["--vision"]), config("k@2", "beta", false, []), config("k@3", "gamma", true, [])];
+    const library = { models: [{ key: "k", configs }] } as unknown as Library;
     check(answeringConfig(library, "k", "beta") === "k@2", "the answer is credited to the model on the wire");
     check(answeringConfig(library, "k", "something-else") === "k", "an unknown wire name falls back to the chosen model");
     check(answeringConfig(library, null, "alpha") === "k", "no chosen model: the wire model");
     check(imageSupport(library, null, null, "k").allowed === true, "images are allowed when the default model takes them");
+    check(!imageSupport(library, null, null, "k@3").allowed, "a tower alone does not enable images on the default model");
     check(imageSupport(library, null, null, null).allowed === false, "...and not when no model is loaded and none is the default");
   }
 

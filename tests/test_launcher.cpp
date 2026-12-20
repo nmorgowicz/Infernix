@@ -62,8 +62,9 @@ using namespace std::chrono_literals;
 
 // The option table infernix-serve gives (--option-table): the Engine's own, so these checks hold the launcher to it.
 // The options that also need the artifact's vision component (option_support.cpp's kNeedsVision).
-const std::vector<std::string> kNeedsVisionFlags = {"--vision",          "--vision-offload",  "--vision-max-merged",
-                                                    "--media-cache-mib", "--media-live-mib", "--media-preprocess-threads"};
+const std::vector<std::string> kNeedsVisionFlags = {"--vision",          "--vision-offload",           "--vision-max-merged",
+                                                    "--vision-max-soft-tokens", "--media-cache-mib", "--media-live-mib",
+                                                    "--media-preprocess-threads"};
 
 const OptionTable& serve_table() {
     static const OptionTable table = [] {
@@ -469,6 +470,25 @@ void test_library() {
     check(model.recipe == "qwen3_8_flash_next_dense8", "recipe from provenance");
     check(model.bytes == 3000 + 4096 + 4096, "payload plus framing");
 
+    // Gemma 4 is a runnable family: the load path refuses "unknown" ones.
+    Json gemma_directory = {{"components",
+                             {{"text",
+                               {{"config",
+                                 {{"model_type", "gemma4_text"},
+                                  {"hidden_size", 5376},
+                                  {"num_hidden_layers", 60},
+                                  {"vocab_size", 262144},
+                                  {"max_position_embeddings", 262144}}}}}}},
+                            {"objects", Json::array()},
+                            {"files", Json::array({{{"path", nullptr}, {"payload_bytes", 1000}}})},
+                            {"metadata", {{"name", "Gemma-4-31B-Test"}}}};
+    const std::array<std::uint8_t, 16> gemma_id{3};
+    ParsedEntry gemma_entry =
+        parse_artifact_directory("Z:/models/gemma.ninfer", gemma_id, gemma_directory, 4096);
+    check(gemma_entry.model.has_value() && gemma_entry.model->family == "gemma4" &&
+              gemma_entry.model->model_type == "gemma4_text",
+          "a gemma4_text artifact is the runnable gemma4 family, not unknown");
+
     Json drafter_directory = {
         {"components",
          {{"dflash2",
@@ -748,6 +768,33 @@ void test_library() {
     check(!has_flag(dense_args, "--prefill-chunk"), "the 27B prefills at the server's default chunk");
     check(!has_flag(dense_args, "--host-context-mib"), "the Engine sizes every model's Host tier (auto)");
     check(!has_flag(dense_args, "--draft-model"), "bundled drafters take no --draft-model");
+    ScannedModel gemma;
+    gemma.model_type = "gemma4_text";
+    gemma.native_context = 131072;
+    const Args gemma_args = default_args(serve_table(), scan, gemma);
+    check(contains(gemma_args, {"--max-context", "131072"}) &&
+              contains(gemma_args, {"--max-concurrency", "1"}) &&
+              contains(gemma_args, {"--kv-dtype", "fp8"}) &&
+              contains(gemma_args, {"--logits-dtype", "bf16"}) &&
+              contains(gemma_args, {"--prefill-chunk", "auto"}) &&
+              has_flag(gemma_args, "--no-prefix-reuse") && !has_flag(gemma_args, "--host-context-mib"),
+          "Gemma launcher defaults use automatic full-context prefill with supported execution options");
+    check(contains(gemma_args, {"--spec", "off"}) && !has_flag(gemma_args, "--draft-tokens"),
+          "a Gemma artifact without its assistant decodes plainly");
+    ScannedModel gemma_mtp = gemma;
+    gemma_mtp.has_mtp = true;
+    const Args gemma_mtp_args = default_args(serve_table(), scan, gemma_mtp);
+    check(contains(gemma_mtp_args, {"--spec", "mtp"}) && contains(gemma_mtp_args, {"--draft-tokens", "1"}) &&
+              !contains(gemma_mtp_args, {"--spec", "off"}),
+          "a dense Gemma artifact with its assistant drafts one token per round");
+    // The 26B MoE (its artifact names num_experts) names no depth: the Engine resolves the adaptive resident default
+    // (or two fixed drafts off that route), and an explicit --draft-tokens stays the user's.
+    ScannedModel gemma_26b_mtp = gemma_mtp;
+    gemma_26b_mtp.num_experts = 128;
+    const Args gemma_26b_args = default_args(serve_table(), scan, gemma_26b_mtp);
+    check(contains(gemma_26b_args, {"--spec", "mtp"}) && !has_flag(gemma_26b_args, "--draft-tokens") &&
+              !has_flag(gemma_26b_args, "--spec-min-p"),
+          "the 26B MoE launcher default names no depth: the Engine chooses adaptive or fixed d2");
     // Every KV page stays on the GPU: the server sizes the context to what its KV cache holds.
     check(contains(dense_args, {"--max-context", "auto"}), "the 27B context is the server's to size");
 
@@ -887,7 +934,26 @@ void test_option_support() {
     row("--fast-path", true, true, true, true, false);
     row("--max-context", true, true, true, true, true);
     row("--temperature", true, true, true, true, true);
+    row("--repetition-penalty", false, false, false, false, false);
+    check(supports_option(serve_table(), kind("gemma4_text"), "--repetition-penalty"),
+          "Gemma exposes the implemented repetition override in Configure");
     row("--vision", false, false, false, false, false); // none of these holds a vision component
+    // A vision artifact: --vision is the opt-in for every family, Gemma 4 included (design §0.2.3). The image
+    // budget is Gemma's; Qwen and Inkling 2 keep --vision-max-merged.
+    ScannedModel gemma_vision = kind("gemma4_text");
+    gemma_vision.has_vision   = true;
+    ScannedModel dense_vision = dense;
+    dense_vision.has_vision   = true;
+    check(supports_option(serve_table(), gemma_vision, "--vision") &&
+              supports_option(serve_table(), gemma_vision, "--vision-offload") &&
+              supports_option(serve_table(), gemma_vision, "--vision-max-soft-tokens") &&
+              !supports_option(serve_table(), gemma_vision, "--vision-max-merged") &&
+              !supports_option(serve_table(), kind("gemma4_text"), "--vision"),
+          "Gemma 4 takes the vision options only with the artifact's component, and the image budget is its own");
+    check(supports_option(serve_table(), dense_vision, "--vision") &&
+              supports_option(serve_table(), dense_vision, "--vision-max-merged") &&
+              !supports_option(serve_table(), dense_vision, "--vision-max-soft-tokens"),
+          "Qwen takes --vision-max-merged, not Gemma's --vision-max-soft-tokens");
     check(!supports_option(serve_table(), inkling, "--lm-head-draft"), "--lm-head-draft needs Inkling's proposal/token_rank");
     ScannedModel ranked = inkling;
     ranked.has_proposal = true;
@@ -979,6 +1045,53 @@ void test_option_support() {
           "no proposal head without the DSpark drafter it shortlists for");
     Json library_row = option_support_json(serve_table(), inkling);
     check(library_row["context_auto"].get<bool>() && library_row["unsupported"].is_array(), "the form's view");
+}
+
+void test_gemma4_launch_defaults() {
+    ScannedModel gemma;
+    gemma.model_type = "gemma4_text";
+    LibraryScan scan;
+    Args draft = default_args(serve_table(), scan, gemma);
+    check(!has_flag(draft, "--gemma4-sliding-kv"), "the form keeps an automatic ring unset, not an explicit FP8 override");
+    Args launch = draft;
+    apply_model_launch_defaults(launch, gemma);
+    check(flag_value(launch, "--gemma4-sliding-kv") == "fp8", "a Gemma FP8-global launch resolves an omitted ring to FP8");
+    const Args resolved = launch;
+    apply_model_launch_defaults(launch, gemma);
+    check(launch == resolved, "resolving launch defaults twice does not duplicate options");
+    Args equal_form = {"--kv-dtype=fp8"};
+    apply_model_launch_defaults(equal_form, gemma);
+    check(flag_value(equal_form, "--gemma4-sliding-kv") == "fp8", "the one-argument global-KV form also resolves FP8");
+
+    Args bf16_global = draft;
+    set_flag(bf16_global, "--kv-dtype", "bf16");
+    const Args native_bf16 = bf16_global;
+    apply_model_launch_defaults(bf16_global, gemma);
+    check(bf16_global == native_bf16, "changing the automatic draft to BF16 global KV keeps the native BF16 ring");
+    Args native;
+    apply_model_launch_defaults(native, gemma);
+    check(native.empty(), "omitting global KV keeps the native BF16 defaults");
+
+    for (const Args& explicit_ring : {
+             Args{"--kv-dtype", "fp8", "--gemma4-sliding-kv", "bf16"},
+             Args{"--kv-dtype=fp8", "--gemma4-sliding-kv=bf16"},
+             Args{"--kv-dtype", "bf16", "--gemma4-sliding-kv", "fp8"}}) {
+        Args kept = explicit_ring;
+        apply_model_launch_defaults(kept, gemma);
+        check(kept == explicit_ring, "an explicit ring, including an incompatible request, is never silently rewritten");
+    }
+    Args bf16_qk = {"--kv-dtype=fp8", "--gemma4-qk", "bf16", "--top-k", "64"};
+    apply_model_launch_defaults(bf16_qk, gemma);
+    check(flag_value(bf16_qk, "--gemma4-sliding-kv") == "fp8" &&
+              flag_value(bf16_qk, "--gemma4-qk") == "bf16" && flag_value(bf16_qk, "--top-k") == "64",
+          "BF16 QK coexists with the default FP8 ring, without changing sampling");
+    for (const char* type : {"qwen3_5_text", "qwen3_5_moe_text", "qwen4_exp_text", "inkling2_loop_text", "unknown"}) {
+        ScannedModel other;
+        other.model_type = type;
+        Args args = {"--kv-dtype", "fp8"};
+        apply_model_launch_defaults(args, other);
+        check(args == Args{"--kv-dtype", "fp8"}, "other model families receive no Gemma ring default");
+    }
 }
 
 // A v3 entry file holding `directory`, its artifact id 01 02 .. 10 and 1,000 payload bytes.
@@ -3143,6 +3256,7 @@ int main(int argc, char** argv) {
     test_serve_log_files();
     test_library();
     test_option_support();
+    test_gemma4_launch_defaults();
     test_library_part_paths();
     test_library_own_volume();
     test_scan_folder();

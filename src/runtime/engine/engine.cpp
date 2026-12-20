@@ -23,6 +23,8 @@
 #include "runtime/engine/model_shelf.h"
 #include "runtime/engine/stop_request.h"
 #include "runtime/engine/qwen4_instance.h"
+#include "runtime/engine/gemma4_instance.h"
+#include "models/gemma4/program/mtp_adaptive.h"
 #include "runtime/expert_offload/engine_activity.h"
 #include "runtime/expert_offload/host_slot_pool.h"
 #include "runtime/expert_offload/route_trace.h"
@@ -114,10 +116,16 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     std::exception_ptr unreadable;
     bool inkling2 = false, inkling2_drafter = false, inkling2_ranking = false;
     std::vector<std::filesystem::path> inkling2_companions;
+    bool gemma4_moe = false; // the 26B-A4B route (the artifact's text config carries enable_moe_block)
     try {
         const artifact::Reader reader(engine_options.artifact_path);
         inkling2         = runtime::artifact_is_inkling2(reader);
         inkling2_drafter = inkling2 && runtime::artifact_has_inkling2_drafter(reader);
+        if (models::gemma4::is_gemma4(reader)) {
+            const auto& text = reader.directory().component("text").config;
+            gemma4_moe = text.contains("enable_moe_block") && text.at("enable_moe_block").is_boolean() &&
+                         text.at("enable_moe_block").get<bool>();
+        }
         inkling2_ranking = inkling2 && reader.directory().bindings.contains("proposal/token_rank");
         const SpeculativeOptions& speculative = engine_options.speculative;
         if (inkling2 && speculative.backend_auto && speculative.draft_model.empty() && !engine_options.lossless &&
@@ -132,7 +140,9 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     }
     try {
         const artifact::Reader reader(engine_options.artifact_path);
-        if (runtime::artifact_is_qwen4(reader)) {
+        if (models::gemma4::is_gemma4(reader)) {
+            architecture = models::Architecture::Gemma4;
+        } else if (runtime::artifact_is_qwen4(reader)) {
             architecture = models::Architecture::Qwen4;
             const SpeculativeOptions& speculative = engine_options.speculative;
             if (speculative.backend_auto && speculative.draft_model.empty() && !engine_options.lossless &&
@@ -150,10 +160,54 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
         } else {
             offloaded_experts = runtime::artifact_offloads_experts(reader);
         }
-        drafters = runtime::artifact_drafters(reader);
-        heads    = runtime::artifact_heads(reader);
+        if (architecture != models::Architecture::Gemma4) {
+            drafters = runtime::artifact_drafters(reader);
+        }
+        heads = runtime::artifact_heads(reader);
     } catch (const std::exception&) {
         unreadable = std::current_exception();
+    }
+    if (architecture == models::Architecture::Gemma4) {
+        if (engine_options.max_concurrency != 1 || !engine_options.fast_paths) {
+            throw std::invalid_argument("Gemma4 requires --max-concurrency 1 and refuses --reproducible");
+        }
+        if (engine_options.speculative.backend_auto) {
+            engine_options.speculative.backend_auto = false;
+            engine_options.speculative.backend = SpeculativeBackend::None;
+            engine_options.speculative.draft_tokens = 0;
+            engine_options.speculative.draft_tokens_auto = false;
+            engine_options.speculative.proposal_head = ProposalHead::Full;
+            runtime::publish_diagnostic(engine_options.diagnostic_observer, DiagnosticLevel::Info,
+                                        "--spec auto: Gemma4 decodes plainly; --spec mtp drafts with its assistant");
+        }
+        if (engine_options.speculative.backend == SpeculativeBackend::Mtp && !engine_options.speculative.draft_tokens_auto &&
+            (engine_options.speculative.draft_tokens == 0 || engine_options.speculative.draft_min_p)) {
+            const auto chosen = runtime::apply_gemma4_mtp_default(engine_options, gemma4_moe);
+            if (chosen == runtime::Gemma4MtpDefault::Explicit) {
+                if (engine_options.speculative.draft_min_p &&
+                    models::gemma4::adaptive_mtp_floor_qualified(*engine_options.speculative.draft_min_p) &&
+                    engine_options.speculative.draft_tokens == models::gemma4::adaptive_mtp_depth(gemma4_moe)) {
+                    runtime::publish_diagnostic(engine_options.diagnostic_observer, DiagnosticLevel::Info,
+                                                "Gemma4 %s MTP adaptive drafting: up to %u drafts, cut at draft "
+                                                "probability <= %g (--spec-min-p)", gemma4_moe ? "26B" : "31B",
+                                                engine_options.speculative.draft_tokens,
+                                                static_cast<double>(*engine_options.speculative.draft_min_p));
+                }
+            } else if (chosen == runtime::Gemma4MtpDefault::Adaptive) {
+                runtime::publish_diagnostic(engine_options.diagnostic_observer, DiagnosticLevel::Info,
+                                            "--draft-tokens omitted: Gemma4 26B MTP defaults to adaptive drafting "
+                                            "(up to 6 drafts, cut at draft probability <= 0.9; --draft-tokens 2 "
+                                            "restores two fixed drafts)");
+            } else {
+                runtime::publish_diagnostic(engine_options.diagnostic_observer, DiagnosticLevel::Info,
+                                            "--draft-tokens omitted: Gemma4 MTP defaults to %u draft%s per round",
+                                            gemma4_moe ? 2U : 1U, gemma4_moe ? "s" : "");
+            }
+        }
+        if (engine_options.prefill_chunk == 0) { engine_options.prefill_chunk = 128; }
+    }
+    if (engine_options.prefill_chunk_auto && architecture != models::Architecture::Gemma4) {
+        throw std::invalid_argument("--prefill-chunk auto is supported only for Gemma4");
     }
     runtime::validate_engine_options(engine_options, architecture, offloaded_experts);
     if (drafters) {
@@ -163,7 +217,10 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
                engine_options.purpose == EnginePurpose::Generation && unreadable) {
         std::rethrow_exception(unreadable);
     }
-    return runtime::normalize_engine_options(std::move(engine_options), architecture, offloaded_experts, heads);
+    auto normalized = runtime::normalize_engine_options(std::move(engine_options), architecture, offloaded_experts, heads);
+    validate_gemma4_qk(normalized.gemma4_qk, architecture == models::Architecture::Gemma4, normalized.kv_cache);
+    if (architecture == models::Architecture::Gemma4) { runtime::validate_gemma4_options(normalized); }
+    return normalized;
 }
 
 runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefaults& defaults,
@@ -208,8 +265,9 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
 
 class PreparedPrompt::Impl {
 public:
-    // The prompt of the Engine's model family: Qwen3.5's frontend (Qwen3.5 and Qwen3.8-Flash-Next) or Inkling 2's.
-    using Value = std::variant<models::qwen3_5::PreparedPrompt, models::inkling2::PreparedPrompt>;
+    // Qwen3.5's frontend also serves Qwen3.8-Flash-Next; Gemma4 and Inkling 2 have their own prompts.
+    using Value = std::variant<models::qwen3_5::PreparedPrompt, models::gemma4::PreparedPrompt,
+                               models::inkling2::PreparedPrompt>;
 
     template <class Prepared>
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode, Prepared prepared)
@@ -268,6 +326,11 @@ std::vector<PromptMediaItem> PreparedPrompt::media_items() const {
         for (std::size_t i = 0; i < data.images.size(); ++i) {
             items.push_back({.first_token = data.images[i].first_token,
                              .content     = i < data.image_prefix_keys.size() ? data.image_prefix_keys[i] : 0});
+        }
+    } else if (const auto* gemma = std::get_if<models::gemma4::PreparedPrompt>(&impl_->value); gemma != nullptr && *gemma) {
+        // An image's identity: its content key (grid and every processed patch word).
+        for (const models::gemma4::PromptImageSpan& image : gemma->media().images) {
+            items.push_back({.first_token = static_cast<std::uint32_t>(image.token_begin), .content = image.key});
         }
     }
     return items;
@@ -448,15 +511,19 @@ public:
     // Qwen3.8-Flash-Next: the common cores over its own Program.
     using Qwen4Core        = runtime::EngineCore<runtime::Qwen4Instance>;
     using Qwen4ScoringCore = runtime::CausalScoreCore<runtime::Qwen4Instance>;
+    using Gemma4Core = runtime::EngineCore<runtime::Gemma4Instance>;
+    using Gemma4ScoringCore = runtime::CausalScoreCore<runtime::Gemma4Instance>;
     // Inkling 2: the common cores over its own frontend and Program.
     using Inkling2Core        = runtime::EngineCore<runtime::Inkling2Instance>;
     using Inkling2ScoringCore = runtime::CausalScoreCore<runtime::Inkling2Instance>;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4Core>, std::unique_ptr<Qwen4ScoringCore>,
+                              std::unique_ptr<Gemma4Core>, std::unique_ptr<Gemma4ScoringCore>,
                               std::unique_ptr<Inkling2Core>, std::unique_ptr<Inkling2ScoringCore>>;
     template <class CoreState>
     static constexpr bool kScoring = std::is_same_v<CoreState, std::unique_ptr<ScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Qwen4ScoringCore>> ||
+                                     std::is_same_v<CoreState, std::unique_ptr<Gemma4ScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Inkling2ScoringCore>>;
 
     const std::uint64_t identity = g_engine_identities.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -485,6 +552,24 @@ public:
         // The host's idle page-locked expert chunks serve a Qwen4 start only: another family's start (whose model the
         // shelf drops from a Qwen4 switch too) would hold them idle beside its own RAM plan (RX-1396).
         if (slot_pool && architecture != models::Architecture::Qwen4) { slot_pool->release_idle(); }
+        if (architecture == models::Architecture::Gemma4) {
+            auto constructed = runtime::construct_gemma4(options, device);
+            options = std::move(constructed.options);
+            gemma = std::move(constructed.instance);
+            load = std::move(constructed.load);
+            model_metadata = std::move(constructed.model_metadata);
+            load.cuda_sync_mode = device.sync_mode();
+            load.temporary_switches = temporary_switches::describe(temporary_switches::Scope::Gemma4);
+            sampling_defaults = gemma->frontend.sampling_defaults();
+            StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
+            if (options.purpose == EnginePurpose::CausalScoring) {
+                core = std::make_unique<Gemma4ScoringCore>(*gemma, device);
+            } else {
+                core = std::make_unique<Gemma4Core>(*gemma, device, options);
+            }
+            finalize_phase.complete();
+            return;
+        }
         if (architecture == models::Architecture::Inkling2Loop) {
             auto constructed    = runtime::construct_inkling2(options, device, nullptr, shelf);
             options             = std::move(constructed.options);
@@ -493,7 +578,7 @@ public:
             model_metadata      = std::move(constructed.model_metadata);
             load.cuda_sync_mode = device.sync_mode();
             load.temporary_switches = temporary_switches::describe(temporary_switches::Scope::Inkling2);
-            sampling_defaults   = inkling->frontend.sampling_defaults();
+            sampling_defaults = inkling->frontend.sampling_defaults();
             StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
             if (options.purpose == EnginePurpose::CausalScoring) {
                 core = std::make_unique<Inkling2ScoringCore>(*inkling, device);
@@ -644,16 +729,17 @@ public:
         }
     }
 
-    // Calls `f` with the model family's frontend (Qwen3.5's for Qwen3.5 and Qwen3.8-Flash-Next, Inkling 2's).
-    template <class F>
-    decltype(auto) with_frontend(F&& f) const {
-        if (inkling != nullptr) { return std::forward<F>(f)(inkling->frontend); }
-        return std::forward<F>(f)(qwen4 != nullptr ? qwen4->frontend : active->frontend);
+    template <class Function>
+    decltype(auto) with_frontend(Function&& function) const {
+        if (gemma) { return std::forward<Function>(function)(gemma->frontend); }
+        if (inkling) { return std::forward<Function>(function)(inkling->frontend); }
+        return std::forward<Function>(function)(qwen4 ? qwen4->frontend : active->frontend);
     }
 
     [[nodiscard]] std::uint32_t capacity() const {
-        if (inkling != nullptr) { return inkling->capacity; }
-        return qwen4 != nullptr ? qwen4->capacity : active->capacity;
+        if (gemma) { return gemma->capacity; }
+        if (inkling) { return inkling->capacity; }
+        return qwen4 ? qwen4->capacity : active->capacity;
     }
 
     CallerDevice restore_caller; // first: destroyed after everything else (~Impl)
@@ -664,6 +750,7 @@ public:
     LosslessNoiseClaim noise_claim;
     std::unique_ptr<runtime::ModelInstance> active;
     std::unique_ptr<runtime::Qwen4Instance> qwen4;
+    std::unique_ptr<runtime::Gemma4Instance> gemma;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
     LoadSummary load;
     ModelMetadata model_metadata;
@@ -812,7 +899,9 @@ EnginePlan Engine::plan(EngineOptions engine_options) {
     // reads is the free memory a start would read.
     DeviceContext device = initialize_device(options);
     EnginePlan plan;
-    if (architecture == models::Architecture::Inkling2Loop) {
+    if (architecture == models::Architecture::Gemma4) {
+        (void)runtime::construct_gemma4(options, device, &plan);
+    } else if (architecture == models::Architecture::Inkling2Loop) {
         (void)runtime::construct_inkling2(options, device, &plan);
     } else if (architecture == models::Architecture::Qwen4) {
         (void)runtime::construct_qwen4(options, device, &plan);
@@ -858,7 +947,7 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
                                                 .max_context   = impl_->capacity()});
     }
     return impl_->with_frontend([&](const auto& frontend) {
-        auto prepared      = frontend.prepare_tokens(std::move(token_ids), allow_prefix_identity);
+        auto prepared = frontend.prepare_tokens(std::move(token_ids), allow_prefix_identity);
         PromptSummary info = prepared.summary();
         info.thinking_close_tokens = frontend.thinking_close_tokens();
         if (info.prompt_tokens > impl_->capacity()) {
@@ -869,6 +958,19 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
         impl->origin = impl_->identity;
         return PreparedPrompt(std::move(impl));
     });
+}
+
+void Engine::apply_tool_choice(PreparedPrompt& prompt, const ToolChoice& choice) const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (prompt.impl_ == nullptr) { throw std::invalid_argument("PreparedPrompt is empty"); }
+    if (auto* gemma_prompt = std::get_if<models::gemma4::PreparedPrompt>(&prompt.impl_->value)) {
+        models::gemma4::Frontend::apply_tool_choice(*gemma_prompt, choice);
+        prompt.impl_->summary = gemma_prompt->summary();
+        if (prompt.impl_->summary.prompt_tokens > impl_->capacity()) {
+            throw RequestError(ContextLengthDetails{.prompt_tokens = prompt.impl_->summary.prompt_tokens,
+                                                    .max_context = impl_->capacity()});
+        }
+    }
 }
 
 std::vector<TokenId> Engine::tokenize_text(std::string_view text) const {
@@ -893,8 +995,6 @@ ChatTokens Engine::tokenize_chat(PromptInput input) const {
 
 ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t first_target,
                                  ScoreOptions options) {
-    nvtx::ScopedRange score_range(nvtx::Name::Score, nvtx::Category::Scoring,
-                                  static_cast<std::uint64_t>(tokens.size()));
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->options.purpose != EnginePurpose::CausalScoring) {
         throw std::logic_error("score_tokens requires a CausalScoring Engine");
@@ -902,10 +1002,27 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
     if (tokens.size() < 2 || tokens.size() > impl_->options.max_context) {
         throw std::invalid_argument("score_tokens token count must be in [2,max_context]");
     }
-    if (first_target == 0 || first_target >= tokens.size()) {
+    return score_prompt(prepare_tokens(std::move(tokens), false), first_target, std::move(options));
+}
+
+ScoreResult Engine::score_prompt(PreparedPrompt prompt, std::uint32_t first_target, ScoreOptions options) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (!prompt) { throw std::invalid_argument("score_prompt needs a prepared prompt"); }
+    const std::size_t token_count = prompt.token_ids().size();
+    nvtx::ScopedRange score_range(nvtx::Name::Score, nvtx::Category::Scoring, static_cast<std::uint64_t>(token_count));
+    if (impl_->options.purpose != EnginePurpose::CausalScoring) {
+        throw std::logic_error("score_tokens requires a CausalScoring Engine");
+    }
+    if (options.incremental && impl_->architecture != models::Architecture::Gemma4) {
+        throw std::invalid_argument("incremental causal scoring is supported only for Gemma4");
+    }
+    if (token_count < 2 || token_count > impl_->options.max_context) {
+        throw std::invalid_argument("score_tokens token count must be in [2,max_context]");
+    }
+    if (first_target == 0 || first_target >= token_count) {
         throw std::invalid_argument("score_tokens first_target must be in [1,token_count-1]");
     }
-    const std::size_t positions = tokens.size() - first_target;
+    const std::size_t positions = token_count - first_target;
     if (options.top_k > kMaximumScoreTopTokens ||
         options.candidates_per_position > kMaximumScoreTopTokens) {
         throw std::invalid_argument("score_tokens top_k and candidates_per_position must be in "
@@ -934,24 +1051,23 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
     }
     const bool hidden_states          = options.prompt_hidden_states;
     const bool argmax_only = options.argmax_only;
-    bool argmax_by_top_k   = false;
+    bool argmax_by_top_k = false;
     if (argmax_only) {
         if (options.top_k != 0 || options.candidates_per_position != 0 || !options.logits_positions.empty() ||
             hidden_states) {
             throw std::invalid_argument("score_tokens argmax_only excludes top_k, candidates, logits_positions and "
                                         "prompt_hidden_states");
         }
-        // Inkling 2's Program finds it in its own kernel; the other families' scoring ranks on the device: top_k = 1.
+        // Inkling 2 has a dedicated kernel; the other families rank top_k = 1 on the device.
         if (!std::holds_alternative<std::unique_ptr<Impl::Inkling2ScoringCore>>(impl_->core)) {
             options.argmax_only = false;
-            options.top_k       = 1;
-            argmax_by_top_k     = true;
+            options.top_k = 1;
+            argmax_by_top_k = true;
         }
     }
     const std::size_t logit_rows       = options.logits_positions.size();
     const std::size_t top_values       = positions * options.top_k;
     const std::size_t candidate_values = options.candidates.size();
-    PreparedPrompt prompt              = prepare_tokens(std::move(tokens), false);
     ScoreResult result                 = std::visit(
         [&](auto& core) -> ScoreResult {
             using CoreState = std::remove_cvref_t<decltype(core)>;
@@ -978,9 +1094,15 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
     return result;
 }
 
-std::uint32_t Engine::count_tokens(PromptInput input, const PreparationControl& control) const {
+std::uint32_t Engine::count_tokens(PromptInput input, const PreparationControl& control,
+                                   const ToolChoice& tool_choice) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     check_preparation_control(control);
+    if (impl_->gemma && tool_choice.mode == ToolChoiceMode::Required) {
+        auto prompt = prepare(std::move(input), control);
+        apply_tool_choice(prompt, tool_choice);
+        return prompt.summary().prompt_tokens;
+    }
     const std::uint32_t tokens = impl_->with_frontend(
         [&](const auto& frontend) { return frontend.count_tokens(std::move(input), control); });
     check_preparation_control(control);
@@ -1008,6 +1130,11 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         throw std::invalid_argument("live generation observations require a Streaming consumer");
     }
 
+    if (impl_->architecture == models::Architecture::Gemma4 &&
+        (!options.ngram_session.key.empty() || options.ngram_session.reset ||
+         !options.ngram_session.parent.empty() || options.ngram_session.parent_generation != 0)) {
+        throw std::invalid_argument("Gemma4 does not support ngram session hints");
+    }
     runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
         impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options));
     if (prompt.impl_->templated) {
@@ -1027,6 +1154,8 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     if (!resolved_options.execution.constraint.empty()) {
         resolved_options.execution.thinking.end_turn_in_thinking = true;
     }
+
+    apply_tool_choice(prompt, resolved_options.tool_choice);
 
     const PromptSummary prompt_summary = prompt.impl_->summary;
     if (prompt_summary.prompt_tokens > impl_->options.max_context) {
@@ -1130,6 +1259,11 @@ ModelMetadata Engine::model_metadata() const {
     return impl_->model_metadata;
 }
 
+bool Engine::supports_token_constraints() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return impl_->architecture != models::Architecture::Gemma4;
+}
+
 MemorySummary Engine::memory_summary() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return std::visit(
@@ -1153,7 +1287,8 @@ DeviceMemoryReading Engine::device_memory() const {
         return {};
     }
     if (impl_->vram_source == nullptr) {
-        impl_->vram_source = open_vram_budget_source(impl_->options.device, impl_->options.vram_past_budget);
+        impl_->vram_source = open_vram_budget_source(impl_->options.device, impl_->options.vram_past_budget,
+                                                    impl_->architecture == models::Architecture::Gemma4);
     }
     const VramSnapshot reading = impl_->vram_source->query();
     DeviceMemoryReading out;

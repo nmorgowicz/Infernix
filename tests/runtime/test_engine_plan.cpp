@@ -52,6 +52,80 @@ SequenceCapacityCurve curve_for(std::uint32_t context, std::uint32_t lanes) {
 int main() {
     int failures = 0;
 
+    // Gemma4 resident room: CUDA and NVML device-wide free, OS budget-free and the withheld
+    // total-vs-budget gap all bind. The legacy source keeps its device_free policy unchanged.
+    {
+        VramSnapshot snapshot;
+        snapshot.device_total = 32607;
+        snapshot.device_free = 31419;
+        snapshot.cuda_free = 31419;
+        snapshot.physical_free = 16000;
+        snapshot.has_budget = true;
+        snapshot.local_budget = 31419;
+        failures += check(resident_vram_free(snapshot) == 14812,
+                          "ballast must reduce physical room, including the WDDM withheld gap");
+        snapshot.local_usage = 20000;
+        failures += check(resident_vram_free(snapshot) == 11419, "OS process budget-free must also bind");
+        snapshot.cuda_free = 4000;
+        failures += check(resident_vram_free(snapshot) == 4000, "raw CUDA free must also bind");
+        snapshot.cuda_free = 31419;
+        snapshot.local_usage = 0;
+        snapshot.local_budget += 640;
+        snapshot.budget_allowance = 640;
+        failures += check(resident_vram_free(snapshot) == 14812, "past-budget allowance must not enable paging");
+        snapshot.physical_free = 100;
+        failures += check(resident_vram_free(snapshot) == 0, "withheld gap must saturate, not wrap");
+        // The OS budget shrinks to usage plus physical free as memory fills: the gap latched at
+        // open (1188 MiB) must keep binding, not total less the shrunken budget.
+        snapshot.budget_allowance = 0;
+        snapshot.device_total = 32607;
+        snapshot.local_budget = 17154;
+        snapshot.local_usage = 12624;
+        snapshot.cuda_free = 4530;
+        snapshot.physical_free = 4530 + 1188;
+        snapshot.budget_gap = 1188;
+        failures += check(resident_vram_free(snapshot) == 4530, "a shrunken OS budget must not erase resident room");
+        snapshot.budget_gap.reset();
+        failures += check(resident_vram_free(snapshot) == 0, "without a latched gap the current budget decides");
+        snapshot.budget_gap.reset();
+        snapshot.budget_allowance = 640;
+        snapshot.local_budget = 31419 + 640;
+        snapshot.local_usage = 0;
+        snapshot.cuda_free = 31419;
+        snapshot.physical_free = 100;
+        snapshot.physical_free.reset();
+        snapshot.has_budget = false;
+        failures += check(resident_vram_free(snapshot) == 31419, "unknown NVML/OS facts retain CUDA's bound");
+        snapshot.physical_free = 12000;
+        infernix::testing::set_vram_budget_source([snapshot] { return snapshot; });
+        failures += check(open_vram_budget_source(0)->query().device_free == 31419 &&
+                              open_vram_budget_source(0, false, true)->query().device_free == 12000,
+                          "resident-only source policy must not change other families' defaults");
+        infernix::testing::set_vram_budget_source({});
+    }
+
+    // A weights-style step that page-locks no host memory: a shortfall with this process's shared-memory use
+    // flat is another program's drift, while the same shortfall with that use raised is a real spill.
+    {
+        const std::uint64_t mib = 1ULL << 20;
+        VramSnapshot snapshot;
+        snapshot.device_free = static_cast<std::size_t>(10000 * mib);
+        snapshot.shared_system = 80000 * mib;
+        snapshot.nonlocal_usage = 100;
+        infernix::testing::set_vram_budget_source([&] { return snapshot; });
+        auto budget = open_vram_budget_source(0);
+        SpillGuard guard(*budget);
+        guard.begin();
+        snapshot.device_free = static_cast<std::size_t>(9100 * mib); // 900 MiB dropped for a 1000 MiB step
+        failures += check(guard.end(1000 * mib) == 100 * mib, "the raw guard missed a 100 MiB shortfall");
+        failures += check(guard.end_without_host_allocation(1000 * mib) == 0,
+                          "flat shared-memory use was reported as a spill");
+        snapshot.nonlocal_usage = 100 * mib + 100;
+        failures += check(guard.end_without_host_allocation(1000 * mib) == 100 * mib,
+                          "raised shared-memory use hid a spill");
+        infernix::testing::set_vram_budget_source({});
+    }
+
     // ---- an automatic capacity that fits: the start's resolution, and the device totals ----
     {
         EnginePlan plan;
@@ -114,6 +188,46 @@ int main() {
         failures += check(!refused.fits &&
                               refused.vram.planned_bytes == 20000 + 2000 + large.minimum_device_reservation_bytes,
                           "a refused plan counts the adapter beside the smallest reservation");
+    }
+
+    // ---- prepared weights included in weights_bytes overlap the Program reservation ----
+    {
+        // prepared = 0: the accounting is the historical one exactly.
+        EnginePlan zero;
+        zero.vram.weights_bytes = 20000;
+        const SequenceCapacityCurve curve = curve_for(8192, 1);
+        const std::size_t free_bytes = planned_free_after_weights(60000, zero.vram.weights_bytes);
+        const auto resolved = plan_capacity(zero, KvCapacityPolicy::automatic(), curve, free_bytes, 1000);
+        failures += check(resolved && zero.vram.prepared_weights_bytes == 0 &&
+                              zero.vram.planned_bytes == 20000 + resolved->runtime_reservation_bytes,
+                          "zero prepared weight overlap changes nothing");
+
+        // Nonzero: weights includes 3000 prepared bytes that are also inside the reservation. The
+        // admission free memory still excludes only the materialized weights (17000).
+        EnginePlan host;
+        host.vram.weights_bytes          = 20000;
+        host.vram.prepared_weights_bytes = 3000;
+        const std::size_t host_free = planned_free_after_weights(60000, 20000 - 3000);
+        const auto host_resolved = plan_capacity(host, KvCapacityPolicy::automatic(), curve, host_free, 1000);
+        failures += check(host_resolved &&
+                              host.vram.planned_bytes == 20000 + host_resolved->runtime_reservation_bytes - 3000,
+                          "nonzero prepared overlap is subtracted once from the planned total");
+        failures += check(host.vram.minimum_reservation_bytes ==
+                              curve.minimum_device_reservation_bytes - 3000,
+                          "the reported minimum reservation excludes prepared overlap");
+        failures += check(host.vram.left_bytes ==
+                              host_free - host_resolved->runtime_reservation_bytes - 1000,
+                          "the admission left-bytes check is unchanged by prepared overlap");
+
+        // Invalid overlap (larger than the reservation): clamp, never underflow, no negative total.
+        EnginePlan invalid;
+        invalid.vram.weights_bytes          = 20000;
+        invalid.vram.prepared_weights_bytes = 50000;
+        const auto invalid_resolved =
+            plan_capacity(invalid, KvCapacityPolicy::explicit_capacity(8192), curve, 60000, 1000);
+        failures += check(invalid_resolved && invalid.vram.planned_bytes >= 20000 &&
+                              invalid.vram.minimum_reservation_bytes == 0,
+                          "an overlap larger than the reservation clamps without underflow");
     }
 
     // ---- an explicit capacity carries no headroom; the first refusal is kept ----

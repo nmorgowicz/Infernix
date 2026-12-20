@@ -177,6 +177,9 @@ void EngineCore<Instance>::publish_runtime_stats() {
     snapshot.device_backend_kv_occupied_pages = physical.occupied.backend_kv_pages;
     resources_.populate_runtime_stats(*instance_.program, snapshot);
     snapshot.expert_cache = instance_.program->expert_cache_totals();
+    if constexpr (requires { instance_.program->gemma4_host_expert_totals(); }) {
+        snapshot.gemma4_host_experts = instance_.program->gemma4_host_expert_totals();
+    }
     snapshot.memory       = instance_.program->memory_usage();
     // The archive is the Engine's, not the Program's: what its sources hold now.
     if (ngram_archive_) { snapshot.memory.host.ngram_archive = ngram_archive_->bytes(); }

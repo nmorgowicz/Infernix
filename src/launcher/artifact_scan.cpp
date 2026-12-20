@@ -182,6 +182,11 @@ void classify_family(ScannedModel& model) {
         model.accepts_draft_model = true; // its DFlash2 companion (--spec dflash2 --draft-model)
         return;
     }
+    if (model.model_type == "gemma4_text") {
+        model.family       = "gemma4";
+        model.family_label = model.model_type;
+        return;
+    }
     model.family       = "unknown";
     model.family_label = model.model_type.empty() ? "Unknown" : model.model_type;
 }

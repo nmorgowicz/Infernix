@@ -5,6 +5,7 @@
 
 #include "launcher/launch_script.h"
 #include "launcher/load_advice.h"
+#include "launcher/model_defaults.h"
 #include "launcher/option_support.h"
 #include "launcher/process.h"
 #include "launcher/route_support.h"
@@ -77,7 +78,8 @@ Json Launcher::import_script_json(const std::string& text, const std::string& fi
 Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& model, const Args& args,
                              const EnvVars& env, std::chrono::milliseconds timeout) const {
     Json out = {{"supported", true},    {"fits", nullptr},       {"summary", ""},      {"vram", nullptr},
-                {"ram", nullptr},       {"max_context", nullptr}, {"kv_tokens", nullptr}, {"kv_tokens_max", nullptr}, {"error", nullptr},
+                {"ram", nullptr},       {"max_context", nullptr}, {"kv_tokens", nullptr}, {"prefill_cold_per_layer", nullptr},
+                {"kv_tokens_max", nullptr}, {"error", nullptr},
                 {"suggestions", Json::array()}, {"report", nullptr}};
     const ServeOptions serve = serve_options();
     if (!serve.options.empty() && !serve.known("--plan")) {
@@ -94,6 +96,7 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
     Args own               = args;
     strip_managed_flags(own, takes);
     strip_unsupported_options(serve.option_table, own, model, takes); // the plan of what a load would run
+    apply_model_launch_defaults(own, model);
     // From the data directory, as the load runs, so relative options mean the same.
     const PlanCapture captured =
         capture_serve_plan(serve_executable(), model.path, own, options_.data_dir, timeout, env);
@@ -137,6 +140,7 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
                                               {"draft_screen_bytes", "Draft screen"},
                                               {"dspine_head_write_bytes", "Drafter head writes"},
                                               {"adapter_bytes", "Adapters"},
+                                              {"vision_bytes", "Vision tower"},
                                               {"kv_bytes", "KV cache"},
                                               {"workspace_bytes", "Workspace"},
                                               {"graph_allowance_bytes", "CUDA graph reserve"},
@@ -155,6 +159,9 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
     }
     if (plan.contains("max_context") && plan["max_context"].is_number()) { out["max_context"] = plan["max_context"]; }
     if (vram.contains("kv_tokens") && vram["kv_tokens"].is_number()) { out["kv_tokens"] = vram["kv_tokens"]; }
+    if (vram.contains("prefill_cold_per_layer") && vram["prefill_cold_per_layer"].is_number()) {
+        out["prefill_cold_per_layer"] = vram["prefill_cold_per_layer"];
+    }
     // A start that sizes its KV once its CUDA graphs are captured: kv_tokens is the floor, this the most it reaches.
     if (vram.contains("kv_tokens_max") && vram["kv_tokens_max"].is_number()) { out["kv_tokens_max"] = vram["kv_tokens_max"]; }
 
@@ -250,6 +257,7 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
         for (const std::string& flag : unsupported) { list += (list.empty() ? "" : ", ") + flag; }
         warnings.push_back(model.family_label + " does not take these options, so they are left out: " + list);
     }
+    apply_model_launch_defaults(args, model);
     if (serve.found && !serve.options.empty()) {
         for (const std::string& arg : args) {
             if (!arg.starts_with("--")) { continue; }
@@ -317,6 +325,9 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     }
     if (flag_value(args, "--vision-offload").value_or("") == "on" && !has_flag(args, "--vision")) {
         warnings.push_back("--vision-offload on needs --vision");
+    }
+    if (flag_value(args, "--vision-max-soft-tokens").has_value() && !has_flag(args, "--vision")) {
+        warnings.push_back("--vision-max-soft-tokens needs --vision");
     }
     // The dense 27Bs' default context is auto, which sizes a generation server; a scoring server refuses it.
     if (has_flag(args, "--causal-scoring") && flag_value(args, "--max-context").value_or("") == "auto") {

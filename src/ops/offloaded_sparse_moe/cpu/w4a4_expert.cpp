@@ -639,6 +639,24 @@ void swiglu_bf16_n(CpuIsa isa, const std::uint16_t* g, const std::uint16_t* u, i
     for (; i < n; ++i) { h[i] = canon::swiglu_bf16(g[i], u[i]); }
 }
 
+template <canon::GateFunction Gate>
+void gate_mul_bf16_n(CpuIsa isa, const std::uint16_t* g, const std::uint16_t* u, int n, std::uint16_t* h) {
+    if constexpr (Gate == canon::GateFunction::kSwiglu) {
+        swiglu_bf16_n(isa, g, u, n, h);
+        return;
+    } else {
+        static_assert(Gate == canon::GateFunction::kGegluTanh, "unknown gate function");
+        (void)isa; // GeGLU has no SIMD variant: the canonical scalar form on every ISA
+        for (int i = 0; i < n; ++i) { h[i] = canon::gate_mul_bf16<Gate>(g[i], u[i]); }
+    }
+}
+
+template void gate_mul_bf16_n<canon::GateFunction::kSwiglu>(CpuIsa, const std::uint16_t*, const std::uint16_t*, int,
+                                                           std::uint16_t*);
+template void gate_mul_bf16_n<canon::GateFunction::kGegluTanh>(CpuIsa, const std::uint16_t*, const std::uint16_t*, int,
+                                                             std::uint16_t*);
+
+template <canon::GateFunction Gate>
 void gate_up_units(CpuIsa isa, const Rg16Record& record, const ExpertScales& scales,
                    const canon::A4Block* const* x_gate, const canon::A4Block* const* x_up,
                    int ncols, int unit_begin, int unit_end, canon::A4Block* const* h_blocks,
@@ -662,7 +680,7 @@ void gate_up_units(CpuIsa isa, const Rg16Record& record, const ExpertScales& sca
                 p[16 * c + i] = canon::a4_row_output(up_sums[static_cast<std::size_t>(2 * i + 1) * ncols + c], scales.alpha_up);
             }
         }
-        swiglu_bf16_n(isa, g, p, 16 * ncols, h);
+        gate_mul_bf16_n<Gate>(isa, g, p, 16 * ncols, h);
         canon::A4Block hq[kMaxColumns];
         quantize_a4(isa, h, 16 * ncols, scales.input_down, hq);
         for (int c = 0; c < ncols; ++c) { h_blocks[c][u] = hq[c]; }
@@ -684,6 +702,7 @@ void down_rows(CpuIsa isa, const Rg16Record& record, const ExpertScales& scales,
     }
 }
 
+template <canon::GateFunction Gate>
 void expert_forward(CpuIsa isa, const Rg16Record& record, const ExpertScales& scales, int ncols,
                     const std::uint16_t* const* x, std::uint16_t* const* y, int prefetch_bytes) {
     if (ncols < 1 || ncols > kMaxColumns) { throw std::invalid_argument("offloaded_moe: ncols must be in [1, 8]"); }
@@ -706,8 +725,19 @@ void expert_forward(CpuIsa isa, const Rg16Record& record, const ExpertScales& sc
         h_ptr[c]  = &hb[static_cast<std::size_t>(c) * kHBlocks];
         h_cptr[c] = h_ptr[c];
     }
-    gate_up_units(isa, record, scales, g_ptr, shared ? g_ptr : u_ptr, ncols, 0, kHBlocks, h_ptr, prefetch_bytes);
+    gate_up_units<Gate>(isa, record, scales, g_ptr, shared ? g_ptr : u_ptr, ncols, 0, kHBlocks, h_ptr, prefetch_bytes);
     down_rows(isa, record, scales, h_cptr, ncols, 0, kDownRowGroups, y, prefetch_bytes);
 }
+
+template void gate_up_units<canon::GateFunction::kSwiglu>(CpuIsa, const Rg16Record&, const ExpertScales&,
+                                                          const canon::A4Block* const*, const canon::A4Block* const*, int,
+                                                          int, int, canon::A4Block* const*, int);
+template void gate_up_units<canon::GateFunction::kGegluTanh>(CpuIsa, const Rg16Record&, const ExpertScales&,
+                                                            const canon::A4Block* const*, const canon::A4Block* const*, int,
+                                                            int, int, canon::A4Block* const*, int);
+template void expert_forward<canon::GateFunction::kSwiglu>(CpuIsa, const Rg16Record&, const ExpertScales&, int,
+                                                           const std::uint16_t* const*, std::uint16_t* const*, int);
+template void expert_forward<canon::GateFunction::kGegluTanh>(CpuIsa, const Rg16Record&, const ExpertScales&, int,
+                                                             const std::uint16_t* const*, std::uint16_t* const*, int);
 
 } // namespace infernix::ops::offloaded_moe

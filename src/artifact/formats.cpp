@@ -13,6 +13,9 @@ constexpr std::array kFormats = {
     std::pair{QType::INT32, std::string_view{"int32"}},
     std::pair{QType::Q2_G64_FP16, std::string_view{"q2_g64_fp16"}},
     std::pair{QType::Q4_G64_FP16, std::string_view{"q4_g64_fp16"}},
+    std::pair{QType::Q4_G32_FP16, std::string_view{"q4_g32_fp16"}},
+    std::pair{QType::Q4_G128_FP16, std::string_view{"q4_g128_fp16"}},
+    std::pair{QType::Q4_G256_FP16, std::string_view{"q4_g256_fp16"}},
     std::pair{QType::Q5_G64_FP16, std::string_view{"q5_g64_fp16"}},
     std::pair{QType::Q6_G64_FP16, std::string_view{"q6_g64_fp16"}},
     std::pair{QType::Q8_G32_FP16, std::string_view{"q8_g32_fp16"}},
@@ -50,6 +53,7 @@ constexpr std::array kLayouts = {
     std::pair{QuantLayout::G32ScaleRows16, std::string_view{"g32_scale_rows16_v1"}},
     std::pair{QuantLayout::Rg16, std::string_view{"nvfp4_rg16_v1"}},
     std::pair{QuantLayout::Mxfp8ExpertRg16, std::string_view{"mxfp8_expert_rg16_v1"}},
+    std::pair{QuantLayout::Gemma4ExpertRsK64, std::string_view{"gemma4_expert_rs_k64_v1"}},
 };
 
 } // namespace

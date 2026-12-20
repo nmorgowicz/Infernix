@@ -47,12 +47,18 @@ enum class QType : std::uint16_t {
     // GGUF Q8_0 blocks (an FP16 scale, then 32 int8 codes): the block geometry of Q8_0 PLE n-gram rows
     // (ops::ple_embed_q8_0), never a stored Weight format; Q8_0 matrices are imported as Q8_G32_FP16.
     GGML_Q8_0 = 24,
+    // Four-bit grouped codes with one FP16 scale per 32, 128 or 256 K elements (row-split; Gemma 4 31B's
+    // trunk projections, tensor-formats.md). Appended after 24: the container stores format names, so the
+    // values never reach an artifact.
+    Q4_G32_FP16  = 25,
+    Q4_G128_FP16 = 26,
+    Q4_G256_FP16 = 27,
     // GGUF 2-bit grid formats of the GSQ-RCO IQ3_XXS imports' routed experts (gate/up only; core/ggml_format.h).
-    GGML_IQ2_XXS = 25,
-    GGML_IQ2_XS  = 26,
+    GGML_IQ2_XXS = 28,
+    GGML_IQ2_XS  = 29,
     // GGUF Q5_0 blocks (an FP16 scale, a word of fifth bits, 16 bytes of low nibbles; codes q - 16): the down
     // matrices of the routed experts in Unsloth's Dynamic GGUFs (down only; core/ggml_format.h).
-    GGML_Q5_0 = 27,
+    GGML_Q5_0 = 30,
 };
 
 // Whether `format` is a row-scaled FP8 format (row_scale_v1: BF16 or FP32 row multipliers).
@@ -101,13 +107,17 @@ enum class QuantLayout : std::uint16_t {
     Mxfp8ExpertRg16 = 13,
     // ggml_expert_q5_0_v1: ggml_expert_{iq4_nl,q2_0}_v1's records with the down rows in Q5_0.
     GgmlExpertQ5_0 = 14,
+    // gemma4_expert_rs_k64_v1: [experts, hidden, intermediate] banks of 4 KiB-aligned records,
+    // gate || up || down as row_split_k128_v1 payloads, then zero tail bytes. Only q4_g32,
+    // q4_g64 and q5_g64 (docs/maintainer/storage-layouts.md §10).
+    Gemma4ExpertRsK64 = 15,
     // q8_tiles16 (Q8_G32_FP16 only; made at load, never stored: include/infernix/ops/q8_g32.h): [n, k], n a multiple
     // of 16 and k of 32, as 16-row tiles of 32-element blocks, tile-major and block ascending, a block's 512 code bytes
     // in inkling2 projections_dmma's lane order (lane 4 g + t: row 16 i + g's elements 8 t .. 8 t + 7, then row
     // 16 i + g + 8's), then (256-byte aligned) the FP16 scales in the same tile and block order, 16 a block (row
     // 16 i + g's at 2 g, row 16 i + g + 8's at 2 g + 1). The values are row_split_k128_v1's at k = padded k; whole
     // tiles of rows own k code bytes and k / 16 scale bytes a row.
-    Q8Tiles16 = 15,
+    Q8Tiles16 = 16,
 };
 
 // Whether `layout` stores a matrix of GGUF blocks (ggml_rows_v1 or ggml_tiles16_v1).
@@ -119,7 +129,8 @@ enum class QuantLayout : std::uint16_t {
 [[nodiscard]] constexpr bool is_expert_bank_layout(QuantLayout layout) noexcept {
     return layout == QuantLayout::ExpertRg16 || layout == QuantLayout::GgmlExpertIq4Nl ||
            layout == QuantLayout::GgmlExpertQ2_0 || layout == QuantLayout::GgmlExpertQ5_0 ||
-           layout == QuantLayout::Fp8ExpertB128 || layout == QuantLayout::Mxfp8ExpertRg16;
+           layout == QuantLayout::Fp8ExpertB128 || layout == QuantLayout::Mxfp8ExpertRg16 ||
+           layout == QuantLayout::Gemma4ExpertRsK64;
 }
 
 struct Weight {
@@ -155,6 +166,10 @@ struct Weight {
     // bf16_p12: the parent's escape list (qdata, qhigh and scales address this matrix's first row of
     // their planes; the row words index this list from the parent's first escape).
     const void* escapes = nullptr;
+    // Gemma Q4_G32/G128/G256_FP16: per-row BF16 multipliers (n values) the fused A8 prefill reads. A
+    // Parameters-owned device buffer derived once at load by linear_prepare_a8_rows; null when the
+    // weight has none (the A16 route does not read it).
+    const void* row_scales = nullptr;
 };
 
 } // namespace infernix

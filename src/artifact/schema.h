@@ -34,6 +34,9 @@ struct TensorObject {
     std::string id;
     Shape shape;
     std::string format;
+    // gemma4_expert_rs_k64_v1 only: the down-role format when it differs from `format` (gate/up).
+    // Absent means uniform.
+    std::optional<std::string> down_format;
     std::string layout;
     std::uint64_t offset = 0;
     std::uint64_t bytes  = 0;

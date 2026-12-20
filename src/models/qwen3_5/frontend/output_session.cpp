@@ -2,7 +2,7 @@
 #include "models/output_text.h"
 #include "models/qwen3_5/frontend/chat_template.h"
 #include "models/qwen3_5/frontend/reasoning_framing.h"
-#include "models/qwen3_5/frontend/reasoning_loop.h"
+#include "text/reasoning_loop.h"
 #include "text/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "runtime/contract/execution.h"
@@ -20,6 +20,20 @@
 #include <vector>
 
 namespace infernix::models::qwen3_5 {
+
+// The reasoning-loop measure lives in src/text/reasoning_loop.{h,cpp} (the single implementation; this
+// frontend used to carry its own copy, which our branch moved to text:: and Gemma shares).
+using infernix::text::append_tail;
+using infernix::text::append_words;
+using infernix::text::kLoopCheckTokens;
+using infernix::text::kLoopCoverage;
+using infernix::text::kLoopHistoryWords;
+using infernix::text::kLoopRunOnChars;
+using infernix::text::longest_hyphen_chain;
+using infernix::text::loop_passage_coverage;
+using infernix::text::LoopWord;
+using infernix::text::periodic_tail;
+
 namespace {
 namespace fi                                = frontend;
 using models::consume_generated_utf8;

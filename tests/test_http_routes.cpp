@@ -1,5 +1,9 @@
 #include "http_loopback_harness.h"
 #include "serve/http_server.h"
+#include "http_loopback_harness.h"
+#include "serve/translate.h"
+
+#include <atomic>
 
 #include <nlohmann/json.hpp>
 
@@ -23,10 +27,135 @@ int check(bool condition, const char* message) {
     return 1;
 }
 
+class AliasBackend final : public infernix::serve::test::LoopbackBackend {
+public:
+    AliasBackend() : LoopbackBackend("artifact-gemma") {}
+
+    const infernix::EngineOptions& engine_options() const override {
+        static const auto resolved = [] {
+            infernix::EngineOptions options;
+            options.max_context_auto = true;
+            options.max_context = 32768;
+            return options;
+        }();
+        return resolved;
+    }
+
+    infernix::serve::PreparedRequest prepare(
+        const infernix::serve::GenerationRequest& request,
+        infernix::serve::GenerationConsumerMode mode,
+        infernix::GenerationObservationOptions observation,
+        std::function<bool()> cancelled) const override {
+        const auto translated = infernix::serve::to_request_options(request, {}, {}, true);
+        top_k.store(translated.execution.sampling.top_k.value_or(-1));
+        return LoopbackBackend::prepare(request, mode, observation, std::move(cancelled));
+    }
+
+    infernix::serve::GenerationOutcome run(
+        infernix::serve::PreparedRequest& request, const infernix::serve::StreamSink*,
+        std::function<bool()>) override {
+        infernix::serve::GenerationOutcome outcome;
+        outcome.text = "answer";
+        outcome.prompt_tokens = request.prompt_tokens;
+        outcome.completion_tokens = 1;
+        outcome.finish_reason = infernix::FinishReason::StopToken;
+        return outcome;
+    }
+
+    mutable std::atomic<int> top_k{-1};
+};
+
+int test_model_aliases() {
+    int failures = 0;
+    for (const bool any_name : {false, true}) {
+        AliasBackend backend;
+        infernix::serve::ServeOptions options;
+        options.model_id_override = "131k";
+        options.max_context_auto = true;
+        options.max_context = 131072;
+        options.any_model_name = any_name;
+        options.log_stats_interval_ms = 0;
+        options.log_stats_panel = false;
+        httplib::Server probe;
+        options.port = probe.bind_to_any_port("127.0.0.1");
+        probe.stop();
+        auto logger = std::make_shared<spdlog::logger>(
+            "alias-test", std::make_shared<spdlog::sinks::null_sink_mt>());
+        infernix::serve::HttpServer server(options, std::move(logger));
+        if (!server.bind()) { return failures + check(false, "alias server could not bind"); }
+        server.attach(backend);
+        std::thread listener([&] { (void)server.listen(); });
+        httplib::Client client("127.0.0.1", options.port);
+        client.set_read_timeout(5, 0);
+        const auto catalog = client.Get("/v1/models");
+        failures += check(catalog && catalog->status == 200 &&
+                              Json::parse(catalog->body).at("data").size() == 1 &&
+                              Json::parse(catalog->body).at("data")[0].at("id") == "131k",
+                          "model catalog must list only the public alias");
+        failures += check(catalog && catalog->status == 200 &&
+                              Json::parse(catalog->body).at("data")[0].at("max_model_len") == 32768,
+                          "model catalog must publish resolved runtime context, not the requested auto ceiling");
+        const auto public_model = client.Get("/v1/models/131k");
+        failures += check(public_model && public_model->status == 200 &&
+                              Json::parse(public_model->body).at("max_model_len") == 32768,
+                          "single-model discovery must publish resolved runtime context");
+        const auto private_model = client.Get("/v1/models/artifact-gemma");
+        failures += check(private_model && private_model->status == 404,
+                          "model catalog must not expose the artifact name behind an alias");
+        Json body{{"model", any_name ? "client-hardcoded-name" : "131k"},
+                  {"messages", Json::array({Json{{"role", "user"}, {"content", "hello"}}})},
+                  {"top_k", 64}, {"max_tokens", 1}};
+        const auto chat = client.Post("/v1/chat/completions", body.dump(), "application/json");
+        // The test backend has the standard 20-candidate ceiling. The Engine spells no limit as 0.
+        failures += check(chat && chat->status == 200 &&
+                              Json::parse(chat->body).at("model") == "131k" && backend.top_k == 20,
+                          "Chat must narrow top-k 64 to the sampler's candidates and report the served alias");
+        body["top_k"] = 100;
+        const auto wide = client.Post("/v1/chat/completions", body.dump(), "application/json");
+        failures += check(wide && wide->status == 200 && backend.top_k == 20,
+                          "Chat must narrow a top-k above the sampler's candidates, not refuse it");
+        body["top_k"] = -1;
+        const auto disabled = client.Post("/v1/chat/completions", body.dump(), "application/json");
+        failures += check(disabled && disabled->status == 200 && backend.top_k == 0,
+                          "Chat must resolve top-k -1 (no limit) to the Engine's 0");
+        body["top_k"] = -2;
+        const auto negative = client.Post("/v1/chat/completions", body.dump(), "application/json");
+        failures += check(negative && negative->status == 400, "Chat must refuse a top-k below -1");
+        body["top_k"]       = 64;
+        body["temperature"] = 2;
+        const auto hot = client.Post("/v1/chat/completions", body.dump(), "application/json");
+        failures += check(hot && hot->status == 200, "Chat must accept temperature 2");
+        for (double temperature : {2.00000001, 5.0, 10.5}) {
+            body["temperature"] = temperature;
+            const auto too_hot = client.Post("/v1/chat/completions", body.dump(), "application/json");
+            failures += check(too_hot && too_hot->status == 400, "Chat must refuse temperature above 2");
+        }
+        body.erase("temperature");
+        body["top_k"] = 20;
+        body["model"] = "other-name";
+        const auto other = client.Post("/v1/chat/completions", body.dump(), "application/json");
+        failures += check(other && other->status == (any_name ? 200 : 404),
+                          "--any-model-name must be opt-in");
+        body["model"] = "";
+        const auto empty = client.Post("/v1/chat/completions", body.dump(), "application/json");
+        failures += check(empty && empty->status >= 400,
+                          "--any-model-name must not accept an empty model");
+        Json response{{"model", any_name ? "client-hardcoded-name" : "131k"}, {"input", "hello"}};
+        const auto result = client.Post("/v1/responses", response.dump(), "application/json");
+        failures += check(result && result->status == 200 &&
+                              Json::parse(result->body).at("model") == "131k",
+                          "Responses must also report the served alias");
+        server.stop();
+        listener.join();
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
     int failures = 0;
+    failures += test_model_aliases();
     using infernix::serve::api_route_pattern;
     using infernix::serve::canonical_api_path;
 

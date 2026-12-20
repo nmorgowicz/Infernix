@@ -105,6 +105,52 @@ std::string write_config(const std::string& text) {
 
 int main() {
     int failures       = 0;
+    const auto auto_context = parse({"infernix-serve", "model.ninfer", "--max-context", "auto",
+                                     "--gemma4-key-only-kv", "--no-prefix-reuse"});
+    const auto auto_engine = make_engine_options(auto_context);
+    failures += check(auto_context.max_context_auto && auto_context.max_context == 131072 &&
+                          auto_context.kv_capacity.mode == infernix::KvCapacityMode::Automatic &&
+                          auto_engine.max_context_auto && auto_engine.max_context == 131072 &&
+                          auto_engine.gemma4_key_only_kv,
+                      "serve adapter lost automatic context/key-only KV choices");
+    const auto numeric_context = parse({"infernix-serve", "model.ninfer", "--max-context", "auto",
+                                        "--max-context", "16384"});
+    failures += check(!numeric_context.max_context_auto && numeric_context.max_context == 16384 &&
+                          !parse({"infernix-serve", "model.ninfer"}).max_context_auto &&
+                          !parse({"infernix-serve", "model.ninfer"}).gemma4_key_only_kv,
+                      "numeric context/defaults must not enable Gemma memory choices");
+    const auto memory_config = write_config(
+        "max-context = \"auto\"\ngemma4-key-only-kv = true\n");
+    const auto configured_memory = parse({"infernix-serve", "model.ninfer", "--config", memory_config});
+    failures += check(configured_memory.max_context_auto && configured_memory.gemma4_key_only_kv &&
+                          make_engine_options(configured_memory).max_context_auto,
+                      "serve config did not carry Gemma memory choices");
+    std::filesystem::remove(memory_config);
+    failures += check(parse({"infernix-serve", "model.ninfer", "--max-context", "16384",
+                              "--max-context", "auto"}).max_context_auto,
+                      "last automatic context must replace numeric state");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--max-context", "auto",
+                              "--kv-capacity", "131072"}).kv_capacity.explicit_tokens == 131072,
+                      "the parser must retain Qwen's explicit auto-context ceiling; Gemma validates after model selection");
+    failures += check(!parse_error({"infernix-serve", "model.ninfer", "--gemma4-key-only-kv=1"}).empty(),
+                      "key-only KV must be a valueless opt-in flag");
+    const auto auto_chunk = parse({"infernix-serve", "model.ninfer", "--prefill-chunk", "auto"});
+    failures += check(auto_chunk.prefill_chunk_auto && auto_chunk.prefill_chunk == 0 &&
+                          !parse({"infernix-serve", "model.ninfer"}).prefill_chunk_auto,
+                      "prefill auto must be distinct from the unset model default");
+    const auto numeric_chunk = parse({"infernix-serve", "model.ninfer", "--prefill-chunk", "auto",
+                                       "--prefill-chunk", "256"});
+    failures += check(numeric_chunk.prefill_chunk == 256 && !numeric_chunk.prefill_chunk_auto &&
+                          parse({"infernix-serve", "model.ninfer", "--prefill-chunk", "256",
+                                 "--prefill-chunk", "auto"}).prefill_chunk_auto,
+                      "last prefill chunk option must replace both numeric and auto state");
+    failures += check(!parse_error({"infernix-serve", "model.ninfer", "--prefill-chunk", "0"}).empty(),
+                      "explicit prefill chunk zero must not mean auto");
+    for (const char* top_k : {"0", "20", "21", "64", "65", "100", "500"}) {
+        failures += check(parse({"infernix-serve", "model.ninfer", "--top-k", top_k})
+                                  .sampling_overrides.top_k == std::stoi(top_k),
+                          "serve top-k parser must keep any non-negative value for Engine to clamp");
+    }
     failures += check(parse({"infernix-serve", "model.ninfer"}).rope_yarn_factor == 1.0F,
                       "serving YaRN must default off");
     for (const auto* host : {"127.0.0.1", "127.1.2.3", "localhost", "::1", "[::1]"}) {
@@ -418,6 +464,38 @@ int main() {
                               (std::string(architecture) + " refused the --cpu-rates default").c_str());
         }
     }
+    {
+        // The Qwen families and Inkling 2 read these; on Gemma 4 the next-turn pass fails at an idle moment and
+        // end-in-thinking reads nowhere, so the server refuses both at startup instead, and only when given.
+        const auto refused_flag = [&](const char* flag, const char* architecture, std::vector<std::string> arguments) {
+            try {
+                infernix::serve::refuse_unsupported_options(parse(arguments), architecture);
+            } catch (const std::invalid_argument& error) {
+                return std::string(error.what()).find(flag) != std::string::npos;
+            }
+            return false;
+        };
+        for (const auto& [flag, given] : {std::pair{"--cache-next-turn-ms", std::vector<std::string>{"300"}},
+                                          {"--end-in-thinking", std::vector<std::string>{"allow"}}}) {
+            std::vector<std::string> arguments = {"infernix-serve", "model.ninfer", flag};
+            arguments.insert(arguments.end(), given.begin(), given.end());
+            failures += check(refused_flag(flag, "Gemma4ForCausalLM", arguments),
+                              (std::string("Gemma4 accepted ") + flag + ", which it reads nowhere").c_str());
+            for (const char* architecture : {"Qwen3_5ForCausalLM", "Qwen3_5MoeForCausalLM", "Qwen4ExpForCausalLM",
+                                             "Qwen4MoeForCausalLM", "Inkling2LoopForCausalLM"}) {
+                failures += check(!refused_flag(flag, architecture, arguments),
+                                  (std::string(architecture) + " refused " + flag).c_str());
+            }
+            failures += check(!refused_flag(flag, "Gemma4ForCausalLM", {"infernix-serve", "model.ninfer"}),
+                              (std::string("Gemma4 refused the omitted ") + flag).c_str());
+        }
+        failures += check(parse({"infernix-serve", "model.ninfer", "--end-in-thinking", "refuse"})
+                                  .end_turn_in_thinking.has_value() &&
+                              !*parse({"infernix-serve", "model.ninfer", "--end-in-thinking", "refuse"})
+                                        .end_turn_in_thinking &&
+                              !parse({"infernix-serve", "model.ninfer"}).end_turn_in_thinking.has_value(),
+                          "--end-in-thinking did not keep its explicit refuse apart from the default");
+    }
     failures += check(parse({"infernix-serve", "model.ninfer", "--expert-a4-activations"}).expert_a4_activations &&
                           !parse({"infernix-serve", "model.ninfer"}).expert_a4_activations,
                       "--expert-a4-activations did not parse (default off)");
@@ -613,7 +691,8 @@ int main() {
     failures += check(
         !defaults.sampling_overrides.temperature && !defaults.sampling_overrides.top_p &&
             !defaults.sampling_overrides.top_k && !defaults.sampling_overrides.presence_penalty &&
-            !defaults.sampling_overrides.frequency_penalty,
+            !defaults.sampling_overrides.frequency_penalty &&
+            !defaults.sampling_overrides.repetition_penalty,
         "server defaults unexpectedly override registered model sampling");
     failures += check(resolve_public_model_id(defaults, "artifact-model") == "artifact-model",
                       "artifact model id was not selected by default");
@@ -641,6 +720,43 @@ int main() {
     failures += check(parse({"infernix-serve", "model.ninfer", "--kv-dtype", "bf16p"}).kv_cache ==
                           infernix::KvCacheStorage::Bf16Packed,
                       "--kv-dtype bf16p did not select packed BF16 KV");
+    failures += check(parse({"infernix-serve", "model.ninfer"}).gemma4_qk == infernix::ops::Gemma4QkMode::BFloat16,
+                      "--gemma4-qk must default to bf16");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--gemma4-qk", "fp8"}).gemma4_qk ==
+                          infernix::ops::Gemma4QkMode::Fp8,
+                      "--gemma4-qk fp8 was not parsed");
+    failures += check(parse({"infernix-serve", "model.ninfer"}).gemma4_sliding_kv == infernix::KvCacheStorage::BFloat16,
+                      "--gemma4-sliding-kv must default to bf16");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--gemma4-sliding-kv", "fp8"}).gemma4_sliding_kv ==
+                          infernix::KvCacheStorage::Fp8E4M3Row256,
+                      "--gemma4-sliding-kv fp8 was not parsed");
+    bool sliding_int8_rejected = false;
+    try {
+        (void)parse({"infernix-serve", "model.ninfer", "--gemma4-sliding-kv", "int8"});
+    } catch (const std::invalid_argument&) { sliding_int8_rejected = true; }
+    failures += check(sliding_int8_rejected, "--gemma4-sliding-kv int8 was accepted");
+    failures += check(parse({"infernix-serve", "model.ninfer"}).gemma4_q5_prefill == infernix::Gemma4Q5Prefill::A16,
+                      "--gemma4-q5-prefill must default to a16");
+    failures += check(parse({"infernix-serve", "model.ninfer"}).gemma4_fp8_prefill_split_k ==
+                          infernix::Gemma4Fp8PrefillSplitK::Off,
+                      "--gemma4-fp8-prefill-split-k must default to off");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--gemma4-fp8-prefill-split-k", "on"})
+                          .gemma4_fp8_prefill_split_k == infernix::Gemma4Fp8PrefillSplitK::On,
+                      "--gemma4-fp8-prefill-split-k on was not parsed");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--gemma4-q5-prefill", "fp8"}).gemma4_q5_prefill ==
+                          infernix::Gemma4Q5Prefill::Fp8,
+                      "--gemma4-q5-prefill fp8 was not parsed");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--gemma4-q5-prefill", "int8-g32"}).gemma4_q5_prefill ==
+                          infernix::Gemma4Q5Prefill::Int8G32,
+                      "--gemma4-q5-prefill int8-g32 was not parsed");
+    failures += check(parse({"infernix-serve", "model.ninfer", "--gemma4-q5-prefill", "int8-g64"}).gemma4_q5_prefill ==
+                          infernix::Gemma4Q5Prefill::Int8G64,
+                      "--gemma4-q5-prefill int8-g64 was not parsed");
+    bool q5_int8_rejected = false;
+    try {
+        (void)parse({"infernix-serve", "model.ninfer", "--gemma4-q5-prefill", "int8"});
+    } catch (const std::invalid_argument&) { q5_int8_rejected = true; }
+    failures += check(q5_int8_rejected, "--gemma4-q5-prefill int8 was accepted");
     failures += check(!parse({"infernix-serve", "model.ninfer"}).kv_window_cache &&
                           !parse({"infernix-serve", "model.ninfer", "--kv-window-dtype", "auto"}).kv_window_cache &&
                           parse({"infernix-serve", "model.ninfer", "--kv-window-dtype", "bf16"}).kv_window_cache ==
@@ -892,6 +1008,23 @@ int main() {
     } catch (const std::invalid_argument&) { high_merged_rejected = true; }
     failures += check(high_merged_rejected, "--vision-max-merged above 32768 was accepted");
 
+    // Gemma 4's image budget: the artifact's default when unset, its declared set when given, and --vision to apply.
+    failures += check(defaults.vision_max_soft_tokens == 0, "the image budget does not default to the artifact's");
+    const ServeOptions soft = parse({"infernix-serve", "model.ninfer", "--vision",
+                                     "--vision-max-soft-tokens", "1120"});
+    failures += check(soft.enable_vision && soft.vision_max_soft_tokens == 1120,
+                      "--vision-max-soft-tokens did not reach serving options");
+    bool soft_unlisted_rejected = false;
+    try {
+        (void)parse({"infernix-serve", "model.ninfer", "--vision", "--vision-max-soft-tokens", "300"});
+    } catch (const std::invalid_argument&) { soft_unlisted_rejected = true; }
+    failures += check(soft_unlisted_rejected, "--vision-max-soft-tokens accepted a value outside 70/140/280/560/1120");
+    bool soft_without_vision_rejected = false;
+    try {
+        (void)parse({"infernix-serve", "model.ninfer", "--vision-max-soft-tokens", "280"});
+    } catch (const std::invalid_argument&) { soft_without_vision_rejected = true; }
+    failures += check(soft_without_vision_rejected, "--vision-max-soft-tokens without --vision was accepted");
+
     bool implicit_backend_rejected = false;
     try {
         (void)parse({"infernix-serve", "model.ninfer", "--draft-tokens", "3"});
@@ -1052,10 +1185,11 @@ int main() {
         failures += check(rejected, "--ram-resize must reject another value");
     }
     // --end-in-thinking: a reply may not end while its thinking is open unless allowed.
-    failures += check(!parse({"infernix-serve", "model.ninfer"}).end_turn_in_thinking &&
-                          parse({"infernix-serve", "model.ninfer", "--end-in-thinking", "allow"}).end_turn_in_thinking &&
+    failures += check(!parse({"infernix-serve", "model.ninfer"}).end_turn_in_thinking.value_or(false) &&
+                          parse({"infernix-serve", "model.ninfer", "--end-in-thinking", "allow"}).end_turn_in_thinking
+                                  .value_or(false) &&
                           !parse({"infernix-serve", "model.ninfer", "--end-in-thinking", "allow", "--end-in-thinking",
-                                  "refuse"}).end_turn_in_thinking,
+                                  "refuse"}).end_turn_in_thinking.value_or(false),
                       "--end-in-thinking must default to refuse and parse allow and refuse");
     {
         bool rejected = false;
@@ -1492,21 +1626,47 @@ int main() {
     const ServeOptions sampling =
         parse({"infernix-serve", "model.ninfer", "--temperature", "0", "--top-p", "0.9", "--top-k",
                "20", "--min-p", "0.1", "--presence-penalty", "1.25", "--frequency-penalty", "-0.5",
-               "--seed", "0"});
+               "--repetition-penalty", "1.15", "--seed", "0"});
     failures += check(sampling.sampling_overrides.temperature == 0.0F &&
                           sampling.sampling_overrides.top_p == 0.9F &&
                           sampling.sampling_overrides.top_k == 20 &&
                           sampling.sampling_overrides.min_p == 0.1F &&
                           sampling.sampling_overrides.presence_penalty == 1.25F &&
                           sampling.sampling_overrides.frequency_penalty == -0.5F &&
+                          sampling.sampling_overrides.repetition_penalty == 1.15F &&
                           sampling.sampling_overrides.seed == 0,
                       "server sampling flags did not preserve explicit values and zeros");
-    bool oversized_top_k_rejected = false;
-    try {
-        (void)parse({"infernix-serve", "model.ninfer", "--top-k", "21"});
-    } catch (const std::invalid_argument&) { oversized_top_k_rejected = true; }
-    failures += check(oversized_top_k_rejected,
-                      "server accepted top_k beyond the executable candidate domain");
+    failures += check(!parse_error({"infernix-serve", "model.ninfer", "--top-k", "-1"}).empty(),
+                      "server accepted a negative top_k");
+    const ServeOptions extreme =
+        parse({"infernix-serve", "model.ninfer", "--temperature", "10", "--presence-penalty", "-5",
+               "--frequency-penalty", "5"});
+    failures += check(extreme.sampling_overrides.temperature == 10.0F &&
+                          extreme.sampling_overrides.presence_penalty == -5.0F &&
+                          extreme.sampling_overrides.frequency_penalty == 5.0F,
+                      "server sampling flags did not accept the documented temperature and penalty bounds");
+    for (const std::vector<std::string>& beyond :
+         {std::vector<std::string>{"--temperature", "10.01"},
+          std::vector<std::string>{"--temperature", "-0.1"},
+          std::vector<std::string>{"--presence-penalty", "5.01"},
+          std::vector<std::string>{"--frequency-penalty", "-5.01"}}) {
+        std::vector<std::string> arguments{"infernix-serve", "model.ninfer"};
+        arguments.insert(arguments.end(), beyond.begin(), beyond.end());
+        failures += check(!parse_error(arguments).empty(),
+                          "server sampling flag accepted a value beyond its bound");
+    }
+    for (const char* penalty : {"0.01", "0.5", "1", "1.15", "100"}) {
+        const ServeOptions repetition =
+            parse({"infernix-serve", "model.ninfer", "--repetition-penalty", penalty});
+        failures += check(repetition.sampling_overrides.repetition_penalty == std::stof(penalty),
+                          "server repetition penalty inside [0.01,100] was not preserved");
+    }
+    for (const char* penalty : {"0", "-1", "0.009", "100.01", "0.0099999999", "100.000001",
+                                "nan", "inf", "-inf", "1e309", "not-a-number", "true", ""}) {
+        failures += check(!parse_error({"infernix-serve", "model.ninfer", "--repetition-penalty",
+                                       penalty}).empty(),
+                          "server accepted an invalid repetition penalty");
+    }
 
     GenerationRequest request;
     request.max_tokens   = 1;
@@ -1525,6 +1685,18 @@ int main() {
                           inherited_sampling.execution.sampling.top_p == 0.9F &&
                           inherited_sampling.execution.sampling.seed == 0,
                       "server sampling overrides did not reach Engine options");
+    failures += check(inherited_sampling.execution.sampling.repetition_penalty == 1.15F,
+                      "server repetition penalty did not reach Engine options");
+    failures += check(!to_request_options(request, defaults, semantics, defaults.allow_prefix_reuse)
+                           .execution.sampling.repetition_penalty,
+                      "default server unexpectedly overrides the model's neutral repetition penalty");
+    for (const double penalty : {0.01, 0.5, 1.0, 1.15, 100.0}) {
+        request.sampling.repetition_penalty = penalty;
+        failures += check(to_request_options(request, sampling, semantics, sampling.allow_prefix_reuse)
+                                  .execution.sampling.repetition_penalty == static_cast<float>(penalty),
+                          "request repetition penalty did not override the server, including neutral 1");
+    }
+    request.sampling.repetition_penalty.reset();
     request.sampling.temperature = 1.1;
     failures += check(to_request_options(request, sampling, semantics, sampling.allow_prefix_reuse)
                               .execution.sampling.temperature == 1.1F,
@@ -1559,6 +1731,23 @@ int main() {
         failures += check(at_edges.temperature == 2.0F && at_edges.top_p == 1.0F && at_edges.min_p == 0.0F &&
                               tiny.temperature && *tiny.temperature > 0.0F,
                           "a sampling value at its range's edge was refused or changed");
+    }
+    // Gemma's wider candidate ceiling applies both to inherited and explicit top-k.
+    {
+        ServeOptions wide = defaults;
+        wide.max_top_k = 64;
+        wide.sampling_overrides.top_k = 64;
+        GenerationRequest bare;
+        bare.max_tokens = 1;
+        const auto bare_semantics = resolve_prompt_semantics(bare, wide);
+        failures += check(to_request_options(bare, wide, bare_semantics, true).execution.sampling.top_k == 64,
+                          "an omitted top-k must inherit the Gemma server setting");
+        for (const int requested : {-1, 0, 12, 20, 40, 64, 65, 500}) {
+            bare.sampling.top_k = requested;
+            const auto sampling = to_request_options(bare, wide, bare_semantics, true).execution.sampling;
+            const int expected = requested < 0 ? 0 : (requested > 64 ? 64 : requested);
+            failures += check(sampling.top_k == expected, "incorrect Gemma request top-k");
+        }
     }
     failures += check(
         to_request_options(request, thinking_budget, semantics, thinking_budget.allow_prefix_reuse)
@@ -1655,6 +1844,17 @@ int main() {
                               settle_thinking_budget(no_room_default, 20000U, 8192, kClose) == 20000U &&
                               !settle_thinking_budget(no_room, std::nullopt, 8192, kClose),
                           "--no-thinking-answer-room changed a budget");
+        // The cm2 roleplay profiles (--default-thinking-budget 8192, --default-max-tokens 16384) compose with the
+        // server ceiling: a 4,096 ceiling cuts the profile's 8,192 default and a client's own 8,192 alike, and without
+        // a ceiling the default stands inside the answer room.
+        const auto cm2 = parse({"infernix-serve", "model.ninfer", "--default-thinking-budget", "8192",
+                                "--default-max-tokens", "16384", "--max-thinking-budget", "4096"});
+        const auto cm2_no_ceiling = parse({"infernix-serve", "model.ninfer",
+                                           "--default-thinking-budget", "8192", "--default-max-tokens", "16384"});
+        failures += check(settle_thinking_budget(cm2, std::nullopt, 16384, kClose) == 4096U &&
+                              settle_thinking_budget(cm2_no_ceiling, std::nullopt, 16384, kClose) == 8192U &&
+                              settle_thinking_budget(cm2, 8192U, 16384, kClose) == 4096U,
+                          "the cm2 profile's 8,192 default did not compose with --max-thinking-budget");
         // Without an answer room (turned off, or an output limit below its threshold), and where a ceiling or the
         // default lands within the close of the limit, the budget comes down to the last one that closes, never up; a
         // limit shorter than any close keeps the budget at the limit, which ends thinking first.
@@ -1738,6 +1938,12 @@ int main() {
                           "an Inkling 2 request did not get the answer room");
         settled = settle(turn, large_default, inkling);
         failures += check(settled.controls.budget == 6144U, "--default-thinking-budget did not reach Inkling 2");
+        // The Gemma generation-opener summary (our 3d169d33) takes the same settle path; the cm2 server's ceiling
+        // bounds its 8,192 default.
+        const infernix::PromptSummary gemma_ceiling_opener{.opens_reasoning = true, .prompt_tokens = 1000};
+        settled = settle(turn, cm2, gemma_ceiling_opener);
+        failures += check(settled.enabled && settled.controls.budget == 4096U,
+                          "a Gemma generation-opener prompt did not take the settled budget under the ceiling");
         GenerationRequest own = turn;
         own.thinking_budget   = 1500;
         settled = settle(own, defaults, inkling);
@@ -1763,6 +1969,21 @@ int main() {
         settled = settle(turn, server_off, qwen_plain);
         failures += check(!settled.enabled && !settled.controls.budget,
                           "--no-thinking gave a Qwen prompt that cannot think a budget");
+        // A Gemma 4 generation prompt ends at the model-turn opener (`<|turn>model\n`, the embedded
+        // template's suffix): the model opens its own thought channel, so the request settles thinking
+        // with the answer room and a server default budget, exactly like an Inkling 2 request.
+        const infernix::PromptSummary gemma_opener{.opens_reasoning = true, .prompt_tokens = 1000};
+        settled = settle(turn, defaults, gemma_opener);
+        failures += check(settled.enabled && settled.controls.budget == 6144U && !settled.effort,
+                          "a Gemma generation-opener prompt did not settle the answer room");
+        settled = settle(turn, large_default, gemma_opener);
+        failures += check(settled.enabled && settled.controls.budget == 6144U,
+                          "--default-thinking-budget did not reach a Gemma generation-opener prompt");
+        GenerationRequest gemma_own = turn;
+        gemma_own.thinking_budget = 1500;
+        settled = settle(gemma_own, defaults, gemma_opener);
+        failures += check(settled.enabled && settled.controls.budget == 1500U,
+                          "a Gemma generation-opener request's own budget did not stand");
         // An Inkling 2 prompt that opened the answer (POST /v1/decide: its token constraints own every output step)
         // opens no reasoning: no budget, whatever the server's default.
         const infernix::PromptSummary inkling_answer{.prompt_tokens = 100};
@@ -1812,6 +2033,8 @@ int main() {
                       "serve help omits --thinking-budget-message");
     failures += check(serve_usage_text("infernix-serve").find("--vision") != std::string::npos,
                       "serve help omits --vision");
+    failures += check(serve_usage_text("infernix-serve").find("--vision-max-soft-tokens") != std::string::npos,
+                      "serve help omits --vision-max-soft-tokens");
     failures += check(serve_usage_text("infernix-serve").find("--usage-chunk-choice") !=
                           std::string::npos,
                       "serve help omits --usage-chunk-choice");

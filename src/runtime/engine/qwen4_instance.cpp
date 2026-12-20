@@ -66,7 +66,7 @@ public:
         reading.device_free += kept_.device_bytes;
         reading.local_usage    = less(reading.local_usage, kept_.device_bytes);
         reading.physical_used  = less(reading.physical_used, kept_.device_bytes);
-        if (reading.physical_free != 0) { reading.physical_free += kept_.device_bytes; }
+        if (reading.physical_free && *reading.physical_free != 0) { *reading.physical_free += kept_.device_bytes; }
         reading.nonlocal_usage = less(reading.nonlocal_usage, kept_.pinned_bytes);
         return reading;
     }
@@ -1592,10 +1592,10 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                                      : " (" + std::to_string(mib(before.budget_allowance)) + " MiB past the OS budget)";
         // NVML's device-wide figures, which see other processes' memory where the budget does not (issue #68).
         const std::string physical =
-            before.physical_used == 0 && after.physical_free == 0
+            before.physical_used == 0 && !after.physical_free
                 ? std::string()
                 : "; every process used " + std::to_string(mib(before.physical_used)) + " MiB before loading and " +
-                      std::to_string(mib(after.physical_free)) + " MiB is free after startup (NVML)";
+                      std::to_string(mib(after.physical_free.value_or(0))) + " MiB is free after startup (NVML)";
         char line[832];
         std::snprintf(line, sizeof(line),
                       "VRAM ledger: %llu MiB card, %s, %llu in use before loading%s; %s; reserve %llu (%u graphs); "

@@ -29,8 +29,9 @@ SAMPLING_FIELDS = (
 )
 
 
-def validate_sampling(value: dict, path: Path) -> None:
-    """The presets src/models/qwen3_5/frontend/frontend.cpp sampling_presets accepts."""
+def validate_sampling(value: dict, path: Path, *, architecture: str) -> None:
+    """Validate presets against the consuming architecture's sampler domain."""
+    max_top_k = 64 if architecture == "Gemma4ForCausalLM" else 20
     unknown = set(value) - {"thinking", "non_thinking", "source"}
     if unknown:
         raise ValueError(f"{path}: unknown sampling members {sorted(unknown)}")
@@ -55,16 +56,21 @@ def validate_sampling(value: dict, path: Path) -> None:
             raise ValueError(f"{path}: {mode}.temperature {temperature!r} is positive but rounds to 0 in FP32; "
                              "write 0 for greedy decoding or a value of at least 1.4e-45")
         top_k = preset.get("top_k")
-        if type(top_k) is not int or not 1 <= top_k <= 20:
-            raise ValueError(f"{path}: {mode}.top_k must be an integer in [1,20]")
-        if "repetition_penalty" in preset:
-            # As the runtime: a JSON number (not a boolean) equal to 1.
-            penalty = preset["repetition_penalty"]
-            if isinstance(penalty, bool) or not isinstance(penalty, (int, float)) or penalty != 1:
-                raise ValueError(f"{path}: {mode}.repetition_penalty must be the number 1 (the sampler has none)")
+        if type(top_k) is not int or not 1 <= top_k <= max_top_k:
+            raise ValueError(f"{path}: {mode}.top_k must be an integer in [1,{max_top_k}]")
+        repetition = preset.get("repetition_penalty", 1)
+        if isinstance(repetition, bool) or not isinstance(repetition, (int, float)):
+            raise ValueError(f"{path}: {mode}.repetition_penalty must be a number")
+        if architecture == "Gemma4ForCausalLM":
+            if not 0.01 <= repetition <= 100.0:
+                raise ValueError(
+                    f"{path}: {mode}.repetition_penalty must be finite and in [0.01,100]"
+                )
+        elif repetition != 1:
+            raise ValueError(f"{path}: {mode}.repetition_penalty must be the number 1 (the sampler has none)")
 
 # Must stay byte-identical to kQwenSplitPattern in
-# src/models/qwen3_5/frontend/tokenizer.cpp: the runtime tokenizer validates
+# src/text/tokenizer.cpp: the runtime tokenizer validates
 # tokenizer.json's Split pattern for exact equality and rejects any artifact whose
 # pattern differs.
 STD_QWEN_SPLIT_PATTERN = (
@@ -320,17 +326,18 @@ def load_resources(
     model_dir: Path,
     *,
     vocab_size: int,
+    architecture: str,
     vision_config: Mapping[str, int] | None = None,
     overrides: Mapping[str, str | Path] | None = None,
     qwen_normalizers: bool = True,
     required_stop_token: str | None = None,
     video_processor_class: str | None = None,
 ) -> tuple[dict[str, dict[str, str]], dict[str, bytes], int, tuple[int, ...]]:
-    """The selected resources' bytes, the public token count and the special token ids. ``qwen_normalizers``
-    rewrites Qwen tokenizer resources to the forms the Qwen frontend requires; other families (Inkling2Loop) keep
-    their resources byte for byte. ``required_stop_token``: a token the generation config must stop at (Inkling's
-    end-of-sampling control). ``video_processor_class``: the processor_class the video preprocessor config must
-    name (Qwen4's, which selects its frame wrapper in the frontend)."""
+    """Select resources and their public token domain. ``qwen_normalizers`` rewrites Qwen tokenizer resources to the
+    forms the Qwen frontend requires; other families keep their resources byte for byte, and Gemma keeps its own
+    split/BOS semantics and only drops the inert embedded template. ``required_stop_token``: a token the generation
+    config must stop at (Inkling's end-of-sampling control). ``video_processor_class``: the processor_class the video
+    preprocessor config must name (Qwen4's, which selects its frame wrapper in the frontend)."""
     overrides = {} if overrides is None else dict(overrides)
     roles = {"text": TEXT_RESOURCES + tuple(r for r in OPTIONAL_TEXT_RESOURCES if r in overrides)}
     if vision_config is not None:
@@ -357,7 +364,7 @@ def load_resources(
                     raise ValueError(f"{path}: resource must contain a JSON object")
                 parsed[role] = value
                 if role == "sampling.json":
-                    validate_sampling(value, path)
+                    validate_sampling(value, path, architecture=architecture)
                 if component == "vision":
                     validate_vision_resource(value, path, video=role == "video_preprocessor_config.json")
                     if (role == "video_preprocessor_config.json" and video_processor_class is not None
@@ -383,10 +390,28 @@ def load_resources(
             payloads[object_id] = data
     tokenizer_json = parsed["tokenizer.json"]
     tokenizer_config = parsed["tokenizer_config.json"]
-    if qwen_normalizers:
+    if architecture == "Gemma4ForCausalLM":
+        if _drop_embedded_chat_template(tokenizer_config):
+            payloads["resource/text/tokenizer_config.json"] = _dump_json(tokenizer_config)
+            print("dropped tokenizer_config.json inert embedded chat template", flush=True)
+        if _fill_empty_structures(tokenizer_json):
+            payloads["resource/text/tokenizer.json"] = _dump_json(tokenizer_json)
+            print("wrote the empty merges / added_tokens arrays the tokenizer loader requires", flush=True)
+        if _normalize_added_decoder(tokenizer_json, tokenizer_config):
+            payloads["resource/text/tokenizer_config.json"] = _dump_json(tokenizer_config)
+            print(
+                "built tokenizer_config.json added_tokens_decoder "
+                f"({len(tokenizer_config['added_tokens_decoder'])} tokens)",
+                flush=True,
+            )
+    elif qwen_normalizers:
         _apply_qwen_normalizers(tokenizer_json, tokenizer_config, payloads)
     _validate_structures(tokenizer_json, tokenizer_config)
-    _validate_pipeline_options(tokenizer_json)
+    # Gemma's compiled tokenizer (src/models/gemma4/frontend/tokenizer.cpp) reads only the vocabulary, the merges and
+    # the added tokens; it never parses the pipeline descriptions, so the generic src/text pipeline validation (the
+    # Inkling semantics) does not apply to its resources — a SentencePiece-style description and byte_fallback stay.
+    if architecture != "Gemma4ForCausalLM":
+        _validate_pipeline_options(tokenizer_json)
     _validate_added_tokens(tokenizer_json, tokenizer_config)
     _validate_merges(tokenizer_json)
     count, special = token_domain(tokenizer_json, tokenizer_config, vocab_size)

@@ -97,9 +97,22 @@ infernix_add_test(infernix_decode_graph_test GPU SOURCES "${CMAKE_CURRENT_LIST_D
   LIBRARIES infernix_core)
 set_tests_properties(infernix_decode_graph_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# The development phase timer: environment probe at first use, request boundary, span vs gap, a
+# stream capture that must not gain event nodes, and a ring drain.
+infernix_add_test(infernix_phase_timing_test GPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_phase_timing.cu"
+  LIBRARIES infernix_core)
+set_tests_properties(infernix_phase_timing_test PROPERTIES SKIP_RETURN_CODE 77)
+
 infernix_add_test(infernix_decode_graph_gated_test GPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_decode_graph_gated.cu"
   LIBRARIES infernix_core)
 set_tests_properties(infernix_decode_graph_gated_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# The development graph marker collector (core/graph_timing.{h,cu}): real tiny graphs for capture
+# without replay, one replay, repeated replays (sampled last), reset, stream change, busy/no-wait,
+# event record node count and cleanup.
+infernix_add_test(infernix_graph_timing_test GPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_graph_timing.cu"
+  LIBRARIES infernix_core)
+set_tests_properties(infernix_graph_timing_test PROPERTIES SKIP_RETURN_CODE 77)
 
 if(INFERNIX_PDL_SKEW)
   # The PDL skew build's graph skew (core/pdl_skew.h): stale reads before the wait, none after it.
@@ -197,6 +210,16 @@ endif()
 infernix_add_test(infernix_jinja_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_jinja.cpp"
   LIBRARIES infernix_jinja infernix::json)
+
+# The reasoning-loop guard's repeated-passage measure, shared by every frontend with a thinking control (CPU only).
+infernix_add_test(infernix_text_reasoning_loop_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_reasoning_loop.cpp"
+  LIBRARIES infernix_text)
+
+# The thinking budget's license and control boundary, the capacity check and the loop guard's actions (CPU only).
+infernix_add_test(infernix_text_thinking_tracker_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_thinking_tracker.cpp"
+  LIBRARIES infernix_text)
 
 # One JSON object by syntax alone, numbers of any size kept (RX-51).
 infernix_add_test(infernix_json_object_text_test CPU

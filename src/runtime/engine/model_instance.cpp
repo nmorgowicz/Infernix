@@ -131,6 +131,7 @@ OptionModels option_models_of(models::Architecture architecture, bool offloaded_
                                  : option_models(OptionModel::Qwen35Dense) | option_models(OptionModel::Qwen35Moe);
     case models::Architecture::Qwen4: return kQwen4Models;
     case models::Architecture::Inkling2Loop: return option_models(OptionModel::Inkling2);
+    case models::Architecture::Gemma4: return option_models(OptionModel::Gemma4);
     }
     return 0;
 }
@@ -138,6 +139,46 @@ OptionModels option_models_of(models::Architecture architecture, bool offloaded_
 void validate_engine_options(const EngineOptions& options, models::Architecture architecture,
                              bool offloaded_experts) {
     validate_common_engine_options(options);
+    if (architecture != models::Architecture::Gemma4) {
+        if (options.gemma4_key_only_kv) {
+            throw std::invalid_argument("--gemma4-key-only-kv is supported only for Gemma4");
+        }
+        if (options.gemma4_sliding_kv != KvCacheStorage::BFloat16) {
+            throw std::invalid_argument("--gemma4-sliding-kv fp8 is supported only for Gemma4");
+        }
+        if (options.gemma4_q5_prefill != Gemma4Q5Prefill::A16) {
+            throw std::invalid_argument("--gemma4-q5-prefill fp8|int8-g32|int8-g64 is supported only for Gemma4");
+        }
+        if (options.gemma4_fp8_prefill_split_k != Gemma4Fp8PrefillSplitK::Off) {
+            throw std::invalid_argument("--gemma4-fp8-prefill-split-k is supported only for Gemma4");
+        }
+        // Int8G64 is the 26B-A4B routed-expert prefill's default (apps/cli, apps/perplexity and the
+        // launcher profiles carry it; the launcher omits the flag because it equals it), so every
+        // non-Gemma start inherits that value without asking for it. LoadOptions forces A16 for a
+        // non-Gemma architecture anyway; only a deliberate non-default value is refused here.
+        if (options.gemma4_moe_prefill != Gemma4MoePrefill::A16 &&
+            options.gemma4_moe_prefill != Gemma4MoePrefill::Int8G64) {
+            throw std::invalid_argument("--gemma4-moe-prefill int8-g32 is supported only for Gemma4 (int8-g64 is the "
+                                        "26B-A4B default and is ignored on another architecture)");
+        }
+        if (options.allow_shared_memory) {
+            throw std::invalid_argument("--allow-shared-memory is supported only for Gemma4");
+        }
+    }
+    // Gemma 4's image budget (--vision-max-soft-tokens); Qwen bounds images with --vision-max-merged instead, so
+    // carrying this one elsewhere would be an option nothing reads.
+    if (options.vision_max_soft_tokens != 0) {
+        if (architecture != models::Architecture::Gemma4) {
+            throw std::invalid_argument("--vision-max-soft-tokens is Gemma4's; Qwen's is --vision-max-merged");
+        }
+        const std::uint32_t budget = options.vision_max_soft_tokens;
+        if (budget != 70 && budget != 140 && budget != 280 && budget != 560 && budget != 1120) {
+            throw std::invalid_argument("--vision-max-soft-tokens must be one of 70, 140, 280, 560 or 1120");
+        }
+        if (!options.enable_vision) {
+            throw std::invalid_argument("--vision-max-soft-tokens needs --vision");
+        }
+    }
     // Qwen3.8-27B (dense Qwen3.5 family) and the Qwen4 family (Qwen3.8-Flash-Next, Qwen4-35B-A3B), whose loader
     // checks the rest (models/qwen4/loop.h).
     if (!options.loop_adapter_path.empty() &&
@@ -192,8 +233,9 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     // the fixed allocations leave, so it would starve the expert cache. A Qwen4 start decides by residency
     // (construct_qwen4: resident experts take it, offloaded ones refuse it).
     if (options.max_context_auto) {
-        if ((architecture != models::Architecture::Qwen3_5 && architecture != models::Architecture::Qwen4) ||
-            offloaded_experts) {
+        if (architecture != models::Architecture::Gemma4 &&
+            ((architecture != models::Architecture::Qwen3_5 && architecture != models::Architecture::Qwen4) ||
+             offloaded_experts)) {
             throw std::invalid_argument(kMaxContextAutoOffloaded);
         }
         if (options.purpose != EnginePurpose::Generation) {
@@ -742,7 +784,8 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
             spec.ngram_draft_tokens != 0 || spec.ngram_draft_tokens_auto) {
             ignore("speculative decoding (--spec, --draft-model, --ngram-draft-tokens)");
         }
-        if (options.enable_vision) { ignore("vision"); }
+        // Gemma 4 scores image prompts (Engine::score_prompt: the HF parity instrument), so it keeps --vision.
+        if (options.enable_vision && architecture != models::Architecture::Gemma4) { ignore("vision"); }
         if (!options.context_cache.hybrid.persistent_file.empty()) { ignore("--prefix-cache-file"); }
         if (!ignored.empty()) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -753,9 +796,10 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
         options.max_concurrency      = 1;
         options.decision_lanes       = 0;
         options.max_pending_requests = 1;
-        options.kv_capacity         = KvCapacityPolicy::explicit_capacity(options.max_context);
+        options.kv_capacity         = options.max_context_auto ? KvCapacityPolicy::automatic()
+                                                               : KvCapacityPolicy::explicit_capacity(options.max_context);
         options.speculative          = {};
-        options.enable_vision        = false;
+        options.enable_vision        = options.enable_vision && architecture == models::Architecture::Gemma4;
         options.use_cuda_graph       = false;
         options.context_cache        = ContextCacheOptions{.enabled = false};
         break;
@@ -790,6 +834,9 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     }
     const std::uint32_t concurrency = options.max_concurrency;
     const bool qwen4            = architecture == models::Architecture::Qwen4;
+    // Gemma4's prefix cache is Host-born like Qwen3.8-Flash-Next's: one tier, no Device snapshot
+    // slots, and --host-context-mib 0 as its off switch (a cold lane).
+    const bool gemma4           = architecture == models::Architecture::Gemma4;
     // Offloaded routed experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B) share the offload defaults.
     const bool offloaded            = qwen4 || offloaded_experts;
     // --draft-tokens auto where no draft length beats plain decode (the configuration's measurement,
@@ -803,7 +850,7 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     };
     const bool forced_adaptive = forced(FastPath::AdaptiveSpeculation) &&
                                  (forced(FastPath::AdaptiveDFlash) || forced(FastPath::AdaptiveMtp));
-    if (!qwen4 && options.speculative.draft_tokens_auto && options.speculative.backend != SpeculativeBackend::None &&
+    if (!qwen4 && !gemma4 && options.speculative.draft_tokens_auto && options.speculative.backend != SpeculativeBackend::None &&
         models::qwen3_5::auto_drafts_nothing(offloaded_experts, options.speculative.backend) && !forced_adaptive) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "--draft-tokens auto: plain decode is faster than any of this drafter's lengths here "
@@ -905,7 +952,8 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
     // The option table's refusals for this family (infernix/option_table.h): Inkling 2's own options.
     refuse_inapplicable_options(options, option_models_of(architecture, offloaded_experts), "");
     // An automatic draft length chooses up to the model's most drafts unless given a ceiling: MTP on
-    // Qwen3.8-Flash-Next verifies 8 columns column-invariantly, the Qwen3.5 planner captures 5. The
+    // Qwen3.8-Flash-Next verifies 8 columns column-invariantly, the Qwen3.5 planner captures 5, Gemma 4's
+    // assistant drafts 6 (the ninfer.spo measurement; its launchers default to 1). The
     // block drafters propose their whole block: Qwen3.8-Flash-Next's DFlash2 7; the Qwen3.5 planner
     // resolves its DFlash and DFlash2 blocks per configuration (resolve_auto_draft_length).
     const bool block_drafter = options.speculative.backend == SpeculativeBackend::DFlash ||
@@ -921,9 +969,18 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
         if (options.speculative.backend != SpeculativeBackend::Mtp && !block_drafter) {
             throw std::invalid_argument("--draft-tokens auto requires --spec mtp, dflash, dflash2 or auto");
         }
-        if (options.speculative.draft_tokens == 0 && (qwen4 || !block_drafter)) {
-            options.speculative.draft_tokens = qwen4 ? 7U : 5U;
+        if (options.speculative.draft_tokens == 0 && (qwen4 || gemma4 || !block_drafter)) {
+            options.speculative.draft_tokens = qwen4 ? 7U : gemma4 ? 6U : 5U;
         }
+        // Gemma uses the fork's fixed auto length, not Qwen's learned adaptive policy. The adaptive cut is not part of
+        // auto: --spec-min-p names it beside an explicit --draft-tokens 6 (26B-A4B) or 3 (31B), so a floor here is
+        // refused before the six below could be mistaken for that choice.
+        if (gemma4 && options.speculative.draft_min_p) {
+            throw std::invalid_argument("--spec-min-p cannot ride --draft-tokens auto on Gemma 4 (auto is the fixed "
+                                        "six): name --draft-tokens 6 (26B-A4B) or 3 (31B) --spec-min-p 0.9 for the "
+                                        "adaptive cut");
+        }
+        if (gemma4) { options.speculative.draft_tokens_auto = false; }
     } else {
         for (const FastPath policy : {FastPath::AdaptiveMtp, FastPath::AdaptiveDFlash}) {
             if (std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(), policy) !=
@@ -964,6 +1021,25 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
             throw std::invalid_argument(
                 "--cache-host-state fp24 and bf16 are lossy; --reproducible and --lossless require fp32");
         }
+        if (gemma4) {
+            // Gemma's snapshots are born in the Host tier; it has no Device snapshot slots, and
+            // --host-context-mib 0 is its off switch (a cold lane: the too-small and auto sizing
+            // live in construct_gemma4, against the artifact's geometry).
+            if (hybrid.device_snapshot_slots.value_or(0U) != 0) {
+                throw std::invalid_argument("Gemma4's prefix cache has no Device snapshot slots");
+            }
+            hybrid.device_snapshot_slots = 0U;
+            if (host_tier && hybrid.host_state_precision != HybridHostStatePrecision::Fp32) {
+                throw std::invalid_argument("Gemma4's prefix cache keeps snapshot state exact on the Host tier");
+            }
+            if (host_tier && hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() != 0) {
+                throw std::invalid_argument("Gemma4's prefix cache has no tool-call holds");
+            }
+            if (host_tier && !options.fast_paths &&
+                hybrid.next_turn_prefill_quiet.value_or(std::chrono::milliseconds{0}).count() != 0) {
+                throw std::invalid_argument("Gemma4's idle next-turn prefill is not exact: --reproducible and --lossless refuse it");
+            }
+        }
         if (qwen4) {
             // Qwen3.8-Flash-Next's snapshots are born in the Host tier (design §19.3.1): it needs
             // the tier and has no Device snapshot slots.
@@ -989,7 +1065,7 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
             }
         }
         hybrid.tool_call_hold =
-            hybrid.tool_call_hold.value_or(qwen4 ? std::chrono::milliseconds{0} : kDefaultToolCallHold);
+            hybrid.tool_call_hold.value_or(qwen4 || gemma4 ? std::chrono::milliseconds{0} : kDefaultToolCallHold);
         // Idle-time prefill of finished turns (hybrid-prefix-cache-spec §7.9). Qwen3.8-Flash-Next: off by default
         // (its default route already resumes 94 % of agentic turns at the reply's end), and refused on the
         // reproducible route, where a turn resumed from the pass's grid snapshot inside a cold run's call differed
@@ -999,7 +1075,7 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
                 "Qwen3.8-Flash-Next's idle next-turn prefill is not exact: --reproducible and --lossless refuse it");
         }
         hybrid.next_turn_prefill_quiet = hybrid.next_turn_prefill_quiet.value_or(
-            qwen4 ? std::chrono::milliseconds{0} : kDefaultNextTurnPrefillQuiet);
+            qwen4 || gemma4 ? std::chrono::milliseconds{0} : kDefaultNextTurnPrefillQuiet);
         if (hybrid.next_turn_prefill_quiet->count() < 0 ||
             *hybrid.next_turn_prefill_quiet > std::chrono::milliseconds{3'600'000}) {
             throw std::invalid_argument("idle prefill quiet period must be in [0,3600000] ms");
@@ -1008,8 +1084,9 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
         // endpoint restorable without PCIe traffic; one more slot stages taps and endpoints while
         // their Host copies are written. Without a Host tier these slots are the only snapshot
         // storage, so one more is kept for shared prefixes. Decision lanes hold no conversation
-        // (a decision publishes no endpoint), so they add no slot.
-        if (!qwen4) {
+        // (a decision publishes no endpoint), so they add no slot; a Gemma instance keeps its own
+        // snapshot accounting instead.
+        if (!qwen4 && !gemma4) {
             // With offloaded experts and a Host tier one slot (candidates §22 VM-03, 2026-10-27): each further slot
             // is 146.5 MiB of the 122B's frames, and the VRAM defaults measured its one-request decode +1.0-1.7 %
             // with one; its conversations' endpoints restore from the Host tier instead. Resident artifacts take one
@@ -1037,7 +1114,7 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
             hybrid.tap_ladder_tokens.value_or(std::max<std::uint32_t>(4096U, 2U * chunk));
         hybrid.tap_min_gap_tokens =
             hybrid.tap_min_gap_tokens.value_or(std::max<std::uint32_t>(1024U, chunk));
-        if ((!qwen4 && *hybrid.device_snapshot_slots == 0) || *hybrid.device_snapshot_slots > 64) {
+        if ((!qwen4 && !gemma4 && *hybrid.device_snapshot_slots == 0) || *hybrid.device_snapshot_slots > 64) {
             throw std::invalid_argument("hybrid device snapshot slots must be in [1,64]");
         }
         if (hybrid.tool_call_hold->count() < 0) {

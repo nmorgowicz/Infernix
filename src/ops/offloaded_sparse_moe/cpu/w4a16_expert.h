@@ -70,8 +70,9 @@ void rg16_row_sums_a16(CpuIsa isa, const Rg16Matrix& matrix, int rg_begin, int r
                        int prefetch_bytes = kDefaultPrefetchBytes);
 
 // Phase A for 16-intermediate units [unit_begin, unit_end) of an expert of `shape`: gate/up rows and
-// SwiGLU. `x[col]` is the encoded x of column col (narrow flags x_narrow[col]) with exponent x_exp[col]; writes
-// h[col][16 * unit + i] in BF16.
+// the bank's gate product (compile-time; default SwiGLU). `x[col]` is the encoded x of column col (narrow
+// flags x_narrow[col]) with exponent x_exp[col]; writes h[col][16 * unit + i] in BF16.
+template <canon::GateFunction Gate = canon::GateFunction::kSwiglu>
 void gate_up_units_a16(CpuIsa isa, const ExpertShape& shape, const Rg16Record& record,
                        const ExpertScales& scales,
                        const A16CpuBlock* const* x, const std::uint8_t* const* x_narrow, const int* x_exp,
@@ -86,7 +87,9 @@ void down_rows_a16(CpuIsa isa, const ExpertShape& shape, const Rg16Record& recor
                    int rg_begin, int rg_end,
                    std::uint16_t* const* y, int prefetch_bytes = kDefaultPrefetchBytes);
 
-// Whole expert on one thread: y[col][0..H) from x[col][0..H), both BF16, H = shape.hidden.
+// Whole expert on one thread: y[col][0..H) from x[col][0..H), both BF16, H = shape.hidden. Gate is
+// the bank's compile-time gate function (default SwiGLU: every registered bank).
+template <canon::GateFunction Gate = canon::GateFunction::kSwiglu>
 void expert_forward_a16(CpuIsa isa, const ExpertShape& shape, const Rg16Record& record,
                         const ExpertScales& scales, int ncols,
                         const std::uint16_t* const* x, std::uint16_t* const* y,

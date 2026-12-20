@@ -45,6 +45,55 @@ int check(bool condition, const char* message) {
 
 int run_tests() {
     int failures      = 0;
+    const auto auto_context = parse({"infernix-cli", "model.ninfer", "--prompt", "x",
+                                     "--max-context", "auto", "--gemma4-key-only-kv"});
+    failures += check(auto_context.max_context_auto && auto_context.max_context == 131072 &&
+                          auto_context.kv_capacity.mode == infernix::KvCapacityMode::Automatic &&
+                          auto_context.gemma4_key_only_kv,
+                      "CLI automatic context/key-only KV options were not retained");
+    const auto numeric_context = parse({"infernix-cli", "model.ninfer", "--prompt", "x",
+                                        "--max-context", "auto", "--max-context", "16384"});
+    failures += check(!numeric_context.max_context_auto && numeric_context.max_context == 16384 &&
+                          !parse({"infernix-cli", "model.ninfer", "--prompt", "x"}).max_context_auto &&
+                          !parse({"infernix-cli", "model.ninfer", "--prompt", "x"}).gemma4_key_only_kv,
+                      "numeric context/defaults must not enable Gemma-only memory choices");
+    const auto memory_config = write_config(
+        "max-context = \"auto\"\ngemma4-key-only-kv = true\n");
+    const auto configured_memory = parse(
+        {"infernix-cli", "model.ninfer", "--prompt", "x", "--config", memory_config});
+    failures += check(configured_memory.max_context_auto && configured_memory.gemma4_key_only_kv,
+                      "CLI config did not carry Gemma memory choices");
+    std::filesystem::remove(memory_config);
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--max-context", "16384",
+                              "--max-context", "auto"}).max_context_auto,
+                      "last automatic context must replace numeric state");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "x",
+                              "--max-context", "auto", "--kv-capacity", "131072"}).kv_capacity.explicit_tokens == 131072,
+                      "the parser must retain Qwen's explicit auto-context ceiling; Gemma validates after model selection");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x",
+                                       "--gemma4-key-only-kv=1"});
+                      }), "key-only KV must be a valueless opt-in flag");
+    const auto auto_chunk = parse({"infernix-cli", "model.ninfer", "--prompt", "x",
+                                    "--prefill-chunk", "auto"});
+    failures += check(auto_chunk.prefill_chunk_auto && auto_chunk.prefill_chunk == 0 &&
+                          !parse({"infernix-cli", "model.ninfer", "--prompt", "x"}).prefill_chunk_auto,
+                      "CLI prefill auto must not replace the unset model default");
+    const auto numeric_chunk = parse({"infernix-cli", "model.ninfer", "--prompt", "x",
+                                       "--prefill-chunk", "auto", "--prefill-chunk", "256"});
+    failures += check(numeric_chunk.prefill_chunk == 256 && !numeric_chunk.prefill_chunk_auto &&
+                          parse({"infernix-cli", "model.ninfer", "--prompt", "x",
+                                 "--prefill-chunk", "256", "--prefill-chunk", "auto"}).prefill_chunk_auto,
+                      "CLI last prefill chunk flag must replace numeric and auto state");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x",
+                                       "--prefill-chunk", "0"});
+                      }), "explicit CLI prefill zero must not mean auto");
+    for (const char* top_k : {"0", "20", "21", "64", "65", "100", "500"}) {
+        failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--top-k", top_k})
+                                  .sampling.top_k == std::stoi(top_k),
+                          "CLI top-k parser must keep any non-negative value for Engine to clamp");
+    }
     const auto choice = parse({"infernix", "model.ninfer", "--prompt", "hello", "--choice", "",
                                "--choice", "a|b", "--choice", "你好"});
     failures += check(choice.choices == std::vector<std::string>{"", "a|b", "你好"},
@@ -278,6 +327,10 @@ int run_tests() {
                                  "--draft-tokens", "auto"});
     failures += check(mtp_auto.speculative.draft_tokens_auto && mtp_auto.speculative.draft_tokens == 0,
                       "CLI did not select the automatic MTP draft length");
+    // An omitted count is the Engine's too: Gemma 4 defaults it from the artifact (26B MoE two, 31B one).
+    const auto mtp_omitted = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "mtp"});
+    failures += check(!mtp_omitted.speculative.draft_tokens_auto && mtp_omitted.speculative.draft_tokens == 0,
+                      "CLI did not leave an omitted MTP draft count to the Engine");
     const auto mtp_fixed = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--spec", "mtp",
                                   "--draft-tokens", "7"});
     failures += check(!mtp_fixed.speculative.draft_tokens_auto && mtp_fixed.speculative.draft_tokens == 7,
@@ -397,6 +450,23 @@ int run_tests() {
     failures +=
         check(infernix::cli::usage_text("infernix-cli").find("--vision-offload") != std::string::npos,
               "CLI help omits --vision-offload");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--vision",
+                             "--vision-max-soft-tokens", "560"})
+                              .vision_max_soft_tokens == 560,
+                      "--vision-max-soft-tokens did not reach CLI options");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--vision",
+                                       "--vision-max-soft-tokens", "300"});
+                      }),
+                      "--vision-max-soft-tokens accepted a value outside 70/140/280/560/1120");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
+                                       "--vision-max-soft-tokens", "280"});
+                      }),
+                      "--vision-max-soft-tokens without --vision was accepted");
+    failures += check(infernix::cli::usage_text("infernix-cli").find("--vision-max-soft-tokens") !=
+                          std::string::npos,
+                      "CLI help omits --vision-max-soft-tokens");
     failures += check(rejects([] {
                           (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
                                        "--vision-offload", "overlay"});
@@ -454,6 +524,47 @@ int run_tests() {
     failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", "bf16p"})
                               .kv_cache == infernix::KvCacheStorage::Bf16Packed,
                       "--kv-dtype bf16p did not select packed BF16 KV");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello"}).gemma4_qk ==
+                          infernix::ops::Gemma4QkMode::BFloat16,
+                      "--gemma4-qk must default to bf16");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--gemma4-qk", "fp8"}).gemma4_qk ==
+                          infernix::ops::Gemma4QkMode::Fp8,
+                      "--gemma4-qk fp8 was not parsed");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello"}).gemma4_sliding_kv ==
+                          infernix::KvCacheStorage::BFloat16,
+                      "--gemma4-sliding-kv must default to bf16");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--gemma4-sliding-kv", "fp8"})
+                              .gemma4_sliding_kv == infernix::KvCacheStorage::Fp8E4M3Row256,
+                      "--gemma4-sliding-kv fp8 was not parsed");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--gemma4-sliding-kv", "int8"});
+                      }), "--gemma4-sliding-kv must refuse formats other than bf16 and fp8");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello"}).gemma4_q5_prefill ==
+                          infernix::Gemma4Q5Prefill::A16,
+                      "--gemma4-q5-prefill must default to a16");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello"})
+                          .gemma4_fp8_prefill_split_k == infernix::Gemma4Fp8PrefillSplitK::Off,
+                      "--gemma4-fp8-prefill-split-k must default to off");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
+                             "--gemma4-fp8-prefill-split-k", "on"})
+                          .gemma4_fp8_prefill_split_k == infernix::Gemma4Fp8PrefillSplitK::On,
+                      "--gemma4-fp8-prefill-split-k on was not parsed");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x",
+                                       "--gemma4-fp8-prefill-split-k", "maybe"});
+                      }), "--gemma4-fp8-prefill-split-k must refuse unknown modes");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--gemma4-q5-prefill", "fp8"})
+                              .gemma4_q5_prefill == infernix::Gemma4Q5Prefill::Fp8,
+                      "--gemma4-q5-prefill fp8 was not parsed");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--gemma4-q5-prefill", "int8-g32"})
+                              .gemma4_q5_prefill == infernix::Gemma4Q5Prefill::Int8G32,
+                      "--gemma4-q5-prefill int8-g32 was not parsed");
+    failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--gemma4-q5-prefill", "int8-g64"})
+                              .gemma4_q5_prefill == infernix::Gemma4Q5Prefill::Int8G64,
+                      "--gemma4-q5-prefill int8-g64 was not parsed");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--gemma4-q5-prefill", "int8"});
+                      }), "--gemma4-q5-prefill must refuse unknown modes");
     failures += check(!parse({"infernix-cli", "model.ninfer", "--prompt", "hello"}).kv_window_cache &&
                           !parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--kv-window-dtype", "auto"})
                                .kv_window_cache &&
@@ -557,11 +668,43 @@ int run_tests() {
                                        "--log-level", "verbose"});
                       }),
                       "CLI accepted an unknown log level");
-    failures +=
-        check(rejects([] {
-                  (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--top-k", "21"});
-              }),
-              "CLI accepted top_k beyond the executable candidate domain");
+    failures += check(rejects([] {
+                          (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--top-k", "-1"});
+                      }),
+                      "CLI accepted a negative top_k");
+    failures += check(!parse({"infernix-cli", "model.ninfer", "--prompt", "hello"})
+                           .sampling.repetition_penalty,
+                      "CLI default unexpectedly overrides the model's neutral repetition penalty");
+    failures += check(help.find("--repetition-penalty") != std::string::npos,
+                      "CLI help omits the repetition penalty control");
+    for (const char* penalty : {"0.01", "0.5", "1", "1.15", "100"}) {
+        failures += check(parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
+                                 "--repetition-penalty", penalty}).sampling.repetition_penalty ==
+                              std::stof(penalty),
+                          "CLI repetition penalty inside [0.01,100] was not preserved");
+    }
+    for (const char* penalty : {"0", "-1", "0.009", "100.01", "0.0099999999", "100.000001",
+                                "nan", "inf", "-inf", "1e309", "not-a-number", "true", ""}) {
+        failures += check(rejects([&] {
+                              (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
+                                           "--repetition-penalty", penalty});
+                          }),
+                          "CLI accepted an invalid repetition penalty");
+    }
+    const auto extreme = parse({"infernix-cli", "model.ninfer", "--prompt", "hello", "--temperature", "10",
+                                "--presence-penalty", "-5", "--frequency-penalty", "5"});
+    failures += check(extreme.sampling.temperature == 10.0F && extreme.sampling.presence_penalty == -5.0F &&
+                          extreme.sampling.frequency_penalty == 5.0F,
+                      "CLI sampling flags did not accept the documented temperature and penalty bounds");
+    for (const char* beyond : {"--temperature=10.01", "--presence-penalty=5.01", "--frequency-penalty=-5.01"}) {
+        const std::string flag(beyond);
+        const auto split = flag.find('=');
+        failures += check(rejects([&] {
+                              (void)parse({"infernix-cli", "model.ninfer", "--prompt", "hello",
+                                           flag.substr(0, split), flag.substr(split + 1)});
+                          }),
+                          "CLI sampling flag accepted a value beyond its bound");
+    }
     // --expert-state: absent keeps the default (the artifact path + .expert-state), "off" disables.
     failures += check(!parse({"infernix-cli", "model.ninfer", "--prompt", "x"}).expert_state.has_value(),
                       "CLI expert state must default to the artifact's file");

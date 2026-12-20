@@ -43,6 +43,7 @@ GenerationRequest question_request(const DecideRequest& request, const DecideQue
     generation.sampling.temperature       = 0.0;
     generation.sampling.presence_penalty  = 0.0;
     generation.sampling.frequency_penalty = 0.0;
+    generation.sampling.repetition_penalty = 1.0;
     // Only the declared tokens may end the run; the checkpoint's EOS is never among them.
     generation.ignore_eos = true;
     if (schedule) {
@@ -82,6 +83,7 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
         if (!request.model.empty()) {
             request.model = resolve_openai_model(request.model, public_model_id_, options_.any_model_name);
         }
+        if (!service_->supports_token_constraints()) { refuse_generated_questions(request); }
         const DecideEncoder encode = [this](std::string_view text) {
             return service_->tokenize_text(text);
         };

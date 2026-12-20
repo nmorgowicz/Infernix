@@ -63,13 +63,21 @@ infernix::SamplingOverrides resolve_sampling_overrides(const SamplingParams& req
     if (request.min_p) { sampling.min_p = static_cast<float>(*request.min_p); }
     if (request.top_k) {
         // -1 is the "no limit" spelling of vLLM, SGLang and Transformers: the Engine's 0.
-        sampling.top_k = static_cast<std::int32_t>(*request.top_k == -1 ? 0 : std::min(*request.top_k, kMaximumTopK));
+        sampling.top_k = static_cast<std::int32_t>(*request.top_k == -1 ? 0 : std::min(*request.top_k, server.max_top_k));
     }
     if (request.presence_penalty) {
         sampling.presence_penalty = static_cast<float>(*request.presence_penalty);
     }
     if (request.frequency_penalty) {
         sampling.frequency_penalty = static_cast<float>(*request.frequency_penalty);
+    }
+    if (request.repetition_penalty) {
+        const double value = *request.repetition_penalty;
+        if (!std::isfinite(value) || value < infernix::kMinRepetitionPenalty ||
+            value > infernix::kMaxRepetitionPenalty) {
+            invalid_sampling("repetition_penalty must be finite and in [0.01,100]", "repetition_penalty");
+        }
+        sampling.repetition_penalty = static_cast<float>(value);
     }
     if (request.seed) {
         sampling.seed = *request.seed;
@@ -83,28 +91,38 @@ infernix::SamplingOverrides resolve_sampling_overrides(const SamplingParams& req
         return !value || std::isfinite(*value);
     };
     if (!finite(sampling.temperature) || !finite(sampling.top_p) || !finite(sampling.min_p) ||
-        !finite(sampling.presence_penalty) || !finite(sampling.frequency_penalty)) {
+        !finite(sampling.presence_penalty) || !finite(sampling.frequency_penalty) ||
+        !finite(sampling.repetition_penalty)) {
         invalid_sampling("sampling parameters must be finite", "sampling");
     }
-    if (sampling.temperature && (*sampling.temperature < 0.0F || *sampling.temperature > 2.0F)) {
-        invalid_sampling("temperature must be in [0,2]", "temperature");
+    if (sampling.temperature &&
+        (*sampling.temperature < 0.0F || *sampling.temperature > infernix::kMaxSamplingTemperature)) {
+        invalid_sampling("temperature must be in [0,10]", "temperature");
     }
     if (sampling.top_p && (*sampling.top_p < 0.0F || *sampling.top_p > 1.0F)) {
         invalid_sampling("top_p must be in [0,1]", "top_p");
     }
-    if (sampling.top_k && (*sampling.top_k < 0 || *sampling.top_k > kMaximumTopK)) {
+    // A request's top_k was narrowed to the server's candidate ceiling above. A server default may name the
+    // model's own wider ceiling and Engine clamps it there; checking it against the ceiling would refuse every
+    // request that leaves top_k to the server.
+    if (sampling.top_k && *sampling.top_k < 0) {
         invalid_sampling("top_k must be nonnegative, or -1 for no limit", "top_k");
     }
     if (sampling.min_p && (*sampling.min_p < 0.0F || *sampling.min_p > 1.0F)) {
         invalid_sampling("min_p must be in [0,1]", "min_p");
     }
     if (sampling.presence_penalty &&
-        (*sampling.presence_penalty < -2.0F || *sampling.presence_penalty > 2.0F)) {
-        invalid_sampling("presence_penalty must be in [-2,2]", "presence_penalty");
+        std::fabs(*sampling.presence_penalty) > infernix::kMaxSamplingPenalty) {
+        invalid_sampling("presence_penalty must be in [-5,5]", "presence_penalty");
     }
     if (sampling.frequency_penalty &&
-        (*sampling.frequency_penalty < -2.0F || *sampling.frequency_penalty > 2.0F)) {
-        invalid_sampling("frequency_penalty must be in [-2,2]", "frequency_penalty");
+        std::fabs(*sampling.frequency_penalty) > infernix::kMaxSamplingPenalty) {
+        invalid_sampling("frequency_penalty must be in [-5,5]", "frequency_penalty");
+    }
+    if (sampling.repetition_penalty &&
+        (*sampling.repetition_penalty < static_cast<float>(infernix::kMinRepetitionPenalty) ||
+         *sampling.repetition_penalty > static_cast<float>(infernix::kMaxRepetitionPenalty))) {
+        invalid_sampling("repetition_penalty must be in [0.01,100]", "repetition_penalty");
     }
     if (server.greedy) { sampling.temperature = 0.0F; }
     return sampling;
@@ -368,6 +386,7 @@ infernix::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.loop_passes               = request.loop_passes;
     input.options.preserve_thinking         = semantics.preserve_thinking;
     input.options.chat_template_kwargs_json = semantics.chat_template_kwargs_json;
+    input.options.vision_max_soft_tokens    = request.vision_max_soft_tokens;
     input.options.add_vision_id             = false;
     input.options.open_tool_names           = request.open_tool_names;
     input.options.declared_parameter_names  = semantics.declared_parameter_names;
@@ -503,7 +522,7 @@ infernix::ThinkingControlOptions thinking_controls(const GenerationRequest& requ
     // A token constraint owns every output step, so the guard's injected close has no room.
     if (request.token_constraint.empty()) { thinking.loop = server.reasoning_loop; }
     // A token constraint chooses every output step itself, the end of the turn included.
-    thinking.end_turn_in_thinking = server.end_turn_in_thinking || !request.token_constraint.empty();
+    thinking.end_turn_in_thinking = server.end_turn_in_thinking.value_or(false) || !request.token_constraint.empty();
     return thinking;
 }
 

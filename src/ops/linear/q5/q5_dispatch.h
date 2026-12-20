@@ -10,6 +10,8 @@ namespace infernix::ops::detail {
 
 Q5Launch select_q5_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t);
 Q5Launch select_q5_launch(std::int32_t n, std::int32_t k, std::int32_t t, LinearPolicy policy);
+// The six Gemma 4 31B trunk projections (the only Q5 problems with a column-invariant route).
+[[nodiscard]] bool q5_trunk_shape(std::int32_t n, std::int32_t k) noexcept;
 
 void q5_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                  cudaStream_t stream);

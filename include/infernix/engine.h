@@ -147,6 +147,11 @@ public:
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
                                                 bool allow_prefix_identity = true) const;
 
+    // Applies a model's prompt-side tool selection before callers account or inspect the prompt.
+    // Gemma required/named choices append their forced opener; Qwen leaves the prompt unchanged.
+    // Reapplying the same choice (including submit's application) never appends it twice.
+    void apply_tool_choice(PreparedPrompt& prompt, const ToolChoice& choice) const;
+
     // Artifact-tokenizer raw-text encoding. No chat template or implicit special token is added; a special token's
     // text in `text` (Qwen's <|im_end|>, Inkling 2's <|message_model|>) encodes as that token, on every model, as
     // Hugging Face's tokenizers encode by default.
@@ -169,9 +174,15 @@ public:
     // distribution outputs options requests for those positions.
     [[nodiscard]] ScoreResult score_tokens(std::vector<TokenId> tokens, std::uint32_t first_target,
                                            ScoreOptions options = {});
+    // The same over an already prepared prompt (a Gemma 4 image prompt keeps its images): log p(token[i] | token[0..i))
+    // for i in [first_target, token count).
+    [[nodiscard]] ScoreResult score_prompt(PreparedPrompt prompt, std::uint32_t first_target,
+                                           ScoreOptions options = {});
 
+    // Includes any model-owned prompt suffix selected by tool_choice, as submission does.
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input,
-                                             const PreparationControl& control = {}) const;
+                                             const PreparationControl& control = {},
+                                             const ToolChoice& tool_choice = {}) const;
     [[nodiscard]] ModelSamplingDefaults sampling_defaults() const;
 
     // Establishes queue membership synchronously with a fixed output consumer mode. Destroying an
@@ -207,6 +218,9 @@ public:
     [[nodiscard]] const EngineOptions& options() const;
     [[nodiscard]] LoadSummary load_summary() const;
     [[nodiscard]] ModelMetadata model_metadata() const;
+    // Whether the loaded model's program applies a request's ExecutionOptions::constraint. Gemma4's does not (it
+    // would generate its answer unconstrained), so a caller that needs the constraint checks this first.
+    [[nodiscard]] bool supports_token_constraints() const;
     [[nodiscard]] MemorySummary memory_summary() const;
     // The device's memory now (the serving telemetry's `memory.device`): any thread, cheap enough to poll each second.
     [[nodiscard]] DeviceMemoryReading device_memory() const;

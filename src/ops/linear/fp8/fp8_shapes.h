@@ -30,6 +30,8 @@ struct Fp8LinearShape {
     // where the problem registers none.
     Fp8F16Launch f16 = nullptr;
     std::int32_t f16_min_tokens = 0;
+    // Gemma4's default dense FP8 A16 prefill path, selected with LinearRoutes::Gemma4Fp8NoKSplit.
+    Fp8Launch a16_no_ksplit = nullptr;
 };
 
 // The f16-accumulate route's admission on every problem that registers it: prefill widths, where the
@@ -53,4 +55,33 @@ extern const Fp8LinearShape kFp8N2560K640;
 // the shared expert's down projection and the vocabulary head.
 extern const Fp8LinearShape kFp8F32N3072K1024;
 extern const Fp8LinearShape kFp8F32N248320K3072;
+// Gemma 4 31B (shapes/gemma4.cu, in infernix_gemma4_ops): the trunk projections, the shared FP8
+// vocabulary table and head, and the assistant (draft) projections. The draft's are T=1 only on the
+// serving path.
+extern const Fp8LinearShape kFp8N16384K5376;
+extern const Fp8LinearShape kFp8N18432K5376;
+extern const Fp8LinearShape kFp8N43008K5376;
+extern const Fp8LinearShape kFp8N5376K8192;
+extern const Fp8LinearShape kFp8N5376K16384;
+extern const Fp8LinearShape kFp8N5376K21504;
+extern const Fp8LinearShape kFp8N262144K5376;
+extern const Fp8LinearShape kFp8N262144K1024;
+extern const Fp8LinearShape kFp8N1024K10752;
+extern const Fp8LinearShape kFp8N5376K1024;
+extern const Fp8LinearShape kFp8N8192K1024;
+extern const Fp8LinearShape kFp8N16384K1024;
+extern const Fp8LinearShape kFp8N1024K8192;
+extern const Fp8LinearShape kFp8N1024K16384;
+// Gemma 4 26B-A4B assistant: sliding query [4096, 1024] and output [1024, 4096].
+extern const Fp8LinearShape kFp8N4096K1024;
+extern const Fp8LinearShape kFp8N1024K4096;
+// Gemma 4 26B-A4B text trunk and vocabulary head (hidden 2,816): the sliding fused q/k/v
+// [8192, 2816], the global fused q/k [9216, 2816], the two attention outputs, and the
+// 262,144-row head. The dense MLP is not here: the 26B-A4B block reads gate/up/down as direct
+// BF16 pointers, and the down projection's K has no K-split group even if it were projected.
+extern const Fp8LinearShape kFp8N8192K2816;
+extern const Fp8LinearShape kFp8N9216K2816;
+extern const Fp8LinearShape kFp8N2816K4096;
+extern const Fp8LinearShape kFp8N2816K8192;
+extern const Fp8LinearShape kFp8N262144K2816;
 } // namespace infernix::ops::detail

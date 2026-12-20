@@ -1,6 +1,10 @@
 #include "strict_tool_numbers.h"
 #include "infernix_build_id.h"
+#include "model_elapsed.h"
+
 #include "answer_sink.h"
+#include "core/graph_timing.h"
+#include "core/phase_timing.h"
 #include "options.h"
 #include "product/config/config_file.h"
 #include "product/logging/logging.h"
@@ -76,7 +80,8 @@ std::string format_sampling(const infernix::ResolvedSamplingParameters& sampling
     output << std::fixed << std::setprecision(2) << "temp=" << sampling.temperature
            << " top_p=" << sampling.top_p << " top_k=" << sampling.top_k
            << " min_p=" << sampling.min_p << " presence=" << sampling.presence_penalty
-           << " freq=" << sampling.frequency_penalty << " seed=" << sampling.seed;
+           << " freq=" << sampling.frequency_penalty << " rep=" << sampling.repetition_penalty
+           << " seed=" << sampling.seed;
     return output.str();
 }
 
@@ -163,17 +168,20 @@ void print_metric(std::string_view label, std::string_view value) {
 
 void print_generation_summary(const infernix::GenerationResult& result,
                               const infernix::ResolvedSamplingParameters& sampling,
-                              const infernix::MemorySummary& memory) {
+                              const infernix::MemorySummary& memory,
+                              const infernix::RuntimeStats& stats) {
     print_stage("prepare", "request preparation", result.timings.prepare_seconds);
-    print_stage("generate", "vision", result.timings.vision_seconds);
+    // The tower window's relation to prefill is the producer's statement (GenerationTimings::
+    // vision_in_prefill), never inferred from the numbers: Gemma 4 nests its encode inside the prefill
+    // call's measured span, the other families' windows are disjoint phases.
+    print_stage("generate", infernix::cli::vision_stage_label(result.timings), result.timings.vision_seconds);
     print_stage("generate", "text prefill", result.timings.prefill_seconds);
     print_stage("generate", "decode", result.timings.decode_seconds);
     print_stage("generate", "total", result.timings.total_seconds);
 
     const std::size_t generated = result.generated_token_ids.size();
     const std::size_t decoded   = generated == 0 ? 0 : generated - 1;
-    const double model_seconds  = result.timings.vision_seconds + result.timings.prefill_seconds +
-                                 result.timings.decode_seconds;
+    const double model_seconds  = infernix::cli::model_elapsed_seconds(result.timings);
     print_metric("sampling", format_sampling(sampling));
     print_metric("finish reason", format_finish(result.finish_reason));
     print_metric("prompt tokens", std::to_string(result.prompt.prompt_tokens));
@@ -195,7 +203,8 @@ void print_generation_summary(const infernix::GenerationResult& result,
                  format_rate(static_cast<double>(generated), model_seconds));
 
     const std::uint64_t reserved = static_cast<std::uint64_t>(memory.weights.capacity_bytes) +
-                                   memory.draft_screen_bytes + memory.adapter_bytes + memory.runtime_reservation_bytes;
+                                   memory.draft_screen_bytes + memory.adapter_bytes +
+                                   memory.runtime_reservation_bytes - memory.prepared_weights_bytes;
     print_metric("device", std::to_string(memory.device));
     print_metric("max context", std::to_string(memory.max_context));
     print_metric("KV capacity policy", format_kv_capacity_mode(memory.kv_capacity_mode));
@@ -208,7 +217,20 @@ void print_generation_summary(const infernix::GenerationResult& result,
     print_metric("gpu sequence used", format_arena_used(memory.sequence));
     print_metric("kv cache dtype", format_kv_cache(memory.kv_cache));
     print_metric("kv cache payload", format_bytes(memory.kv_payload_bytes));
+    if (memory.gemma4_kv) {
+        const auto& kv = *memory.gemma4_kv;
+        print_metric("requested kv dtype", format_kv_cache(kv.requested));
+        print_metric("global kv dtype", format_kv_cache(kv.global) + (kv.global_key_only ? " key-only" : "") +
+                                            ", " + format_bytes(kv.global_payload_bytes));
+        print_metric("sliding kv dtype", format_kv_cache(kv.sliding) + ", " +
+                                             format_bytes(kv.sliding_payload_bytes));
+        print_metric("gemma4 qk", infernix::gemma4_qk_name(kv.qk_mode));
+        print_metric("gemma4 qk scope", infernix::gemma4_qk_scope(kv.qk_mode));
+    }
     print_metric("gpu workspace peak", format_arena_peak(memory.workspace));
+    if (memory.gemma4_value_shadow_bytes != 0) {
+        print_metric("gemma4 value shadow", format_bytes(memory.gemma4_value_shadow_bytes));
+    }
     print_metric("runtime reservation", format_bytes(memory.runtime_reservation_bytes));
     print_metric("free after weights", format_bytes(memory.available_after_weights_bytes));
     print_metric("free after startup", format_bytes(memory.available_after_startup_bytes));
@@ -217,6 +239,76 @@ void print_generation_summary(const infernix::GenerationResult& result,
     print_metric("CUDA Graph allowance", format_bytes(memory.cuda_graph_allowance_bytes));
     print_metric("CUDA Graph memory used", format_bytes(memory.cuda_graph_measured_bytes));
     print_metric("planned device total", format_bytes(reserved));
+    if (const auto& host = stats.gemma4_host_experts) {
+        std::size_t covered = 0;
+        for (std::uint32_t layer = 0; layer < 30 && layer < host->layers.size(); ++layer) {
+            if (host->layers[layer].host_slots != 0 && host->layers[layer].resident_slots != 0) { ++covered; }
+        }
+        if (host->offload) {
+            print_metric("gemma4 expert frames",
+                         std::to_string(host->frames_backed) + " of " +
+                             std::to_string(host->frames_requested) + " backed (" +
+                             format_bytes(host->frame_bytes) + "), " +
+                             std::to_string(host->offload_layers) + " layers");
+            print_metric("gemma4 expert hits",
+                         format_percent(host->hits, host->routed) + " of " +
+                             std::to_string(host->routed) + " routed; " +
+                             std::to_string(host->promotions) + " promotions, " +
+                             format_bytes(host->promotion_bytes));
+            print_metric("gemma4 expert slots",
+                         std::to_string(host->host_slots) + " CPU, " +
+                             std::to_string(host->resident_slots) + " frame, " +
+                             std::to_string(host->staged_slots) + " staged; " +
+                             std::to_string(covered) + "/30 layers both");
+            print_metric("gemma4 expert tables", format_bytes(host->table_bytes));
+            if (host->bank_cold != 0) {
+                print_metric("gemma4 prefill bank",
+                             std::to_string(host->bank_cold) + " cold/layer; " +
+                                 std::to_string(host->bank_slab_bytes) + " slab bytes x2, " +
+                                 std::to_string(host->bank_pinned_bytes) + " pinned bytes");
+                print_metric("gemma4 prefill copies",
+                             std::to_string(host->bank_copies) + " copies, " +
+                                 std::to_string(host->bank_copy_bytes) + " bytes, " +
+                                 std::to_string(host->bank_copy_us) + " us copy-engine busy, " +
+                                 std::to_string(host->bank_exposed_wait_us) +
+                                 " us exposed wait over " + std::to_string(host->bank_waits) + " layer waits");
+                print_metric("gemma4 prefill calls",
+                             std::to_string(host->prefill_device_calls) + " device-only block calls; " +
+                                 std::to_string(host->bank_rounds_unserved) + " rounds kept the host handoff");
+            }
+            if (host->assist_calls != 0) {
+                print_metric("gemma4 decode assist",
+                             std::to_string(host->assist_calls) + " calls, " +
+                                 std::to_string(host->assist_pairs) + " miss pairs, " +
+                                 std::to_string(host->assist_cpu_pairs) + " CPU, " +
+                                 std::to_string(host->assist_device_pairs) + " staged; " +
+                                 std::to_string(host->assist_copy_bytes) + " bytes, " +
+                                 std::to_string(host->assist_copy_us) + " us copy-engine, " +
+                                 std::to_string(host->assist_cpu_us) + " us CPU busy, " +
+                                 std::to_string(host->assist_cpu_wall_us) + " us wall, " +
+                                 std::to_string(host->assist_threads) + " threads");
+                print_metric("gemma4 decode split",
+                             std::to_string(host->assist_calls_cpu_only) + " CPU-only, " +
+                                 std::to_string(host->assist_calls_partial) + " partial, " +
+                                 std::to_string(host->assist_calls_device_all) + " device-only; " +
+                                 std::to_string(host->assist_stage_bytes) + " staging bytes");
+            }
+        } else {
+            print_metric("gemma4 host experts",
+                         std::to_string(host->host_experts) + " CPU / " + std::to_string(host->resident_experts) +
+                             " resident per layer");
+            print_metric("gemma4 host bank",
+                         format_bytes(host->host_mapped_bytes) + " mapped host, " +
+                             format_bytes(host->resident_bank_bytes) + " resident device");
+            print_metric("gemma4 host slots",
+                         std::to_string(host->host_slots) + " CPU, " + std::to_string(host->resident_slots) +
+                             " resident; " + std::to_string(covered) + "/30 layers both");
+        }
+        print_metric("gemma4 host transfer",
+                     format_bytes(host->d2h_bytes) + " D2H, " + format_bytes(host->h2d_bytes) + " H2D, " +
+                         std::to_string(host->host_syncs) + " explicit syncs; " +
+                         format_bytes(host->route_upload_bytes) + " route ids uploaded");
+    }
     if (const auto& cache = memory.expert_cache) {
         print_metric("expert cache frames",
                      std::to_string(cache->frames) + " (" + format_bytes(cache->frames * cache->frame_bytes) + ", " +
@@ -275,6 +367,14 @@ void print_generation_summary(const infernix::GenerationResult& result,
                 lengths << speculative.rounds_by_draft_length[i];
             }
             print_metric(backend + " rounds by length", lengths.str());
+        }
+        if (!speculative.round_steps.empty()) {
+            std::ostringstream steps;
+            for (std::size_t i = 0; i < speculative.round_steps.size(); ++i) {
+                if (i != 0) { steps << ','; }
+                steps << speculative.round_steps[i].drafted << ':' << speculative.round_steps[i].accepted;
+            }
+            print_metric(backend + " round steps (drafted:accepted)", steps.str());
         }
         if (speculative.tree_rounds != 0) {
             print_metric(backend + " tree rounds", std::to_string(speculative.tree_rounds));
@@ -396,6 +496,26 @@ int main(int argc, char** argv) {
         engine_options.device                   = cli.device;
         engine_options.max_context              = cli.max_context;
         engine_options.max_context_auto         = cli.max_context_auto;
+        engine_options.gemma4_key_only_kv        = cli.gemma4_key_only_kv;
+        engine_options.gemma4_sliding_kv        = cli.gemma4_sliding_kv;
+        engine_options.gemma4_q5_prefill        = cli.gemma4_q5_prefill;
+        engine_options.gemma4_fp8_prefill_split_k = cli.gemma4_fp8_prefill_split_k;
+        engine_options.gemma4_moe_prefill       = cli.gemma4_moe_prefill;
+        engine_options.gemma4_decode_invariant  = cli.gemma4_decode_invariant;
+        engine_options.gemma4_q4_a8_split_k = cli.gemma4_q4_a8_split_k;
+        engine_options.gemma4_decode_expert = cli.gemma4_decode_expert;
+
+        engine_options.gemma4_host_experts      = cli.gemma4_host_experts;
+        engine_options.gemma4_offload_frames    = cli.gemma4_offload_frames;
+        engine_options.gemma4_prefill_cold      = cli.gemma4_prefill_cold;
+        engine_options.gemma4_prefill_cold_auto = cli.gemma4_prefill_cold_auto;
+        engine_options.gemma4_decode_assist     = cli.gemma4_decode_assist;
+        engine_options.gemma4_decode_stage      = cli.gemma4_decode_stage;
+        engine_options.gemma4_decode_threads    = cli.gemma4_decode_threads;
+        engine_options.gemma4_decode_share      = cli.gemma4_decode_share;
+        engine_options.gemma4_decode_promote    = cli.gemma4_decode_promote;
+        engine_options.allow_shared_memory       = cli.allow_shared_memory;
+        engine_options.shared_memory_placement   = cli.shared_memory_placement;
         engine_options.rope_yarn_factor         = cli.rope_yarn_factor;
         engine_options.kv_capacity              = cli.kv_capacity;
         engine_options.vram_headroom_bytes      = cli.vram_headroom_bytes;
@@ -408,7 +528,9 @@ int main(int argc, char** argv) {
         engine_options.embedding_host           = cli.embedding_host;
         engine_options.head_screens             = cli.head_screens;
         engine_options.prefill_chunk            = cli.prefill_chunk;
+        engine_options.prefill_chunk_auto       = cli.prefill_chunk_auto;
         engine_options.kv_cache                 = cli.kv_cache;
+        engine_options.gemma4_qk                = cli.gemma4_qk;
         engine_options.kv_window_cache          = cli.kv_window_cache;
         engine_options.logits_dtype             = cli.logits_dtype;
         engine_options.original_int8_prefill_kernel = cli.original_int8_prefill_kernel;
@@ -423,6 +545,7 @@ int main(int argc, char** argv) {
         engine_options.enable_vision            = cli.enable_vision;
         engine_options.vision_offload           = cli.vision_offload;
         engine_options.vision_max_merged_tokens = cli.vision_max_merged_tokens;
+        engine_options.vision_max_soft_tokens   = cli.vision_max_soft_tokens;
         engine_options.use_cuda_graph           = cli.use_cuda_graph;
         // One CLI invocation owns exactly one request and needs no prefix cache.
         engine_options.context_cache.enabled             = false;
@@ -462,6 +585,7 @@ int main(int argc, char** argv) {
 
         if (cli.raw_output) { infernix::cli::prepare_raw_stdout(); }
         infernix::cli::AnswerSink sink(std::cout, std::cerr, cli.raw_output);
+        infernix::core::phase_timing_begin("generate");
         infernix::GenerationHandle generation = engine.submit(std::move(prompt), std::move(request),
                                                             infernix::OutputConsumerMode::Streaming);
         const infernix::ResolvedSamplingParameters sampling = generation.resolved_sampling();
@@ -492,7 +616,9 @@ int main(int argc, char** argv) {
             }
             std::cerr << '\n';
         }
-        print_generation_summary(result, sampling, engine.memory_summary());
+        print_generation_summary(result, sampling, engine.memory_summary(), engine.runtime_stats());
+        infernix::core::phase_timing_report(stderr);
+        infernix::core::graph_timing_report(stderr);
         return 0;
     } catch (const std::exception& error) {
         logger->error("{}", infernix::product::format_pretty_text(error.what()));

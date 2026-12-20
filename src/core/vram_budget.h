@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace infernix {
@@ -24,10 +25,16 @@ struct VramSnapshot {
     // where NVML reads it: other programs' memory is never counted as free.
     std::size_t device_free  = 0;
     std::size_t device_total = 0;
+    // Unmodified CUDA and physical NVML free readings. Optional: absent in synthetic/older sources.
+    std::optional<std::uint64_t> cuda_free;
+    std::optional<std::uint64_t> physical_free;
     // Windows WDDM: this process's local-memory budget and usage (DXGI QueryVideoMemoryInfo).
     bool has_budget            = false;
     std::uint64_t local_budget = 0;
     std::uint64_t local_usage  = 0;
+    // Card total less the OS budget at the source's first reading. The budget shrinks as device
+    // memory fills, so resident sizing keeps this gap; absent: derived from the current budget.
+    std::optional<std::uint64_t> budget_gap;
     // Whether local_usage is this process's device-memory use: with has_budget on Windows, and under WSL2 through
     // DXCore's budget query of the local segment, which only reports it (no WSL2 sizing reads a budget).
     bool has_local_usage = false;
@@ -54,7 +61,6 @@ struct VramSnapshot {
     // WDDM neither the budget nor cudaMemGetInfo moved while another process held 3 GiB (RTX 5090, 2026-11-17, issue
     // #68), NVML did; the source caps device_free at physical_free (since 2026-11-20).
     std::uint64_t physical_used = 0;
-    std::uint64_t physical_free = 0;
 };
 
 // One device's source. query() may be called from any thread on which the device is current.
@@ -81,7 +87,11 @@ public:
 // what NVML finds free over every process (VramSnapshot::device_free), so the allowance never takes
 // another program's memory.
 inline constexpr std::uint64_t kPastBudgetMargin = 128ULL << 20;
-[[nodiscard]] std::unique_ptr<VramBudgetSource> open_vram_budget_source(int device, bool past_budget = false);
+// resident_only keeps device_free below CUDA, physical NVML (less the total-vs-OS-budget gap)
+// and the unextended OS budget's free bytes. Ballast counts; pageable allowance never does.
+[[nodiscard]] std::uint64_t resident_vram_free(const VramSnapshot& snapshot) noexcept;
+[[nodiscard]] std::unique_ptr<VramBudgetSource> open_vram_budget_source(
+    int device, bool past_budget = false, bool resident_only = false);
 // Counts the changes of testing::set_vram_budget_source (0 until a test sets a source). A source kept past the call
 // that opened it (core/page_lock_limit's) opens again when the count moves, so it never outlives the fake it copied.
 [[nodiscard]] std::uint64_t vram_budget_source_generation() noexcept;
@@ -144,6 +154,9 @@ public:
     // as spilled once the budget bound, and the driver refused the pieces past the card instead of
     // placing them in system memory. Without that reading the drop in free device memory decides.
     [[nodiscard]] std::uint64_t end(std::uint64_t bytes);
+    // `end` for a step that page-locks no host memory: a shortfall with this process's shared system memory use
+    // unchanged (where the source reads it) is another program's free-memory drift, not a spill.
+    [[nodiscard]] std::uint64_t end_without_host_allocation(std::uint64_t bytes);
     // The same for a step that also page-locked `pinned_bytes` of host memory for the device (net of
     // what it released again). Where the source reads this process's shared system memory use
     // (Windows, WSL2) that use is the evidence: a sysmem fallback raises it by the bytes it placed

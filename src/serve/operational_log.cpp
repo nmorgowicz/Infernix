@@ -18,6 +18,22 @@
 namespace infernix::serve {
 namespace {
 
+const char* gemma4_q5_prefill_scope(infernix::Gemma4Q5Prefill mode) {
+    switch (mode) {
+    case infernix::Gemma4Q5Prefill::A16: return "artifact A16Only/AllowA8 routing unchanged; narrow Q5 calls use A16";
+    case infernix::Gemma4Q5Prefill::Fp8:
+        return "calls of 64+ columns: row-E4M3 weight bake and FP8 activations (lossy, opt-in); "
+               "narrow Q5 decode/MTP verification uses A16; artifact unchanged";
+    case infernix::Gemma4Q5Prefill::Int8G32:
+        return "calls of 64+ columns: INT8 activations per 32 values of K on exact stored Q5 codes (lossy, opt-in); "
+               "narrower calls unchanged a16";
+    case infernix::Gemma4Q5Prefill::Int8G64:
+        return "calls of 64+ columns: INT8 activations per 64 values of K on exact stored Q5 codes (lossy, opt-in); "
+               "narrower calls unchanged a16";
+    }
+    return "";
+}
+
 std::atomic<bool>& colours_enabled() {
     static std::atomic<bool> enabled{false};
     return enabled;
@@ -103,6 +119,8 @@ const char* prefix_reuse_path_name(infernix::PrefixReusePath path) noexcept {
         return "hybrid_endpoint";
     case infernix::PrefixReusePath::HybridSnapshot:
         return "hybrid_snapshot";
+    case infernix::PrefixReusePath::LaneResident:
+        return "lane_resident";
     }
     return "unknown";
 }
@@ -204,6 +222,9 @@ OperationalRecord render_request_start(const RequestLogContext& context) {
     }
     if (context.media_item_count != 0) {
         append_counted_clause(out, "media", context.media_item_count);
+        if (context.vision_max_soft_tokens) {
+            out << ", image budget " << *context.vision_max_soft_tokens << " soft tokens";
+        }
         if (context.preparation.seconds > 0.0) {
             out << ", prepared " << product::format_pretty_duration(context.preparation.seconds);
         }
@@ -623,7 +644,7 @@ void OperationalLog::request_start(const RequestLogContext& context) const {
     if (context.narrowed_top_k && !narrowed_top_k_noted_.exchange(true)) {
         logger_->warn("top_k | req#{}: top_k {} is above the sampler's {} candidates; it samples with top_k {} "
                       "(said once; later requests above it run the same way)",
-                      context.id, *context.narrowed_top_k, kMaximumTopK, kMaximumTopK);
+                      context.id, *context.narrowed_top_k, context.sampling.top_k, context.sampling.top_k);
     }
 }
 
@@ -672,6 +693,37 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
     logger_->info("capacity | {} tokens of context across all requests ({} KV)",
                   product::format_pretty_count(memory.kv_capacity),
                   infernix::kv_cache_cli_name(memory.kv_cache));
+    if (engine.allow_shared_memory) {
+        logger_->warn(
+            "SHARED GPU MEMORY ALLOWED (--allow-shared-memory, placement {}): what does not fit the free VRAM runs in "
+            "shared system memory over PCIe; estimated {} of weights and {} of KV/ring/workspace placed there. "
+            "Expect much slower prefill and decode; start without the option to refuse instead.",
+            engine.shared_memory_placement == infernix::SharedMemoryPlacement::RuntimeResident ? "runtime-resident"
+                                                                                               : "blind",
+            product::format_pretty_bytes(memory.shared_memory_weights_bytes),
+            product::format_pretty_bytes(memory.shared_memory_runtime_bytes));
+    }
+    if (memory.gemma4_kv) {
+        const infernix::Gemma4KvMemorySummary& kv = *memory.gemma4_kv;
+        logger_->info("Gemma QK | requested {} | resolved {} | {}", infernix::gemma4_qk_name(engine.gemma4_qk),
+                      infernix::gemma4_qk_name(kv.qk_mode), infernix::gemma4_qk_scope(kv.qk_mode));
+        logger_->info("Gemma Q5 prefill | {} | {}", infernix::gemma4_q5_prefill_name(engine.gemma4_q5_prefill),
+                      gemma4_q5_prefill_scope(engine.gemma4_q5_prefill));
+        logger_->info("Gemma MoE prefill | {} | {}",
+                      infernix::gemma4_moe_prefill_name(engine.gemma4_moe_prefill),
+                      engine.gemma4_moe_prefill == Gemma4MoePrefill::A16
+                          ? "routed experts keep the exact grouped integer route"
+                          : "routed experts at 64+ columns run INT8 activations on exact stored codes "
+                            "(lossy activation only, opt-in); narrow decode/MTP calls stay A16");
+        logger_->info("Gemma decode invariant | {}", infernix::gemma4_decode_invariant_name(engine.gemma4_decode_invariant));
+        logger_->info("Gemma FP8 prefill split-K | {}",
+                      infernix::gemma4_fp8_prefill_split_k_name(engine.gemma4_fp8_prefill_split_k));
+        logger_->info("Gemma KV | requested {} | global {}{} ({}) | sliding {} ({})",
+                      infernix::kv_cache_cli_name(kv.requested), infernix::kv_cache_cli_name(kv.global),
+                      kv.global_key_only ? " key-only" : "", product::format_pretty_bytes(kv.global_payload_bytes),
+                      infernix::kv_cache_cli_name(kv.sliding),
+                      product::format_pretty_bytes(kv.sliding_payload_bytes));
+    }
     logger_->debug("capacity | KV {} tokens, {}, {} | pages {}/{} | runtime {} | free {}",
                    product::format_pretty_count(memory.kv_capacity),
                    infernix::kv_cache_cli_name(memory.kv_cache),
@@ -718,6 +770,13 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
         logger_->info("media | {} preprocess workers | cache {} | live {}",
                       media.preprocess_threads, product::format_pretty_bytes(media.capacity_bytes),
                       product::format_pretty_bytes(media.live_capacity_bytes));
+        const infernix::VisionImageBudget budget = service.vision_image_budget();
+        if (budget.token_edge != 0) {
+            const auto edge = static_cast<std::uint64_t>(budget.token_edge);
+            logger_->info("vision | {} soft tokens per image ({} px per token edge) | prompt budget {} tokens",
+                          budget.max_pixels / (edge * edge), budget.token_edge,
+                          product::format_pretty_count(budget.prompt_tokens));
+        }
     }
 
     if (memory.draft_screen_bytes != 0 || memory.adapter_bytes != 0) {

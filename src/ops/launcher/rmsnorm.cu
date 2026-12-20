@@ -1,6 +1,7 @@
 // infernix::ops - RMSNorm launcher: finite semantic dispatch over general row geometries.
 #include "ops/launcher/rmsnorm.h"
 
+#include "ops/launcher/gemma4_rmsnorm.h"
 #include "ops/kernel/rmsnorm.cuh"
 #include "core/device.h"
 #include "core/pdl.cuh"
@@ -41,6 +42,24 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
                                      reinterpret_cast<const __nv_bfloat162*>(w_bf16), nullptr,
                                      reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps));
             return;
+        }
+        if (aligned2 && d == 5376) {
+            // Gemma 4 hidden: the order-preserving single-pass kernel (non-RDC Gemma archive).
+            rmsnorm_gemma4_hidden_launch(x, weight, Epilogue == RmsEpilogue::Offset, out, rows, eps,
+                                         stream);
+            return;
+        }
+        if constexpr (Epilogue == RmsEpilogue::Plain) {
+            if (aligned2 && d == 2816 && rows <= 8) {
+                // Gemma 4 26B narrow hidden (2816 = 11 * 256): the order-preserving single-pass
+                // kernel keeps the generic kernel's 256-stride sum order and partial tree with
+                // the row resident in registers.
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(static_cast<unsigned>(rows)), dim3(kRmsGenericBlock), 0, stream},
+                    rmsnorm_generic_order_kernel<RmsEpilogue::Plain, 11>, x_bf16, w_bf16,
+                    out_bf16, rows, eps));
+                return;
+            }
         }
     }
     if constexpr (Epilogue == RmsEpilogue::Offset) {

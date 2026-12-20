@@ -39,6 +39,9 @@ constexpr std::array kShapes{
     ShapeEntry{1024, 5120, select_bf16_n1024_k5120},
     ShapeEntry{1536, 1024, select_bf16_n1536_k1024},
     ShapeEntry{5120, 512, select_bf16_n5120_k512},
+    // Gemma 4 26B-A4B dense GeGLU branch (BF16 weights).
+    ShapeEntry{2112, 2816, select_bf16_n2112_k2816},
+    ShapeEntry{2816, 2112, select_bf16_n2816_k2112},
     // Qwen4-35B-A3B's Dense8 BF16 projections: the QSA parent and the GDN control.
     ShapeEntry{9856, 2048, select_bf16_n9856_k2048},
     // Its per-layer embedding's key and value rows.

@@ -258,7 +258,7 @@ VramSnapshot nominal_snapshot(VramSnapshot s, std::optional<std::uint64_t> in_us
     s.has_budget    = false;
     s.display       = DisplayState::Attached;
     s.physical_used = 0;
-    s.physical_free = 0;
+    s.physical_free.reset();
     return s;
 }
 
@@ -403,9 +403,9 @@ std::string VramSizing::describe() const {
                       mib(snapshot.local_usage));
     }
     char physical[96] = "";
-    if (snapshot.physical_used != 0 || snapshot.physical_free != 0) {
+    if (snapshot.physical_used != 0 || snapshot.physical_free) {
         std::snprintf(physical, sizeof(physical), "; every process uses %llu MiB, %llu free (NVML)",
-                      mib(snapshot.physical_used), mib(snapshot.physical_free));
+                      mib(snapshot.physical_used), mib(snapshot.physical_free.value_or(0)));
     }
     char line[640];
     std::snprintf(line, sizeof(line),

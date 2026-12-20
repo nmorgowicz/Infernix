@@ -7,6 +7,9 @@ run the CLI or HTTP server.
 
 | Document | Purpose |
 |---|---|
+| [Gemma 4 conversion guide](gemma4-guide.md) | plain-language beginner path: the 3-command quick path for 31B and 26B-A4B, what conversion and calibration do (and do not) do, how quality is measured, measured costs, hardware tiers and open gaps |
+| [Gemma 4 selection, profiles and general-use start](gemma4-selection-guide.md) | per-family capabilities, the six 31B launcher profiles and the four 26B-A4B `dc26b-*` ones with override precedence, conversion versus qualification, card-class evidence and limits |
+| [Gemma 4 image input](gemma4-vision.md) | `--vision`, building or grafting a vision file (`--vision-tower q8\|fp8\|bf16`), `--vision-offload`, the 70–1120 image token budget (measured latency, KV and the prefill-chunk rule), VRAM per tier, known limits (26B-A4B routing sensitivity on image prompts) |
 | [Launcher](launcher.md) | the web interface and model-switching endpoint: downloads, model folders, model configurations, dashboard, chat, usage, updates, connecting coding tools |
 | [CLI](cli.md) | text, chat-history, image/video input, output streams, sampling, MTP, and common runtime options |
 | [HTTP serving](serving.md) | OpenAI Responses/Chat Completions, Anthropic Messages, state, streaming, token counting, authentication, and tool calls |
@@ -22,7 +25,12 @@ run the CLI or HTTP server.
 | [Performance](performance.md) | RTX 5090 measurement coverage, per-model serving results, [engine comparisons](performance/engine-comparison.md), methodology, and publication rules |
 | [Quality](quality.md) | output quality of Infernix and other engines against the exact model (KL divergence on WikiText-2): results, statistics, engine settings, and how to repeat the runs |
 | [Weight conversion](weight-conversion.md) | official recipes, custom formats and sources, conversion methods, optional components and artifact output |
+| [Gemma 4 HF BF16 → IQ3 creation](weight-conversion.md#create-the-smaller-iq3-files-from-hf-bf16) | the complete BF16 fine-tune → IQ3 `.ninfer` path: which presets need the own-model Q8_0 and `llama-imatrix` (GPTQ tiers use Hessians instead), required tools and interpreter, exact commands, the hash-verified shared-input manifest (`tools/convert/gemma4_build_inputs.json`, `gemma4_build_inputs verify\|fetch`), measured time/VRAM/RAM/disk per step and what 16/24 GB cards cost the imatrix pass; supported (`iq3-xs`, `iq3-xxs`) versus research-only presets. To run a downloaded file instead of converting, start from the [conversion guide's quick path](gemma4-guide.md#who-this-is-for-and-the-3-command-quick-path) |
+| [Gemma 4 higher-quality Q5 builder](weight-conversion.md#native-gptq5-group64-explicit-a16a8-permissions) | one-call own-model GPTQ5 g64; Q5-specific recommended INT8 g64 defaults, BF16/FP8 ring choices, explicit overrides and lower-VRAM ladder |
+| [Gemma 4 benchmark evidence and qualification handoff](maintainer/gemma4-benchmarks.md) | four-tier measured sizes/quality/serving; read-only Dark Craving31B source receipt; narrow-MMA prerequisites, official-Google general comparison, 26B and vision gates |
+| [Gemma 4 cross-engine comparison](performance/gemma4.md) | descriptive 26B-A4B and 31B serving and fidelity rows against Basalt, NInfer and llama.cpp, with metric boundaries, build and artifact identities, and no engine ranking |
 | [Perplexity](perplexity.md) | fixed-corpus and custom-text causal perplexity, comparison rules, progress, and reports |
+| [Held-out roleplay corpus](roleplay-heldout.md) | rebuild a fresh roleplay-forum evaluation corpus from a pinned public dataset revision (fetch, build, shingle check, published SHA-256) for full-vocabulary KL; the thread-disjoint [calibration text](roleplay-heldout.md#calibration-text) selected from the same files for importance matrices |
 | [CLI examples](../examples/cli/) | committed text, multimodal, thinking, long-decode, and long-context inputs |
 
 The executable `--help` output is the exact source for command-line option spelling and defaults.
@@ -57,6 +65,7 @@ other references own narrower contracts:
 | [Numeric formats](maintainer/tensor-formats.md) | represented values, codes/scales, conversion arithmetic and numerical interpretation |
 | [Storage layouts](maintainer/storage-layouts.md) | packing, plane offsets, padding, encoded sizes and view addressing |
 | [Qwen3.5 model](maintainer/qwen3_5-model.md) | Dense/MoE mathematics, instance config, logical parameters, MTP, Vision and state semantics |
+| [Gemma 4 model and implementation comparison](maintainer/gemma4-model.md) | dense31B attention/RoPE layouts, per-Use weight/compute contracts, KV/rings/key-only precision, MTP/prefix lifecycle, the opt-in vision slice and the 26B-A4B expert-bank work; pinned Basalt source comparison, not matched benchmark results |
 | [DFlash and DFlash2](maintainer/dflash.md) | conditioning, masked draft computation, proposal distributions and backend state |
 | [DSpine](maintainer/dspine.md) | the standalone DSpine drafter beside a Qwen3.5-family model: its artifact, causal block, code bridge, refinement and state |
 | [DSpine2](maintainer/dspine2.md) | Tencent's DSpine2 drafter beside Qwen4-35B-A3B: its artifact and formats, what it reads of the target, its round and its speed against DFlash2 |
@@ -74,6 +83,7 @@ other references own narrower contracts:
 | [Operational logging](maintainer/logging.md) | log ownership, presentation, severity and data policy |
 | [Linear benchmark](maintainer/linear-benchmark.md) | pure Linear measurement, metrics and suites |
 | [Linear tuning and reports](maintainer/linear-tuning.md) | tuning ranges, priority points, dispatch tradeoffs and final performance report format |
+| [Gemma 4 GPTQ5 prefill attribution](maintainer/gemma4-q5-prefill.md) | native fused-A16 versus row-baked W5A8 diagnosis, matched prefill measurements, profiling limits and next experiments |
 | [Qwen3.8-Flash-Next design](maintainer/qwen3_8-flash-next-design.md) | temporary design proposal (partly implemented; status in §19.1): bit-exact import of NVIDIA's NVFP4 checkpoint with exact W4A4 expert arithmetic, host-resident experts with CPU miss service and a VRAM expert cache, NVMe n-gram table, QSA over every KV profile (262K `int8` first), performance model and milestones; the exact GGUF IQ3_S and official FP8 imports (§16.2.2 arithmetic, §12.5 n-gram rows and RAM residency, §19.3.25 routes, results and rejected alternatives) |
 | [Qwen3.5-122B-A10B offload plan](maintainer/qwen3_5-122b-offload-design.md) | temporary implementation plan (in progress; runs end to end, first measurements in §0): Ornith-1.5-122B-NVFP4 on one RTX 5090 with every weight bit-exact except the re-quantized MTP drafter, FP8 projections at static A8 in prefill and BF16 in decode, canonical W4A16 experts/shared expert/head, host-resident experts behind a VRAM cache via a shared offload component, GQA-16 attention over every KV profile, Vision with offload; checkpoint findings, vLLM/SGLang/KTransformers comparison, performance model, targets and phases |
 | [GLM-5.3-Flash design](maintainer/glm5_3-flash-design.md) | temporary design proposal (not implemented): the EXL3 3.05 bpw GLM-5.3-Flash builds (MikeRoz's uncensored, turboderp's base) on one RTX 5090 with exact E3A16 experts in VRAM, pinned RAM and expert volumes striped over several NVMe drives; sparse MLA, pooled indexer, KDA and mHC Ops; measured storage topology, performance model and milestones |
