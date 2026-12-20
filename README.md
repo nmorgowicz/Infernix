@@ -649,6 +649,28 @@ it, and lower is closer. Full results with 95 % intervals: [Quality](docs/qualit
    against Qwen's FP8 model their prompt path reads 1.03× the 16-bit class's
    ([the comparison above](#qwen4-35b-a3b-infernix-vs-ninfer-basalt-and-sglang)).
 
+#### Gemma 4
+
+Gemma 4 does not have a `--lossless` route yet, so it has no exact-rounding reference and no "honest rounding"
+multiple for the table above. Instead, Gemma 4 fidelity is measured as mean KL divergence against each model's
+full-precision BF16 reference across 512-token windows; lower is closer.
+
+| Model and reference | Engine / weights | General KL | Roleplay KL | Held-out KL |
+|---|---|---:|---:|---:|
+| **26B-A4B (Dark-Craving, vs BF16)** | Infernix (`q4_g64` GPTQ, merged candidate) | 0.0371 | 0.0213 | 0.0222 |
+| | llama.cpp (`Q4_K_M`) | 0.0241 | 0.0196 | — |
+| | NInfer (`ninfer-all`, `Q4_K_M`) | 0.0271 | 0.0223 | 0.0226 |
+| | Basalt (NVFP4, FP16 KV) | 0.0299 | 0.0229 | 0.0239 |
+| | Basalt (NVFP4, FP8 KV) | 0.0352 | 0.0256 | 0.0268 |
+| **31B dense (Google BF16, vs BF16)** | Infernix `best-medium` (`q4_g32`) | 0.0928 | 0.0557 | 0.0560 |
+| | Infernix `mixed-A` (Q4/Q5) | 0.0638 | 0.0403 | 0.0392 |
+| | Infernix `q5-g64` | 0.0286 | 0.0163 | 0.0166 |
+| | Basalt NVFP4 (FP16 KV) | 0.0575 | 0.0362 | 0.0354 |
+
+These rows measure quantization and format differences together, not engine-only rounding error on a shared file.
+Full tables, confidence intervals, 31B tier sweeps and the roleplay calibration study:
+[Gemma 4 performance](docs/performance/gemma4.md).
+
 ## Build from source
 
 ### Windows
